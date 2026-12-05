@@ -287,7 +287,7 @@ async fn disable_auto_merge(cwd: String, number: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn clean_up_merged(cwd: String, number: u32) -> Result<String, String> {
+async fn clean_up_merged(cwd: String, number: u32) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || git::clean_up_merged(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
 }
 
