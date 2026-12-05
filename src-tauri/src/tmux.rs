@@ -75,11 +75,20 @@ pub const DEFAULT_RULES: &str = r#"# How to work in this project
 - After the first commit, push the branch and open a pull request for it with `gh`. Tell the user the pull request's number.
 - Keep committing and pushing to the same branch as the work continues, so the pull request always shows the current state. Say when you consider the work done.
 - Do not merge the pull request; the user merges. Never push to the default branch.
+- When starting new work, or when the user mentions merging, check the state of your open pull requests (`gh pr view <number> --json state,headRefOid`).
+- When a pull request's state is MERGED, delete its branch, locally and on the remote (`git push origin --delete <branch>`). A squash merge hides the merge from `git branch --merged`, so the pull request's state is the test, and the local branch needs `git branch -D`.
+- Before deleting, compare the branch tip with the pull request's `headRefOid`. If the branch has commits that are not in the merged pull request, leave it and tell the user.
+- If the branch is checked out in the main checkout, first switch the main checkout to the default branch and pull. If it is checked out in a working tree, remove the working tree first (see Working trees).
+- Never delete the default branch, or a branch whose pull request is open or was closed without merging, unless the user says to.
+- If a deletion is refused, for example by a permission check, tell the user the exact command to run; do not try another way.
 
 ## Working trees
 - By default, create the task's branch in the main checkout.
 - Create a git working tree when a task must not disturb the main checkout: two agents changing the same files at once, work on a different branch while the main checkout has uncommitted changes, or an experiment that may be thrown away.
-- Remove a working tree when its work is merged or abandoned.
+- When a pull request has merged, look at the working tree it was made in. If its work is complete (no uncommitted changes, no commits that are not in the merged pull request, and no other task still using it), remove the working tree with `git worktree remove`, then delete its branch as Branches and pull requests says.
+- If the working tree still holds uncommitted or unmerged work, leave it and tell the user what is left.
+- Remove an abandoned working tree only when the user says to.
+- Never remove the main checkout, and never use `--force` to remove a working tree with uncommitted changes.
 
 ## Reporting
 - Say what was changed, what was checked and how, and what was not checked.
