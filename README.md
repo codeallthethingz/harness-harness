@@ -176,6 +176,8 @@ its title, branch and totals, an "Open on GitHub" button, the description (as Ma
 comments), a list of the changed files (click one to
 jump to it), then each file's changes in one column, which can be collapsed. Long lines scroll
 sideways. At most 500 lines of a file and 3,000 in all are drawn; the rest is counted as not shown.
+Code is syntax-coloured by its file's extension (as are fenced code blocks in Markdown); unknown
+extensions and lines over 2,000 characters stay plain.
 
 The "Merge pull request" button asks first ("Squash and merge #N into main?", noting failing or
 running checks), then runs `gh pr merge <number> --squash --match-head-commit <sha>` in the session's folder, where

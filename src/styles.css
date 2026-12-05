@@ -31,6 +31,18 @@
   /* Pull request diff: line tints that keep --fg at 9:1 and --muted at 4.9:1 or better. */
   --diff-add-bg: #1f3a28;
   --diff-del-bg: #42232a;
+  /* Code tokens (highlight.js classes), no red or green since those mean removed and added.
+     Each is 6:1 or better on --bg, --diff-add-bg and --diff-del-bg; comments 3.6:1 at worst. */
+  --tok-keyword: #c4a7f5;
+  --tok-string: #e8c07d;
+  --tok-number: #f2a97e;
+  --tok-comment: #8e8a85;
+  --tok-title: #7cc4fa;
+  --tok-type: #67d4e0;
+  --tok-attr: #a9c2ff;
+  --tok-built-in: #e3a9f0;
+  --tok-meta: #b8b3ad;
+  --tok-regexp: #f0b8d8;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14px;
   color: var(--fg);
@@ -811,6 +823,59 @@ li.muted {
 
 .diff-body .del {
   background: var(--diff-del-bg);
+}
+
+.hljs-keyword,
+.hljs-selector-tag {
+  color: var(--tok-keyword);
+}
+
+.hljs-string,
+.hljs-symbol {
+  color: var(--tok-string);
+}
+
+.hljs-number,
+.hljs-literal {
+  color: var(--tok-number);
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: var(--tok-comment);
+  font-style: italic;
+}
+
+.hljs-title,
+.hljs-section,
+.hljs-tag,
+.hljs-name {
+  color: var(--tok-title);
+}
+
+.hljs-type,
+.hljs-title.class_ {
+  color: var(--tok-type);
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: var(--tok-attr);
+}
+
+.hljs-built_in {
+  color: var(--tok-built-in);
+}
+
+.hljs-meta {
+  color: var(--tok-meta);
+}
+
+.hljs-regexp {
+  color: var(--tok-regexp);
 }
 
 .orb {
