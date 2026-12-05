@@ -116,7 +116,10 @@ fn shell_quote(s: &str) -> String {
 /// `claude --remote-control` into it (with `--model <model>` and
 /// `--append-system-prompt-file <rules_file>` when given), and returns the session's name:
 /// `harness-<folder name>`, with a number added if that name is taken.
-pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>) -> Result<String, String> {
+/// With `cloud`, types `claude --cloud <cloud>` instead, ignoring `model` and `rules_file`, and
+/// names the session `harness-cloud-<folder name>`;
+/// `cloud` is a task description, or the ID or claude.ai/code link of an existing cloud session.
+pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>, cloud: Option<&str>) -> Result<String, String> {
     let mut command = String::from("claude --remote-control");
     if let Some(m) = model.filter(|m| MODELS.contains(m)) {
         command += &format!(" --model {m}");
@@ -124,13 +127,25 @@ pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>) -> Re
     if let Some(f) = rules_file {
         command += &format!(" --append-system-prompt-file {}", shell_quote(&f.to_string_lossy()));
     }
+    if let Some(text) = cloud.map(str::trim) {
+        if text.is_empty() {
+            return Err("Enter a task description, or a cloud session's ID or link.".into());
+        }
+        // `--cloud` takes an optional value, so text starting with `-` would be read as an option.
+        if text.starts_with('-') {
+            return Err("The text cannot start with \"-\".".into());
+        }
+        command = format!("claude --cloud {}", shell_quote(text));
+    }
     let path = Path::new(folder);
     if !path.is_dir() {
         return Err("This folder no longer exists.".into());
     }
     let folder_name = path.file_name().unwrap_or_default().to_string_lossy();
+    // A cloud session gets its own prefix, so its name is never reused for a folder's own session.
+    let prefix = if cloud.is_some() { "harness-cloud" } else { "harness" };
     // tmux reads `.` and `:` in a target as window and pane separators.
-    let base: String = format!("harness-{folder_name}")
+    let base: String = format!("{prefix}-{folder_name}")
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
