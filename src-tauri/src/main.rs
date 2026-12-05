@@ -1,5 +1,6 @@
 mod db;
 mod sessions;
+mod terminal;
 mod workspace;
 
 use std::path::PathBuf;
@@ -7,7 +8,9 @@ use std::sync::Mutex;
 
 use db::Project;
 use rusqlite::Connection;
-use tauri::{AppHandle, Manager, State};
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, Manager, RunEvent, State};
+use terminal::Terminals;
 
 type Db = Mutex<Connection>;
 
@@ -65,8 +68,47 @@ fn list_remote_sessions(app: AppHandle) -> Result<Vec<sessions::Session>, String
 }
 
 #[tauri::command]
-fn projects_root(app: AppHandle) -> Result<String, String> {
-    Ok(workspace::root(&home(&app)?).to_string_lossy().into_owned())
+fn transcript_log(app: AppHandle, session_id: String, transcript: String) -> Result<String, String> {
+    sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript)
+}
+
+#[tauri::command]
+fn capture_pane(pane: String) -> Result<String, String> {
+    terminal::capture_pane(&pane)
+}
+
+#[tauri::command]
+fn crop_rows(pane: String) -> Result<u16, String> {
+    terminal::crop_rows(&pane)
+}
+
+#[tauri::command]
+fn open_terminal(
+    terms: State<Terminals>,
+    id: String,
+    session: String,
+    rows: u16,
+    cols: u16,
+    on_output: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    terms.open(&id, &session, rows, cols, move |bytes| {
+        let _ = on_output.send(InvokeResponseBody::Raw(bytes));
+    })
+}
+
+#[tauri::command]
+fn write_terminal(terms: State<Terminals>, id: String, data: String) -> Result<(), String> {
+    terms.write(&id, data.as_bytes())
+}
+
+#[tauri::command]
+fn resize_terminal(terms: State<Terminals>, id: String, rows: u16, cols: u16) -> Result<(), String> {
+    terms.resize(&id, rows, cols)
+}
+
+#[tauri::command]
+fn close_terminal(terms: State<Terminals>, id: String) -> Result<(), String> {
+    terms.close(&id)
 }
 
 fn main() {
@@ -82,6 +124,7 @@ fn main() {
                 }
             }
             app.manage::<Db>(Mutex::new(conn));
+            app.manage(Terminals::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -92,8 +135,20 @@ fn main() {
             unarchive_project,
             set_project_session,
             list_remote_sessions,
-            projects_root
+            transcript_log,
+            capture_pane,
+            crop_rows,
+            open_terminal,
+            write_terminal,
+            resize_terminal,
+            close_terminal
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Harness");
+        .build(tauri::generate_context!())
+        .expect("error while running Harness")
+        .run(|app, event| {
+            // Detach every tmux client; the tmux sessions themselves keep running.
+            if let RunEvent::Exit = event {
+                app.state::<Terminals>().close_all();
+            }
+        });
 }

@@ -5,7 +5,7 @@
 //! shortcut: sub-agents come from Claude Code's private `teams/` and `projects/` files too;
 //! replace together with the session records.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,6 +23,15 @@ pub struct Session {
     name: Option<String>,
     cwd: String,
     session_id: Option<String>,
+    /// `<tmux session name>:@<window>.%<pane>`, present when Claude Code runs inside tmux.
+    #[serde(skip_serializing)]
+    tmux: Option<String>,
+    /// The tmux session name from `tmux`, which the terminal pane attaches to.
+    #[serde(skip_deserializing)]
+    tmux_session: Option<String>,
+    /// The session's own (lead) tmux pane id from `tmux`, such as `%62`.
+    #[serde(skip_deserializing)]
+    tmux_pane: Option<String>,
     #[serde(skip_deserializing)]
     working: bool,
     #[serde(skip_deserializing)]
@@ -38,6 +47,11 @@ pub struct Agent {
     working: bool,
     fable: bool,
     closed: bool,
+    /// The teammate's tmux pane id, such as `%65`, while it is open.
+    pane: Option<String>,
+    /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
+    /// without `.jsonl`. Set for in-process sub-agents and closed teammates.
+    transcript: Option<String>,
 }
 
 /// How long a closed agent is still listed.
@@ -56,6 +70,8 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
         .filter(|s| s.bridge_session_id.is_some() && is_running(s.pid))
         .map(|mut s| {
+            s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
+            s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit_once('.')).map(|(_, p)| p.to_string());
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
                 let (model, working) =
@@ -65,7 +81,7 @@ pub fn list(claude: &Path) -> Vec<Session> {
                 s.fable = is_fable(model);
                 s.agents =
                     teammates(claude, dir.as_deref(), id, panes.as_ref(), model).unwrap_or_default();
-                let subagents = dir.and_then(|d| subagents(&d.join(id).join("subagents"), model));
+                let subagents = dir.and_then(|d| subagents(&d, id, model));
                 s.agents.extend(subagents.unwrap_or_default());
                 s.agents.sort_by_key(|a| a.closed);
             }
@@ -99,29 +115,58 @@ fn project_dir(claude: &Path, id: &str) -> Option<PathBuf> {
         .find(|p| p.join(format!("{id}.jsonl")).is_file())
 }
 
-/// Model of the last assistant turn, and whether the session is mid-task, from the transcript.
-/// The session record's own `status` goes stale, so it is not used.
-fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool)> {
-    // Transcripts run to megabytes and this is polled, so read only the tail.
+/// The JSON lines in the last 256 KiB of a transcript, oldest first.
+/// Transcripts run to megabytes and are polled, so only the tail is read.
+fn read_tail(path: &Path) -> Option<Vec<Value>> {
     const TAIL: u64 = 256 * 1024;
-    // shortcut: a tool running longer than this with no transcript writes shows as idle.
-    const STALE: Duration = Duration::from_secs(15 * 60);
-    let mut file = std::fs::File::open(dir.join(format!("{id}.jsonl"))).ok()?;
-    let meta = file.metadata().ok()?;
-    let recent = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < STALE);
-    file.seek(SeekFrom::Start(meta.len().saturating_sub(TAIL))).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
     let mut tail = Vec::new();
     file.read_to_end(&mut tail).ok()?;
     // The first line is usually cut off and fails to parse.
-    let lines: Vec<Value> = String::from_utf8_lossy(&tail)
-        .lines()
-        .rev()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
+    Some(String::from_utf8_lossy(&tail).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+}
+
+/// The assistant's text and the names of the tools it called, from the end of the transcript
+/// at `<session's projects/ child>/<transcript>.jsonl`, oldest first.
+pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Result<String, String> {
+    let safe = |s: &str| {
+        !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    // Both come from the front end; keep them to plain names so the path stays inside projects/.
+    if !safe(session_id) || !transcript.split('/').all(safe) {
+        return Err("Not a transcript name.".into());
+    }
+    let dir = project_dir(claude, session_id).ok_or("The session's transcripts were not found.")?;
+    let lines = read_tail(&dir.join(format!("{transcript}.jsonl")))
+        .ok_or("The transcript could not be read.")?;
+    let mut out = Vec::new();
+    for v in lines.iter().filter(|v| v["type"] == "assistant") {
+        for b in v["message"]["content"].as_array().into_iter().flatten() {
+            match b["type"].as_str() {
+                Some("text") => out.extend(b["text"].as_str().map(String::from)),
+                Some("tool_use") => out.extend(b["name"].as_str().map(|n| format!("→ {n}"))),
+                _ => {}
+            }
+        }
+    }
+    Ok(out.join("\n"))
+}
+
+/// Model of the last assistant turn, and whether the session is mid-task, from the transcript.
+/// The session record's own `status` goes stale, so it is not used.
+fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool)> {
+    // shortcut: a tool running longer than this with no transcript writes shows as idle.
+    const STALE: Duration = Duration::from_secs(15 * 60);
+    let path = dir.join(format!("{id}.jsonl"));
+    let recent = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < STALE);
+    let mut lines = read_tail(&path)?;
+    lines.reverse();
     let model = lines
         .iter()
         .filter(|v| v["type"] == "assistant")
@@ -172,7 +217,7 @@ fn teammates(
     };
     let recent = match dir {
         Some(d) if !members.iter().all(|m| live(m)) => recent_teammates(d, &team),
-        _ => HashSet::new(),
+        _ => HashMap::new(),
     };
     Some(
         members
@@ -180,7 +225,8 @@ fn teammates(
             .filter_map(|m| {
                 let name = m["name"].as_str()?;
                 let closed = !live(m);
-                if closed && !recent.contains(name) {
+                let transcript = recent.get(name).cloned();
+                if closed && transcript.is_none() {
                     return None;
                 }
                 Some(Agent {
@@ -188,17 +234,20 @@ fn teammates(
                     working: !closed && m["isActive"] == true,
                     fable: is_fable(m["model"].as_str().or(session_model)),
                     closed,
+                    pane: m["tmuxPaneId"].as_str().filter(|_| !closed).map(String::from),
+                    transcript,
                 })
             })
             .collect(),
     )
 }
 
-/// Names of `team`'s teammates whose transcript in `dir` was written within the hour.
-/// A teammate's transcript is named by its own id, so match on the names in its first lines.
-fn recent_teammates(dir: &Path, team: &str) -> HashSet<String> {
+/// Names of `team`'s teammates whose transcript in `dir` was written within the hour, each with
+/// its transcript's file stem. A teammate's transcript is named by its own id, so match on the
+/// names in its first lines.
+fn recent_teammates(dir: &Path, team: &str) -> HashMap<String, String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return HashSet::new();
+        return HashMap::new();
     };
     entries
         .flatten()
@@ -211,13 +260,15 @@ fn recent_teammates(dir: &Path, team: &str) -> HashSet<String> {
                 .lines()
                 .filter_map(|l| serde_json::from_str::<Value>(l).ok())
                 .find(|v| v["agentName"].is_string() && v["teamName"].is_string())?;
-            line["agentName"].as_str().filter(|_| line["teamName"] == team).map(String::from)
+            let name = line["agentName"].as_str().filter(|_| line["teamName"] == team)?;
+            Some((name.to_string(), p.file_stem()?.to_str()?.to_string()))
         })
         .collect()
 }
 
-fn subagents(dir: &Path, session_model: Option<&str>) -> Option<Vec<Agent>> {
-    let mut paths: Vec<_> = std::fs::read_dir(dir)
+/// In-process sub-agents of session `id`, whose project directory is `dir`.
+fn subagents(dir: &Path, id: &str, session_model: Option<&str>) -> Option<Vec<Agent>> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir.join(id).join("subagents"))
         .ok()?
         .flatten()
         .map(|e| e.path())
@@ -238,11 +289,14 @@ fn subagents(dir: &Path, session_model: Option<&str>) -> Option<Vec<Agent>> {
                     return None;
                 }
                 let name = m["description"].as_str().or(m["agentType"].as_str())?;
+                let stem = p.file_name()?.to_str()?.strip_suffix(".meta.json")?;
                 Some(Agent {
                     name: name.to_string(),
                     working: !closed,
                     fable: is_fable(m["model"].as_str().or(session_model)),
                     closed,
+                    pane: None,
+                    transcript: Some(format!("{id}/subagents/{stem}")),
                 })
             })
             .collect(),
