@@ -146,6 +146,8 @@ fn read_head(path: &Path) -> Option<impl Iterator<Item = Value>> {
 #[derive(Serialize)]
 pub struct Entry {
     key: String,
+    /// The record's ISO 8601 time.
+    time: Option<String>,
     #[serde(flatten)]
     kind: Kind,
 }
@@ -159,7 +161,13 @@ enum Kind {
     Message { from: Option<String>, text: String },
     /// The agent's own text, in markdown.
     Text { text: String },
-    Tool { name: String, arg: String },
+    /// `diff`: an Edit's or Write's change, as hunks of lines starting `+`, `-` or a space.
+    Tool {
+        name: String,
+        arg: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff: Option<Value>,
+    },
     /// Records left out between the task and the tail.
     Gap,
 }
@@ -182,18 +190,24 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Resu
     let ours = |v: &Value| v["isSidechain"] == sidechain;
     let mut out = Vec::new();
     // shortcut: assumes the task is within the first 64 KiB, as it is (at about 11 KiB) today.
-    let task = read_head(&path).and_then(|mut h| h.find(|v| v["type"] == "user" && ours(v) && !log_lines(v).is_empty()));
+    let none = HashMap::new();
+    let task = read_head(&path).and_then(|mut h| h.find(|v| v["type"] == "user" && ours(v) && !log_lines(v, &none).is_empty()));
     if let Some(task) = task.filter(|t| !lines.iter().any(|v| v["uuid"] == t["uuid"])) {
-        out.extend(log_lines(&task).into_iter().map(|mut e| {
+        out.extend(log_lines(&task, &none).into_iter().map(|mut e| {
             if let Kind::Message { from, text } = e.kind {
                 e.kind = Kind::Task { from, text };
             }
             e
         }));
-        out.push(Entry { key: "gap".into(), kind: Kind::Gap });
+        out.push(Entry { key: "gap".into(), time: None, kind: Kind::Gap });
     }
+    // Tool results by call id: Claude Code's record of what each call did.
+    let results: HashMap<&str, &Value> = lines
+        .iter()
+        .filter_map(|v| Some((v["message"]["content"][0]["tool_use_id"].as_str()?, &v["toolUseResult"])))
+        .collect();
     for v in lines.iter().filter(|v| ours(v)) {
-        out.extend(log_lines(v));
+        out.extend(log_lines(v, &results));
     }
     Ok(out)
 }
@@ -201,16 +215,17 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Resu
 /// A transcript record as log entries: messages to the agent, its own text and its tool calls.
 /// Tool results, system reminders and other records give none.
 /// shortcut: relies on Claude Code's private transcript records and tool argument names.
-fn log_lines(v: &Value) -> Vec<Entry> {
+fn log_lines(v: &Value, results: &HashMap<&str, &Value>) -> Vec<Entry> {
     let uuid = v["uuid"].as_str().unwrap_or_default();
-    let entry = |i: usize, kind: Kind| Entry { key: format!("{uuid}:{i}"), kind };
+    let time = v["timestamp"].as_str().map(String::from);
+    let entry = |key: String, kind: Kind| Entry { key, time: time.clone(), kind };
     let content = &v["message"]["content"];
     let blocks = content.as_array().into_iter().flatten();
     if v["type"] == "user" {
         let texts = content.as_str().into_iter().chain(
             blocks.filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()),
         );
-        return texts.filter_map(message).enumerate().map(|(i, k)| entry(i, k)).collect();
+        return texts.filter_map(message).enumerate().map(|(i, k)| entry(format!("{uuid}:{i}"), k)).collect();
     }
     if v["type"] != "assistant" {
         return Vec::new();
@@ -218,6 +233,7 @@ fn log_lines(v: &Value) -> Vec<Entry> {
     blocks
         .enumerate()
         .filter_map(|(i, b)| {
+            let mut key = format!("{uuid}:{i}");
             let kind = match b["type"].as_str()? {
                 "text" => Kind::Text { text: b["text"].as_str()?.trim().to_string() },
                 "tool_use" => {
@@ -228,17 +244,50 @@ fn log_lines(v: &Value) -> Vec<Entry> {
                         .and_then(|a| a.lines().find(|l| !l.trim().is_empty()))
                         .unwrap_or_default()
                         .trim();
+                    // A file inside the agent's folder by its path from there.
+                    let cwd = v["cwd"].as_str().unwrap_or_default();
+                    let arg = arg.strip_prefix(cwd).and_then(|a| a.strip_prefix('/')).filter(|_| !cwd.is_empty()).unwrap_or(arg);
                     let arg = match arg.char_indices().nth(200) {
                         Some((i, _)) => format!("{}…", &arg[..i]),
                         None => arg.to_string(),
                     };
-                    Kind::Tool { name: b["name"].as_str()?.to_string(), arg }
+                    let result = results.get(b["id"].as_str().unwrap_or_default()).copied();
+                    let diff = diff(b, result);
+                    // Entries are drawn once per key, so the result's patch replacing the fallback needs a new one.
+                    if diff.is_some() && result.is_some() {
+                        key.push_str(":done");
+                    }
+                    Kind::Tool { name: b["name"].as_str()?.to_string(), arg, diff }
                 }
                 _ => return None,
             };
-            Some(entry(i, kind))
+            Some(entry(key, kind))
         })
         .collect()
+}
+
+/// The change an Edit or Write call makes: Claude Code's patch from the call's result, which has
+/// line numbers and context, else (before the result lands, or on an error) the call's own
+/// arguments, the old text as removed lines and the new as added.
+fn diff(call: &Value, result: Option<&Value>) -> Option<Value> {
+    let input = &call["input"];
+    let lines = |k: &str, sign: char| -> Vec<String> {
+        input[k].as_str().unwrap_or_default().lines().map(|l| format!("{sign}{l}")).collect()
+    };
+    let name = call["name"].as_str()?;
+    if !matches!(name, "Edit" | "Write") {
+        return None;
+    }
+    // A Write that creates a file has an empty patch.
+    if let Some(patch) = result.map(|r| &r["structuredPatch"]).filter(|p| p.as_array().is_some_and(|a| !a.is_empty())) {
+        return Some(patch.clone());
+    }
+    Some(if name == "Edit" {
+        serde_json::json!([{ "lines": ([lines("old_string", '-'), lines("new_string", '+')].concat()) }])
+    } else {
+        let added = lines("content", '+');
+        serde_json::json!([{ "oldStart": 0, "oldLines": 0, "newStart": 1, "newLines": added.len(), "lines": added }])
+    })
 }
 
 /// A prompt or teammate message with who it is from; None for system reminders,

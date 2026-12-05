@@ -723,6 +723,45 @@ li.muted {
   color: var(--muted);
 }
 
+/* Above the log, so it stays put while the log scrolls. */
+.log-bar {
+  padding: 6px 32px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.log.timed .log-row {
+  display: grid;
+  grid-template-columns: 4.5em minmax(0, 1fr); /* fits HH:MM:SS, so rows without a time line up */
+  column-gap: 10px;
+  align-items: baseline;
+}
+
+/* An entry without a time (the gap) still sits in the entry column. */
+.log.timed .log-row > :only-child {
+  grid-column: 2;
+}
+
+.log-time {
+  color: var(--muted);
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 11px;
+}
+
+/* An Edit's or Write's change under its tool line, in the pull request diff's colours. */
+.log-diff {
+  margin: 4px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--fg);
+}
+
+.log-diff-more {
+  padding: 2px 8px;
+  color: var(--muted);
+}
+
 .tool-name.file { color: var(--tool-file); }
 .tool-name.shell { color: var(--tool-shell); }
 .tool-name.search { color: var(--tool-search); }
