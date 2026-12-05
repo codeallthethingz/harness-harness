@@ -2154,7 +2154,6 @@ function ProjectRow({
 }) {
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [qualityHelp, setQualityHelp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [folderError, setFolderError] = useState<{ path: string; message: string } | null>(null);
   const [starting, setStarting] = useState(false);
@@ -2181,7 +2180,6 @@ function ProjectRow({
     return () => {
       sidebar.removeEventListener("scroll", close, true);
       window.removeEventListener("resize", close);
-      setQualityHelp(false);
     };
   }, [menuOpen]);
 
@@ -2289,10 +2287,12 @@ function ProjectRow({
           aria-expanded={menuOpen}
           onClick={() => setMenuOpen(true)}
         >
-          …
+          <Icon>
+            <path d="M2 3h8M2 6h8M2 9h8" />
+          </Icon>
         </button>
         {menuOpen && (
-          // Takes every click outside the open menu, the … button's included: it only closes the menu.
+          // Takes every click outside the open menu, the menu button's included: it only closes the menu.
           <div
             className="menu-backdrop"
             onMouseDown={(e) => {
@@ -2402,7 +2402,7 @@ function ProjectRow({
                 role="menuitemcheckbox"
                 aria-checked={productionQuality}
                 aria-label="Production quality"
-                aria-describedby={qualityHelp ? `quality-help-${project.id}` : undefined}
+                aria-describedby={`quality-help-${project.id}`}
                 tabIndex={-1}
                 onClick={(e) => {
                   onToggleProductionQuality();
@@ -2417,22 +2417,16 @@ function ProjectRow({
                 role="menuitem"
                 className="help"
                 aria-label="What does this switch do?"
-                aria-expanded={qualityHelp}
+                aria-describedby={`quality-help-${project.id}`}
                 tabIndex={-1}
-                onClick={(e) => {
-                  setQualityHelp(!qualityHelp);
-                  e.currentTarget.focus();
-                }}
               >
                 ?
               </button>
-            </div>
-            {qualityHelp && (
-              <p id={`quality-help-${project.id}`} className="menu-note">
+              <span id={`quality-help-${project.id}`} role="tooltip" className="tip">
                 Prototype: very fast changes with no testing. Production: fully production-grade code, with pull
                 requests that do not need human review. This switch does not change anything yet.
-              </p>
-            )}
+              </span>
+            </div>
           </div>
         )}
       </div>
