@@ -188,6 +188,10 @@ not deleted, on GitHub or locally, and the local checkout is left alone. The but
 with the reason beside it, for a draft, a pull request with conflicts, or one GitHub reports
 blocked by branch rules.
 
+When GitHub says your review of the pull request is requested (`gh pr list --search review-requested:@me`,
+which includes requests to a team you are on), an "LGTM" button approves it in one click with
+`gh pr review <number> --approve --body LGTM`; if GitHub refuses (as it does for your own pull request), its message shows below.
+
 "Request changes" asks what should change and types it into the session's main agent, prefixed with
 `In pull request #<number> (<title>, branch <branch>): `, as the Markdown file view's button does.
 
