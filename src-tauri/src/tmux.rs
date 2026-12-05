@@ -82,6 +82,10 @@ You are the Orchestrator: the session the user talks to. You plan, decide, and h
 - Before deleting, compare the branch tip with the pull request's `headRefOid`. If the branch has commits that are not in the merged pull request, leave it and tell the user.
 - Never delete the default branch, or a branch whose pull request is open or was closed without merging, unless the user says to.
 - If a deletion is refused, for example by a permission check, tell the user the exact command to run; do not try another way.
+- After the clean-up, bring each of your other open pull requests up to date with the default branch: in its working tree, `git fetch origin`, then `git merge origin/<default branch>` (merge, do not rebase, and never force push), then push.
+- If that merge has conflicts, have a sub-agent resolve them, keeping the behaviour of both sides, run the project's checks again, and push. Tell the user which pull requests were updated and which had conflicts.
+- Skip a pull request a sub-agent is still working on; tell that sub-agent the default branch has moved, so it merges it in before it finishes.
+- Skip pull requests you did not open, unless the user says to.
 
 ## Working trees
 - The main checkout is the folder the Orchestrator was started in. Keep it on the default branch. From there, keep track of the task branches, their working trees and their pull requests.
