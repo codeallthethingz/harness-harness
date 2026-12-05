@@ -55,6 +55,12 @@ pub struct Agent {
 /// How long a closed agent is still listed.
 const RECENT: Duration = Duration::from_secs(60 * 60);
 
+/// How long a transcript can go unwritten before its session shows as idle, or its unfinished
+/// sub-agent as closed.
+// shortcut: a tool running longer than this with no transcript writes shows as idle or closed
+// until the transcript is written again; upgrade if Claude Code ever records a stop or heartbeat.
+const STALE: Duration = Duration::from_secs(15 * 60);
+
 /// Running sessions with Remote Control on, read from `claude` (the `~/.claude` directory).
 /// A missing or unreadable directory gives none.
 pub fn list(claude: &Path) -> Vec<Session> {
@@ -92,12 +98,12 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-fn is_recent(path: &Path) -> bool {
+fn is_recent(path: &Path, within: Duration) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < RECENT)
+        .is_some_and(|age| age < within)
 }
 
 fn is_fable(model: Option<&str>) -> bool {
@@ -247,14 +253,8 @@ fn message(text: &str) -> Option<Kind> {
 /// Model of the last assistant turn, and whether the session is mid-task, from the transcript.
 /// The session record's own `status` goes stale, so it is not used.
 fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool)> {
-    // shortcut: a tool running longer than this with no transcript writes shows as idle.
-    const STALE: Duration = Duration::from_secs(15 * 60);
     let path = dir.join(format!("{id}.jsonl"));
-    let recent = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < STALE);
+    let recent = is_recent(&path, STALE);
     let mut lines = read_tail(&path)?;
     lines.reverse();
     let model = lines
@@ -380,12 +380,15 @@ fn subagents(dir: &Path, id: &str, session_model: Option<&str>) -> Option<Vec<Ag
             .iter()
             .filter_map(|p| {
                 let m = read_json(p)?;
-                let closed = m["finished"] == true;
-                if closed && !is_recent(p) {
+                let stem = p.file_name()?.to_str()?.strip_suffix(".meta.json")?;
+                // A stopped sub-agent never gets `finished`; its transcript goes quiet instead.
+                let log = p.with_file_name(format!("{stem}.jsonl"));
+                let last = if log.exists() { &log } else { p };
+                let closed = m["finished"] == true || !is_recent(last, STALE) || was_interrupted(&log);
+                if closed && !is_recent(p, RECENT) && !is_recent(&log, RECENT) {
                     return None;
                 }
                 let name = m["description"].as_str().or(m["agentType"].as_str())?;
-                let stem = p.file_name()?.to_str()?.strip_suffix(".meta.json")?;
                 Some(Agent {
                     name: name.to_string(),
                     working: !closed,
@@ -396,6 +399,15 @@ fn subagents(dir: &Path, id: &str, session_model: Option<&str>) -> Option<Vec<Ag
             })
             .collect(),
     )
+}
+
+/// Whether the transcript's last record is Claude Code's marker for a stopped agent.
+fn was_interrupted(log: &Path) -> bool {
+    read_tail(log).and_then(|l| l.last().cloned()).is_some_and(|v| {
+        v["type"] == "user"
+            // Also "[Request interrupted by user for tool use]".
+            && v["message"]["content"][0]["text"].as_str().is_some_and(|t| t.starts_with("[Request interrupted by user"))
+    })
 }
 
 /// Pane ids of every tmux pane, or None if tmux could not be asked.

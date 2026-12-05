@@ -160,7 +160,8 @@ Click a session or sub-agent under a project in the sidebar to show it in the ma
   filling the main area, refreshed every second: the task it was given, messages sent to it, its
   own text, and each tool call with the file, command, pattern or recipient it was called with.
   Only the end of a long transcript is shown, after the task. The task, messages and the agent's
-  text are drawn as Markdown, the same way as files (below).
+  text are drawn as Markdown, the same way as files (below). A sub-agent counts as closed once it
+  finishes, is stopped, or has written nothing to its transcript for 15 minutes.
 
 Selecting a session (or one of its sub-agents) slides open a panel under it listing, in order: its
 sub-agents (**Sub-agents**), the open pull requests of the repository in the session's folder, the
