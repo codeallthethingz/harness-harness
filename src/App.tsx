@@ -23,7 +23,6 @@ type Session = {
   sessionId: string | null;
   // The tmux session Claude Code runs in, or null when it is not inside tmux.
   tmuxSession: string | null;
-  tmuxPane: string | null;
   fable: boolean;
   agents: Agent[];
 };
@@ -45,6 +44,8 @@ type View = { session: string; agent?: string };
 const TERMINAL_OPTIONS: ITerminalOptions = {
   fontFamily: 'ui-monospace, Menlo, monospace',
   fontSize: 12,
+  // tmux keeps the scrollback; 0 also stops the fit addon reserving a scrollbar's width on the right.
+  scrollback: 0,
   theme: {
     background: "#1c1c1e",
     foreground: "#e7e5e4",
@@ -54,21 +55,19 @@ const TERMINAL_OPTIONS: ITerminalOptions = {
 };
 
 // An xterm in `el` that refits whenever `el` changes size, including when it is unhidden.
-// `extraRows` rows more than fit in `el` are given to the terminal; `.term` clips them off the bottom.
-function mountTerminal(el: HTMLElement, options: ITerminalOptions, extraRows = () => 0) {
+function mountTerminal(el: HTMLElement, options: ITerminalOptions) {
   const term = new Terminal({ ...TERMINAL_OPTIONS, ...options });
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(el);
   const refit = () => {
     const d = el.offsetWidth > 0 && fit.proposeDimensions();
-    if (d) term.resize(d.cols, d.rows + extraRows());
+    if (d) term.resize(d.cols, d.rows);
   };
   const observer = new ResizeObserver(refit);
   observer.observe(el);
   return {
     term,
-    refit,
     dispose: () => {
       observer.disconnect();
       term.dispose();
@@ -77,18 +76,14 @@ function mountTerminal(el: HTMLElement, options: ITerminalOptions, extraRows = (
 }
 
 // A live, typeable terminal attached to a tmux session. Stays mounted while hidden so switching is instant.
-// Its bottom rows (tmux's status bar and Claude Code's footer, which the sidebar already shows) are cut off.
-function SessionTerminal({ tmuxSession, tmuxPane, shown }: { tmuxSession: string; tmuxPane: string | null; shown: boolean }) {
+function SessionTerminal({ tmuxSession, shown }: { tmuxSession: string; shown: boolean }) {
   const el = useRef<HTMLDivElement>(null);
   const term = useRef<Terminal | null>(null);
-  const refit = useRef(() => {});
-  const crop = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const { term: t, refit: r, dispose } = mountTerminal(el.current!, {}, () => crop.current);
+    const { term: t, dispose } = mountTerminal(el.current!, {});
     term.current = t;
-    refit.current = r;
     // A fresh id per mount, so a quick remount cannot close the terminal it just opened.
     const id = crypto.randomUUID();
     const output = new Channel<ArrayBuffer>();
@@ -117,24 +112,6 @@ function SessionTerminal({ tmuxSession, tmuxPane, shown }: { tmuxSession: string
   useEffect(() => {
     if (shown) term.current?.focus();
   }, [shown]);
-
-  // The footer grows and shrinks as agents come and go, so re-measure while shown.
-  useEffect(() => {
-    if (!shown || !tmuxPane) return;
-    const measure = () =>
-      invoke<number>("crop_rows", { pane: tmuxPane }).then(
-        (rows) => {
-          if (rows !== crop.current) {
-            crop.current = rows;
-            refit.current();
-          }
-        },
-        () => {},
-      );
-    measure();
-    const timer = setInterval(measure, 1000);
-    return () => clearInterval(timer);
-  }, [shown, tmuxPane]);
 
   return (
     <div className="pane" hidden={!shown}>
@@ -612,9 +589,26 @@ function readShowClosed(): string[] {
   }
 }
 
+// shortcut: same localStorage store as showClosed. A stale id needs no check: the selection is
+// looked up in the project and session lists on every render, so it simply matches nothing.
+const SELECTION_KEY = "selection";
+
+function readSelection(): { project: string | null; view: View | null } {
+  try {
+    const s = JSON.parse(localStorage.getItem(SELECTION_KEY) ?? "null");
+    return {
+      project: typeof s?.project === "string" ? s.project : null,
+      view: typeof s?.view?.session === "string" ? s.view : null,
+    };
+  } catch {
+    return { project: null, view: null };
+  }
+}
+
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [saved] = useState(readSelection);
+  const [selectedId, setSelectedId] = useState<string | null>(saved.project);
   const [creating, setCreating] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -622,8 +616,14 @@ export default function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [connecting, setConnecting] = useState(false);
   const [showClosed, setShowClosed] = useState(readShowClosed);
-  const [view, setView] = useState<View | null>(null);
+  const [view, setView] = useState<View | null>(saved.view);
   const newFocus = useRefocus();
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SELECTION_KEY, JSON.stringify({ project: selectedId, view }));
+    } catch {}
+  }, [selectedId, view]);
 
   const loadSessions = useCallback(
     () => invoke<Session[]>("list_remote_sessions").then(setSessions, () => setSessions([])),
@@ -843,7 +843,6 @@ export default function App() {
             <SessionTerminal
               key={s.bridgeSessionId}
               tmuxSession={s.tmuxSession!}
-              tmuxPane={s.tmuxPane}
               shown={!!viewSession && viewSession.bridgeSessionId === s.bridgeSessionId && !view?.agent}
             />
           ))}

@@ -80,10 +80,7 @@ Click a session or sub-agent under a project in the sidebar to show it in the ma
   (`tmux attach-session`), and you can type into it. The app opens one terminal for every linked
   running session as soon as it appears, so switching between them is instant. Closing the app or
   unlinking the session detaches that tmux client; the tmux session and Claude Code keep running.
-  The terminal is made a few rows taller than its box and the bottom is cut off, hiding tmux's
-  status bar and Claude Code's footer (status line, mode hint, agent list), which the sidebar
-  already shows. The footer is only hidden when it carries a known hint such as `shift+tab to
-  cycle`, so completion menus and prompts below the input box stay visible.
+  It shows the tmux window as tmux draws it, teammate panes included.
 - **A tmux teammate** shows its pane read-only, redrawn about twice a second (`tmux capture-pane`).
 - **An in-process sub-agent**, or a teammate that has closed, shows the end of its transcript as a
   plain log: the assistant's text and the names of the tools it called, refreshed every second.

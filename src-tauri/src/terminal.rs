@@ -104,59 +104,6 @@ pub fn capture_pane(pane: &str) -> Result<String, String> {
     tmux(&["capture-pane", "-p", "-e", "-t", pane_id(pane)?])
 }
 
-/// Rows to hide at the bottom of the tmux window that lead pane `pane` is in: tmux's status bar,
-/// plus Claude Code's footer below its input box when the pane is in the window shown and reaches
-/// the window's bottom (otherwise hiding those rows would cut into another pane). With other
-/// panes beside it, the footer rows are the fewest any pane along the bottom has.
-pub fn crop_rows(pane: &str) -> Result<u16, String> {
-    let pane = pane_id(pane)?;
-    let info = tmux(&[
-        "display-message", "-p", "-t", pane,
-        "#{status} #{status-position} #{window_active} #{pane_bottom} #{window_height}",
-    ])?;
-    let [status, position, active, bottom, height] = info.split_whitespace().collect::<Vec<_>>()[..] else {
-        return Err(format!("Unexpected tmux reply: {info}"));
-    };
-    // `status` is `on`, `off` or a row count from 2 to 5.
-    let status_rows = match (status, position) {
-        ("off", _) | (_, "top") => 0,
-        ("on", _) => 1,
-        (n, _) => n.parse().unwrap_or(0),
-    };
-    // pane_bottom counts from 0; window_height excludes the status bar.
-    let at_bottom = bottom.parse::<u16>().ok().map(|b| b + 1) == height.parse().ok();
-    if active != "1" || !at_bottom {
-        return Ok(status_rows);
-    }
-    // Panes side by side share the window's bottom rows, so hide only what is footer in all of them.
-    let mut footer = u16::MAX;
-    for line in tmux(&["list-panes", "-t", pane, "-F", "#{pane_id} #{pane_bottom}"])?.lines() {
-        if let Some((id, _)) = line.split_once(' ').filter(|(_, b)| *b == bottom) {
-            footer = footer.min(claude_footer_rows(&tmux(&["capture-pane", "-p", "-t", pane_id(id)?])?));
-        }
-    }
-    Ok(status_rows + if footer == u16::MAX { 0 } else { footer })
-}
-
-// shortcut: recognises Claude Code's footer by its current hint text, so when that text changes
-// nothing is cropped and the footer shows again; update the markers then.
-const FOOTER_MARKERS: [&str; 3] = ["shift+tab to cycle", "↓ to manage", "? for shortcuts"];
-
-/// Lines below the input box's bottom rule (the last line made only of `─`), but only when one of
-/// them has a footer marker; anything else there, such as a completion menu, keeps every row.
-fn claude_footer_rows(screen: &str) -> u16 {
-    let lines: Vec<&str> = screen.lines().collect();
-    let Some(rule) = lines.iter().rposition(|l| !l.is_empty() && l.chars().all(|c| c == '─')) else {
-        return 0;
-    };
-    let below = &lines[rule + 1..];
-    if below.iter().any(|l| FOOTER_MARKERS.iter().any(|m| l.contains(m))) {
-        below.len() as u16
-    } else {
-        0
-    }
-}
-
 fn pane_id(pane: &str) -> Result<&str, String> {
     let digits = pane.strip_prefix('%').unwrap_or_default();
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {

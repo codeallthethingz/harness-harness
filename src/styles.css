@@ -304,6 +304,8 @@ li.muted {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  /* The terminal's own background, so the part of a column left over on the right blends in. */
+  background: #1c1c1e;
 }
 
 .log {
