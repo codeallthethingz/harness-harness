@@ -300,7 +300,8 @@ fn teammates(
     }
     let members: Vec<&Value> =
         config["members"].as_array()?.iter().filter(|m| m["agentType"] != "team-lead").collect();
-    // Members stay in the file after their pane closes.
+    // A tmux member can stay in the file after its pane closes; one that approved a shutdown
+    // request is removed, and is found from its transcript below.
     let live = |m: &Value| {
         m["backendType"] != "tmux"
             || panes.is_none_or(|p| m["tmuxPaneId"].as_str().is_some_and(|id| p.contains(id)))
@@ -317,6 +318,23 @@ fn teammates(
         (Some(d), Some(since)) => teammate_transcripts(d, &team, since),
         _ => HashMap::new(),
     };
+    // Teammates gone from the config, listed while their transcript is under an hour old.
+    let mut gone: Vec<&String> = transcripts
+        .keys()
+        .filter(|n| !members.iter().any(|m| m["name"] == n.as_str()))
+        .filter(|n| dir.is_some_and(|d| is_recent(&d.join(format!("{}.jsonl", transcripts[*n])), RECENT)))
+        .collect();
+    gone.sort(); // HashMap order changes between polls.
+    let gone: Vec<Agent> = gone
+        .into_iter()
+        .map(|n| Agent {
+            name: n.clone(),
+            working: false,
+            fable: is_fable(session_model),
+            closed: true,
+            transcript: Some(transcripts[n].clone()),
+        })
+        .collect();
     Some(
         members
             .into_iter()
@@ -335,25 +353,29 @@ fn teammates(
                     transcript,
                 })
             })
+            .chain(gone)
             .collect(),
     )
 }
 
 /// Names of `team`'s teammates whose transcript in `dir` was written at or after `since`, each with
-/// its transcript's file stem. A teammate's transcript is named by its own id, so match on the
-/// names in its first lines.
+/// its most recently written transcript's file stem. A teammate's transcript is named by its own id,
+/// so match on the names in its first lines.
 fn teammate_transcripts(dir: &Path, team: &str, since: SystemTime) -> HashMap<String, String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return HashMap::new();
     };
-    entries
+    let mut paths: Vec<_> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            p.extension().is_some_and(|x| x == "jsonl")
-                && std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t >= since)
-        })
-        .filter_map(|p| {
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|p| Some((std::fs::metadata(&p).and_then(|m| m.modified()).ok()?, p)))
+        .filter(|(t, _)| *t >= since)
+        .collect();
+    paths.sort(); // Oldest first, so a reused name keeps its newest transcript.
+    paths
+        .into_iter()
+        .filter_map(|(_, p)| {
             // In a teammate's transcript the names are on the second line, so stop reading there.
             let line = read_head(&p)?.find(|v| v["agentName"].is_string() && v["teamName"].is_string())?;
             let name = line["agentName"].as_str().filter(|_| line["teamName"] == team)?;
