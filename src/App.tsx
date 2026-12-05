@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -2048,6 +2048,8 @@ function ProjectRow({
   sessionsBusy,
   onToggleClosed,
   onToggleWorktreePrs,
+  productionQuality,
+  onToggleProductionQuality,
   view,
   onView,
 }: {
@@ -2073,6 +2075,8 @@ function ProjectRow({
   sessionsBusy: boolean;
   onToggleClosed: () => void;
   onToggleWorktreePrs: () => void;
+  productionQuality: boolean;
+  onToggleProductionQuality: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -2086,8 +2090,23 @@ function ProjectRow({
   const nameFocus = useRefocus();
   const errorId = `row-${project.id}-error`;
 
-  useEffect(() => {
-    if (menuOpen) menu.current?.querySelector("button")?.focus();
+  // The sidebar's list scrolls and so clips, so the menu is fixed to the right of the sidebar at the
+  // row's top, placed once on opening; scrolling the sidebar or resizing the window closes it.
+  useLayoutEffect(() => {
+    if (!menuOpen) return;
+    const m = menu.current!;
+    const sidebar = trigger.current!.closest(".sidebar")!;
+    const top = trigger.current!.parentElement!.getBoundingClientRect().top;
+    m.style.left = `${sidebar.getBoundingClientRect().right}px`;
+    m.style.top = `${Math.max(0, Math.min(top, window.innerHeight - m.offsetHeight))}px`;
+    m.querySelector("button")?.focus();
+    const close = () => setMenuOpen(false);
+    sidebar.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      sidebar.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
   }, [menuOpen]);
 
   function closeMenu() {
@@ -2258,6 +2277,7 @@ function ProjectRow({
             <button role="menuitem" tabIndex={-1} onClick={archive}>
               Archive
             </button>
+            <hr />
             <button
               role="menuitemcheckbox"
               aria-checked={showClosed}
@@ -2267,10 +2287,8 @@ function ProjectRow({
                 closeMenu();
               }}
             >
-              <span className="check" aria-hidden="true">
-                {showClosed ? "✓" : ""}
-              </span>
               Show recently closed agents
+              <span className="switch" aria-hidden="true" />
             </button>
             <button
               role="menuitemcheckbox"
@@ -2281,10 +2299,20 @@ function ProjectRow({
                 closeMenu();
               }}
             >
-              <span className="check" aria-hidden="true">
-                {worktreePrsOnly ? "✓" : ""}
-              </span>
               Only Relevant PRs
+              <span className="switch" aria-hidden="true" />
+            </button>
+            <button
+              role="menuitemcheckbox"
+              aria-checked={productionQuality}
+              tabIndex={-1}
+              onClick={() => {
+                onToggleProductionQuality();
+                closeMenu();
+              }}
+            >
+              Production Quality
+              <span className="switch" aria-hidden="true" />
             </button>
           </div>
         )}
@@ -2355,9 +2383,11 @@ function ProjectRow({
 
 // shortcut: lives in the webview's localStorage, not the database, so it does not follow the
 // projects to another machine; move it into the projects table if that matters.
-// Each holds the ids of the projects with that "…" menu option ticked.
+// Each holds the ids of the projects with that "…" menu option turned on.
 const SHOW_CLOSED_KEY = "showClosed";
 const WORKTREE_PRS_KEY = "worktreePrsOnly";
+// Nothing reads this one yet: the "Production Quality" option only remembers its state.
+const PRODUCTION_QUALITY_KEY = "productionQuality";
 
 function readIds(key: string): string[] {
   try {
@@ -2404,6 +2434,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   const [worktreePrs, setWorktreePrs] = useState(() => readIds(WORKTREE_PRS_KEY));
+  const [productionQuality, setProductionQuality] = useState(() => readIds(PRODUCTION_QUALITY_KEY));
   const [view, setView] = useState<View | null>(saved.view);
   const newFocus = useRefocus();
 
@@ -2712,6 +2743,8 @@ export default function App() {
               sessionsBusy={sessionsBusy}
               onToggleClosed={() => toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, p.id)}
               onToggleWorktreePrs={() => toggleId(WORKTREE_PRS_KEY, worktreePrs, setWorktreePrs, p.id)}
+              productionQuality={productionQuality.includes(p.id)}
+              onToggleProductionQuality={() => toggleId(PRODUCTION_QUALITY_KEY, productionQuality, setProductionQuality, p.id)}
             />
           ))}
         </ul>
