@@ -188,8 +188,17 @@ fn start_folder(app: AppHandle, db: State<Db>, id: String, path: String) -> Resu
     // Written on every start too, so the file exists on a fresh install that never saved settings.
     let rules_file = tmux::write_rules(&data_dir(&app)?, &file, &rules)?;
     let model = Some(settings.model.as_str()).filter(|m| !m.is_empty());
-    let name = tmux::start(&path, model, rules_file.as_deref())?;
+    let name = tmux::start(&path, model, rules_file.as_deref(), None)?;
     with_db(&db, |c| db::set_folder_tmux(c, &id, &path, &name))?;
+    Ok(name)
+}
+
+/// Runs `claude --cloud <text>` in the folder in a new tmux session, remembers it as one of the
+/// project's cloud sessions (the folder's own session is left as it is), and returns its name.
+#[tauri::command]
+fn start_cloud(db: State<Db>, id: String, path: String, text: String) -> Result<String, String> {
+    let name = tmux::start(&path, None, None, Some(&text))?;
+    with_db(&db, |c| db::add_cloud_session(c, &id, &path, &name))?;
     Ok(name)
 }
 
@@ -357,6 +366,7 @@ fn main() {
             repo_suggestions,
             clone_repo,
             start_folder,
+            start_cloud,
             get_settings,
             save_settings,
             get_project_settings,
