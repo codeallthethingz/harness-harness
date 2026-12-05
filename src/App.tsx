@@ -763,25 +763,42 @@ function AgentLine({
   );
 }
 
-// 12px line icons that mark a panel row's type, drawn in the text colour.
-function Icon({ children }: { children: ReactNode }) {
+// 12px line icons drawn in the text colour: a panel group's type on its heading, or, with a `label`
+// (read out and shown on hover), what a pull request row says about you.
+function Icon({ children, label }: { children: ReactNode; label?: string }) {
   return (
     <svg
       className="icon"
       viewBox="0 0 12 12"
       width="12"
       height="12"
-      aria-hidden="true"
+      role={label ? "img" : undefined}
+      aria-label={label}
+      aria-hidden={label ? undefined : "true"}
       fill="none"
       stroke="currentColor"
       strokeWidth="1.2"
       strokeLinecap="round"
       strokeLinejoin="round"
     >
+      {label && <title>{label}</title>}
       {children}
     </svg>
   );
 }
+
+const ReviewIcon = () => (
+  <Icon label="You are a reviewer">
+    <circle cx="5" cy="5" r="3.2" />
+    <path d="M7.4 7.4 10.5 10.5" />
+  </Icon>
+);
+
+const CommentIcon = () => (
+  <Icon label="You have commented">
+    <path d="M1.5 2.5h9v5.5H6l-2.5 2v-2h-2z" />
+  </Icon>
+);
 
 const AgentIcon = () => (
   <Icon>
@@ -829,6 +846,10 @@ type PullRequest = {
   headRefName: string;
   url: string;
   checks: { state: "pending" | "passed" | "failed" | "none"; failing: string[] };
+  // Missing from lists stored by an older version of the app; counted as involved until the first fetch.
+  involved?: boolean;
+  // Whether a review is asked of me or I have reviewed it; missing like `involved`, then no icon shows.
+  reviewer?: boolean;
 };
 
 // The state of a pull request's CI checks, in the agent marks' column; a blank of the same width
@@ -927,7 +948,19 @@ const WAVE_STEP = 25;
 // which remounts the letters so they play one whole wave, lightening in turn; if the fetch is still
 // `busy` 2 s after the wave ends, a spinner shows until it finishes. Collapsed, neither plays, and
 // expanding plays one pass. Screen readers get the words from the label.
-function Group({ text, fetches, busy, children }: { text: string; fetches: number; busy: boolean; children: ReactNode }) {
+function Group({
+  text,
+  icon,
+  fetches,
+  busy,
+  children,
+}: {
+  text: string;
+  icon: ReactNode;
+  fetches: number;
+  busy: boolean;
+  children: ReactNode;
+}) {
   const shut = useSyncExternalStore(subscribeCollapsed, () => collapsed.includes(text));
   const [slow, setSlow] = useState(false);
   useEffect(() => {
@@ -949,6 +982,7 @@ function Group({ text, fetches, busy, children }: { text: string; fetches: numbe
           </span>
         </button>
         {slow && <span className="spinner" role="status" aria-label={`Loading ${text.toLowerCase()}`} />}
+        {icon}
       </h3>
       {!shut && children}
     </>
@@ -1054,27 +1088,29 @@ function SessionPanel({
   }, [session.cwd, open]);
   const [files, filesFetches, filesBusy] = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
-  const row = (
-    key: string | number,
-    label: ReactNode,
-    icon: ReactNode,
-    title?: string,
-    className = "item",
-    mark?: ReactNode,
-  ) => (
+  const row = (key: string | number, label: ReactNode, title?: string, className = "item", mark?: ReactNode) => (
     <li key={key} className={className} title={title}>
       {mark}
       <span className="label">{label}</span>
-      {icon}
     </li>
   );
-  // With the option on, only pull requests whose branch is checked out in a linked working tree, plus
-  // the open one; unfiltered until the repository loads. The Branches group still uses the full list.
+  // Searched once a minute, not with every pull request fetch: each search costs a point of GitHub's
+  // GraphQL budget, and that list already polls every 5 s.
+  const [commented] = usePoll<number[]>("commented_pull_requests", session.cwd, open, 60000);
+  const commentedOn = (p: PullRequest) => Array.isArray(commented) && commented.includes(p.number);
+  // With the option on, only pull requests I am involved in (author, reviewer, commenter, or branch checked
+  // out in a linked working tree), plus the open one, until "Show all pull requests" appends the others;
+  // unfiltered until the repository loads. The Branches group still uses the full list.
+  const [prsAll, setPrsAll] = useState(false);
   const trees = worktreePrsOnly && repo && typeof repo !== "string" ? repo.worktrees.map((w) => w.branch) : null;
-  const shownPrs =
+  const involvedPrs =
     prs && trees
-      ? prs.filter((p) => trees.includes(p.headRefName) || (view?.session === rowKey && view.pr === p.number))
+      ? prs.filter(
+          (p) => p.involved !== false || commentedOn(p) || trees.includes(p.headRefName) || (view?.session === rowKey && view.pr === p.number),
+        )
       : prs;
+  const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
+  const shownPrs = prsAll && involvedPrs ? [...involvedPrs, ...otherPrs] : involvedPrs;
   // Branches of linked working trees (never the main folder) that a working sub-agent last named.
   const agentBranches = (repo && typeof repo !== "string" ? repo.worktrees : [])
     .filter((w) => w.path !== session.cwd)
@@ -1083,6 +1119,12 @@ function SessionPanel({
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
   const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentBranches.includes(p.headRefName));
   const [prsExpanded, setPrsExpanded] = useState(false);
+  // Leaving the session (another session, another project, or folding this one) folds the list back.
+  useEffect(() => {
+    if (open) return;
+    setPrsExpanded(false);
+    setPrsAll(false);
+  }, [open]);
   // The selected pull request stays visible even when it is past the first few.
   const selectedHidden =
     !!shownPrs && view?.session === rowKey && shownPrs.findIndex((p) => p.number === view.pr) >= PR_ROWS;
@@ -1091,13 +1133,12 @@ function SessionPanel({
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
-        <Group text="Sub-agents" fetches={sessionsFetches} busy={sessionsBusy}>
+        <Group text="Sub-agents" icon={<AgentIcon />} fetches={sessionsFetches} busy={sessionsBusy}>
           <ul>
             {agents.map((a, i) => (
               <li key={i}>
                 <AgentLine
                   {...a}
-                  icon={<AgentIcon />}
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => onView({ session: rowKey, agent: a.name })}
                 />
@@ -1108,7 +1149,7 @@ function SessionPanel({
         {repo === null || typeof repo === "string" ? (
           <p className="muted">{repo ?? "Loading…"}</p>
         ) : (
-          <Group text="Pull requests" fetches={prsFetch} busy={prsBusy}>
+          <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsBusy}>
             {prsError && <p className="muted">{prsError}</p>}
             {prsNote && <p className="muted">{prsNote}</p>}
             {shownPrs && (
@@ -1126,21 +1167,39 @@ function SessionPanel({
                         <ChecksMark checks={p.checks} gap={markGap} />
                       )}
                       <span className="label">{`#${p.number} ${p.title}`}</span>
-                      <PullIcon />
+                      {p.reviewer && <ReviewIcon />}
+                      {commentedOn(p) && <CommentIcon />}
                     </button>
                   </li>
                 ))}
-                {shownPrs.length > PR_ROWS && (
+                {(shownPrs.length > PR_ROWS || prsAll) && (
                   <li>
                     <button
                       className="item muted"
                       aria-expanded={showAllPrs}
                       disabled={selectedHidden}
                       title={selectedHidden ? "The open pull request is past the first five" : undefined}
-                      onClick={() => setPrsExpanded(!showAllPrs)}
+                      onClick={() => {
+                        setPrsExpanded(!showAllPrs);
+                        setPrsAll(false);
+                      }}
                     >
                       {markGap && <span className="mark" />}
                       <span className="label">{showAllPrs ? "Show fewer" : `${shownPrs.length - PR_ROWS} more…`}</span>
+                    </button>
+                  </li>
+                )}
+                {(showAllPrs || shownPrs.length <= PR_ROWS) && !prsAll && otherPrs.length > 0 && (
+                  <li>
+                    <button
+                      className="item muted"
+                      onClick={() => {
+                        setPrsAll(true);
+                        setPrsExpanded(true);
+                      }}
+                    >
+                      {markGap && <span className="mark" />}
+                      <span className="label">{`Show all pull requests (${otherPrs.length} more)`}</span>
                     </button>
                   </li>
                 )}
@@ -1149,7 +1208,7 @@ function SessionPanel({
           </Group>
         )}
         {Array.isArray(files) && files.length > 0 && (
-          <Group text="Important files" fetches={filesFetches} busy={filesBusy}>
+          <Group text="Important files" icon={<FileIcon />} fetches={filesFetches} busy={filesBusy}>
             <ul>
               {files.map((f) => (
                 <li key={f.path} title={f.path}>
@@ -1159,7 +1218,6 @@ function SessionPanel({
                     onClick={() => onView({ session: rowKey, file: f.path, label: f.label })}
                   >
                     <span className="label">{f.label}</span>
-                    <FileIcon />
                   </button>
                 </li>
               ))}
@@ -1168,20 +1226,18 @@ function SessionPanel({
         )}
         {repo !== null && typeof repo !== "string" && (
           <>
-            <Group text="Branches" fetches={repoFetches} busy={repoBusy}>
+            <Group text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy}>
               <ul>
                 {repo.branches
                   // The pull request row stands for its branch; while pull requests load or fail, all branches show.
                   // shortcut: a pull request from a fork with the same branch name also hides the local branch.
                   .filter((b) => !prs || !prs.some((p) => p.headRefName === b.name))
-                  .map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
+                  .map((b) => row(b.name, b.name, b.name, "item branch"))}
               </ul>
             </Group>
-            <Group text="Working trees" fetches={repoFetches} busy={repoBusy}>
+            <Group text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy}>
               <ul>
-                {repo.worktrees.map((w) =>
-                  row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, "item tree"),
-                )}
+                {repo.worktrees.map((w) => row(w.path, w.path.split("/").pop() || w.path, w.path, "item tree"))}
               </ul>
             </Group>
           </>
@@ -2029,7 +2085,7 @@ function ProjectRow({
               <span className="check" aria-hidden="true">
                 {worktreePrsOnly ? "✓" : ""}
               </span>
-              Only pull requests with a working tree
+              Only Relevant PRs
             </button>
           </div>
         )}
