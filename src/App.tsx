@@ -43,7 +43,6 @@ type Session = {
 type Agent = {
   name: string;
   working: boolean;
-  fable: boolean;
   closed?: boolean;
   // Passed back to transcript_log to read the agent's transcript.
   transcript?: string | null;
@@ -721,7 +720,9 @@ function AgentLine({
   onSelect,
   icon,
   mark,
-}: Pick<Agent, "name" | "working" | "fable" | "closed"> & {
+}: Pick<Agent, "name" | "working" | "closed"> & {
+  // Whether the Orchestrator runs on Fable; left out for sub-agent lines.
+  fable?: boolean;
   waiting?: boolean;
   selected: boolean;
   // Whether the panel under a session line is open; left out for sub-agent lines.
