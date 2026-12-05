@@ -1040,7 +1040,8 @@ li.muted {
   resize: vertical;
 }
 
-.settings select {
+.settings select,
+.connect select {
   padding: 3px 4px;
   border: 1px solid var(--border);
   border-radius: 4px;
