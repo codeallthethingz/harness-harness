@@ -2013,7 +2013,7 @@ function ProjectRow({
           {rows.map((r) => {
             const s = r.session;
             const name =
-              s?.name ?? (r.folder ? baseName(r.folder.path) : r.cloud ? `${baseName(r.cloud.path)} (cloud)` : "Untitled session");
+              r.folder && s ? "Orchestrator" : s?.name ?? (r.folder ? baseName(r.folder.path) : r.cloud ? `${baseName(r.cloud.path)} (cloud)` : "Untitled session");
             const errorFor = r.folder && folderError?.path === r.folder.path ? folderError.message : null;
             const open = !!s && view?.session === r.key && hidden !== view;
             const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined;
@@ -2029,11 +2029,12 @@ function ProjectRow({
                     selected={selected}
                     expanded={s ? open : undefined}
                     onSelect={() => (open && selected ? setHidden(view) : onView({ session: r.key }))}
+                    icon={r.folder && s && <span className="sr-only">, {baseName(r.folder.path)}</span>}
                   />
                   {r.folder && !r.tmux && (
                     <button
                       className="start"
-                      aria-label={`Start Claude Code in ${name}`}
+                      aria-label={`Start Claude Code in ${baseName(r.folder.path)}`}
                       disabled={starting}
                       onClick={() => start(r.folder!.path)}
                     >
