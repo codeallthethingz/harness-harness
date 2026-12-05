@@ -1,7 +1,9 @@
 mod db;
+mod files;
 mod git;
 mod sessions;
 mod terminal;
+mod tmux;
 mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -63,19 +65,112 @@ fn set_project_session(
     with_db(&db, |c| db::set_project_session(c, &id, &session_id, connected))
 }
 
+// The plugin is called from Rust only, so the webview needs no dialog permission. Async and on a
+// blocking thread so the window keeps drawing while the picker is open.
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(picked.map(|p| p.to_string()))
+}
+
+/// False if the folder was already in the project.
+#[tauri::command]
+fn add_folder(db: State<Db>, id: String, path: String) -> Result<bool, String> {
+    with_db(&db, |c| db::add_folder(c, &id, &path))
+}
+
+#[tauri::command]
+async fn repo_suggestions(app: AppHandle) -> Result<Vec<String>, String> {
+    let home = home(&app)?;
+    tauri::async_runtime::spawn_blocking(move || git::repo_suggestions(&home)).await.map_err(|e| e.to_string())?
+}
+
+/// Clones `repo` into `<project folder>/<repository name>` and returns that path; a folder already
+/// there that is a git repository is used as it is. Adding and starting it is left to the caller.
+#[tauri::command]
+async fn clone_repo(app: AppHandle, id: String, repo: String) -> Result<String, String> {
+    let home = home(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let repo = repo.trim();
+        let dest = workspace::ensure(&home, &id)?.join(git::repo_name(repo)?);
+        if !dest.join(".git").exists() {
+            if dest.exists() {
+                return Err(format!("{} already exists and is not a git repository.", dest.display()));
+            }
+            git::clone(repo, &dest)?;
+        }
+        Ok(dest.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct Settings {
+    rules: String,
+    /// One of `tmux::MODELS`, or empty for Claude Code's default.
+    model: String,
+    default_rules: &'static str,
+}
+
+fn read_settings(c: &Connection) -> Result<Settings, String> {
+    Ok(Settings {
+        rules: db::get_setting(c, "rules")?.unwrap_or_else(|| tmux::DEFAULT_RULES.into()),
+        // Never saved: fable. Saved empty ("Claude Code's default"): no --model.
+        model: db::get_setting(c, "model")?.unwrap_or_else(|| "fable".into()),
+        default_rules: tmux::DEFAULT_RULES,
+    })
+}
+
+#[tauri::command]
+fn get_settings(db: State<Db>) -> Result<Settings, String> {
+    with_db(&db, read_settings)
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, db: State<Db>, rules: String, model: String) -> Result<(), String> {
+    if !model.is_empty() && !tmux::MODELS.contains(&model.as_str()) {
+        return Err(format!("Unknown model {model}."));
+    }
+    tmux::write_rules(&data_dir(&app)?, &rules)?;
+    with_db(&db, |c| {
+        db::set_setting(c, "rules", &rules)?;
+        db::set_setting(c, "model", &model)
+    })
+}
+
+/// Starts Claude Code in the folder in a new tmux session, remembers it, and returns its name.
+#[tauri::command]
+fn start_folder(app: AppHandle, db: State<Db>, id: String, path: String) -> Result<String, String> {
+    let settings = with_db(&db, read_settings)?;
+    // Written on every start too, so the file exists on a fresh install that never saved settings.
+    let rules_file = tmux::write_rules(&data_dir(&app)?, &settings.rules)?;
+    let model = Some(settings.model.as_str()).filter(|m| !m.is_empty());
+    let name = tmux::start(&path, model, rules_file.as_deref())?;
+    with_db(&db, |c| db::set_folder_tmux(c, &id, &path, &name))?;
+    Ok(name)
+}
+
+#[tauri::command]
+fn tmux_sessions() -> Vec<String> {
+    tmux::sessions()
+}
+
 #[tauri::command]
 fn list_remote_sessions(app: AppHandle) -> Result<Vec<sessions::Session>, String> {
     Ok(sessions::list(&home(&app)?.join(".claude")))
 }
 
 #[tauri::command]
-fn transcript_log(app: AppHandle, session_id: String, transcript: String) -> Result<String, String> {
+fn transcript_log(app: AppHandle, session_id: String, transcript: String) -> Result<Vec<sessions::Entry>, String> {
     sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript)
-}
-
-#[tauri::command]
-fn capture_pane(pane: String) -> Result<String, String> {
-    terminal::capture_pane(&pane)
 }
 
 // Async and on a blocking thread, so a slow `git` or `gh` never holds up the window or other commands.
@@ -87,6 +182,55 @@ async fn git_repo(cwd: String) -> Result<git::Repo, String> {
 #[tauri::command]
 async fn pull_requests(cwd: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || git::pull_requests(Path::new(&cwd))).await.map_err(|e| e.to_string())?
+}
+
+// `number` is a u32, so anything but a whole number is refused before `gh` sees it.
+#[tauri::command]
+async fn pull_request_diff(cwd: String, number: u32) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || git::pull_request_diff(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn merge_pull_request(cwd: String, number: u32, head: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || git::merge_pull_request(Path::new(&cwd), number, &head)).await.map_err(|e| e.to_string())?
+}
+
+// Called from Rust only, like the dialog, so the webview needs no opener permission.
+#[tauri::command]
+async fn open_pull_request(app: AppHandle, cwd: String, number: u32) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = tauri::async_runtime::spawn_blocking(move || git::pull_request_url(Path::new(&cwd), number))
+        .await
+        .map_err(|e| e.to_string())??;
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+// A link clicked in a Markdown file or agent log; anything but http(s) is refused.
+#[tauri::command]
+fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("not an http(s) link: {url}"));
+    }
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn markdown_files(app: AppHandle, cwd: String) -> Result<Vec<files::Entry>, String> {
+    let home = home(&app)?;
+    tauri::async_runtime::spawn_blocking(move || files::list(Path::new(&cwd), &home)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_markdown(app: AppHandle, cwd: String, path: String) -> Result<files::File, String> {
+    let home = home(&app)?;
+    tauri::async_runtime::spawn_blocking(move || files::read(Path::new(&cwd), &home, &path)).await.map_err(|e| e.to_string())?
+}
+
+/// Types `text` into a session's own tmux pane (`%<number>`) and presses Enter.
+#[tauri::command]
+async fn send_to_pane(pane: String, text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || tmux::send(&pane, &text)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -120,6 +264,8 @@ fn close_terminal(terms: State<Terminals>, id: String) -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -141,11 +287,25 @@ fn main() {
             archive_project,
             unarchive_project,
             set_project_session,
+            pick_folder,
+            add_folder,
+            repo_suggestions,
+            clone_repo,
+            start_folder,
+            get_settings,
+            save_settings,
+            tmux_sessions,
             list_remote_sessions,
             transcript_log,
-            capture_pane,
             git_repo,
             pull_requests,
+            pull_request_diff,
+            open_pull_request,
+            open_url,
+            merge_pull_request,
+            markdown_files,
+            read_markdown,
+            send_to_pane,
             open_terminal,
             write_terminal,
             resize_terminal,

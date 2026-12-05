@@ -98,24 +98,3 @@ fn kill(mut t: Term) {
         let _ = t.child.wait();
     });
 }
-
-/// What tmux pane `pane` (such as `%65`) shows now, with its colours as escape codes.
-pub fn capture_pane(pane: &str) -> Result<String, String> {
-    tmux(&["capture-pane", "-p", "-e", "-t", pane_id(pane)?])
-}
-
-fn pane_id(pane: &str) -> Result<&str, String> {
-    let digits = pane.strip_prefix('%').unwrap_or_default();
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("Not a tmux pane id.".into());
-    }
-    Ok(pane)
-}
-
-fn tmux(args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("tmux").args(args).output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}

@@ -15,6 +15,15 @@ pub struct Project {
     pub updated_at: String,
     /// Remote Control sessions this project is linked to.
     pub session_ids: Vec<String>,
+    /// Folders added to this project, in the order they were added.
+    pub folders: Vec<Folder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Folder {
+    pub path: String,
+    /// The tmux session the app last started in this folder; it may have ended since.
+    pub tmux_session: Option<String>,
 }
 
 pub const MAX_NAME_CHARS: usize = 80;
@@ -38,6 +47,16 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO project_sessions (project_id, session_id)
         SELECT id, session_id FROM projects WHERE session_id IS NOT NULL;
     ALTER TABLE projects DROP COLUMN session_id;",
+    "CREATE TABLE project_folders (
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        path TEXT NOT NULL,
+        tmux_session TEXT,
+        PRIMARY KEY (project_id, path)
+    );",
+    "CREATE TABLE settings (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+    );",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -145,6 +164,41 @@ pub fn set_project_session(
     with_sessions(conn, project)
 }
 
+/// Adds a folder to a project; returns false if it was already there. Leaves `updated_at` alone.
+pub fn add_folder(conn: &Connection, id: &str, path: &str) -> Result<bool, String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO project_folders (project_id, path) VALUES (?1, ?2)",
+        params![id, path],
+    )
+    .map(|n| n == 1)
+    .map_err(err)
+}
+
+pub fn set_folder_tmux(conn: &Connection, id: &str, path: &str, tmux_session: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE project_folders SET tmux_session = ?3 WHERE project_id = ?1 AND path = ?2",
+        params![id, path, tmux_session],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
+/// A stored setting, or None if it was never saved.
+pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+        .optional()
+        .map_err(err)
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",
+        params![key, value],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
 fn update(
     conn: &Connection,
     id: &str,
@@ -170,6 +224,14 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
         .map_err(err)?
         .collect::<Result<_, _>>()
         .map_err(err)?;
+    let mut stmt = conn
+        .prepare("SELECT path, tmux_session FROM project_folders WHERE project_id = ?1 ORDER BY rowid")
+        .map_err(err)?;
+    project.folders = stmt
+        .query_map([&project.id], |r| Ok(Folder { path: r.get(0)?, tmux_session: r.get(1)? }))
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
     Ok(project)
 }
 
@@ -181,6 +243,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
         session_ids: Vec::new(),
+        folders: Vec::new(),
     })
 }
 

@@ -1,7 +1,7 @@
 :root {
   color-scheme: dark;
   --bg: #1c1c1e;
-  --sidebar-bg: #242426;
+  --sidebar-bg: #1a2030; /* blue-tinted near-black; the tones drawn on it are tinted in .sidebar */
   --fg: #e7e5e4;
   --muted: #a8a29e;
   --border: #3a3a3c;
@@ -11,6 +11,26 @@
   --error: #f87171;
   --menu-bg: #2c2c2e;
   --ok: #4ade80;
+  /* Failed CI checks: amber, apart from the --error red of app errors and the pastel rows. */
+  --warn: #f59e0b;
+  /* Session panel: group headings a touch darker than the sidebar, and one pastel or gray per kind of row. */
+  --heading-bg: #1f1f21;
+  --agent: #86e3a0;
+  --tree: #f0a8a0;
+  --pr: #c9b8f5;
+  --branch: #e2dfdb;
+  --file: #f2ec9b;
+  /* Agent log: message blocks, code, and tool names by family (files, shell, search; agents reuse --pr). */
+  --log-message-bg: #1f2937;
+  --code-bg: rgba(255, 255, 255, 0.07);
+  --tool-file: #7dd3fc;
+  --tool-shell: #86e3a0;
+  --tool-search: #f5d48a;
+  /* Markdown file view: a lighter neutral gray than --bg; --fg is 12:1 on it, --muted 6:1. */
+  --file-bg: #26262a;
+  /* Pull request diff: line tints that keep --fg at 9:1 and --muted at 4.9:1 or better. */
+  --diff-add-bg: #1f3a28;
+  --diff-del-bg: #42232a;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14px;
   color: var(--fg);
@@ -27,7 +47,9 @@ body {
 }
 
 button,
-input {
+input,
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -73,7 +95,26 @@ input[aria-invalid="true"] {
   display: flex;
   flex-direction: column;
   background: var(--sidebar-bg);
-  border-right: 1px solid var(--border);
+  border-right: 1px solid #343c50;
+}
+
+/* Sidebar tones tinted like --sidebar-bg; the Settings dialog, also in the aside, keeps the neutral ones. */
+.sidebar > :not(dialog) {
+  --bg: #141926;
+  --border: #343c50;
+  --hover: #283043;
+  --menu-bg: #252c3d;
+  --heading-bg: #141926;
+}
+
+/* Rows run edge to edge, so square them off and draw focus inside the column's clip. */
+.sidebar .list button:not([role^="menuitem"]),
+.disclosure {
+  border-radius: 0;
+}
+
+.sidebar :focus-visible {
+  outline-offset: -2px;
 }
 
 .sidebar-top {
@@ -88,7 +129,7 @@ input[aria-invalid="true"] {
 .list {
   list-style: none;
   margin: 0;
-  padding: 0 8px;
+  padding: 0;
 }
 
 .sidebar > .list {
@@ -100,10 +141,10 @@ input[aria-invalid="true"] {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 2px;
 }
 
 .row .name {
+  padding-left: 16px;
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -116,12 +157,14 @@ span.name {
   color: var(--muted);
 }
 
-.name[aria-current="true"] {
+/* The whole row, so the band also runs behind the … button to the column's edge. */
+.row-main:has(> .name[aria-current="true"]) {
   background: var(--selected);
 }
 
 .more {
   flex: none;
+  padding-right: 16px;
   color: var(--muted);
 }
 
@@ -148,9 +191,16 @@ span.name {
 .sessions {
   list-style: none;
   margin: 0;
-  padding: 0 8px 4px 24px;
+  padding: 0;
   font-size: 12px;
   color: var(--muted);
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Same trick as .panel: the gap stays inside the clip so a shut list has no height. */
+.sessions > :last-child {
+  margin-bottom: 4px;
 }
 
 .line {
@@ -159,6 +209,11 @@ span.name {
   width: 100%;
   padding: 1px 4px;
   color: inherit;
+}
+
+/* Inset the text, not the row: .sessions has no padding so the row's background reaches both edges. */
+.sessions .line {
+  padding: 1px 16px 1px 36px;
 }
 
 .line[aria-current="true"] {
@@ -175,6 +230,22 @@ span.name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.row-line {
+  display: flex;
+  align-items: center;
+}
+
+.row-line .line {
+  min-width: 0;
+}
+
+.start {
+  flex: none;
+  padding: 0 16px 0 6px;
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .fable {
@@ -196,17 +267,23 @@ span.name {
 .panel {
   min-height: 0;
   overflow: hidden;
-  padding-left: 14px;
   font-size: 11px;
 }
 
+/* A margin, not padding, so it stays inside the clip and the shut panel has no height. */
+.panel > :last-child {
+  margin-bottom: 4px;
+}
+
 .panel h3 {
-  margin: 6px 0 1px 4px;
+  margin: 6px 0 1px;
+  padding: 3px 16px 3px 37px; /* text in line with the session's; the band spans the column */
+  background: var(--heading-bg);
   font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  opacity: 0.8;
+  color: rgb(168 162 158 / 0.8); /* --muted at 80%, so the band stays full strength */
 }
 
 .panel h3:not(:first-child) {
@@ -221,14 +298,14 @@ span.name {
 
 .panel .muted {
   margin: 0;
-  padding: 1px 4px;
+  padding: 1px 16px 1px 37px;
 }
 
 .item {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 1px 4px;
+  padding: 1px 16px 1px 37px; /* matches .sessions .line's 1px border + 36px padding */
 }
 
 .item .label {
@@ -237,13 +314,54 @@ span.name {
   white-space: nowrap;
 }
 
-/* A pull request's branch, one level under it. */
-.item.sub {
-  padding-left: 18px;
+.panel .line {
+  color: var(--agent);
 }
 
-.current {
+.item.tree {
+  color: var(--tree);
+}
+
+.item.pr {
+  color: var(--pr);
+}
+
+.item.file {
+  color: var(--file);
+}
+
+.item.branch {
+  color: var(--branch);
+}
+
+/* A pull request row is a button: the same box as the plain rows (1px border + 36px padding). */
+button.item {
+  width: 100%;
+  padding: 0 15px 0 36px;
+}
+
+.item[aria-current="true"] {
+  background: var(--selected);
+}
+
+/* A pull request's checks mark, as wide as the spinner (8px plus its borders); .item's gap spaces it. */
+.item .spinner {
+  flex: none;
+  margin-right: 0;
+}
+
+.mark {
+  flex: none;
+  width: 11px;
+  height: 11px;
+}
+
+.mark.passed {
   color: var(--ok);
+}
+
+.mark.failed {
+  color: var(--warn);
 }
 
 .icon {
@@ -314,12 +432,14 @@ span.name {
 }
 
 .disclosure {
-  margin: 0 8px;
+  width: 100%;
+  padding-left: 16px;
   color: var(--muted);
 }
 
 .unarchive {
   flex: none;
+  padding-right: 16px;
   color: var(--muted);
 }
 
@@ -335,7 +455,7 @@ span.name {
 }
 
 li.muted {
-  padding: 4px 8px;
+  padding: 4px 16px;
 }
 
 .main {
@@ -346,7 +466,7 @@ li.muted {
   overflow: auto;
 }
 
-/* Text in .main keeps its padding; the terminal, pane view and log sit flush with its edges. */
+/* Text in .main keeps its padding; the terminal and log sit flush with its edges. */
 .main > .muted,
 .empty {
   padding: 0 32px;
@@ -379,27 +499,318 @@ li.muted {
 .log {
   flex: 1;
   min-height: 0;
-  margin: 0;
-  padding: 0;
+  padding: 16px 32px;
   overflow: auto;
-  font-family: ui-monospace, Menlo, monospace;
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
 }
 
-.heading {
+.log code,
+.log pre,
+.log-tool {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+}
+
+.log code {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--code-bg);
+}
+
+.log pre {
+  margin: 4px 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--code-bg);
+  white-space: pre-wrap;
+}
+
+.log pre code {
+  padding: 0;
+  background: none;
+}
+
+/* Rendered Markdown. react-markdown puts newlines between blocks, which the log's pre-wrap would draw. */
+.md {
+  white-space: normal;
+}
+
+/* Agent text keeps its single line breaks, as it did before Markdown rendering. */
+.log-text .md p,
+.log-message .md p {
+  white-space: pre-wrap;
+}
+
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+
+.md p,
+.md ul,
+.md ol,
+.md blockquote,
+.md table {
+  margin: 0 0 8px;
+}
+
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+  margin: 16px 0 8px;
+  line-height: 1.25;
+}
+
+.md h1 { font-size: 1.6em; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+.md h2 { font-size: 1.35em; padding-bottom: 3px; border-bottom: 1px solid var(--border); }
+.md h3 { font-size: 1.15em; }
+.md h4, .md h5, .md h6 { font-size: 1em; }
+
+.md ul,
+.md ol {
+  padding-left: 24px;
+}
+
+.md li > ul,
+.md li > ol {
+  margin: 0;
+}
+
+/* GitHub task lists: remark-gfm draws a disabled checkbox; drop the bullet beside it. */
+.md .task-list-item {
+  list-style: none;
+}
+
+.md blockquote {
+  padding: 0 12px;
+  border-left: 3px solid var(--border);
+  color: var(--muted);
+}
+
+.md a {
+  color: var(--accent);
+}
+
+.md table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.md th,
+.md td {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  overflow-wrap: normal;
+}
+
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+/* A file or a pull request's description reads in a column about 85 characters wide; the log keeps
+   the full width. */
+.file-view .md,
+.pr-description .md {
+  max-width: 85ch;
+}
+
+.file-view {
+  background: var(--file-bg);
+}
+
+.pr-description {
+  margin: 0 32px 16px;
+}
+
+.log-message {
+  margin: 14px 0 8px;
+  padding: 6px 10px;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 4px 4px 0;
+  background: var(--log-message-bg);
+}
+
+.log-from {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.log-text {
+  margin: 8px 0;
+}
+
+.log-tool,
+.log-gap {
+  color: var(--muted);
+}
+
+.tool-name.file { color: var(--tool-file); }
+.tool-name.shell { color: var(--tool-shell); }
+.tool-name.search { color: var(--tool-search); }
+.tool-name.agent { color: var(--pr); }
+
+/* Pull request diff: one scrolling column; long lines scroll sideways within their file. */
+.diff {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 16px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.diff-head {
+  padding: 8px 32px 12px;
+}
+
+.diff-head h2 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+/* One row in every state (merge button, confirmation, merging), so the header keeps its height. */
+.diff-head .actions,
+.diff-head .confirm {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 24px 32px 8px;
 }
 
-.plus {
+.diff-head .actions {
+  margin-top: 8px;
+}
+
+.diff-head .open {
   border-color: var(--border);
-  line-height: 1;
+}
+
+.diff-head .confirm button {
+  border-color: var(--border);
+}
+
+/* The header's main action: the accent as an outline, so a merge reads as deliberate, not alarming. */
+.diff-head button.primary {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.diff-head button:disabled {
+  opacity: 0.5;
+  cursor: default;
+  background: none;
+}
+
+.diff-head .error {
+  margin: 4px 0 0;
+}
+
+.added { color: var(--ok); }
+.removed { color: var(--error); }
+
+.counts {
+  flex: none;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.diff-files {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0 24px;
+  font-size: 12px;
+}
+
+.diff-files button,
+.diff-file h3 button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.diff-files .label,
+.diff-file h3 .label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-file {
+  border-top: 1px solid var(--border);
+}
+
+.diff-file h3 {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0;
+  padding: 2px 24px;
+  background: var(--heading-bg);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.diff-file .status {
+  flex: none;
+  font-weight: normal;
+  color: var(--muted);
+}
+
+.diff-file .counts {
+  margin-left: auto;
+  font-weight: normal;
+}
+
+.diff-note {
+  margin: 6px 32px;
+  font-size: 12px;
+}
+
+.diff-body {
+  overflow-x: auto;
+}
+
+.diff-body table {
+  min-width: 100%;
+  border-collapse: collapse;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.diff-body td {
+  padding: 0 8px;
+  white-space: pre;
+}
+
+.diff-body .num {
+  width: 1%;
+  text-align: right;
+  color: var(--muted);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.diff-body .code {
+  width: 100%;
+}
+
+.diff-body .hunk td {
+  color: var(--muted);
+}
+
+.diff-body .add {
+  background: var(--diff-add-bg);
+}
+
+.diff-body .del {
+  background: var(--diff-del-bg);
 }
 
 .orb {
@@ -465,13 +876,77 @@ li.muted {
   border-color: var(--border);
 }
 
-.main h1 {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-}
-
 .empty {
   margin-top: 20vh;
   text-align: center;
+}
+
+.settings {
+  width: 720px;
+}
+
+.settings h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.settings p.muted {
+  margin: 4px 0 8px;
+}
+
+.settings textarea {
+  display: block;
+  width: 100%;
+  height: 50vh;
+  padding: 6px;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  resize: vertical;
+}
+
+.settings select {
+  padding: 3px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+}
+
+.settings-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.settings-actions {
+  justify-content: flex-end;
+}
+
+.settings-open {
+  margin: 0 8px 8px;
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+}
+
+.settings-open kbd {
+  font: inherit;
+}
+
+.repo-label {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.repo-note {
+  margin: 4px 0 0;
+}
+
+.request textarea {
+  height: 8em;
 }
