@@ -805,7 +805,8 @@ function SessionPanel({
   // The cached list shows at once; a fresh fetch starts on every opening and then every 5 s.
   const prs = prCache.get(session.cwd);
   const [prsError, setPrsError] = useState<string | null>(null);
-  const [prsLoading, setPrsLoading] = useState(false);
+  // Bumped at each fetch start; keys the heading's letters so each fetch replays one full wave.
+  const [prsFetch, setPrsFetch] = useState(0);
   const [prsNote, setPrsNote] = useState<string | null>(null);
   useEffect(() => {
     if (!open) return;
@@ -815,7 +816,7 @@ function SessionPanel({
     setPrsError(null);
     setPrsNote(null);
     const load = () => {
-      setPrsLoading(true);
+      setPrsFetch((n) => n + 1);
       invoke<PullRequest[]>("pull_requests", { cwd })
         // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
         .then(
@@ -839,7 +840,6 @@ function SessionPanel({
         )
         .then(() => {
           if (stopped) return;
-          setPrsLoading(false);
           timer = setTimeout(load, 5000);
         });
     };
@@ -893,9 +893,14 @@ function SessionPanel({
           <p className="muted">{repo ?? "Loading…"}</p>
         ) : (
           <>
-            <h3>
-              Pull requests
-              {prsLoading && <span className="spinner" role="status" aria-label="Loading pull requests" />}
+            <h3 aria-label="Pull requests">
+              <span key={prsFetch} className="wave" aria-hidden="true">
+                {[..."Pull requests"].map((c, i) => (
+                  <span key={i} style={{ animationDelay: `${i * 25}ms` }}>
+                    {c}
+                  </span>
+                ))}
+              </span>
             </h3>
             {prsError && <p className="muted">{prsError}</p>}
             {prsNote && <p className="muted">{prsNote}</p>}
