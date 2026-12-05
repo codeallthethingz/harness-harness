@@ -67,10 +67,7 @@ pub fn pull_requests(cwd: &Path) -> Result<Value, String> {
     let mut prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     for pr in &mut prs {
         let rollup = pr.as_object_mut().and_then(|o| o.remove("statusCheckRollup"));
-        let author = pr.as_object_mut().and_then(|o| o.remove("author"));
-    // If the login can't be read, `mine` is false and GitHub's refusal shows instead.
-    pr["mine"] = viewer(cwd).is_ok_and(|me| author.is_some_and(|a| a["login"] == me.as_str())).into();
-    pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
+        pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
     }
     Ok(Value::Array(prs))
 }
