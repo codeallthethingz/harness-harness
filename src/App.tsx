@@ -399,7 +399,7 @@ const DiffBody = memo(function DiffBody({ f }: { f: DiffFile }) {
 
 // A pull request's diff, one column, refreshed every 15 seconds, with a button to squash-merge it.
 function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: string | null }) {
-  const pr = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, 15000, number);
+  const [pr] = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, 15000, number);
   const diff = pr !== null && typeof pr === "object" ? pr.diff : "";
   // Keyed on the text, so a refresh that changed nothing keeps the same files and draws nothing new.
   const files = useMemo(() => parseDiff(diff), [diff]);
@@ -756,25 +756,45 @@ function ChecksMark({ checks, gap }: { checks: PullRequest["checks"]; gap: boole
 // Calls `cmd` for `cwd` now, then again `ms` after each answer while `open`, so calls never overlap
 // and answer in order. Holds null until the first answer, then the result or the error message;
 // keeps the last answer while closed, so the panel slides shut and reopens with it.
+// Also returns how many calls have started, for a heading's wave.
 function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?: number, path?: string) {
   const [result, setResult] = useState<T | string | null>(null);
+  const [fetches, setFetches] = useState(0);
   useEffect(() => {
     if (!open) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
-    const load = () =>
+    const load = () => {
+      setFetches((n) => n + 1);
       invoke<T>(cmd, { cwd, number, path })
         .then((r) => !stopped && setResult(r), (e) => !stopped && setResult(String(e)))
         .then(() => {
           if (!stopped) timer = setTimeout(load, ms);
         });
+    };
     load();
     return () => {
       stopped = true;
       clearTimeout(timer);
     };
   }, [cmd, cwd, open, ms, number, path]);
-  return result;
+  return [result, fetches] as const;
+}
+
+// A panel group's heading. Each fetch start bumps `fetches`, which remounts the letters so they play
+// one whole wave, lightening in turn; screen readers get the words from the label.
+function Heading({ text, fetches }: { text: string; fetches: number }) {
+  return (
+    <h3 aria-label={text}>
+      <span key={fetches} className="wave" aria-hidden="true">
+        {[...text].map((c, i) => (
+          <span key={i} style={{ animationDelay: `${i * 25}ms` }}>
+            {c}
+          </span>
+        ))}
+      </span>
+    </h3>
+  );
 }
 
 // The last pull request list per folder, so a panel shows it at once; in memory only.
@@ -788,6 +808,7 @@ function SessionPanel({
   rowKey,
   open,
   showClosed,
+  sessionsFetches,
   view,
   onView,
 }: {
@@ -795,17 +816,17 @@ function SessionPanel({
   rowKey: string;
   open: boolean;
   showClosed: boolean;
+  sessionsFetches: number;
   view: View | null;
   onView: (v: View) => void;
 }) {
-  const repo = usePoll<Repo>("git_repo", session.cwd, open, 5000);
+  const [repo, repoFetches] = usePoll<Repo>("git_repo", session.cwd, open, 5000);
   // shortcut: one GitHub API call per open panel every 5 s (~720/hour of gh's 5000/hour limit);
   // if that ever matters, use a longer interval or webhooks. The checks rollup makes each answer
   // larger (every check of every open pull request) and slower in busy repositories, not more calls.
   // The cached list shows at once; a fresh fetch starts on every opening and then every 5 s.
   const prs = prCache.get(session.cwd);
   const [prsError, setPrsError] = useState<string | null>(null);
-  // Bumped at each fetch start; keys the heading's letters so each fetch replays one full wave.
   const [prsFetch, setPrsFetch] = useState(0);
   const [prsNote, setPrsNote] = useState<string | null>(null);
   useEffect(() => {
@@ -849,7 +870,7 @@ function SessionPanel({
       clearTimeout(timer);
     };
   }, [session.cwd, open]);
-  const files = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
+  const [files, filesFetches] = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
   const row = (
     key: string | number,
@@ -876,7 +897,7 @@ function SessionPanel({
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
-        <h3>Sub-agents</h3>
+        <Heading text="Sub-agents" fetches={sessionsFetches} />
         <ul>
           {agents.map((a, i) => (
             <li key={i}>
@@ -893,15 +914,7 @@ function SessionPanel({
           <p className="muted">{repo ?? "Loading…"}</p>
         ) : (
           <>
-            <h3 aria-label="Pull requests">
-              <span key={prsFetch} className="wave" aria-hidden="true">
-                {[..."Pull requests"].map((c, i) => (
-                  <span key={i} style={{ animationDelay: `${i * 25}ms` }}>
-                    {c}
-                  </span>
-                ))}
-              </span>
-            </h3>
+            <Heading text="Pull requests" fetches={prsFetch} />
             {prsError && <p className="muted">{prsError}</p>}
             {prsNote && <p className="muted">{prsNote}</p>}
             {prs && (
@@ -939,7 +952,7 @@ function SessionPanel({
         )}
         {Array.isArray(files) && files.length > 0 && (
           <>
-            <h3>Important files</h3>
+            <Heading text="Important files" fetches={filesFetches} />
             <ul>
               {files.map((f) => (
                 <li key={f.path} title={f.path}>
@@ -958,7 +971,7 @@ function SessionPanel({
         )}
         {repo !== null && typeof repo !== "string" && (
           <>
-            <h3>Branches</h3>
+            <Heading text="Branches" fetches={repoFetches} />
             <ul>
               {repo.branches
                 // The pull request row stands for its branch; while pull requests load or fail, all branches show.
@@ -966,7 +979,7 @@ function SessionPanel({
                 .filter((b) => !prs || !prs.some((p) => p.headRefName === b.name))
                 .map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
             </ul>
-            <h3>Working trees</h3>
+            <Heading text="Working trees" fetches={repoFetches} />
             <ul>
               {repo.worktrees.map((w) =>
                 row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, "item tree"),
@@ -1299,7 +1312,7 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
 // A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
 function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: string; pane: string | null }) {
-  const file = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
+  const [file] = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
   const [asking, setAsking] = useState(false);
   const [sent, setSent] = useState(false);
   // Focus returns here when the dialog closes; WebKit does not focus a button on click, so it is not
@@ -1424,6 +1437,7 @@ function ProjectRow({
   onConnect,
   onStartFolder,
   showClosed,
+  sessionsFetches,
   onToggleClosed,
   view,
   onView,
@@ -1441,6 +1455,7 @@ function ProjectRow({
   onConnect: () => void;
   onStartFolder: (path: string) => Promise<string | null>;
   showClosed: boolean;
+  sessionsFetches: number;
   onToggleClosed: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
@@ -1660,6 +1675,7 @@ function ProjectRow({
                     rowKey={r.key}
                     open={open}
                     showClosed={showClosed}
+                    sessionsFetches={sessionsFetches}
                     view={view}
                     onView={onView}
                   />
@@ -1716,6 +1732,7 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionsFetches, setSessionsFetches] = useState(0);
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
   // The project whose "Add repository…" or Remote Control dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "connect"; id: string } | null>(null);
@@ -1744,7 +1761,10 @@ export default function App() {
   }, [selectedId, view]);
 
   const loadSessions = useCallback(
-    () => invoke<Session[]>("list_remote_sessions").then(setSessions, () => setSessions([])),
+    () => {
+      setSessionsFetches((n) => n + 1);
+      return invoke<Session[]>("list_remote_sessions").then(setSessions, () => setSessions([]));
+    },
     [],
   );
 
@@ -1976,6 +1996,7 @@ export default function App() {
               }}
               onStartFolder={(path) => startFolder(p, path)}
               showClosed={showClosed.includes(p.id)}
+              sessionsFetches={sessionsFetches}
               onToggleClosed={() => toggleClosed(p.id)}
             />
           ))}
