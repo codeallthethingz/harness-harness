@@ -232,7 +232,7 @@ fn clean_up_pull_request(cwd: &Path, pr: &Value, head: &str) -> String {
 }
 
 /// After the merge of `branch` at `head`: fast-forwards the local default branch, deletes `branch` on
-/// GitHub, removes a clean working tree that has it checked out, and deletes the local branch if its
+/// GitHub if its tip there is still `head`, removes a clean working tree that has it checked out, and deletes the local branch if its
 /// tip is still `head`. A folder on `branch` is switched to the default branch only if that tip is
 /// `head`. Never forces anything, so uncommitted or unmerged work stays. Returns a note
 /// for each step left undone.
@@ -264,12 +264,23 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         notes.push(format!("The local `{default}` was not updated: it has diverged from GitHub's or is checked out elsewhere."));
     }
 
-    // 2. The branch on GitHub. A fork's branch is not on origin; GitHub may already have deleted it.
+    // 2. The branch on GitHub, only if its tip is the merged commit, so commits pushed after the merge
+    // stay. A fork's branch is not on origin; GitHub may already have deleted it (404).
     if !from_fork {
-        let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{branch}");
-        if let Err(e) = run("gh", cwd, &["api", "-X", "DELETE", &path]) {
-            if !e.contains("Reference does not exist") {
-                notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}"));
+        let remote = run("gh", cwd, &["api", &format!("repos/{{owner}}/{{repo}}/git/ref/heads/{branch}"), "--jq", ".object.sha"]);
+        match remote {
+            Err(e) if e.contains("Not Found") => {}
+            Err(e) => notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}")),
+            Ok(sha) if head.is_empty() || !sha.trim().eq_ignore_ascii_case(head) => {
+                notes.push(format!("The branch `{branch}` was kept on GitHub: it has commits pushed after the merge."))
+            }
+            Ok(_) => {
+                let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{branch}");
+                if let Err(e) = run("gh", cwd, &["api", "-X", "DELETE", &path]) {
+                    if !e.contains("Reference does not exist") {
+                        notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}"));
+                    }
+                }
             }
         }
     }

@@ -193,7 +193,7 @@ merge and the button says to review the updated changes first. After the merge i
 without forcing anything: the local default branch is fast-forwarded from GitHub (the folder switches
 to it only if it had the merged branch checked out with no uncommitted changes and no commits added
 after the merge), the branch is
-deleted on GitHub, a working tree that has it checked out is removed if it is clean, and the local
+deleted on GitHub if no commits were pushed to it after the merge, a working tree that has it checked out is removed if it is clean, and the local
 branch is deleted if its tip is the merged commit. Anything left undone is named after "This pull
 request was merged." The same tidy-up runs when a pull request the app has been showing drops off
 the open list because it was merged somewhere else (on GitHub's website, with `gh`, or by someone
