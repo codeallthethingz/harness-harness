@@ -95,6 +95,16 @@ and the dialog says so.
 "Add Remote Control session…" in the same menu selects the project and lists the Claude Code
 sessions with Remote Control running on this computer; tick one to link it to the project.
 
+"Add Claude cloud session…" in the same menu asks for a task description, or the ID or
+claude.ai/code link of an existing cloud session, and, when the project has more than one folder,
+which folder to run it in. It starts a new tmux session named `harness-cloud-<folder name>` in that
+folder that runs `claude --cloud '<text>'` (without Remote Control, the rules or the starting
+model), and lists it under the project as `<folder name> (cloud)` with its terminal, next to the
+folder's own session, for as long as that tmux session runs (table `project_cloud_sessions`). Text
+that is empty or starts with `-` is refused. The app reads working state and sub-agents from local
+Remote Control sessions only, so this line shows the terminal without a working mark, sub-agents or
+panel.
+
 Starting a folder creates a detached tmux session named `harness-<folder name>` (characters other
 than letters, digits, `-` and `_` become `-`; `-2`, `-3`… is added if the name is taken) whose
 working directory is the folder and which runs your normal shell, then types
@@ -305,7 +315,7 @@ Every control can be reached with Tab.
 - **Project row**: Enter selects it and, like a click, shows its first session, moving focus into
   that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
   row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
-  session…, Archive, Show recently closed and Only pull requests with a working tree, Enter chooses, Escape closes.
+  session…, Add Claude cloud session…, Archive, Show recently closed and Only pull requests with a working tree, Enter chooses, Escape closes.
 - **Rename**: F2 on a project's name, or double-clicking it, starts a rename. Enter or clicking out
   of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
   and keeps the field open; clicking out with an empty or unchanged name keeps the old name.

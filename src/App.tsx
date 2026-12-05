@@ -17,6 +17,8 @@ type Project = {
   updated_at: string;
   session_ids: string[];
   folders: Folder[];
+  // Cloud sessions the app started, each with its folder and tmux session (they may have ended).
+  cloud_sessions: Folder[];
 };
 
 // A folder added to a project, with the tmux session the app last started in it (it may have ended).
@@ -47,9 +49,10 @@ type Agent = {
   transcript?: string | null;
 };
 
-// A line under a project: one of its folders, with the Claude session running there if any, or a
-// hand-linked session. `tmux` is the tmux session its terminal attaches to, if one is running.
-type Row = { key: string; folder?: Folder; session?: Session; tmux: string | null };
+// A line under a project: one of its folders, with the Claude session running there if any, a
+// running cloud session (`cloud`), or a hand-linked session. `tmux` is the tmux session its
+// terminal attaches to, if one is running.
+type Row = { key: string; folder?: Folder; cloud?: Folder; session?: Session; tmux: string | null };
 
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
 // the pull requests of the repository at its session's folder by number, or one of the Markdown
@@ -1381,6 +1384,94 @@ function RepoDialog({ onAdd, onClose }: { onAdd: (repo: string) => Promise<strin
   );
 }
 
+// Starts `claude --cloud <text>` in one of the project's folders: a new cloud session from a task
+// description, or an existing one by its ID or claude.ai/code link.
+function CloudDialog({
+  folders,
+  onStart,
+  onClose,
+}: {
+  folders: Folder[];
+  onStart: (path: string, text: string) => Promise<string | null>;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [text, setText] = useState("");
+  const [path, setPath] = useState(folders[0]?.path ?? "");
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // showModal focuses the field, the first control.
+  useEffect(() => dialog.current?.showModal(), []);
+
+  async function start(e: FormEvent) {
+    e.preventDefault();
+    if (!text.trim() || !path || starting) return;
+    setStarting(true);
+    const err = await onStart(path, text.trim());
+    if (!err) return dialog.current?.close();
+    setError(err);
+    setStarting(false);
+  }
+
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="cloud-title" onClose={onClose}>
+      <h2 id="cloud-title">Add Claude cloud session</h2>
+      {folders.length === 0 ? (
+        <p className="muted">A cloud session works on a repository. Add a folder or repository to this project first.</p>
+      ) : (
+        <form onSubmit={start}>
+          <label className="repo-label" htmlFor="cloud-input">
+            Task description, or the ID or claude.ai/code link of an existing cloud session
+          </label>
+          <input
+            id="cloud-input"
+            autoComplete="off"
+            spellCheck={false}
+            readOnly={starting}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? "cloud-error" : undefined}
+          />
+          {folders.length > 1 && (
+            <div className="settings-row">
+              <label>
+                Run in{" "}
+                <select value={path} disabled={starting} onChange={(e) => setPath(e.target.value)}>
+                  {folders.map((f) => (
+                    <option key={f.path} value={f.path}>
+                      {baseName(f.path)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
+          {error && (
+            <p id="cloud-error" className="error">
+              {error}
+            </p>
+          )}
+          <div className="settings-row settings-actions">
+            <button type="button" className="close" disabled={starting} onClick={() => dialog.current?.close()}>
+              Cancel
+            </button>
+            <button className="close" disabled={!text.trim() || starting}>
+              {starting ? "Starting…" : "Start"}
+            </button>
+          </div>
+        </form>
+      )}
+      {folders.length === 0 && (
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Close
+        </button>
+      )}
+    </dialog>
+  );
+}
+
 type Settings = { rules: string; model: string; default_rules: string };
 
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
@@ -1603,6 +1694,7 @@ function ProjectRow({
   onAddFolder,
   onAddRepo,
   onConnect,
+  onAddCloud,
   onStartFolder,
   showClosed,
   worktreePrsOnly,
@@ -1624,6 +1716,7 @@ function ProjectRow({
   onAddFolder: () => Promise<string | null>;
   onAddRepo: () => void;
   onConnect: () => void;
+  onAddCloud: () => void;
   onStartFolder: (path: string) => Promise<string | null>;
   showClosed: boolean;
   worktreePrsOnly: boolean;
@@ -1789,6 +1882,16 @@ function ProjectRow({
             >
               Add Remote Control session…
             </button>
+            <button
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => {
+                setMenuOpen(false);
+                onAddCloud();
+              }}
+            >
+              Add Claude cloud session…
+            </button>
             <button role="menuitem" tabIndex={-1} onClick={archive}>
               Archive
             </button>
@@ -1828,19 +1931,20 @@ function ProjectRow({
         <ul className="sessions">
           {rows.map((r) => {
             const s = r.session;
-            const name = s?.name ?? (r.folder ? baseName(r.folder.path) : "Untitled session");
+            const name =
+              s?.name ?? (r.folder ? baseName(r.folder.path) : r.cloud ? `${baseName(r.cloud.path)} (cloud)` : "Untitled session");
             const errorFor = r.folder && folderError?.path === r.folder.path ? folderError.message : null;
             const open = !!s && view?.session === r.key && hidden !== view;
             const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined;
             return (
               <li key={r.key}>
-                <div className="row-line" title={r.folder?.path}>
+                <div className="row-line" title={(r.folder ?? r.cloud)?.path}>
                   <AgentLine
                     name={name}
                     working={!!s?.working}
                     fable={!!s?.fable}
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
-                    mark={s ? undefined : <span className="ring" role="img" aria-label={r.tmux ? "Starting" : "Not running"} />}
+                    mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
                     selected={selected}
                     expanded={s ? open : undefined}
                     onSelect={() => (open && selected ? setHidden(view) : onView({ session: r.key }))}
@@ -1929,8 +2033,8 @@ export default function App() {
   const [sessionsDone, setSessionsDone] = useState(0);
   const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
-  // The project whose "Add repository…" or Remote Control dialog is open.
-  const [dialog, setDialog] = useState<{ kind: "repo" | "connect"; id: string } | null>(null);
+  // The project whose "Add repository…", Remote Control or cloud session dialog is open.
+  const [dialog, setDialog] = useState<{ kind: "repo" | "connect" | "cloud"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   const [worktreePrs, setWorktreePrs] = useState(() => readIds(WORKTREE_PRS_KEY));
@@ -2040,6 +2144,18 @@ export default function App() {
     }
   }
 
+  async function startCloud(p: Project, path: string, text: string): Promise<string | null> {
+    try {
+      const name = await invoke<string>("start_cloud", { id: p.id, path, text });
+      await Promise.all([load(), loadTmux()]);
+      setSelectedId(p.id);
+      setView({ session: `cloud:${name}` });
+      return null;
+    } catch (e) {
+      return String(e);
+    }
+  }
+
   async function addFolder(p: Project): Promise<string | null> {
     try {
       const path = await invoke<string | null>("pick_folder");
@@ -2079,7 +2195,7 @@ export default function App() {
   const archived = projects.filter((p) => p.archived);
   const selected = active.find((p) => p.id === selectedId);
   const dialogProject = active.find((p) => p.id === dialog?.id);
-  // Folders first, then hand-linked running sessions. A folder whose own tmux session is running
+  // Folders first, then running cloud sessions, then hand-linked running sessions. A folder whose own tmux session is running
   // matches the Claude session in that tmux session; otherwise it matches a session whose folder
   // is the same path. A session matched to a folder is not listed again.
   function projectRows(p: Project): Row[] {
@@ -2090,10 +2206,13 @@ export default function App() {
       if (session) claimed.add(session);
       return { key: `folder:${f.path}`, folder: f, session, tmux: alive ?? session?.tmuxSession ?? null };
     });
+    const cloud = p.cloud_sessions
+      .filter((c) => c.tmux_session && tmuxSessions.includes(c.tmux_session))
+      .map((c): Row => ({ key: `cloud:${c.tmux_session}`, cloud: c, tmux: c.tmux_session }));
     const linked = sessions
       .filter((s) => !claimed.has(s) && p.session_ids.includes(s.bridgeSessionId))
       .map((s): Row => ({ key: s.bridgeSessionId, session: s, tmux: s.tmuxSession }));
-    return [...folders, ...linked];
+    return [...folders, ...cloud, ...linked];
   }
   // One terminal per tmux session behind a row, opened as soon as it appears.
   const terminals = [...new Set(active.flatMap((p) => projectRows(p).flatMap((r) => (r.tmux ? [r.tmux] : []))))];
@@ -2192,6 +2311,7 @@ export default function App() {
                 loadSessions();
                 setDialog({ kind: "connect", id: p.id });
               }}
+              onAddCloud={() => setDialog({ kind: "cloud", id: p.id })}
               onStartFolder={(path) => startFolder(p, path)}
               showClosed={showClosed.includes(p.id)}
               worktreePrsOnly={worktreePrs.includes(p.id)}
@@ -2209,7 +2329,7 @@ export default function App() {
             aria-controls="archived-list"
             onClick={() => setArchivedOpen(!archivedOpen)}
           >
-            <span aria-hidden="true">{archivedOpen ? "▾" : "▸"}</span> Archived ({archived.length})
+            Archived
           </button>
           <ul id="archived-list" className="list" hidden={!archivedOpen}>
             {archived.map((p) => (
@@ -2253,6 +2373,13 @@ export default function App() {
         )}
         {dialog?.kind === "repo" && dialogProject && (
           <RepoDialog onAdd={(repo) => addRepo(dialogProject, repo)} onClose={closeDialog} />
+        )}
+        {dialog?.kind === "cloud" && dialogProject && (
+          <CloudDialog
+            folders={dialogProject.folders}
+            onStart={(path, text) => startCloud(dialogProject, path, text)}
+            onClose={closeDialog}
+          />
         )}
         {selected ? (
           paneContent()

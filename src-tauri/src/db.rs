@@ -17,6 +17,8 @@ pub struct Project {
     pub session_ids: Vec<String>,
     /// Folders added to this project, in the order they were added.
     pub folders: Vec<Folder>,
+    /// Cloud sessions the app started for this project, oldest first; they may have ended since.
+    pub cloud_sessions: Vec<Folder>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -56,6 +58,14 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE settings (
         key TEXT PRIMARY KEY NOT NULL,
         value TEXT NOT NULL
+    );",
+    // Separate from project_folders, which holds one tmux session per folder, so a cloud session
+    // never replaces the folder's own one.
+    "CREATE TABLE project_cloud_sessions (
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        path TEXT NOT NULL,
+        tmux_session TEXT NOT NULL,
+        PRIMARY KEY (project_id, tmux_session)
     );",
 ];
 
@@ -183,6 +193,16 @@ pub fn set_folder_tmux(conn: &Connection, id: &str, path: &str, tmux_session: &s
     .map_err(err)
 }
 
+// shortcut: a row stays after its tmux session ends (the sidebar skips it); prune if the table grows.
+pub fn add_cloud_session(conn: &Connection, id: &str, path: &str, tmux_session: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO project_cloud_sessions (project_id, path, tmux_session) VALUES (?1, ?2, ?3)",
+        params![id, path, tmux_session],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
 /// A stored setting, or None if it was never saved.
 pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
@@ -232,6 +252,14 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
         .map_err(err)?
         .collect::<Result<_, _>>()
         .map_err(err)?;
+    let mut stmt = conn
+        .prepare("SELECT path, tmux_session FROM project_cloud_sessions WHERE project_id = ?1 ORDER BY rowid")
+        .map_err(err)?;
+    project.cloud_sessions = stmt
+        .query_map([&project.id], |r| Ok(Folder { path: r.get(0)?, tmux_session: r.get(1)? }))
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
     Ok(project)
 }
 
@@ -244,6 +272,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         updated_at: row.get(4)?,
         session_ids: Vec::new(),
         folders: Vec::new(),
+        cloud_sessions: Vec::new(),
     })
 }
 
