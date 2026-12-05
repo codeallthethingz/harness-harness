@@ -764,8 +764,6 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
   return result;
 }
 
-const None = () => <li className="muted">None</li>;
-
 // Slides open under the selected session: its agents, the pull requests of the repository at its
 // folder, the Markdown and CLAUDE.md files of the folder, then the repository's branches and working trees.
 function SessionPanel({
@@ -821,7 +819,6 @@ function SessionPanel({
               />
             </li>
           ))}
-          {agents.length === 0 && <None />}
         </ul>
         {repo === null || typeof repo === "string" ? (
           <p className="muted">{repo ?? "Loading…"}</p>
@@ -845,7 +842,6 @@ function SessionPanel({
                     </button>
                   </li>
                 ))}
-                {prs.length === 0 && <None />}
               </ul>
             )}
           </>
@@ -874,14 +870,12 @@ function SessionPanel({
             <h3>Branches</h3>
             <ul>
               {repo.branches.map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
-              {repo.branches.length === 0 && <None />}
             </ul>
             <h3>Working trees</h3>
             <ul>
               {repo.worktrees.map((w) =>
                 row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, "item tree"),
               )}
-              {repo.worktrees.length === 0 && <None />}
             </ul>
           </>
         )}
