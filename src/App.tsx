@@ -307,7 +307,7 @@ const BranchIcon = () => (
   </Icon>
 );
 
-type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string; current: boolean }[] };
+type Repo = { worktrees: { path: string }[]; branches: { name: string; current: boolean }[] };
 type PullRequest = { number: number; title: string; headRefName: string; url: string };
 
 // Calls `cmd` for `cwd` now, then again `ms` after each answer while `open`, so calls never overlap
@@ -356,13 +356,28 @@ function SessionPanel({
   // if that ever matters, use a longer interval or webhooks.
   const prs = usePoll<PullRequest[]>("pull_requests", session.cwd, open, 5000);
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
-  const row = (key: string | number, label: ReactNode, icon: ReactNode, title?: string, detail?: string) => (
-    <li key={key} className="item" title={title}>
+  const row = (key: string | number, label: ReactNode, icon: ReactNode, title?: string, className = "item") => (
+    <li key={key} className={className} title={title}>
       <span className="label">{label}</span>
-      {detail && <span className="detail">{detail}</span>}
       {icon}
     </li>
   );
+  const branchRow = (key: string, name: string, current: boolean, className?: string) =>
+    row(
+      key,
+      <>
+        {current && (
+          <span className="current" role="img" aria-label="Checked out">
+            ✓{" "}
+          </span>
+        )}
+        {name}
+      </>,
+      <BranchIcon />,
+      name,
+      className,
+    );
+  const prBranches = new Set(Array.isArray(prs) ? prs.map((p) => p.headRefName) : []);
 
   return (
     <div className="slide" data-open={open} inert={!open}>
@@ -388,7 +403,7 @@ function SessionPanel({
             <h3>Working trees</h3>
             <ul>
               {repo.worktrees.map((w) =>
-                row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, w.branch ?? "detached"),
+                row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path),
               )}
               {repo.worktrees.length === 0 && <None />}
             </ul>
@@ -397,28 +412,22 @@ function SessionPanel({
               <p className="muted">{prs ?? "Loading…"}</p>
             ) : (
               <ul>
-                {prs.map((p) => row(p.number, `#${p.number} ${p.title}`, <PullIcon />, p.title))}
+                {prs.map((p) => [
+                  row(p.number, `#${p.number} ${p.title}`, <PullIcon />, p.title),
+                  branchRow(
+                    `${p.number}:branch`,
+                    p.headRefName,
+                    repo.branches.some((b) => b.current && b.name === p.headRefName),
+                    "item sub",
+                  ),
+                ])}
                 {prs.length === 0 && <None />}
               </ul>
             )}
             <h3>Branches</h3>
             <ul>
-              {repo.branches.map((b) =>
-                row(
-                  b.name,
-                  <>
-                    {b.current && (
-                      <span className="current" role="img" aria-label="Checked out">
-                        ✓{" "}
-                      </span>
-                    )}
-                    {b.name}
-                  </>,
-                  <BranchIcon />,
-                  b.name,
-                ),
-              )}
-              {repo.branches.length === 0 && <None />}
+              {repo.branches.filter((b) => !prBranches.has(b.name)).map((b) => branchRow(b.name, b.name, b.current))}
+              {repo.branches.every((b) => prBranches.has(b.name)) && <None />}
             </ul>
           </>
         )}

@@ -13,8 +13,6 @@ use serde_json::Value;
 #[derive(Serialize)]
 pub struct Worktree {
     path: String,
-    /// None when the working tree has a detached HEAD.
-    branch: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -30,14 +28,11 @@ pub struct Repo {
 }
 
 pub fn repo(cwd: &Path) -> Result<Repo, String> {
-    let mut worktrees: Vec<Worktree> = Vec::new();
-    for line in run("git", cwd, &["worktree", "list", "--porcelain"])?.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            worktrees.push(Worktree { path: path.into(), branch: None });
-        } else if let (Some(b), Some(w)) = (line.strip_prefix("branch "), worktrees.last_mut()) {
-            w.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).into());
-        }
-    }
+    let worktrees = run("git", cwd, &["worktree", "list", "--porcelain"])?
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .map(|path| Worktree { path: path.into() })
+        .collect();
     let branches = run("git", cwd, &["branch", "--format=%(HEAD)%(refname:short)"])?
         .lines()
         // Skips the "(HEAD detached at …)" line git adds when no branch is checked out.

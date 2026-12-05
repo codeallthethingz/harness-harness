@@ -209,6 +209,10 @@ span.name {
   opacity: 0.8;
 }
 
+.panel h3:not(:first-child) {
+  margin-top: 10px;
+}
+
 .panel ul {
   list-style: none;
   margin: 0;
@@ -227,16 +231,15 @@ span.name {
   padding: 1px 4px;
 }
 
-.item .label,
-.item .detail {
+.item .label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.item .detail {
-  flex-shrink: 1000;
-  opacity: 0.7;
+/* A pull request's branch, one level under it. */
+.item.sub {
+  padding-left: 18px;
 }
 
 .current {
