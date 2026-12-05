@@ -164,7 +164,9 @@ Click a session or sub-agent under a project in the sidebar to show it in the ma
   finishes, is stopped, or has written nothing to its transcript for 15 minutes.
 
 Selecting a session (or one of its sub-agents) slides open a panel under it; clicking the session
-again slides the panel shut and leaves the main area as it is. The panel lists, in order: its
+again while the main area shows it slides the panel shut and leaves the main area as it is. Clicking
+it while the main area shows one of its pull requests, files or sub-agents shows the session again
+and keeps the panel open. The panel lists, in order: its
 sub-agents (**Sub-agents**), the open pull requests of the repository in the session's folder, the
 Markdown files in the folder (**Important files**, below), then the repository's local branches (all
 but the default branch and those that are the head of an open pull request) and its linked git working trees
