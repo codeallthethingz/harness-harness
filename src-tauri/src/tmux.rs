@@ -79,7 +79,11 @@ pub const DEFAULT_RULES: &str = r#"# How to work in this project
 ## Working trees
 - By default, create the task's branch in the main checkout.
 - Create a git working tree when a task must not disturb the main checkout: two agents changing the same files at once, work on a different branch while the main checkout has uncommitted changes, or an experiment that may be thrown away.
-- Remove a working tree when its work is merged or abandoned.
+- When starting new work, or when the user mentions merging, check the state of your open pull requests (`gh pr view <number> --json state`).
+- When a pull request has merged, look at the working tree it was made in. If its work is complete (no uncommitted changes, no commits that are not in the merged pull request, and no other task still using it), remove the working tree with `git worktree remove` and delete its local branch.
+- If the working tree still holds uncommitted or unmerged work, leave it and tell the user what is left.
+- Remove an abandoned working tree only when the user says to.
+- Never remove the main checkout, and never use `--force` to remove a working tree with uncommitted changes.
 
 ## Reporting
 - Say what was changed, what was checked and how, and what was not checked.
