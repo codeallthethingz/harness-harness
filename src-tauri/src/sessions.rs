@@ -423,7 +423,7 @@ fn live_panes() -> Option<HashSet<String>> {
 }
 
 // A crashed session leaves its record behind, so check the process still exists.
-// shortcut: shells out to `kill -0`, which is Unix only; needs another check on Windows.
+// Shells out to `kill -0`, which is Unix only.
 fn is_running(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])

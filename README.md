@@ -9,6 +9,8 @@ page (in `src/`), and the code that talks to the database is Rust (in `src-tauri
 
 ## Prerequisites
 
+Harness runs on macOS and Linux. It does not support Windows.
+
 - **Rust** (stable) with `cargo`. Install from [rustup.rs](https://rustup.rs/). If `cargo` is not
   found after installing, add `~/.cargo/bin` to your `PATH`.
 - **Tauri CLI 2**: `cargo install tauri-cli --version "^2" --locked` (this takes a few minutes).
@@ -45,7 +47,6 @@ derives from the app identifier `dev.harness.desktop` (set in `src-tauri/tauri.c
 | --- | --- |
 | macOS | `~/Library/Application Support/dev.harness.desktop/harness.db` |
 | Linux | `~/.local/share/dev.harness.desktop/harness.db` |
-| Windows | `%APPDATA%\dev.harness.desktop\harness.db` |
 
 The directory and file are created on first launch. To start over with no projects, quit the app
 and delete the file.
@@ -116,7 +117,7 @@ removed from a project, and the app never stops or renames a tmux session.
 
 ## Settings
 
-Cmd+, (Ctrl+, on Linux and Windows), or the "Settings" button at the bottom of the sidebar, opens
+Cmd+, (Ctrl+, on Linux), or the "Settings" button at the bottom of the sidebar, opens
 the Settings dialog. The shortcut works wherever focus is, including inside a terminal. Save (or
 Cmd/Ctrl+Enter) stores the settings; Cancel (or Escape) throws away unsaved edits.
 

@@ -1,6 +1,6 @@
 //! Pseudo-terminals attached to the tmux sessions that Claude Code runs in. No Tauri.
 //!
-//! shortcut: runs the `tmux` client, so Unix only; needs another way in on Windows.
+//! Runs the `tmux` client, so Unix only.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
