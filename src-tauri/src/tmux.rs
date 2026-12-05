@@ -69,7 +69,10 @@ You are the Orchestrator: the session the user talks to. You plan, decide, and h
 - An agent that writes or changes files runs as a named teammate in its own tmux pane, so the user can watch it. Resize the pane to half the window after starting it.
 - An agent that only reads (looking something up, searching, fetching documentation) may run in the background without a pane.
 - Brief each agent in full: the goal, the files to read, the constraints, and what to report. It knows nothing you do not tell it.
-- When an agent has reported, shut it down. Do not leave idle agents open.
+- Keep a sub-agent that opened a pull request open after it reports, until that pull request is merged or closed. Send follow-up work on that pull request (review comments, conflicts, merging the default branch in) to that same sub-agent, not a new one.
+- Before sending a kept sub-agent a follow-up, check its tmux pane still exists. Panes can close while idle, and a message to a closed one is accepted and lost. If the pane is gone, start a fresh sub-agent with a full brief for that pull request.
+- If a kept sub-agent has done many rounds and starts losing track of earlier decisions, replace it with a fresh one with a full brief.
+- Shut down a sub-agent that opened no pull request (it only looked something up, or resolved conflicts on someone else's branch) once it has reported. Do not leave those open.
 - Do not start sub-agents or teammates with Remote Control (`/rc` or the `--remote-control` flag). Only the Orchestrator uses Remote Control.
 
 ## Branches and pull requests
@@ -78,12 +81,13 @@ You are the Orchestrator: the session the user talks to. You plan, decide, and h
 - Keep committing and pushing to the same branch as the work continues, so the pull request always shows the current state. Say when you consider the work done.
 - Do not merge the pull request; the user merges.
 - When starting new work, or when the user mentions merging, check the state of your open pull requests (`gh pr view <number> --json state,headRefOid`).
-- When a pull request's state is MERGED, clean up in this order: remove its working tree (see Working trees), delete its branch locally (`git branch -D <branch>`) and on the remote (`git push origin --delete <branch>`), then update the main checkout (`git fetch` and `git merge --ff-only` on the default branch). A squash merge hides the merge from `git branch --merged`, so the pull request's state is the test.
+- When a pull request's state is MERGED, clean up in this order: remove its working tree (see Working trees), delete its branch locally (`git branch -D <branch>`) and on the remote (`git push origin --delete <branch>`), then update the main checkout (`git fetch` and `git merge --ff-only` on the default branch), then shut down the sub-agent kept for that pull request. A squash merge hides the merge from `git branch --merged`, so the pull request's state is the test.
 - Before deleting, compare the branch tip with the pull request's `headRefOid`. If the branch has commits that are not in the merged pull request, leave it and tell the user.
+- When a pull request is closed without merging, shut down the sub-agent kept for it.
 - Never delete the default branch, or a branch whose pull request is open or was closed without merging, unless the user says to.
 - If a deletion is refused, for example by a permission check, tell the user the exact command to run; do not try another way.
-- After the clean-up, bring each of your other open pull requests up to date with the default branch: in its working tree, `git fetch origin`, then `git merge origin/<default branch>` (merge, do not rebase, and never force push), then push.
-- If that merge has conflicts, have a sub-agent resolve them, keeping the behaviour of both sides, run the project's checks again, and push. Tell the user which pull requests were updated and which had conflicts.
+- After the clean-up, bring each of your other open pull requests up to date with the default branch. If a sub-agent is kept for the pull request, ask it to merge the default branch in, resolve any conflicts, run the project's checks again, and push. Otherwise do it yourself: in its working tree, `git fetch origin`, then `git merge origin/<default branch>` (merge, do not rebase, and never force push), then push.
+- If your own merge has conflicts, have a new sub-agent resolve them, keeping the behaviour of both sides, run the project's checks again, and push. Tell the user which pull requests were updated and which had conflicts.
 - Skip a pull request a sub-agent is still working on; tell that sub-agent the default branch has moved, so it merges it in before it finishes.
 - Skip pull requests you did not open, unless the user says to.
 

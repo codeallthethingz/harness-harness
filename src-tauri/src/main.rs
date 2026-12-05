@@ -224,6 +224,11 @@ async fn git_repo(cwd: String) -> Result<git::Repo, String> {
 }
 
 #[tauri::command]
+async fn commented_pull_requests(cwd: String) -> Result<Vec<u64>, String> {
+    tauri::async_runtime::spawn_blocking(move || git::commented_pull_requests(Path::new(&cwd))).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn pull_requests(cwd: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || git::pull_requests(Path::new(&cwd))).await.map_err(|e| e.to_string())?
 }
@@ -376,6 +381,7 @@ fn main() {
             transcript_log,
             git_repo,
             pull_requests,
+            commented_pull_requests,
             pull_request_diff,
             open_pull_request,
             open_url,

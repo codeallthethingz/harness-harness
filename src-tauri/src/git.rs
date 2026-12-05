@@ -6,6 +6,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -65,15 +66,25 @@ fn default_branch(cwd: &Path) -> Option<String> {
 }
 
 /// Open pull requests as `gh` returns them (number, title, headRefName, url), with `checks` in place
-/// of gh's statusCheckRollup.
+/// of gh's statusCheckRollup, `reviewer`: whether the `gh` user is asked to review it or has reviewed it,
+/// and `involved`: whether they are a reviewer or wrote it (both false for all if the login can't be read).
 pub fn pull_requests(cwd: &Path) -> Result<Value, String> {
-    let fields = "number,title,headRefName,url,statusCheckRollup";
-    // shortcut: gh lists at most 30 open pull requests by default; raise `--limit` if a repository has more.
-    let out = run("gh", cwd, &["pr", "list", "--state", "open", "--json", fields])?;
+    let fields = "number,title,headRefName,url,statusCheckRollup,author,reviewRequests,latestReviews";
+    // shortcut: at most 200 open pull requests (35 take about 3 s and 120 KB); page if a repository has more.
+    let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", fields])?;
     let mut prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    let me = viewer(cwd).ok();
+    let is_me = |v: &Value| me.is_some() && v["login"].as_str() == me.as_deref();
     for pr in &mut prs {
-        let rollup = pr.as_object_mut().and_then(|o| o.remove("statusCheckRollup"));
-        pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
+        let mut take = |k: &str| pr.as_object_mut().and_then(|o| o.remove(k)).unwrap_or(Value::Null);
+        let (rollup, author, requests, reviews) = (take("statusCheckRollup"), take("author"), take("reviewRequests"), take("latestReviews"));
+        // shortcut: a review requested from a team I am on does not count (a team has no login, and its
+        // members cost an API call per team); look them up if that hides pull requests I should see.
+        let reviewer = requests.as_array().is_some_and(|a| a.iter().any(is_me))
+            || reviews.as_array().is_some_and(|a| a.iter().any(|r| is_me(&r["author"])));
+        pr["reviewer"] = reviewer.into();
+        pr["involved"] = (reviewer || is_me(&author)).into();
+        pr["checks"] = checks(rollup.as_array().map_or(&[], |v| v));
     }
     Ok(Value::Array(prs))
 }
@@ -218,9 +229,22 @@ pub fn approve_pull_request(cwd: &Path, number: u32) -> Result<(), String> {
     run("gh", cwd, &["pr", "review", &number.to_string(), "--approve", "--body", "LGTM"]).map(|_| ())
 }
 
-/// The login `gh` is signed in as.
+/// Numbers of the open pull requests the `gh` user has commented on, in the conversation or in a submitted review.
+/// One GraphQL search (1 point of the 5,000 an hour; not the REST search API's 30 a minute), about 1 s.
+pub fn commented_pull_requests(cwd: &Path) -> Result<Vec<u64>, String> {
+    let out = run("gh", cwd, &["pr", "list", "--state", "open", "--search", "commenter:@me", "--limit", "200", "--json", "number", "--jq", "[.[].number]"])?;
+    serde_json::from_str(&out).map_err(|e| e.to_string())
+}
+
+/// The login `gh` is signed in as, looked up once per app run (again after a failure).
+/// shortcut: signing in as another user with `gh auth` takes effect after an app restart.
 fn viewer(cwd: &Path) -> Result<String, String> {
-    run("gh", cwd, &["api", "user", "--jq", ".login"]).map(|s| s.trim().to_string())
+    static LOGIN: OnceLock<String> = OnceLock::new();
+    if let Some(me) = LOGIN.get() {
+        return Ok(me.clone());
+    }
+    let me = run("gh", cwd, &["api", "user", "--jq", ".login"])?.trim().to_string();
+    Ok(LOGIN.get_or_init(|| me).clone())
 }
 
 /// Adds the `gh` user as a reviewer of the pull request, then approves it with the body "LGTM".
