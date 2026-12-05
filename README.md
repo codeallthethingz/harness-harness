@@ -355,7 +355,7 @@ Every control can be reached with Tab.
 - **Project row**: Enter selects it and, like a click, shows its first session, moving focus into
   that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
   row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
-  session…, Add Claude cloud session…, Project settings…, Archive, Show recently closed and Only Relevant PRs, Enter chooses, Escape closes.
+  session…, Add Claude cloud session…, Project settings…, Archive, Show recently closed agents and Only Relevant PRs, Enter chooses, Escape closes.
 - **Rename**: F2 on a project's name, or double-clicking it, starts a rename. Enter or clicking out
   of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
   and keeps the field open; clicking out with an empty or unchanged name keeps the old name.
