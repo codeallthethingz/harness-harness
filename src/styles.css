@@ -159,6 +159,7 @@ input[aria-invalid="true"] {
   padding-left: 16px;
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -251,6 +252,7 @@ span.name {
 
 .row-line .line {
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .start {
@@ -512,6 +514,7 @@ li.muted {
 .main {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   overflow: auto;
@@ -736,6 +739,30 @@ li.muted {
   margin-top: 8px;
 }
 
+/* Title on the left, buttons on the right; in a narrow window the buttons wrap below the title. */
+.pr-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 16px;
+}
+
+.pr-head .pr-title {
+  flex: 1 1 20em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pr-head .actions {
+  margin-top: 0;
+  flex-wrap: wrap;
+}
+
+.pr-head .error {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 .diff-head .open {
   border-color: var(--border);
 }
@@ -783,6 +810,7 @@ li.muted {
   gap: 8px;
   width: 100%;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .diff-files .label,
