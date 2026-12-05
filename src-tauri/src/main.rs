@@ -173,6 +173,23 @@ fn save_project_settings(db: State<Db>, id: String, instructions: String) -> Res
     with_db(&db, |c| db::set_setting(c, &instructions_key(&id), instructions.trim()))
 }
 
+/// Names of the session panel's collapsed groups; None when never saved.
+#[tauri::command]
+fn get_collapsed_groups(db: State<Db>) -> Result<Option<Vec<String>>, String> {
+    let saved = with_db(&db, |c| db::get_setting(c, "collapsed_groups"))?;
+    saved.map(|v| serde_json::from_str(&v).map_err(|e| e.to_string())).transpose()
+}
+
+/// Stored as a JSON array of strings under `collapsed_groups`.
+#[tauri::command]
+fn save_collapsed_groups(db: State<Db>, groups: Vec<String>) -> Result<(), String> {
+    if groups.len() > 50 || groups.iter().any(|g| g.is_empty() || g.len() > 100) {
+        return Err("At most 50 group names of 1 to 100 bytes each.".into());
+    }
+    let value = serde_json::to_string(&groups).map_err(|e| e.to_string())?;
+    with_db(&db, |c| db::set_setting(c, "collapsed_groups", &value))
+}
+
 /// Starts Claude Code in the folder in a new tmux session, remembers it, and returns its name.
 #[tauri::command]
 fn start_folder(app: AppHandle, db: State<Db>, id: String, path: String) -> Result<String, String> {
@@ -386,6 +403,8 @@ fn main() {
             save_settings,
             get_project_settings,
             save_project_settings,
+            get_collapsed_groups,
+            save_collapsed_groups,
             tmux_sessions,
             list_remote_sessions,
             transcript_log,
