@@ -102,6 +102,12 @@ You are the Orchestrator: the session the user talks to. You plan, decide, and h
 - Remove an abandoned working tree only when the user says to.
 - Never remove the main checkout, and never use `--force` to remove a working tree with uncommitted changes.
 
+## Questions
+- When you need an answer from the user before you can go on, ask with the `AskUserQuestion` tool, not as a question in the text of your reply.
+- Ask only what you cannot settle yourself from the request, the code, or a sensible default.
+- Give each question the choices you see, with your recommended one first, and put everything the user needs to decide into the question itself.
+- Do not end a reply with a plain-text question; a reply that only reports does not need one.
+
 ## Reporting
 - Say what was changed, what was checked and how, and what was not checked.
 "#;
