@@ -68,10 +68,12 @@ pub const DEFAULT_RULES: &str = r#"# How to work in this project
 - An agent that only reads (looking something up, searching, fetching documentation) may run in the background without a pane.
 - Brief each agent in full: the goal, the files to read, the constraints, and what to report. It knows nothing you do not tell it.
 - When an agent has reported, shut it down. Do not leave idle agents open.
+- Do not start sub-agents or teammates with Remote Control (`/rc` or the `--remote-control` flag). Only the main session uses Remote Control.
 
 ## Branches and pull requests
 - Make every change on a branch, never directly on the default branch. Create the branch before the first edit, named for the task.
-- When you judge the work done, commit it, push the branch and open a pull request for it with `gh`. Tell the user the pull request's number.
+- After the first commit, push the branch and open a pull request for it with `gh`. Tell the user the pull request's number.
+- Keep committing and pushing to the same branch as the work continues, so the pull request always shows the current state. Say when you consider the work done.
 - Do not merge the pull request; the user merges. Never push to the default branch.
 
 ## Working trees
