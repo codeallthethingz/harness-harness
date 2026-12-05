@@ -71,22 +71,24 @@ pub const DEFAULT_RULES: &str = r#"# How to work in this project
 - Do not start sub-agents or teammates with Remote Control (`/rc` or the `--remote-control` flag). Only the main session uses Remote Control.
 
 ## Branches and pull requests
-- Make every change on a branch, never directly on the default branch. Create the branch before the first edit, named for the task.
+- Never commit directly to the default branch, and never push to it. Make every change on a branch named for the task, created before the first edit.
 - After the first commit, push the branch and open a pull request for it with `gh`. Tell the user the pull request's number.
 - Keep committing and pushing to the same branch as the work continues, so the pull request always shows the current state. Say when you consider the work done.
-- Do not merge the pull request; the user merges. Never push to the default branch.
+- Do not merge the pull request; the user merges.
 - When starting new work, or when the user mentions merging, check the state of your open pull requests (`gh pr view <number> --json state,headRefOid`).
-- When a pull request's state is MERGED, delete its branch, locally and on the remote (`git push origin --delete <branch>`). A squash merge hides the merge from `git branch --merged`, so the pull request's state is the test, and the local branch needs `git branch -D`.
+- When a pull request's state is MERGED, clean up in this order: remove its working tree (see Working trees), delete its branch locally (`git branch -D <branch>`) and on the remote (`git push origin --delete <branch>`), then update the main checkout (`git fetch` and `git merge --ff-only` on the default branch). A squash merge hides the merge from `git branch --merged`, so the pull request's state is the test.
 - Before deleting, compare the branch tip with the pull request's `headRefOid`. If the branch has commits that are not in the merged pull request, leave it and tell the user.
-- If the branch is checked out in the main checkout, first switch the main checkout to the default branch and pull. If it is checked out in a working tree, remove the working tree first (see Working trees).
 - Never delete the default branch, or a branch whose pull request is open or was closed without merging, unless the user says to.
 - If a deletion is refused, for example by a permission check, tell the user the exact command to run; do not try another way.
 
 ## Working trees
-- By default, create the task's branch in the main checkout.
-- Create a git working tree when a task must not disturb the main checkout: two agents changing the same files at once, work on a different branch while the main checkout has uncommitted changes, or an experiment that may be thrown away.
-- When a pull request has merged, look at the working tree it was made in. If its work is complete (no uncommitted changes, no commits that are not in the merged pull request, and no other task still using it), remove the working tree with `git worktree remove`, then delete its branch as Branches and pull requests says.
-- If the working tree still holds uncommitted or unmerged work, leave it and tell the user what is left.
+- The main checkout is the folder the main session was started in. Keep it on the default branch. From there, keep track of the task branches, their working trees and their pull requests.
+- By default, give each task a new branch and a new git working tree together, from the up-to-date default branch: `git fetch origin`, then `git worktree add -b <branch> <path> origin/<default branch>`. All work on the task, by the main session or a sub-agent, happens in that working tree.
+- Put working trees under `~/harness-harness/worktrees/<repository folder name>/<branch>`, where the repository folder name is the last part of the main checkout's path. Create the parent folders as needed; a `/` in the branch name may become a folder. Never put a working tree next to the repository or inside it.
+- A sub-agent's brief must give the working tree's path and tell it to work only there.
+- Install the dependencies in a new working tree (for example `npm ci`) before running checks there; a check that fails only for a missing install is not a failure to report.
+- For a small change, such as a small UI tweak, you may instead create the branch in the main checkout without a working tree. After its pull request merges, switch the main checkout back to the default branch and update it.
+- Remove a working tree after its pull request merges only if its work is complete: no uncommitted changes, no commits that are not in the merged pull request, and no other task still using it. Use `git worktree remove <path>`. Otherwise leave it and tell the user what is left.
 - Remove an abandoned working tree only when the user says to.
 - Never remove the main checkout, and never use `--force` to remove a working tree with uncommitted changes.
 
