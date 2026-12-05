@@ -5,6 +5,9 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { createLowlight, common } from "lowlight";
+import { toJsxRuntime } from "hast-util-to-jsx-runtime";
+import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 
 type Project = {
   id: string;
@@ -156,7 +159,21 @@ const TOOL_FAMILY: Record<string, string> = {
 // rehype-raw), an image shows as its alt text so nothing remote loads, and only http(s) links do
 // anything, opening in the default browser instead of the app window.
 const MD_PLUGINS = [remarkGfm];
+
+// Syntax colouring as a tree turned into React elements, so no HTML string is ever injected.
+const lowlight = createLowlight(common);
+const highlight = (lang: string, code: string): ReactNode =>
+  toJsxRuntime(lowlight.highlight(lang, code), { Fragment, jsx, jsxs });
+
 const MD_COMPONENTS: Components = {
+  code: ({ className, children }) => {
+    const lang = /language-(\S+)/.exec(className ?? "")?.[1];
+    return (
+      <code className={className}>
+        {lang && typeof children === "string" && lowlight.registered(lang) ? highlight(lang, children) : children}
+      </code>
+    );
+  },
   img: ({ alt }) => <>{alt}</>,
   a: ({ href, children }) =>
     /^https?:\/\//.test(href ?? "") ? (
@@ -345,6 +362,39 @@ const Counts = ({ f }: { f: { add: number; del: number } }) => (
   </span>
 );
 
+// Drawn only while its file is open; memo on the file, which is the same object until the diff text changes,
+// so a refresh never highlights again.
+// shortcut: lines are highlighted one at a time, so a multi-line comment or string is coloured only on lines
+// where its delimiters appear; highlight whole hunks if that matters.
+const DiffBody = memo(function DiffBody({ f }: { f: DiffFile }) {
+  const ext = /\.([^./]+)$/.exec(f.path)?.[1]?.toLowerCase();
+  const lang = ext && lowlight.registered(ext) ? ext : null;
+  return (
+    <div className="diff-body">
+      <table>
+        <tbody>
+          {f.lines.map((l, i) => (
+            <tr key={i} className={l.kind}>
+              <td className="num">{l.old}</td>
+              <td className="num">{l.new}</td>
+              <td className="code">
+                {lang && l.kind !== "hunk" && l.text.length <= 2000 ? (
+                  <>
+                    {l.text[0]}
+                    {highlight(lang, l.text.slice(1))}
+                  </>
+                ) : (
+                  l.text
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+
 // A pull request's diff, one column, refreshed every 15 seconds, with a button to squash-merge it.
 function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: string | null }) {
   const pr = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, 15000, number);
@@ -497,21 +547,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
                   <p className="muted diff-note">No changes to the text.</p>
                 ) : (
                   <>
-                    {f.lines.length > 0 && (
-                      <div className="diff-body">
-                        <table>
-                          <tbody>
-                            {f.lines.map((l, i) => (
-                              <tr key={i} className={l.kind}>
-                                <td className="num">{l.old}</td>
-                                <td className="num">{l.new}</td>
-                                <td className="code">{l.text}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                    {f.lines.length > 0 && <DiffBody f={f} />}
                     {f.left > 0 && <p className="muted diff-note">{f.left} more lines not shown.</p>}
                   </>
                 ))}
