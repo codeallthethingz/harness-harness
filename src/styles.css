@@ -725,10 +725,66 @@ li.muted {
 
 /* Above the log, so it stays put while the log scrolls. */
 .log-bar {
+  display: flex;
+  justify-content: flex-end;
   padding: 6px 32px;
   border-bottom: 1px solid var(--border);
   color: var(--muted);
   font-size: 12px;
+}
+
+.log-bar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+/* An on/off switch on a checkbox with role="switch". Its own width and padding replace the
+   global input rule's 100% width, which put the label's text on a line of its own. */
+.switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 28px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--hover);
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform 0.15s, background-color 0.15s;
+}
+
+.switch:checked {
+  border-color: var(--ok);
+  background: var(--ok);
+}
+
+.switch:checked::before {
+  transform: translateX(14px);
+  background: var(--bg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .switch,
+  .switch::before {
+    transition: none;
+  }
 }
 
 .log.timed .log-row {

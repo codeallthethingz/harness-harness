@@ -304,15 +304,17 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
     <div className="pane">
       <div className="log-bar">
         <label>
+          Timestamps
           <input
             type="checkbox"
+            role="switch"
+            className="switch"
             checked={times}
             onChange={(e) => {
               setTimes(e.target.checked);
               localStorage.setItem(TIMESTAMPS_KEY, JSON.stringify(e.target.checked));
             }}
-          />{" "}
-          Timestamps
+          />
         </label>
       </div>
       {error && <p className="error">{error}</p>}
