@@ -1,3 +1,6 @@
+#[cfg(windows)]
+compile_error!("Harness does not support Windows.");
+
 mod db;
 mod files;
 mod git;
