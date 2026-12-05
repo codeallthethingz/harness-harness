@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -640,7 +640,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
             </button>
             {!pane && <span className="muted">This session is not running in tmux</span>}
             <span className="muted" role="status">
-              {sent && "Sent to the agent"}
+              {sent && "Sent to the Orchestrator"}
             </span>
           </div>
           {mergeError && <p className="error">{mergeError}</p>}
@@ -1378,9 +1378,25 @@ const MODELS = ["fable", "opus", "sonnet", "haiku"];
 const isMac = navigator.platform.startsWith("Mac");
 const SETTINGS_SHORTCUT = isMac ? "⌘," : "Ctrl+,";
 
-function SettingsDialog({ onClose }: { onClose: () => void }) {
+// A settings screen: loads its values, lets `children` edit them, and saves them on Save or
+// Cmd/Ctrl+Enter. `children` gets null while loading.
+function SettingsForm<T>({
+  title,
+  load,
+  save,
+  onClose,
+  children,
+}: {
+  title: string;
+  load: () => Promise<T>;
+  save: (values: T) => Promise<unknown>;
+  onClose: () => void;
+  children: (values: T | null, set: (values: T) => void) => ReactNode;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [settings, setSettings] = useState<Settings | null>(null);
+  // Unique, so the app Settings opened over a project's settings (Cmd+,) has its own title.
+  const titleId = useId();
+  const [values, setValues] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Focus goes back here on close; done by hand because xterm's hidden textarea may not get it back.
@@ -1389,14 +1405,14 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     dialog.current?.showModal();
-    invoke<Settings>("get_settings").then(setSettings, (e) => setError(String(e)));
+    load().then(setValues, (e) => setError(String(e)));
     return () => before?.focus();
   }, [before]);
 
-  async function save() {
-    if (!settings) return;
+  async function submit() {
+    if (!values) return;
     try {
-      await invoke("save_settings", { rules: settings.rules, model: settings.model });
+      await save(values);
       dialog.current?.close();
     } catch (e) {
       setError(String(e));
@@ -1407,64 +1423,116 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
     <dialog
       ref={dialog}
       className="connect settings"
-      aria-labelledby="settings-title"
+      aria-labelledby={titleId}
       onClose={onClose}
       onKeyDown={(e) => {
         if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
           e.preventDefault();
-          save();
+          submit();
         }
       }}
     >
-      <h2 id="settings-title">Settings</h2>
-      <h3 id="rules-title">Rules for agents</h3>
-      <p id="rules-help" className="muted">
-        These instructions are given to every Claude Code session this app starts. Sessions that are already running
-        keep the rules they started with.
-      </p>
-      <textarea
-        aria-labelledby="rules-title"
-        aria-describedby="rules-help"
-        spellCheck={false}
-        // Read-only, not disabled, while loading, so showModal still puts focus here.
-        readOnly={!settings}
-        value={settings?.rules ?? ""}
-        onChange={(e) => settings && setSettings({ ...settings, rules: e.target.value })}
-      />
-      <div className="settings-row">
-        <button
-          className="close"
-          disabled={!settings}
-          onClick={() => settings && setSettings({ ...settings, rules: settings.default_rules })}
-        >
-          Reset to default
-        </button>
-        <label>
-          Starting model{" "}
-          <select
-            disabled={!settings}
-            value={settings?.model ?? ""}
-            onChange={(e) => settings && setSettings({ ...settings, model: e.target.value })}
-          >
-            <option value="">Claude Code's default</option>
-            {MODELS.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
+      <h2 id={titleId}>{title}</h2>
+      {children(values, setValues)}
       {error && <p className="error">{error}</p>}
       <div className="settings-row settings-actions">
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button className="close" disabled={!settings} onClick={save}>
+        <button className="close" disabled={!values} onClick={submit}>
           Save
         </button>
       </div>
     </dialog>
+  );
+}
+
+function SettingsDialog({ onClose }: { onClose: () => void }) {
+  return (
+    <SettingsForm
+      title="Settings"
+      load={() => invoke<Settings>("get_settings")}
+      save={(s) => invoke("save_settings", { rules: s.rules, model: s.model })}
+      onClose={onClose}
+    >
+      {(settings, setSettings) => (
+        <>
+          <h3 id="rules-title">Rules for agents</h3>
+          <p id="rules-help" className="muted">
+            These instructions are given to every Claude Code session this app starts. Sessions that are already
+            running keep the rules they started with.
+          </p>
+          <textarea
+            aria-labelledby="rules-title"
+            aria-describedby="rules-help"
+            spellCheck={false}
+            // Read-only, not disabled, while loading, so showModal still puts focus here.
+            readOnly={!settings}
+            value={settings?.rules ?? ""}
+            onChange={(e) => settings && setSettings({ ...settings, rules: e.target.value })}
+          />
+          <div className="settings-row">
+            <button
+              className="close"
+              disabled={!settings}
+              onClick={() => settings && setSettings({ ...settings, rules: settings.default_rules })}
+            >
+              Reset to default
+            </button>
+            <label>
+              Starting model{" "}
+              <select
+                disabled={!settings}
+                value={settings?.model ?? ""}
+                onChange={(e) => settings && setSettings({ ...settings, model: e.target.value })}
+              >
+                <option value="">Claude Code's default</option>
+                {MODELS.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </>
+      )}
+    </SettingsForm>
+  );
+}
+
+type ProjectSettings = { instructions: string };
+
+function ProjectSettingsDialog({ project, onClose }: { project: Project; onClose: () => void }) {
+  return (
+    <SettingsForm
+      title={`${project.name} settings`}
+      load={() => invoke<ProjectSettings>("get_project_settings", { id: project.id })}
+      save={(s) => invoke("save_project_settings", { id: project.id, instructions: s.instructions })}
+      onClose={onClose}
+    >
+      {(settings, setSettings) => (
+        <>
+          <h3 id="instructions-title">Project-specific instructions</h3>
+          <p id="instructions-help" className="muted">
+            These instructions are given to the Orchestrator of every session started in this project, after the
+            app-wide rules.
+          </p>
+          <p id="instructions-running" className="muted">
+            Sessions that are already running keep the instructions they were started with.
+          </p>
+          <textarea
+            aria-labelledby="instructions-title"
+            aria-describedby="instructions-help instructions-running"
+            spellCheck={false}
+            // Read-only, not disabled, while loading, so showModal still puts focus here.
+            readOnly={!settings}
+            value={settings?.instructions ?? ""}
+            onChange={(e) => settings && setSettings({ ...settings, instructions: e.target.value })}
+          />
+        </>
+      )}
+    </SettingsForm>
   );
 }
 
@@ -1496,7 +1564,7 @@ function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: 
           </button>
           {!pane && <span className="muted">This session is not running in tmux</span>}
           <span className="muted" role="status">
-            {sent && "Sent to the agent"}
+            {sent && "Sent to the Orchestrator"}
           </span>
         </div>
       </header>
@@ -1520,7 +1588,7 @@ function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: 
   );
 }
 
-// Asks what should change and types it into the session's main agent, after `context` and a colon.
+// Asks what should change and types it into the session's Orchestrator, after `context` and a colon.
 function RequestDialog({
   label,
   context,
@@ -1577,7 +1645,7 @@ function RequestDialog({
           Cancel
         </button>
         <button className="close" disabled={!instruction || sending} onClick={send}>
-          {sending ? "Sending…" : "Send to agent"}
+          {sending ? "Sending…" : "Send to Orchestrator"}
         </button>
       </div>
     </dialog>
@@ -1594,6 +1662,7 @@ function ProjectRow({
   onAddFolder,
   onAddRepo,
   onConnect,
+  onSettings,
   onStartFolder,
   showClosed,
   sessionsFetches,
@@ -1613,6 +1682,7 @@ function ProjectRow({
   onAddFolder: () => Promise<string | null>;
   onAddRepo: () => void;
   onConnect: () => void;
+  onSettings: () => void;
   onStartFolder: (path: string) => Promise<string | null>;
   showClosed: boolean;
   sessionsFetches: number;
@@ -1776,6 +1846,16 @@ function ProjectRow({
             >
               Add Remote Control session…
             </button>
+            <button
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => {
+                setMenuOpen(false);
+                onSettings();
+              }}
+            >
+              Project settings…
+            </button>
             <button role="menuitem" tabIndex={-1} onClick={archive}>
               Archive
             </button>
@@ -1899,8 +1979,8 @@ export default function App() {
   const [sessionsDone, setSessionsDone] = useState(0);
   const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
-  // The project whose "Add repository…" or Remote Control dialog is open.
-  const [dialog, setDialog] = useState<{ kind: "repo" | "connect"; id: string } | null>(null);
+  // The project whose "Add repository…", Remote Control or project settings dialog is open.
+  const [dialog, setDialog] = useState<{ kind: "repo" | "connect" | "settings"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(readShowClosed);
   const [view, setView] = useState<View | null>(saved.view);
@@ -2161,6 +2241,7 @@ export default function App() {
                 loadSessions();
                 setDialog({ kind: "connect", id: p.id });
               }}
+              onSettings={() => setDialog({ kind: "settings", id: p.id })}
               onStartFolder={(path) => startFolder(p, path)}
               showClosed={showClosed.includes(p.id)}
               sessionsFetches={sessionsFetches}
@@ -2220,6 +2301,9 @@ export default function App() {
         )}
         {dialog?.kind === "repo" && dialogProject && (
           <RepoDialog onAdd={(repo) => addRepo(dialogProject, repo)} onClose={closeDialog} />
+        )}
+        {dialog?.kind === "settings" && dialogProject && (
+          <ProjectSettingsDialog project={dialogProject} onClose={closeDialog} />
         )}
         {selected ? (
           paneContent()

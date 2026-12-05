@@ -57,10 +57,12 @@ pub const MODELS: &[&str] = &["fable", "opus", "sonnet", "haiku"];
 /// The rules a fresh install gives every session it starts, until the user saves their own.
 pub const DEFAULT_RULES: &str = r#"# How to work in this project
 
+You are the Orchestrator: the session the user talks to. You plan, decide, and hand work to sub-agents.
+
 ## Models
 - Do coding work on Opus: writing, changing or refactoring code, and fixing bugs.
 - Use Sonnet for mechanical work that needs little judgement: bulk renames, formatting, running checks and summarising their output, searching the codebase.
-- Keep the main session for planning, deciding, and talking to the user. Delegate the coding.
+- As the Orchestrator, keep to planning, deciding, and talking to the user. Delegate the coding.
 
 ## Sub-agents
 - Give each task its own agent, named for the task. Do not reuse an agent for an unrelated task.
@@ -68,7 +70,7 @@ pub const DEFAULT_RULES: &str = r#"# How to work in this project
 - An agent that only reads (looking something up, searching, fetching documentation) may run in the background without a pane.
 - Brief each agent in full: the goal, the files to read, the constraints, and what to report. It knows nothing you do not tell it.
 - When an agent has reported, shut it down. Do not leave idle agents open.
-- Do not start sub-agents or teammates with Remote Control (`/rc` or the `--remote-control` flag). Only the main session uses Remote Control.
+- Do not start sub-agents or teammates with Remote Control (`/rc` or the `--remote-control` flag). Only the Orchestrator uses Remote Control.
 
 ## Branches and pull requests
 - Never commit directly to the default branch, and never push to it. Make every change on a branch named for the task, created before the first edit.
@@ -82,8 +84,8 @@ pub const DEFAULT_RULES: &str = r#"# How to work in this project
 - If a deletion is refused, for example by a permission check, tell the user the exact command to run; do not try another way.
 
 ## Working trees
-- The main checkout is the folder the main session was started in. Keep it on the default branch. From there, keep track of the task branches, their working trees and their pull requests.
-- By default, give each task a new branch and a new git working tree together, from the up-to-date default branch: `git fetch origin`, then `git worktree add -b <branch> <path> origin/<default branch>`. All work on the task, by the main session or a sub-agent, happens in that working tree.
+- The main checkout is the folder the Orchestrator was started in. Keep it on the default branch. From there, keep track of the task branches, their working trees and their pull requests.
+- By default, give each task a new branch and a new git working tree together, from the up-to-date default branch: `git fetch origin`, then `git worktree add -b <branch> <path> origin/<default branch>`. All work on the task, by the Orchestrator or a sub-agent, happens in that working tree.
 - Put working trees under `~/harness-harness/worktrees/<repository folder name>/<branch>`, where the repository folder name is the last part of the main checkout's path. Create the parent folders as needed; a `/` in the branch name may become a folder. Never put a working tree next to the repository or inside it.
 - A sub-agent's brief must give the working tree's path and tell it to work only there.
 - Install the dependencies in a new working tree (for example `npm ci`) before running checks there; a check that fails only for a missing install is not a failure to report.
@@ -96,13 +98,13 @@ pub const DEFAULT_RULES: &str = r#"# How to work in this project
 - Say what was changed, what was checked and how, and what was not checked.
 "#;
 
-/// Writes `rules` to `rules.md` in `dir`, replacing it, and returns its path; None when `rules` is
+/// Writes `rules` to `file` in `dir`, replacing it, and returns its path; None when `rules` is
 /// empty, so no file is passed to Claude Code.
-pub fn write_rules(dir: &Path, rules: &str) -> Result<Option<PathBuf>, String> {
+pub fn write_rules(dir: &Path, file: &str, rules: &str) -> Result<Option<PathBuf>, String> {
     if rules.trim().is_empty() {
         return Ok(None);
     }
-    let path = dir.join("rules.md");
+    let path = dir.join(file);
     std::fs::write(&path, rules).map_err(|e| format!("Could not save the rules file: {e}"))?;
     Ok(Some(path))
 }
