@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { Terminal, type ITerminalOptions } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
 
 type Project = {
   id: string;
@@ -18,18 +21,238 @@ type Session = {
   cwd: string;
   working: boolean;
   sessionId: string | null;
+  // The tmux session Claude Code runs in, or null when it is not inside tmux.
+  tmuxSession: string | null;
+  tmuxPane: string | null;
   fable: boolean;
   agents: Agent[];
 };
 
-type Agent = { name: string; working: boolean; fable: boolean; closed?: boolean };
+type Agent = {
+  name: string;
+  working: boolean;
+  fable: boolean;
+  closed?: boolean;
+  // A teammate's tmux pane id while it is open.
+  pane?: string | null;
+  // Passed back to transcript_log to read the agent's transcript.
+  transcript?: string | null;
+};
+
+// What the main area shows: a session (by bridgeSessionId), or one of its agents by name.
+type View = { session: string; agent?: string };
+
+const TERMINAL_OPTIONS: ITerminalOptions = {
+  fontFamily: 'ui-monospace, Menlo, monospace',
+  fontSize: 12,
+  theme: {
+    background: "#1c1c1e",
+    foreground: "#e7e5e4",
+    cursor: "#60a5fa",
+    selectionBackground: "#1e3a5f",
+  },
+};
+
+// An xterm in `el` that refits whenever `el` changes size, including when it is unhidden.
+// `extraRows` rows more than fit in `el` are given to the terminal; `.term` clips them off the bottom.
+function mountTerminal(el: HTMLElement, options: ITerminalOptions, extraRows = () => 0) {
+  const term = new Terminal({ ...TERMINAL_OPTIONS, ...options });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  term.open(el);
+  const refit = () => {
+    const d = el.offsetWidth > 0 && fit.proposeDimensions();
+    if (d) term.resize(d.cols, d.rows + extraRows());
+  };
+  const observer = new ResizeObserver(refit);
+  observer.observe(el);
+  return {
+    term,
+    refit,
+    dispose: () => {
+      observer.disconnect();
+      term.dispose();
+    },
+  };
+}
+
+// A live, typeable terminal attached to a tmux session. Stays mounted while hidden so switching is instant.
+// Its bottom rows (tmux's status bar and Claude Code's footer, which the sidebar already shows) are cut off.
+function SessionTerminal({ tmuxSession, tmuxPane, shown }: { tmuxSession: string; tmuxPane: string | null; shown: boolean }) {
+  const el = useRef<HTMLDivElement>(null);
+  const term = useRef<Terminal | null>(null);
+  const refit = useRef(() => {});
+  const crop = useRef(0);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const { term: t, refit: r, dispose } = mountTerminal(el.current!, {}, () => crop.current);
+    term.current = t;
+    refit.current = r;
+    // A fresh id per mount, so a quick remount cannot close the terminal it just opened.
+    const id = crypto.randomUUID();
+    const output = new Channel<ArrayBuffer>();
+    let live = true;
+    output.onmessage = (bytes) => live && t.write(new Uint8Array(bytes));
+    const fail = (e: unknown) => setError(String(e));
+    invoke("open_terminal", { id, session: tmuxSession, rows: t.rows, cols: t.cols, onOutput: output }).then(
+      () => {
+        // Catch up on any refit that happened while it was opening.
+        invoke("resize_terminal", { id, rows: t.rows, cols: t.cols }).catch(fail);
+      },
+      fail,
+    );
+    const data = t.onData((d) => invoke("write_terminal", { id, data: d }).catch(fail));
+    const resize = t.onResize(({ rows, cols }) => invoke("resize_terminal", { id, rows, cols }).catch(() => {}));
+    return () => {
+      live = false;
+      data.dispose();
+      resize.dispose();
+      dispose();
+      term.current = null;
+      invoke("close_terminal", { id }).catch(() => {});
+    };
+  }, [tmuxSession]);
+
+  useEffect(() => {
+    if (shown) term.current?.focus();
+  }, [shown]);
+
+  // The footer grows and shrinks as agents come and go, so re-measure while shown.
+  useEffect(() => {
+    if (!shown || !tmuxPane) return;
+    const measure = () =>
+      invoke<number>("crop_rows", { pane: tmuxPane }).then(
+        (rows) => {
+          if (rows !== crop.current) {
+            crop.current = rows;
+            refit.current();
+          }
+        },
+        () => {},
+      );
+    measure();
+    const timer = setInterval(measure, 1000);
+    return () => clearInterval(timer);
+  }, [shown, tmuxPane]);
+
+  return (
+    <div className="pane" hidden={!shown}>
+      {error && <p className="error">{error}</p>}
+      <div ref={el} className="term" />
+    </div>
+  );
+}
+
+// What a teammate's tmux pane shows, redrawn about twice a second. Read-only: nothing is typed into it.
+function PaneView({ pane }: { pane: string }) {
+  const el = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const { term, dispose } = mountTerminal(el.current!, { disableStdin: true, cursorBlink: false });
+    let stopped = false;
+    async function draw() {
+      try {
+        const text = await invoke<string>("capture_pane", { pane });
+        if (stopped) return;
+        // Clear, home, hide the cursor, then the captured screen.
+        term.write("\x1b[2J\x1b[3J\x1b[H\x1b[?25l" + text.replace(/\n$/, "").replace(/\n/g, "\r\n"));
+        setError(null);
+      } catch (e) {
+        if (!stopped) setError(String(e));
+      }
+    }
+    draw();
+    const timer = setInterval(draw, 500);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      dispose();
+    };
+  }, [pane]);
+
+  return (
+    <div className="pane">
+      {error && <p className="error">{error}</p>}
+      <div ref={el} className="term" />
+    </div>
+  );
+}
+
+// An in-process sub-agent's transcript as a plain log, newest at the bottom, refreshed every second.
+function LogView({ sessionId, transcript }: { sessionId: string; transcript: string }) {
+  const el = useRef<HTMLPreElement>(null);
+  const [log, setLog] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let stopped = false;
+    const load = () =>
+      invoke<string>("transcript_log", { sessionId, transcript }).then(
+        (l) => {
+          if (!stopped) {
+            setLog(l);
+            setError(null);
+          }
+        },
+        (e) => !stopped && setError(String(e)),
+      );
+    load();
+    const timer = setInterval(load, 1000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [sessionId, transcript]);
+
+  // Follow new lines unless the reader has scrolled up.
+  const atBottom = useRef(true);
+  useEffect(() => {
+    if (atBottom.current && el.current) el.current.scrollTop = el.current.scrollHeight;
+  }, [log]);
+
+  return (
+    <div className="pane">
+      {error && <p className="error">{error}</p>}
+      <pre
+        ref={el}
+        className="log"
+        tabIndex={0}
+        aria-label="Sub-agent transcript"
+        onScroll={(e) => {
+          const p = e.currentTarget;
+          atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
+        }}
+      >
+        {log || "No messages yet."}
+      </pre>
+    </div>
+  );
+}
 
 const Orb = () => <span className="orb" role="img" aria-label="Connected" />;
 
 // A session or sub-agent line in the sidebar; the name truncates, the marks do not.
-function AgentLine({ name, working, fable, closed, waiting }: Agent & { waiting?: boolean }) {
+function AgentLine({
+  name,
+  working,
+  fable,
+  closed,
+  waiting,
+  selected,
+  onSelect,
+}: Pick<Agent, "name" | "working" | "fable" | "closed"> & {
+  waiting?: boolean;
+  selected: boolean;
+  onSelect: () => void;
+}) {
   return (
-    <div className={closed ? "line closed" : "line"}>
+    <button
+      className={closed ? "line closed" : "line"}
+      aria-current={selected ? "true" : undefined}
+      onClick={onSelect}
+    >
       {closed ? (
         <span className="ring" role="img" aria-label="Closed" />
       ) : working ? (
@@ -47,7 +270,7 @@ function AgentLine({ name, working, fable, closed, waiting }: Agent & { waiting?
           🧠
         </span>
       )}
-    </div>
+    </button>
   );
 }
 
@@ -182,7 +405,11 @@ function ProjectRow({
   onArchive,
   showClosed,
   onToggleClosed,
+  view,
+  onView,
 }: {
+  view: View | null;
+  onView: (v: View) => void;
   project: Project;
   selected: boolean;
   linked: Session[];
@@ -343,12 +570,18 @@ function ProjectRow({
                   working={s.working}
                   fable={s.fable}
                   waiting={s.agents.some((a) => a.working && !a.closed)}
+                  selected={view?.session === s.bridgeSessionId && !view.agent}
+                  onSelect={() => onView({ session: s.bridgeSessionId })}
                 />
                 {agents.length > 0 && (
                   <ul className="agents">
                     {agents.map((a, i) => (
                       <li key={i}>
-                        <AgentLine {...a} />
+                        <AgentLine
+                          {...a}
+                          selected={view?.session === s.bridgeSessionId && view.agent === a.name}
+                          onSelect={() => onView({ session: s.bridgeSessionId, agent: a.name })}
+                        />
                       </li>
                     ))}
                   </ul>
@@ -389,7 +622,7 @@ export default function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [connecting, setConnecting] = useState(false);
   const [showClosed, setShowClosed] = useState(readShowClosed);
-  const [root, setRoot] = useState<string | null>(null);
+  const [view, setView] = useState<View | null>(null);
   const newFocus = useRefocus();
 
   const loadSessions = useCallback(
@@ -418,11 +651,6 @@ export default function App() {
 
   useEffect(() => {
     load();
-    // The root is always <home>/harness-harness/projects, so everything before that is the home directory.
-    invoke<string>("projects_root").then(
-      (r) => setRoot(r.replace(/^.*(?=[\\/]harness-harness[\\/]projects$)/, "~")),
-      () => setRoot(null),
-    );
   }, [load]);
 
   async function mutate(
@@ -462,7 +690,30 @@ export default function App() {
   const archived = projects.filter((p) => p.archived);
   const selected = active.find((p) => p.id === selectedId);
   const linkedRunning = (p: Project) => sessions.filter((s) => p.session_ids.includes(s.bridgeSessionId));
-  const isConnected = (p: Project) => linkedRunning(p).length > 0;
+  // One terminal per linked running session in tmux, opened as soon as it appears.
+  const linkedIds = new Set(active.flatMap((p) => p.session_ids));
+  const terminals = sessions.filter((s) => s.tmuxSession && linkedIds.has(s.bridgeSessionId));
+  const viewSession = selected && view ? linkedRunning(selected).find((s) => s.bridgeSessionId === view.session) : undefined;
+  const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
+
+  function paneContent() {
+    if (!viewSession) return <p className="muted">Select a session or sub-agent to show it here.</p>;
+    if (!view?.agent) {
+      return viewSession.tmuxSession ? null : (
+        <p className="muted">This session is not running inside tmux, so it cannot be shown here.</p>
+      );
+    }
+    const key = `${viewSession.bridgeSessionId}/${view.agent}`;
+    if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
+    if (viewAgent.pane && !viewAgent.closed) return <PaneView key={key} pane={viewAgent.pane} />;
+    if (viewAgent.transcript && viewSession.sessionId)
+      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} />;
+    return (
+      <p className="muted">
+        {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent has no terminal or transcript to show."}
+      </p>
+    );
+  }
 
   return (
     <div className="app">
@@ -494,7 +745,15 @@ export default function App() {
               project={p}
               selected={p.id === selectedId}
               linked={linkedRunning(p)}
-              onSelect={() => setSelectedId(p.id)}
+              onSelect={() => {
+                setSelectedId(p.id);
+                setView(null);
+              }}
+              view={p.id === selectedId ? view : null}
+              onView={(v) => {
+                setSelectedId(p.id);
+                setView(v);
+              }}
               onRename={(name) => mutate("rename_project", { id: p.id, name })}
               onArchive={() =>
                 mutate("archive_project", { id: p.id }, () =>
@@ -545,7 +804,6 @@ export default function App() {
           <>
             <div className="heading">
               <h1>
-                {isConnected(selected) && <Orb />}
                 {selected.name}
               </h1>
               <button
@@ -560,7 +818,6 @@ export default function App() {
                 +
               </button>
             </div>
-            {root && <p className="path">{`${root}/${selected.id}`}</p>}
             {connecting && (
               <ConnectDialog
                 sessions={sessions}
@@ -571,7 +828,7 @@ export default function App() {
                 onClose={() => setConnecting(false)}
               />
             )}
-            <p className="muted">No panes yet</p>
+            {paneContent()}
           </>
         ) : (
           <div className="empty">
@@ -581,6 +838,16 @@ export default function App() {
             </p>
           </div>
         )}
+        <div className="panes">
+          {terminals.map((s) => (
+            <SessionTerminal
+              key={s.bridgeSessionId}
+              tmuxSession={s.tmuxSession!}
+              tmuxPane={s.tmuxPane}
+              shown={!!viewSession && viewSession.bridgeSessionId === s.bridgeSessionId && !view?.agent}
+            />
+          ))}
+        </div>
       </main>
     </div>
   );

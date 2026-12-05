@@ -156,6 +156,13 @@ span.name {
 .line {
   display: flex;
   align-items: center;
+  width: 100%;
+  padding: 1px 4px;
+  color: inherit;
+}
+
+.line[aria-current="true"] {
+  background: var(--selected);
 }
 
 .line .orb,
@@ -265,25 +272,59 @@ li.muted {
 
 .main {
   flex: 1;
-  padding: 24px 32px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
   overflow: auto;
+}
+
+/* Text in .main keeps its padding; the terminal, pane view and log sit flush with its edges. */
+.main > .muted,
+.empty {
+  padding: 0 32px;
+}
+
+/* Session terminals sit in .main's column like the other panes. */
+.panes {
+  display: contents;
+}
+
+.pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pane[hidden] {
+  display: none;
+}
+
+.term {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.log {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .heading {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 8px;
-}
-
-.path {
-  margin: 0 0 8px;
-  font-family: ui-monospace, Menlo, monospace;
-  font-size: 12px;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-  user-select: text;
-  -webkit-user-select: text;
+  padding: 24px 32px 8px;
 }
 
 .plus {
