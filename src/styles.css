@@ -136,6 +136,7 @@ input[aria-invalid="true"] {
 .new {
   width: 100%;
   border-color: var(--border);
+  color: var(--muted); /* resting text of the name field, so it reads as a placeholder */
 }
 
 .list {
@@ -311,6 +312,7 @@ span.name {
 
 .panel h3 button:hover {
   background: none;
+  color: var(--muted); /* full strength over the heading's 80%; the wave still lightens past it */
 }
 
 /* The sidebar draws focus inside its controls; these words have no padding, so draw it outside. */

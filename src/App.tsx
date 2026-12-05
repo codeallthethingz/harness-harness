@@ -2176,7 +2176,7 @@ export default function App() {
             aria-controls="archived-list"
             onClick={() => setArchivedOpen(!archivedOpen)}
           >
-            <span aria-hidden="true">{archivedOpen ? "▾" : "▸"}</span> Archived ({archived.length})
+            Archived
           </button>
           <ul id="archived-list" className="list" hidden={!archivedOpen}>
             {archived.map((p) => (
