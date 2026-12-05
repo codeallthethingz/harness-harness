@@ -108,15 +108,16 @@ panel.
 Starting a folder creates a detached tmux session named `harness-<folder name>` (characters other
 than letters, digits, `-` and `_` become `-`; `-2`, `-3`… is added if the name is taken) whose
 working directory is the folder and which runs your normal shell, then types
-`claude --remote-control` and Enter into it, with the rules and starting model from Settings
+`claude --name Orchestrator --remote-control Orchestrator` and Enter into it, so the session is
+named "Orchestrator" in Claude Code and in Remote Control, with the rules and starting model from Settings
 added (see [Settings](#settings)). When Claude Code exits, the pane is left at a shell
 prompt. The app shows that tmux session's terminal at once, so you can answer Claude Code's "do you
 trust this folder?" prompt there, before Claude Code has registered its session.
 
 Each folder is one line under its project, named after the folder (the full path is in its
-tooltip). The app remembers which tmux session it started for each folder, and checks every 5
+tooltip). While a Claude session runs on it, the line is named "Orchestrator" instead. The app remembers which tmux session it started for each folder, and checks every 5
 seconds which tmux sessions exist (`tmux list-sessions`). The line shows a running Claude session
-like a linked one, with its marks, name and panel, when:
+like a linked one, with its marks and panel, when:
 
 - the folder's own tmux session is running and a Claude session runs inside it, or
 - the folder's own tmux session is not running and a Claude session's folder is exactly this path.
@@ -142,7 +143,7 @@ are written to `rules.md` next to `harness.db` (for example
 `~/Library/Application Support/dev.harness.desktop/rules.md`), and starting a folder types:
 
 ```sh
-claude --remote-control --model opus --append-system-prompt-file '/Users/you/Library/Application Support/dev.harness.desktop/rules.md'
+claude --name Orchestrator --remote-control Orchestrator --model opus --append-system-prompt-file '/Users/you/Library/Application Support/dev.harness.desktop/rules.md'
 ```
 
 `--model` is left out for Claude Code's default, and `--append-system-prompt-file` when the rules

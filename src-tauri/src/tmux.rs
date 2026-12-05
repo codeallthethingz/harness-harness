@@ -115,14 +115,15 @@ fn shell_quote(s: &str) -> String {
 }
 
 /// Creates a detached tmux session in `folder` running the user's shell, types
-/// `claude --remote-control` into it (with `--model <model>` and
+/// `claude --name Orchestrator --remote-control Orchestrator` into it (with `--model <model>` and
 /// `--append-system-prompt-file <rules_file>` when given), and returns the session's name:
 /// `harness-<folder name>`, with a number added if that name is taken.
 /// With `cloud`, types `claude --cloud <cloud>` instead, ignoring `model` and `rules_file`, and
 /// names the session `harness-cloud-<folder name>`;
 /// `cloud` is a task description, or the ID or claude.ai/code link of an existing cloud session.
 pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>, cloud: Option<&str>) -> Result<String, String> {
-    let mut command = String::from("claude --remote-control");
+    // `--remote-control` takes an optional name, so it gets its value right after it, and nothing else can be read as one.
+    let mut command = String::from("claude --name Orchestrator --remote-control Orchestrator");
     if let Some(m) = model.filter(|m| MODELS.contains(m)) {
         command += &format!(" --model {m}");
     }
