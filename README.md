@@ -210,7 +210,13 @@ app remembers this after a restart; a hidden group's heading neither lightens no
 contents keep refreshing. Pull requests
 need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest. Each pull
 request has a mark for its CI checks: a spinner while any still run, a green check when all
-passed, an amber warning when any failed (its tooltip names up to three), none without checks. The first five pull requests show; an "N more…" button below them lists the rest (at most 30), and "Show fewer" folds them back. Ticking "Only pull requests with a working tree" in a project's `…` menu lists only the pull requests whose branch is checked out in one of the repository's linked working trees, plus the one open in the main area.
+passed, an amber warning when any failed (its tooltip names up to three), none without checks. The same
+spinner, labelled "A sub-agent is working on this", also shows while a working sub-agent is busy in a linked
+working tree that has the pull request's branch checked out: the app reads the end of the sub-agent's transcript
+for the last path it named (its folder, its commands and its own text) inside a folder called `worktrees`, as
+in `~/harness-harness/worktrees/<repository>/<branch>` or Claude Code's `.claude/worktrees/<name>`. When checks
+are running too, the row still shows one spinner, labelled "Checks running"; while the sub-agent spinner shows,
+it takes the place of the pass or fail mark. The first five pull requests show; an "N more…" button below them lists the rest (at most 30), and "Show fewer" folds them back. Ticking "Only pull requests with a working tree" in a project's `…` menu lists only the pull requests whose branch is checked out in one of the repository's linked working trees, plus the one open in the main area.
 
 Clicking a pull request shows its diff in the main area (`gh pr diff`), refreshed every 15 seconds:
 its title, branch and totals, an "Open on GitHub" button, the description (as Markdown, without HTML

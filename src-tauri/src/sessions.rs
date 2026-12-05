@@ -49,6 +49,8 @@ pub struct Agent {
     /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
     /// without `.jsonl`. None for a teammate whose transcript was not found.
     transcript: Option<String>,
+    /// While working: the folder under a `worktrees` folder it last named, from `worktree_in`.
+    worktree: Option<String>,
 }
 
 /// How long a closed agent is still listed.
@@ -329,6 +331,7 @@ fn teammates(
             working: false,
             closed: true,
             transcript: Some(transcripts[n].clone()),
+            worktree: None,
         })
         .collect();
     Some(
@@ -341,12 +344,11 @@ fn teammates(
                 if closed && transcript.is_none() {
                     return None;
                 }
-                Some(Agent {
-                    name: name.to_string(),
-                    working: !closed && m["isActive"] == true,
-                    closed,
-                    transcript,
-                })
+                let working = !closed && m["isActive"] == true;
+                let worktree = transcript.as_ref().filter(|_| working).and_then(|t| {
+                    dir.and_then(|d| worktree_in(&d.join(format!("{t}.jsonl"))))
+                });
+                Some(Agent { name: name.to_string(), working, closed, transcript, worktree })
             })
             .chain(gone)
             .collect(),
@@ -411,10 +413,45 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     working: !closed,
                     closed,
                     transcript: Some(format!("{id}/subagents/{stem}")),
+                    worktree: if closed { None } else { worktree_in(&log) },
                 })
             })
             .collect(),
     )
+}
+
+/// The last absolute path through a `worktrees` folder that the agent itself named in the tail of
+/// its transcript: a record's `cwd`, or its own tool calls and text. Its process folder usually stays
+/// at the lead's, as it runs `cd <working tree> && …`, so `cwd` alone misses it. Tool output and
+/// messages to it are skipped, so a `git worktree list` or a lead naming another tree does not count.
+// shortcut: only finds working trees under a folder named `worktrees` (Harness's own and Claude Code's
+// `.claude/worktrees`); match the repository's `git worktree list` paths if agents use other places.
+fn worktree_in(log: &Path) -> Option<String> {
+    fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        match v {
+            Value::String(s) => out.push(s),
+            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
+    let lines = read_tail(log)?;
+    let mut texts = Vec::new();
+    for v in &lines {
+        texts.extend(v["cwd"].as_str());
+        if v["type"] == "assistant" {
+            strings(&v["message"]["content"], &mut texts);
+        }
+    }
+    let path_char = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+    texts.iter().rev().find_map(|t| {
+        t.rmatch_indices("/worktrees/").find_map(|(i, _)| {
+            let start = t[..i].char_indices().rev().find(|&(_, c)| !path_char(c)).map_or(0, |(s, c)| s + c.len_utf8());
+            let end = t[i..].find(|c| !path_char(c)).map_or(t.len(), |e| i + e);
+            let path = t[start..end].trim_end_matches(['/', '.']);
+            (path.starts_with('/') && !path.ends_with("/worktrees")).then(|| path.to_string())
+        })
+    })
 }
 
 /// Whether the transcript's last record is Claude Code's marker for a stopped agent.

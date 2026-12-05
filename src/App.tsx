@@ -46,6 +46,8 @@ type Agent = {
   closed?: boolean;
   // Passed back to transcript_log to read the agent's transcript.
   transcript?: string | null;
+  // While working: the working tree (or a folder in it) its transcript last named.
+  worktree?: string | null;
 };
 
 // A line under a project: one of its folders, with the Claude session running there if any, a
@@ -1057,8 +1059,13 @@ function SessionPanel({
     prs && trees
       ? prs.filter((p) => trees.includes(p.headRefName) || (view?.session === rowKey && view.pr === p.number))
       : prs;
+  // Branches of linked working trees (never the main folder) that a working sub-agent last named.
+  const agentBranches = (repo && typeof repo !== "string" ? repo.worktrees : [])
+    .filter((w) => w.path !== session.cwd)
+    .filter((w) => session.agents.some((a) => a.working && !a.closed && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))))
+    .map((w) => w.branch);
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
-  const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none");
+  const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentBranches.includes(p.headRefName));
   const [prsExpanded, setPrsExpanded] = useState(false);
   // The selected pull request stays visible even when it is past the first few.
   const selectedHidden =
@@ -1097,7 +1104,11 @@ function SessionPanel({
                       aria-current={view?.session === rowKey && view.pr === p.number ? "true" : undefined}
                       onClick={() => onView({ session: rowKey, pr: p.number })}
                     >
-                      <ChecksMark checks={p.checks} gap={markGap} />
+                      {agentBranches.includes(p.headRefName) && p.checks.state !== "pending" ? (
+                        <span className="spinner" role="img" aria-label="A sub-agent is working on this" title="A sub-agent is working on this" />
+                      ) : (
+                        <ChecksMark checks={p.checks} gap={markGap} />
+                      )}
                       <span className="label">{`#${p.number} ${p.title}`}</span>
                       <PullIcon />
                     </button>
