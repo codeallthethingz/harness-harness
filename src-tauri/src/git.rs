@@ -66,8 +66,8 @@ fn default_branch(cwd: &Path) -> Option<String> {
 }
 
 /// Open pull requests as `gh` returns them (number, title, headRefName, url), with `checks` in place
-/// of gh's statusCheckRollup and `involved`: whether the `gh` user wrote it, is asked to review it or
-/// has reviewed it (false for all if the login can't be read).
+/// of gh's statusCheckRollup, `reviewer`: whether the `gh` user is asked to review it or has reviewed it,
+/// and `involved`: whether they are a reviewer or wrote it (both false for all if the login can't be read).
 pub fn pull_requests(cwd: &Path) -> Result<Value, String> {
     let fields = "number,title,headRefName,url,statusCheckRollup,author,reviewRequests,latestReviews";
     // shortcut: at most 200 open pull requests (35 take about 3 s and 120 KB); page if a repository has more.
@@ -80,10 +80,10 @@ pub fn pull_requests(cwd: &Path) -> Result<Value, String> {
         let (rollup, author, requests, reviews) = (take("statusCheckRollup"), take("author"), take("reviewRequests"), take("latestReviews"));
         // shortcut: a review requested from a team I am on does not count (a team has no login, and its
         // members cost an API call per team); look them up if that hides pull requests I should see.
-        pr["involved"] = (is_me(&author)
-            || requests.as_array().is_some_and(|a| a.iter().any(is_me))
-            || reviews.as_array().is_some_and(|a| a.iter().any(|r| is_me(&r["author"]))))
-        .into();
+        let reviewer = requests.as_array().is_some_and(|a| a.iter().any(is_me))
+            || reviews.as_array().is_some_and(|a| a.iter().any(|r| is_me(&r["author"])));
+        pr["reviewer"] = reviewer.into();
+        pr["involved"] = (reviewer || is_me(&author)).into();
         pr["checks"] = checks(rollup.as_array().map_or(&[], |v| v));
     }
     Ok(Value::Array(prs))
@@ -227,6 +227,13 @@ pub fn disable_auto_merge(cwd: &Path, number: u32) -> Result<(), String> {
 /// Approves the pull request on GitHub with the body "LGTM".
 pub fn approve_pull_request(cwd: &Path, number: u32) -> Result<(), String> {
     run("gh", cwd, &["pr", "review", &number.to_string(), "--approve", "--body", "LGTM"]).map(|_| ())
+}
+
+/// Numbers of the open pull requests the `gh` user has commented on, in the conversation or in a submitted review.
+/// One GraphQL search (1 point of the 5,000 an hour; not the REST search API's 30 a minute), about 1 s.
+pub fn commented_pull_requests(cwd: &Path) -> Result<Vec<u64>, String> {
+    let out = run("gh", cwd, &["pr", "list", "--state", "open", "--search", "commenter:@me", "--limit", "200", "--json", "number", "--jq", "[.[].number]"])?;
+    serde_json::from_str(&out).map_err(|e| e.to_string())
 }
 
 /// The login `gh` is signed in as, looked up once per app run (again after a failure).

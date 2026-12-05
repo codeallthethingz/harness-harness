@@ -309,6 +309,8 @@ span.name {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: rgb(168 162 158 / 0.8); /* --muted at 80%, so the band stays full strength */
+  display: flex;
+  align-items: center; /* the words, spinner and group icon on one line, the icon at the right end */
 }
 
 /* The words collapse the group; they keep the heading's look. */
@@ -430,6 +432,11 @@ button.item {
   margin-left: auto;
   padding-left: 4px;
   box-sizing: content-box;
+}
+
+/* A second icon sits beside the first instead of sharing the free space with it. */
+.icon + .icon {
+  margin-left: 0;
 }
 
 .spinner {

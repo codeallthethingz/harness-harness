@@ -205,7 +205,10 @@ pull requests refresh every 5 seconds while the panel is open. Pull requests als
 the panel opens, and the last list fetched for a folder shows at once until the new one arrives; each
 heading in the panel (Sub-agents, Pull requests, Important files, Branches, Working trees) briefly lightens
 letter by letter, left to right, each time a fetch of its contents starts; if the fetch is still
-running 2 seconds after that, a spinner shows beside the heading until it finishes. Clicking a
+running 2 seconds after that, a spinner shows beside the heading until it finishes. At the right end of
+each heading a small icon shows what kind of thing the group lists (a robot for sub-agents, a pull request
+for pull requests, a page for files, a branch for branches, a folder for working trees); the rows
+themselves carry no such icon. Clicking a
 heading's name (or Enter or Space on it) hides that group's contents under every session, and the
 app remembers this after a restart; a hidden group's heading neither lightens nor spins, though its
 contents keep refreshing. Pull requests
@@ -217,7 +220,10 @@ working tree that has the pull request's branch checked out: the app reads the e
 for the last path it named (its folder, its commands and its own text) inside a folder called `worktrees`, as
 in `~/harness-harness/worktrees/<repository>/<branch>` or Claude Code's `.claude/worktrees/<name>`. When checks
 are running too, the row still shows one spinner, labelled "Checks running"; while the sub-agent spinner shows,
-it takes the place of the pass or fail mark. The first five pull requests show; an "N more…" button below them lists the rest (at most 200), and "Show fewer" folds them back. Ticking "Show only pull requests I'm involved in" in a project's `…` menu lists only the pull requests you wrote, were asked to review or have reviewed (as the user `gh` is signed in as; a review asked of a team you are on does not count), or whose branch is checked out in one of the repository's linked working trees, plus the one open in the main area. "N more…" then counts only those, and once they are all listed a "Show all pull requests (N more)" button below them adds the others. That does not change the menu option: leaving the session (choosing another session or project, or folding this one) folds the list back to the first five you are involved in.
+it takes the place of the pass or fail mark. At the right of a pull request's row, a magnifying glass
+("You are a reviewer") shows when a review is asked of you or you have submitted one, and a speech bubble
+("You have commented") when you have commented on it, in the conversation or in a submitted review (as the
+user `gh` is signed in as; GitHub is searched for these comments once a minute while the panel is open). The first five pull requests show; an "N more…" button below them lists the rest (at most 200), and "Show fewer" folds them back. Ticking "Only Relevant PRs" in a project's `…` menu lists only the pull requests you wrote, were asked to review, have reviewed or have commented on (as the user `gh` is signed in as; a review asked of a team you are on does not count), or whose branch is checked out in one of the repository's linked working trees, plus the one open in the main area. "N more…" then counts only those, and once they are all listed a "Show all pull requests (N more)" button below them adds the others. That does not change the menu option: leaving the session (choosing another session or project, or folding this one) folds the list back to the first five you are involved in.
 
 Clicking a pull request shows its diff in the main area (`gh pr diff`), refreshed every 15 seconds:
 its title, branch and totals, an "Open on GitHub" button, the description (as Markdown, without HTML
@@ -340,7 +346,7 @@ Every control can be reached with Tab.
 - **Project row**: Enter selects it and, like a click, shows its first session, moving focus into
   that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
   row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
-  session…, Add Claude cloud session…, Project settings…, Archive, Show recently closed and Show only pull requests I'm involved in, Enter chooses, Escape closes.
+  session…, Add Claude cloud session…, Project settings…, Archive, Show recently closed and Only Relevant PRs, Enter chooses, Escape closes.
 - **Rename**: F2 on a project's name, or double-clicking it, starts a rename. Enter or clicking out
   of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
   and keeps the field open; clicking out with an empty or unchanged name keeps the old name.
