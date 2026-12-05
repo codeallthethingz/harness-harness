@@ -61,7 +61,10 @@ pub fn pull_requests(cwd: &Path) -> Result<Value, String> {
     let mut prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     for pr in &mut prs {
         let rollup = pr.as_object_mut().and_then(|o| o.remove("statusCheckRollup"));
-        pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
+        let author = pr.as_object_mut().and_then(|o| o.remove("author"));
+    // If the login can't be read, `mine` is false and GitHub's refusal shows instead.
+    pr["mine"] = viewer(cwd).is_ok_and(|me| author.is_some_and(|a| a["login"] == me.as_str())).into();
+    pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
     }
     Ok(Value::Array(prs))
 }
@@ -129,14 +132,18 @@ fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// One pull request's number, title, body, headRefName, headRefOid, baseRefName, url, state, isDraft, mergeable and
-/// mergeStateStatus as `gh pr view` returns them, with `reviewRequested`: whether review is asked of the `gh` user, `checks` as `pull_requests` gives it and
+/// mergeStateStatus as `gh pr view` returns them, with `reviewRequested`: whether review is asked of the `gh` user, `mine`: whether
+/// the `gh` user wrote it, `checks` as `pull_requests` gives it and
 /// `diff`: the unified diff `gh pr diff` prints. The diff is parsed by the front end, which draws it.
 pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     let n = number.to_string();
-    let fields = "number,title,body,headRefName,headRefOid,baseRefName,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup";
+    let fields = "number,title,body,headRefName,headRefOid,baseRefName,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author";
     let out = run("gh", cwd, &["pr", "view", &n, "--json", fields])?;
     let mut pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let rollup = pr.as_object_mut().and_then(|o| o.remove("statusCheckRollup"));
+    let author = pr.as_object_mut().and_then(|o| o.remove("author"));
+    // If the login can't be read, `mine` is false and GitHub's refusal shows instead.
+    pr["mine"] = viewer(cwd).is_ok_and(|me| author.is_some_and(|a| a["login"] == me.as_str())).into();
     pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
     // Fetched after headRefOid, so the diff may be newer than it; then the merge is refused, which is safe.
     pr["diff"] = run("gh", cwd, &["pr", "diff", &n, "--color", "never"])?.into();
@@ -153,6 +160,19 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
 /// Approves the pull request on GitHub with the body "LGTM".
 pub fn approve_pull_request(cwd: &Path, number: u32) -> Result<(), String> {
     run("gh", cwd, &["pr", "review", &number.to_string(), "--approve", "--body", "LGTM"]).map(|_| ())
+}
+
+/// The login `gh` is signed in as.
+fn viewer(cwd: &Path) -> Result<String, String> {
+    run("gh", cwd, &["api", "user", "--jq", ".login"]).map(|s| s.trim().to_string())
+}
+
+/// Adds the `gh` user as a reviewer of the pull request, then approves it with the body "LGTM".
+/// `gh pr edit --add-reviewer` takes no "@me", so the login is looked up first.
+pub fn add_reviewer_and_approve(cwd: &Path, number: u32) -> Result<(), String> {
+    let me = viewer(cwd)?;
+    run("gh", cwd, &["pr", "edit", &number.to_string(), "--add-reviewer", &me])?;
+    approve_pull_request(cwd, number)
 }
 
 /// Squash-merges the pull request on GitHub. No --delete-branch: it also switches the local checkout,
