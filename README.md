@@ -259,9 +259,22 @@ deleted on GitHub if no commits were pushed to it after the merge, a working tre
 branch is deleted if its tip is the merged commit. Anything left undone is named after "This pull
 request was merged." The same tidy-up runs when a pull request the app has been showing drops off
 the open list because it was merged somewhere else (on GitHub's website, with `gh`, or by someone
-else) while that session's panel is open; anything left undone shows under Pull requests. The button is disabled,
+else) while that session's panel is open; a line under Pull requests then says it was merged and names anything left undone. The button is disabled,
 with the reason beside it, for a draft, a pull request with conflicts, or one GitHub reports
 blocked by branch rules.
+
+After either kind of merge the app tells the Orchestrator in that folder, if it runs in tmux, by
+typing one line into its pane and pressing Enter: "Pull request #N (title, branch name) was merged.
+The Harness app has already removed its branch and working tree and updated the default branch. Do
+the rest of your clean-up after a merge now: shut down the sub-agent kept for that pull request,
+then bring your other open pull requests up to date with the default branch." Several merges waiting
+for the same Orchestrator go in one line that lists them. The line is held back while the session is
+working or has a question open for you, so it cannot answer a question or a permission prompt; it is
+sent on the first session check (every 5 seconds) that started after the merge and finds the session
+idle, and after a send the next one waits until the session has been seen working or 30 seconds have
+passed. Waiting notices are kept across a restart of the app for up to a day, and dropped if the
+session ends. Any text you have half-typed in the Orchestrator's own terminal is sent along with
+the notice.
 
 When the base branch's rules require pull requests to be up to date with it and this one is not
 (GitHub reports it as `BEHIND`), the button reads "Update and merge". Confirming runs

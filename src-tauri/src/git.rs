@@ -290,16 +290,16 @@ pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<String,
 
 /// For a pull request merged anywhere (GitHub's website, `gh`, someone else): if `gh` says it is merged,
 /// tidies the local repository as `merge_pull_request` does, with its last head commit as the merged
-/// one. Returns the note on what was left undone; empty if nothing was, or if it is not merged (a
-/// closed pull request keeps its branch).
-pub fn clean_up_merged(cwd: &Path, number: u32) -> Result<String, String> {
+/// one. Returns the note on what was left undone (empty if nothing was), or None if it is not merged
+/// (a closed pull request keeps its branch).
+pub fn clean_up_merged(cwd: &Path, number: u32) -> Result<Option<String>, String> {
     let fields = "state,headRefOid,headRefName,baseRefName,isCrossRepository";
     let out = run("gh", cwd, &["pr", "view", &number.to_string(), "--json", fields])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     if pr["state"] != "MERGED" {
-        return Ok(String::new());
+        return Ok(None);
     }
-    Ok(clean_up_pull_request(cwd, &pr, pr["headRefOid"].as_str().unwrap_or("")))
+    Ok(Some(clean_up_pull_request(cwd, &pr, pr["headRefOid"].as_str().unwrap_or(""))))
 }
 
 /// Clean-ups run one at a time: the Merge button and the pull request list both start one for the same
