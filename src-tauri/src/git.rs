@@ -20,7 +20,7 @@ pub struct Branch {
     name: String,
 }
 
-/// The repository's working trees and its local branches, less the default branch.
+/// The repository's linked working trees (less the main one) and its local branches, less the default branch.
 #[derive(Serialize)]
 pub struct Repo {
     worktrees: Vec<Worktree>,
@@ -33,6 +33,8 @@ pub fn repo(cwd: &Path) -> Result<Repo, String> {
     let worktrees = run("git", cwd, &["worktree", "list", "--porcelain"])?
         .lines()
         .filter_map(|l| l.strip_prefix("worktree "))
+        // The first entry is always the main working tree (or the bare directory); only linked ones are listed.
+        .skip(1)
         .map(|path| Worktree { path: path.into() })
         .collect();
     let default = run("git", cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])

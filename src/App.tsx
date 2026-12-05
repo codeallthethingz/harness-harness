@@ -765,7 +765,8 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
 }
 
 // Slides open under the selected session: its agents, the pull requests of the repository at its
-// folder, the Markdown and CLAUDE.md files of the folder, then the repository's branches and working trees.
+// folder, the Markdown and CLAUDE.md files of the folder, then the repository's branches (less
+// those with an open pull request) and linked working trees.
 function SessionPanel({
   session,
   rowKey,
@@ -869,7 +870,11 @@ function SessionPanel({
           <>
             <h3>Branches</h3>
             <ul>
-              {repo.branches.map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
+              {repo.branches
+                // The pull request row stands for its branch; while pull requests load or fail, all branches show.
+                // shortcut: a pull request from a fork with the same branch name also hides the local branch.
+                .filter((b) => !Array.isArray(prs) || !prs.some((p) => p.headRefName === b.name))
+                .map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
             </ul>
             <h3>Working trees</h3>
             <ul>
