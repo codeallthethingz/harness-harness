@@ -829,6 +829,8 @@ type PullRequest = {
   headRefName: string;
   url: string;
   checks: { state: "pending" | "passed" | "failed" | "none"; failing: string[] };
+  // Missing from lists stored by an older version of the app; counted as involved until the first fetch.
+  involved?: boolean;
 };
 
 // The state of a pull request's CI checks, in the agent marks' column; a blank of the same width
@@ -1068,13 +1070,19 @@ function SessionPanel({
       {icon}
     </li>
   );
-  // With the option on, only pull requests whose branch is checked out in a linked working tree, plus
-  // the open one; unfiltered until the repository loads. The Branches group still uses the full list.
+  // With the option on, only pull requests I am involved in (author, reviewer, or branch checked out in a
+  // linked working tree), plus the open one, until "Show all pull requests" appends the others;
+  // unfiltered until the repository loads. The Branches group still uses the full list.
+  const [prsAll, setPrsAll] = useState(false);
   const trees = worktreePrsOnly && repo && typeof repo !== "string" ? repo.worktrees.map((w) => w.branch) : null;
-  const shownPrs =
+  const involvedPrs =
     prs && trees
-      ? prs.filter((p) => trees.includes(p.headRefName) || (view?.session === rowKey && view.pr === p.number))
+      ? prs.filter(
+          (p) => p.involved !== false || trees.includes(p.headRefName) || (view?.session === rowKey && view.pr === p.number),
+        )
       : prs;
+  const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
+  const shownPrs = prsAll && involvedPrs ? [...involvedPrs, ...otherPrs] : involvedPrs;
   // Branches of linked working trees (never the main folder) that a working sub-agent last named.
   const agentBranches = (repo && typeof repo !== "string" ? repo.worktrees : [])
     .filter((w) => w.path !== session.cwd)
@@ -1083,6 +1091,12 @@ function SessionPanel({
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
   const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentBranches.includes(p.headRefName));
   const [prsExpanded, setPrsExpanded] = useState(false);
+  // Leaving the session (another session, another project, or folding this one) folds the list back.
+  useEffect(() => {
+    if (open) return;
+    setPrsExpanded(false);
+    setPrsAll(false);
+  }, [open]);
   // The selected pull request stays visible even when it is past the first few.
   const selectedHidden =
     !!shownPrs && view?.session === rowKey && shownPrs.findIndex((p) => p.number === view.pr) >= PR_ROWS;
@@ -1130,17 +1144,34 @@ function SessionPanel({
                     </button>
                   </li>
                 ))}
-                {shownPrs.length > PR_ROWS && (
+                {(shownPrs.length > PR_ROWS || prsAll) && (
                   <li>
                     <button
                       className="item muted"
                       aria-expanded={showAllPrs}
                       disabled={selectedHidden}
                       title={selectedHidden ? "The open pull request is past the first five" : undefined}
-                      onClick={() => setPrsExpanded(!showAllPrs)}
+                      onClick={() => {
+                        setPrsExpanded(!showAllPrs);
+                        setPrsAll(false);
+                      }}
                     >
                       {markGap && <span className="mark" />}
                       <span className="label">{showAllPrs ? "Show fewer" : `${shownPrs.length - PR_ROWS} more…`}</span>
+                    </button>
+                  </li>
+                )}
+                {(showAllPrs || shownPrs.length <= PR_ROWS) && !prsAll && otherPrs.length > 0 && (
+                  <li>
+                    <button
+                      className="item muted"
+                      onClick={() => {
+                        setPrsAll(true);
+                        setPrsExpanded(true);
+                      }}
+                    >
+                      {markGap && <span className="mark" />}
+                      <span className="label">{`Show all pull requests (${otherPrs.length} more)`}</span>
                     </button>
                   </li>
                 )}
@@ -2029,7 +2060,7 @@ function ProjectRow({
               <span className="check" aria-hidden="true">
                 {worktreePrsOnly ? "✓" : ""}
               </span>
-              Only pull requests with a working tree
+              Show only pull requests I'm involved in
             </button>
           </div>
         )}
