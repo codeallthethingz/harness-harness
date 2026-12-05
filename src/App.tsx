@@ -816,7 +816,7 @@ const BranchIcon = () => (
   </Icon>
 );
 
-type Repo = { worktrees: { path: string }[]; branches: { name: string }[] };
+type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
 type PullRequest = {
   number: number;
   title: string;
@@ -960,6 +960,7 @@ function SessionPanel({
   rowKey,
   open,
   showClosed,
+  worktreePrsOnly,
   sessionsFetches,
   sessionsBusy,
   view,
@@ -969,6 +970,7 @@ function SessionPanel({
   rowKey: string;
   open: boolean;
   showClosed: boolean;
+  worktreePrsOnly: boolean;
   sessionsFetches: number;
   sessionsBusy: boolean;
   view: View | null;
@@ -1044,12 +1046,19 @@ function SessionPanel({
       {icon}
     </li>
   );
-  // All pull requests, not only the shown ones, so titles do not shift when the list expands.
-  const markGap = !!prs && prs.some((p) => p.checks.state !== "none");
+  // With the option on, only pull requests whose branch is checked out in a linked working tree, plus
+  // the open one; unfiltered until the repository loads. The Branches group still uses the full list.
+  const trees = worktreePrsOnly && repo && typeof repo !== "string" ? repo.worktrees.map((w) => w.branch) : null;
+  const shownPrs =
+    prs && trees
+      ? prs.filter((p) => trees.includes(p.headRefName) || (view?.session === rowKey && view.pr === p.number))
+      : prs;
+  // All listed pull requests, not only the first few, so titles do not shift when the list expands.
+  const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none");
   const [prsExpanded, setPrsExpanded] = useState(false);
   // The selected pull request stays visible even when it is past the first few.
   const selectedHidden =
-    !!prs && view?.session === rowKey && prs.findIndex((p) => p.number === view.pr) >= PR_ROWS;
+    !!shownPrs && view?.session === rowKey && shownPrs.findIndex((p) => p.number === view.pr) >= PR_ROWS;
   const showAllPrs = prsExpanded || selectedHidden;
 
   return (
@@ -1075,9 +1084,9 @@ function SessionPanel({
           <Group text="Pull requests" fetches={prsFetch} busy={prsBusy}>
             {prsError && <p className="muted">{prsError}</p>}
             {prsNote && <p className="muted">{prsNote}</p>}
-            {prs && (
+            {shownPrs && (
               <ul>
-                {(showAllPrs ? prs : prs.slice(0, PR_ROWS)).map((p) => (
+                {(showAllPrs ? shownPrs : shownPrs.slice(0, PR_ROWS)).map((p) => (
                   <li key={p.number} title={p.title}>
                     <button
                       className="item pr"
@@ -1090,7 +1099,7 @@ function SessionPanel({
                     </button>
                   </li>
                 ))}
-                {prs.length > PR_ROWS && (
+                {shownPrs.length > PR_ROWS && (
                   <li>
                     <button
                       className="item muted"
@@ -1100,7 +1109,7 @@ function SessionPanel({
                       onClick={() => setPrsExpanded(!showAllPrs)}
                     >
                       {markGap && <span className="mark" />}
-                      <span className="label">{showAllPrs ? "Show fewer" : `${prs.length - PR_ROWS} more…`}</span>
+                      <span className="label">{showAllPrs ? "Show fewer" : `${shownPrs.length - PR_ROWS} more…`}</span>
                     </button>
                   </li>
                 )}
@@ -1596,9 +1605,11 @@ function ProjectRow({
   onConnect,
   onStartFolder,
   showClosed,
+  worktreePrsOnly,
   sessionsFetches,
   sessionsBusy,
   onToggleClosed,
+  onToggleWorktreePrs,
   view,
   onView,
 }: {
@@ -1615,9 +1626,11 @@ function ProjectRow({
   onConnect: () => void;
   onStartFolder: (path: string) => Promise<string | null>;
   showClosed: boolean;
+  worktreePrsOnly: boolean;
   sessionsFetches: number;
   sessionsBusy: boolean;
   onToggleClosed: () => void;
+  onToggleWorktreePrs: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1793,6 +1806,20 @@ function ProjectRow({
               </span>
               Show recently closed
             </button>
+            <button
+              role="menuitemcheckbox"
+              aria-checked={worktreePrsOnly}
+              tabIndex={-1}
+              onClick={() => {
+                onToggleWorktreePrs();
+                closeMenu();
+              }}
+            >
+              <span className="check" aria-hidden="true">
+                {worktreePrsOnly ? "✓" : ""}
+              </span>
+              Only pull requests with a working tree
+            </button>
           </div>
         )}
       </div>
@@ -1836,6 +1863,7 @@ function ProjectRow({
                     rowKey={r.key}
                     open={open}
                     showClosed={showClosed}
+                    worktreePrsOnly={worktreePrsOnly}
                     sessionsFetches={sessionsFetches}
               sessionsBusy={sessionsBusy}
                     view={view}
@@ -1859,11 +1887,13 @@ function ProjectRow({
 
 // shortcut: lives in the webview's localStorage, not the database, so it does not follow the
 // projects to another machine; move it into the projects table if that matters.
+// Each holds the ids of the projects with that "…" menu option ticked.
 const SHOW_CLOSED_KEY = "showClosed";
+const WORKTREE_PRS_KEY = "worktreePrsOnly";
 
-function readShowClosed(): string[] {
+function readIds(key: string): string[] {
   try {
-    return JSON.parse(localStorage.getItem(SHOW_CLOSED_KEY) ?? "[]");
+    return JSON.parse(localStorage.getItem(key) ?? "[]");
   } catch {
     return [];
   }
@@ -1902,7 +1932,8 @@ export default function App() {
   // The project whose "Add repository…" or Remote Control dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "connect"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [showClosed, setShowClosed] = useState(readShowClosed);
+  const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
+  const [worktreePrs, setWorktreePrs] = useState(() => readIds(WORKTREE_PRS_KEY));
   const [view, setView] = useState<View | null>(saved.view);
   const newFocus = useRefocus();
 
@@ -1982,11 +2013,11 @@ export default function App() {
     }
   }
 
-  function toggleClosed(id: string) {
-    const next = showClosed.includes(id) ? showClosed.filter((x) => x !== id) : [...showClosed, id];
-    setShowClosed(next);
+  function toggleId(key: string, ids: string[], set: (ids: string[]) => void, id: string) {
+    const next = ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id];
+    set(next);
     try {
-      localStorage.setItem(SHOW_CLOSED_KEY, JSON.stringify(next));
+      localStorage.setItem(key, JSON.stringify(next));
     } catch {}
   }
 
@@ -2163,9 +2194,11 @@ export default function App() {
               }}
               onStartFolder={(path) => startFolder(p, path)}
               showClosed={showClosed.includes(p.id)}
+              worktreePrsOnly={worktreePrs.includes(p.id)}
               sessionsFetches={sessionsFetches}
               sessionsBusy={sessionsBusy}
-              onToggleClosed={() => toggleClosed(p.id)}
+              onToggleClosed={() => toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, p.id)}
+              onToggleWorktreePrs={() => toggleId(WORKTREE_PRS_KEY, worktreePrs, setWorktreePrs, p.id)}
             />
           ))}
         </ul>

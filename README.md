@@ -182,7 +182,7 @@ app remembers this after a restart; a hidden group's heading neither lightens no
 contents keep refreshing. Pull requests
 need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest. Each pull
 request has a mark for its CI checks: a spinner while any still run, a green check when all
-passed, an amber warning when any failed (its tooltip names up to three), none without checks. The first five pull requests show; an "N more…" button below them lists the rest (at most 30), and "Show fewer" folds them back.
+passed, an amber warning when any failed (its tooltip names up to three), none without checks. The first five pull requests show; an "N more…" button below them lists the rest (at most 30), and "Show fewer" folds them back. Ticking "Only pull requests with a working tree" in a project's `…` menu lists only the pull requests whose branch is checked out in one of the repository's linked working trees, plus the one open in the main area.
 
 Clicking a pull request shows its diff in the main area (`gh pr diff`), refreshed every 15 seconds:
 its title, branch and totals, an "Open on GitHub" button, the description (as Markdown, without HTML
@@ -305,7 +305,7 @@ Every control can be reached with Tab.
 - **Project row**: Enter selects it and, like a click, shows its first session, moving focus into
   that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
   row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
-  session…, Archive and Show recently closed, Enter chooses, Escape closes.
+  session…, Archive, Show recently closed and Only pull requests with a working tree, Enter chooses, Escape closes.
 - **Rename**: F2 on a project's name, or double-clicking it, starts a rename. Enter or clicking out
   of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
   and keeps the field open; clicking out with an empty or unchanged name keeps the old name.
