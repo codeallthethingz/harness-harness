@@ -127,20 +127,20 @@ fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
         "Not a git repository.".into()
     } else if err.contains("gh auth login") {
         "`gh` is not signed in to GitHub.".into()
-    } else if err.contains("remote") {
+    } else if err.contains("no git remotes") {
         "No GitHub remote.".into()
     } else {
         err.lines().next().unwrap_or("Failed.").trim().to_string()
     })
 }
 
-/// One pull request's number, title, body, headRefName, headRefOid, baseRefName, url, state, isDraft, mergeable and
+/// One pull request's number, title, body, headRefName, headRefOid, baseRefName, url, state, isDraft, mergeable, autoMergeRequest and
 /// mergeStateStatus as `gh pr view` returns them, with `reviewRequested`: whether review is asked of the `gh` user, `mine`: whether
 /// the `gh` user wrote it, `checks` as `pull_requests` gives it and
 /// `diff`: the unified diff `gh pr diff` prints. The diff is parsed by the front end, which draws it.
 pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     let n = number.to_string();
-    let fields = "number,title,body,headRefName,headRefOid,baseRefName,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author";
+    let fields = "number,title,body,headRefName,headRefOid,baseRefName,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author,autoMergeRequest";
     let out = run("gh", cwd, &["pr", "view", &n, "--json", fields])?;
     let mut pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let rollup = pr.as_object_mut().and_then(|o| o.remove("statusCheckRollup"));
@@ -158,6 +158,53 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
         .is_some_and(|prs| prs.iter().any(|p| p["number"] == number))
         .into();
     Ok(pr)
+}
+
+/// Merges the base branch into the pull request's branch on GitHub, for a base branch whose rules
+/// require pull requests to be up to date before they merge.
+pub fn update_pull_request_branch(cwd: &Path, number: u32) -> Result<(), String> {
+    run("gh", cwd, &["pr", "update-branch", &number.to_string()]).map(|_| ())
+}
+
+/// `update_pull_request_branch`, then asks GitHub to squash-merge it with auto-merge, which merges at once if nothing is pending
+/// and otherwise when the requirements are met, so the merge happens even if the app is closed.
+/// `head` is the head commit the view showed. Returns "merged" with the clean-up note (see
+/// `merge_pull_request`), "scheduled" if GitHub will merge it later, or "wait" if the repository
+/// does not allow auto-merge, so the view waits and merges itself.
+pub fn update_and_merge(cwd: &Path, number: u32, head: &str) -> Result<Value, String> {
+    let n = number.to_string();
+    update_pull_request_branch(cwd, number)?;
+    let not_scheduled = |e: String| format!("The branch was updated but the merge was not scheduled: {e}");
+    // GitHub may take a moment to show the commit the update made.
+    let mut new_head = String::new();
+    for _ in 0..10 {
+        new_head = run("gh", cwd, &["pr", "view", &n, "--json", "headRefOid", "--jq", ".headRefOid"]).map_err(not_scheduled)?.trim().to_string();
+        if new_head != head {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    if new_head == head {
+        return Err(not_scheduled("GitHub still shows the old head commit.".into()));
+    }
+    if let Err(e) = run("gh", cwd, &["pr", "merge", &n, "--squash", "--auto", "--match-head-commit", &new_head]) {
+        // GraphQL: "Auto merge is not allowed for this repository".
+        let l = e.to_lowercase();
+        return if l.contains("auto") && l.contains("not allowed") { Ok(serde_json::json!({ "state": "wait" })) } else { Err(not_scheduled(e)) };
+    }
+    let pr = run("gh", cwd, &["pr", "view", &n, "--json", "state,headRefName,baseRefName,isCrossRepository"])
+        .ok()
+        .and_then(|out| serde_json::from_str::<Value>(&out).ok());
+    Ok(match pr {
+        Some(pr) if pr["state"] == "MERGED" => serde_json::json!({ "state": "merged", "note": clean_up_pull_request(cwd, &pr, &new_head) }),
+        // Not merged yet (or unknown): the pull request list tidies up once GitHub has merged it.
+        _ => serde_json::json!({ "state": "scheduled" }),
+    })
+}
+
+/// Turns off GitHub's auto-merge for the pull request.
+pub fn disable_auto_merge(cwd: &Path, number: u32) -> Result<(), String> {
+    run("gh", cwd, &["pr", "merge", &number.to_string(), "--disable-auto"]).map(|_| ())
 }
 
 /// Approves the pull request on GitHub with the body "LGTM".
@@ -230,8 +277,7 @@ fn clean_up_pull_request(cwd: &Path, pr: &Value, head: &str) -> String {
 
 /// After the merge of `branch` at `head`: fast-forwards the local default branch, deletes `branch` on
 /// GitHub if its tip there is still `head`, removes a clean working tree that has it checked out, and deletes the local branch if its
-/// tip is still `head`. A folder on `branch` is switched to the default branch only if that tip is
-/// `head`. Never forces anything, so uncommitted or unmerged work stays. Returns a note
+/// tip is `head` or an ancestor of it (no commits of its own). A folder on `branch` is switched to the default branch only then. Never forces anything, so uncommitted or unmerged work stays. Returns a note
 /// for each step left undone.
 fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool) -> Vec<String> {
     let mut notes = Vec::new();
@@ -244,7 +290,15 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
     // None if there is no local branch. Checked before anything else, so a branch with commits made
     // after the merge is never switched away from.
     let tip = git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok();
-    let tip_merged = tip.as_ref().is_some_and(|t| !head.is_empty() && t.trim().eq_ignore_ascii_case(head));
+    // After "Update and merge" the tip is behind `head`, a commit GitHub made, so `head` is fetched
+    // (by commit, so a fork's works too) before the branch on GitHub is deleted; if that fails, only an equal tip counts.
+    let tip_merged = tip.as_ref().is_some_and(|t| {
+        let t = t.trim();
+        !head.is_empty()
+            && (t.eq_ignore_ascii_case(head)
+                || (git(&["cat-file", "-e", &format!("{head}^{{commit}}")]).is_ok() || git(&["fetch", "--quiet", "origin", head]).is_ok())
+                    && git(&["merge-base", "--is-ancestor", t, head]).is_ok())
+    });
 
     // 1. The local default branch: fast-forward only, never a merge commit.
     let updated = if current == default {
@@ -282,7 +336,7 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         }
     }
 
-    // 3. The local branch, only if its tip is the merged commit.
+    // 3. The local branch, only if its tip is the merged commit or an ancestor of it.
     if tip.is_none() {
         return notes; // No local branch.
     }

@@ -201,6 +201,36 @@ else) while that session's panel is open; anything left undone shows under Pull 
 with the reason beside it, for a draft, a pull request with conflicts, or one GitHub reports
 blocked by branch rules.
 
+When the base branch's rules require pull requests to be up to date with it and this one is not
+(GitHub reports it as `BEHIND`), the button reads "Update and merge". Confirming runs
+`gh pr update-branch <number>`, which merges the base branch into the pull request's branch on
+GitHub, reads the new head commit with `gh pr view <number> --json headRefOid` (retrying for a few
+seconds until GitHub shows it), then runs `gh pr merge <number> --squash --auto --match-head-commit <new head>`.
+This all runs in the app's backend, so closing the view right after confirming does not stop it.
+If nothing is pending, GitHub merges at once and the view shows the merge and its tidy-up note as
+above. Otherwise GitHub's auto-merge merges it when its requirements are met, even if the app is
+closed; until then the view shows "GitHub will merge this when its checks pass." (read from the
+pull request's `autoMergeRequest`, so it shows again after leaving the view or restarting the app),
+with a Cancel button that runs `gh pr merge <number> --disable-auto`. The local tidy-up for a
+pull request GitHub merges later happens the next time the app shows that repository's pull
+requests. If the update fails, its error shows under the buttons and nothing else runs; if the
+update worked but auto-merge could not be switched on, the error says the branch was updated but
+the merge was not scheduled.
+
+Beside it, an "Update branch" button runs only `gh pr update-branch <number>`, without a
+confirmation, shows "Updating the branch…" while it runs, then reloads the pull request; it never
+merges or schedules a merge. Its error shows under the buttons.
+
+When the repository does not allow auto-merge (GitHub answers "Auto merge is not allowed for this
+repository"), the view waits instead: it reloads the pull request every 5 seconds, showing
+"Updating the branch…" and then "Waiting for checks…", and once the checks have finished and GitHub
+allows the merge, it merges as above, with the new head commit. It stops without merging, and the
+view shows why, if the pull request gets conflicts, a check fails, it is closed or merged
+elsewhere, or the checks finish and GitHub still refuses (for example because the update dismissed
+an approval). Leaving the pull request view stops this wait; nothing is merged later. The tidy-up
+treats a local branch whose tip is an ancestor of the merged commit (as it is after an update) the
+same as one whose tip is the merged commit.
+
 When GitHub says your review of the pull request is requested (`gh pr list --search review-requested:@me`,
 which includes requests to a team you are on), an "LGTM" button approves it in one click with
 `gh pr review <number> --approve --body LGTM`; if GitHub refuses (as it does for your own pull request), its message shows below.
