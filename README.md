@@ -215,7 +215,7 @@ each heading a small icon shows what kind of thing the group lists (a robot for 
 for pull requests, a page for files, a branch for branches, a folder for working trees); the rows
 themselves carry no such icon. Clicking a
 heading's name (or Enter or Space on it) hides that group's contents under every session, and the
-app remembers this after a restart; a hidden group's heading neither lightens nor spins, though its
+app keeps this in its database, so it survives a restart; a hidden group's heading neither lightens nor spins, though its
 contents keep refreshing. Pull requests
 need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest. Each pull
 request has a mark for its CI checks: a spinner while any still run, a green check when all

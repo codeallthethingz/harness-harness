@@ -1005,8 +1005,8 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
 }
 
 // Panel group names whose contents are hidden, shared by every panel of every session and project.
-// shortcut: lives in the webview's localStorage, so the development build and a bundled app each
-// remember their own; move it to the settings table in the database if that matters.
+// Kept in the database's settings table; localStorage keeps a copy so the first paint is right
+// before the database answers.
 const COLLAPSED_KEY = "collapsedGroups";
 let collapsed: string[] = (() => {
   try {
@@ -1017,13 +1017,30 @@ let collapsed: string[] = (() => {
   }
 })();
 const collapsedListeners = new Set<() => void>();
-function toggleCollapsed(name: string) {
-  collapsed = collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name];
+let collapsedToggled = false;
+function setCollapsed(next: string[]) {
+  collapsed = next;
   try {
     localStorage.setItem(COLLAPSED_KEY, JSON.stringify(collapsed));
   } catch {}
   collapsedListeners.forEach((l) => l());
 }
+function saveCollapsed() {
+  invoke("save_collapsed_groups", { groups: collapsed }).catch((e) => console.error("Saving collapsed groups:", e));
+}
+function toggleCollapsed(name: string) {
+  collapsedToggled = true;
+  setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
+  saveCollapsed();
+}
+invoke<string[] | null>("get_collapsed_groups").then(
+  (saved) => {
+    if (collapsedToggled) return; // a click before the database answered wins
+    if (saved === null) saveCollapsed(); // first run: carry over the localStorage list
+    else if (JSON.stringify(saved) !== JSON.stringify(collapsed)) setCollapsed(saved);
+  },
+  (e) => console.error("Loading collapsed groups:", e),
+);
 function subscribeCollapsed(l: () => void) {
   collapsedListeners.add(l);
   return () => collapsedListeners.delete(l);
