@@ -260,7 +260,8 @@ fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool)> {
     let model = lines
         .iter()
         .filter(|v| v["type"] == "assistant")
-        .find_map(|v| v["message"]["model"].as_str().map(String::from));
+        // Claude Code writes notices such as a usage-limit message as model "<synthetic>".
+        .find_map(|v| v["message"]["model"].as_str().filter(|m| !m.starts_with('<')).map(String::from));
     let last_turn = lines.iter().find(|v| {
         let content = &v["message"]["content"];
         v["isSidechain"] != true
@@ -330,7 +331,10 @@ fn teammates(
         .map(|n| Agent {
             name: n.clone(),
             working: false,
-            fable: is_fable(session_model),
+            // The teammate's own model, from its transcript; its config entry is gone.
+            fable: is_fable(
+                dir.and_then(|d| read_transcript(d, &transcripts[n])?.0).as_deref().or(session_model),
+            ),
             closed: true,
             transcript: Some(transcripts[n].clone()),
         })
