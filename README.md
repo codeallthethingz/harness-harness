@@ -166,7 +166,8 @@ Click a session or sub-agent under a project in the sidebar to show it in the ma
 Selecting a session (or one of its sub-agents) slides open a panel under it listing, in order: its
 sub-agents (**Sub-agents**), the open pull requests of the repository in the session's folder, the
 Markdown files in the folder (**Important files**, below), then the repository's local branches (all
-but the default branch) and git working trees (`gh pr list`, `git branch`, `git worktree list`). Working trees, branches and
+but the default branch and those that are the head of an open pull request) and its linked git working trees
+(made with `git worktree add`; the original checkout is left out) (`gh pr list`, `git branch`, `git worktree list`). Working trees, branches and
 pull requests refresh every 5 seconds while the panel is open. Pull requests
 need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest. Each pull
 request has a mark for its CI checks: a spinner while any still run, a green check when all
