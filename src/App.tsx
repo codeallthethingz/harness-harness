@@ -2251,7 +2251,7 @@ function ProjectRow({
               <span className="check" aria-hidden="true">
                 {showClosed ? "✓" : ""}
               </span>
-              Show recently closed
+              Show recently closed agents
             </button>
             <button
               role="menuitemcheckbox"
