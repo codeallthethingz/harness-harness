@@ -144,12 +144,45 @@ function SessionTerminal({ tmuxSession, shown }: { tmuxSession: string; shown: b
 }
 
 // One piece of an agent's log, as `transcript_log` returns it.
-type Entry = { key: string } & (
+type Entry = { key: string; time: string | null } & (
   | { kind: "task" | "message"; from: string | null; text: string }
   | { kind: "text"; text: string }
-  | { kind: "tool"; name: string; arg: string }
+  | { kind: "tool"; name: string; arg: string; diff?: Hunk[] }
   | { kind: "gap" }
 );
+
+// Claude Code's `structuredPatch` hunk; the fallback built from an Edit's arguments has no line numbers.
+type Hunk = { oldStart?: number; oldLines?: number; newStart?: number; newLines?: number; lines: string[] };
+
+// shortcut: a diff in the log draws its first 200 lines only, so a Write of a big file cannot flood it.
+const LOG_DIFF_LINES = 200;
+
+function LogDiff({ path, hunks }: { path: string; hunks: Hunk[] }) {
+  const lines = hunks.flatMap((h) => {
+    let o = h.oldStart;
+    let n = h.newStart;
+    const head: DiffLine[] = n === undefined ? [] : [{ kind: "hunk", text: `@@ -${o},${h.oldLines} +${n},${h.newLines} @@` }];
+    return head.concat(
+      h.lines.map((text): DiffLine => {
+        const kind = text[0] === "+" ? "add" : text[0] === "-" ? "del" : "ctx";
+        return {
+          kind,
+          text,
+          old: o === undefined || kind === "add" ? undefined : o++,
+          new: n === undefined || kind === "del" ? undefined : n++,
+        };
+      }),
+    );
+  });
+  return (
+    <div className="log-diff">
+      <DiffBody f={{ path, lines: lines.slice(0, LOG_DIFF_LINES) }} />
+      {lines.length > LOG_DIFF_LINES && <div className="log-diff-more">… {lines.length - LOG_DIFF_LINES} more lines</div>}
+    </div>
+  );
+}
+
+const TIMESTAMPS_KEY = "logTimestamps";
 
 // Tool name colour by family; anything else stays muted.
 const TOOL_FAMILY: Record<string, string> = {
@@ -212,6 +245,7 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
       return (
         <div className="log-tool">
           <span className={`tool-name ${TOOL_FAMILY[e.name] ?? ""}`}>{e.name}</span> {e.arg}
+          {e.diff && <LogDiff path={e.arg} hunks={e.diff} />}
         </div>
       );
     case "gap":
@@ -219,11 +253,22 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
   }
 }, (a, b) => a.e.key === b.e.key);
 
+function Time({ iso }: { iso: string }) {
+  const d = new Date(iso);
+  return (
+    <time className="log-time" dateTime={iso} title={d.toLocaleString()}>
+      {d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" })}
+    </time>
+  );
+}
+
 // A sub-agent's or teammate's transcript as a log, newest at the bottom, refreshed every second.
 function LogView({ sessionId, transcript }: { sessionId: string; transcript: string }) {
   const el = useRef<HTMLDivElement>(null);
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // shortcut: same localStorage store as showClosed.
+  const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
 
   useEffect(() => {
     let stopped = false;
@@ -253,10 +298,23 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
 
   return (
     <div className="pane">
+      <div className="log-bar">
+        <label>
+          <input
+            type="checkbox"
+            checked={times}
+            onChange={(e) => {
+              setTimes(e.target.checked);
+              localStorage.setItem(TIMESTAMPS_KEY, JSON.stringify(e.target.checked));
+            }}
+          />{" "}
+          Timestamps
+        </label>
+      </div>
       {error && <p className="error">{error}</p>}
       <div
         ref={el}
-        className="log"
+        className={times ? "log timed" : "log"}
         tabIndex={0}
         aria-label="Agent transcript"
         onScroll={(e) => {
@@ -264,7 +322,14 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
           atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
         }}
       >
-        {log?.length ? log.map((e) => <LogEntry key={e.key} e={e} />) : "No messages yet."}
+        {log?.length
+          ? log.map((e) => (
+              <div key={e.key} className="log-row">
+                {times && e.time && <Time iso={e.time} />}
+                <LogEntry e={e} />
+              </div>
+            ))
+          : "No messages yet."}
       </div>
     </div>
   );
@@ -374,7 +439,7 @@ const Counts = ({ f }: { f: { add: number; del: number } }) => (
 // so a refresh never highlights again.
 // shortcut: lines are highlighted one at a time, so a multi-line comment or string is coloured only on lines
 // where its delimiters appear; highlight whole hunks if that matters.
-const DiffBody = memo(function DiffBody({ f }: { f: DiffFile }) {
+const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lines"> }) {
   const ext = /\.([^./]+)$/.exec(f.path)?.[1]?.toLowerCase();
   const lang = ext && lowlight.registered(ext) ? ext : null;
   return (
