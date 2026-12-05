@@ -223,6 +223,7 @@ span.name {
 
 /* Prototype, switch, Production, then "?"; the word for the state that is not chosen is muted. */
 .quality-row {
+  position: relative;
   display: flex;
   align-items: center;
 }
@@ -232,8 +233,7 @@ span.name {
   gap: 8px;
 }
 
-.quality-row .off,
-.menu-note {
+.quality-row .off {
   color: var(--muted);
 }
 
@@ -248,10 +248,25 @@ span.name {
   line-height: 1;
 }
 
-.menu-note {
-  margin: 0;
-  padding: 4px 8px;
+/* Above the row (the menu can sit on the window's bottom edge), right edge on the "?"'s; absolute, so the menu keeps its size. */
+.quality-row .tip {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 4px);
+  right: 0;
+  width: 240px;
+  padding: 6px 8px;
   font-size: 12px;
+  color: var(--muted);
+  background: var(--menu-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
+}
+
+.help:hover + .tip,
+.help:focus-visible + .tip {
+  display: block;
 }
 
 .sessions {
