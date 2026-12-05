@@ -310,19 +310,25 @@ const BranchIcon = () => (
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string; current: boolean }[] };
 type PullRequest = { number: number; title: string; headRefName: string; url: string };
 
-// Calls `cmd` for `cwd` now and every `ms` while `open`. Holds null until the first answer, then
-// the result or the error message; keeps the last answer while closed so the panel can slide shut.
+// Calls `cmd` for `cwd` now, then again `ms` after each answer while `open`, so calls never overlap
+// and answer in order. Holds null until the first answer, then the result or the error message;
+// keeps the last answer while closed, so the panel slides shut and reopens with it.
 function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number) {
   const [result, setResult] = useState<T | string | null>(null);
   useEffect(() => {
     if (!open) return;
     let stopped = false;
-    const load = () => invoke<T>(cmd, { cwd }).then((r) => !stopped && setResult(r), (e) => !stopped && setResult(String(e)));
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () =>
+      invoke<T>(cmd, { cwd })
+        .then((r) => !stopped && setResult(r), (e) => !stopped && setResult(String(e)))
+        .then(() => {
+          if (!stopped) timer = setTimeout(load, ms);
+        });
     load();
-    const timer = setInterval(load, ms);
     return () => {
       stopped = true;
-      clearInterval(timer);
+      clearTimeout(timer);
     };
   }, [cmd, cwd, open, ms]);
   return result;
@@ -346,7 +352,9 @@ function SessionPanel({
   onView: (v: View) => void;
 }) {
   const repo = usePoll<Repo>("git_repo", session.cwd, open, 5000);
-  const prs = usePoll<PullRequest[]>("pull_requests", session.cwd, open, 60000);
+  // shortcut: one GitHub API call per open panel every 5 s (~720/hour of gh's 5000/hour limit);
+  // if that ever matters, use a longer interval or webhooks.
+  const prs = usePoll<PullRequest[]>("pull_requests", session.cwd, open, 5000);
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
   const row = (key: string | number, label: ReactNode, icon: ReactNode, title?: string, detail?: string) => (
     <li key={key} className="item" title={title}>

@@ -87,8 +87,8 @@ Click a session or sub-agent under a project in the sidebar to show it in the ma
 
 Selecting a session (or one of its sub-agents) slides open a panel under it listing its sub-agents,
 then the git working trees, open pull requests and local branches of the repository in the
-session's folder (`git worktree list`, `gh pr list`, `git branch`). Working trees and branches
-refresh every 5 seconds while the panel is open, pull requests about once a minute. Pull requests
+session's folder (`git worktree list`, `gh pr list`, `git branch`). Working trees, branches and
+pull requests refresh every 5 seconds while the panel is open. Pull requests
 need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest.
 
 Limits:
