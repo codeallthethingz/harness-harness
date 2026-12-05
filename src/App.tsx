@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import ReactMarkdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 type Project = {
   id: string;
@@ -11,7 +13,11 @@ type Project = {
   created_at: string;
   updated_at: string;
   session_ids: string[];
+  folders: Folder[];
 };
+
+// A folder added to a project, with the tmux session the app last started in it (it may have ended).
+type Folder = { path: string; tmux_session: string | null };
 
 // A Claude Code session on this computer with Remote Control on.
 type Session = {
@@ -23,6 +29,8 @@ type Session = {
   sessionId: string | null;
   // The tmux session Claude Code runs in, or null when it is not inside tmux.
   tmuxSession: string | null;
+  // Claude Code's own tmux pane (`%<number>`), where "Request changes" types; null outside tmux.
+  tmuxPane: string | null;
   fable: boolean;
   agents: Agent[];
 };
@@ -32,14 +40,21 @@ type Agent = {
   working: boolean;
   fable: boolean;
   closed?: boolean;
-  // A teammate's tmux pane id while it is open.
-  pane?: string | null;
   // Passed back to transcript_log to read the agent's transcript.
   transcript?: string | null;
 };
 
-// What the main area shows: a session (by bridgeSessionId), or one of its agents by name.
-type View = { session: string; agent?: string };
+// A line under a project: one of its folders, with the Claude session running there if any, or a
+// hand-linked session. `tmux` is the tmux session its terminal attaches to, if one is running.
+type Row = { key: string; folder?: Folder; session?: Session; tmux: string | null };
+
+// What the main area shows: a row (by its key), or one of its session's agents by name, or one of
+// the pull requests of the repository at its session's folder by number, or one of the Markdown
+// files in its folder by name.
+// `file` is an important file's absolute path and `label` its row label.
+type View = { session: string; agent?: string; pr?: number; file?: string; label?: string };
+
+const baseName = (path: string) => path.split("/").pop() || path;
 
 const TERMINAL_OPTIONS: ITerminalOptions = {
   fontFamily: 'ui-monospace, Menlo, monospace',
@@ -55,8 +70,8 @@ const TERMINAL_OPTIONS: ITerminalOptions = {
 };
 
 // An xterm in `el` that refits whenever `el` changes size, including when it is unhidden.
-function mountTerminal(el: HTMLElement, options: ITerminalOptions) {
-  const term = new Terminal({ ...TERMINAL_OPTIONS, ...options });
+function mountTerminal(el: HTMLElement) {
+  const term = new Terminal(TERMINAL_OPTIONS);
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(el);
@@ -82,7 +97,7 @@ function SessionTerminal({ tmuxSession, shown }: { tmuxSession: string; shown: b
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const { term: t, dispose } = mountTerminal(el.current!, {});
+    const { term: t, dispose } = mountTerminal(el.current!);
     term.current = t;
     // A fresh id per mount, so a quick remount cannot close the terminal it just opened.
     const id = crypto.randomUUID();
@@ -121,52 +136,78 @@ function SessionTerminal({ tmuxSession, shown }: { tmuxSession: string; shown: b
   );
 }
 
-// What a teammate's tmux pane shows, redrawn about twice a second. Read-only: nothing is typed into it.
-function PaneView({ pane }: { pane: string }) {
-  const el = useRef<HTMLDivElement>(null);
-  const [error, setError] = useState<string | null>(null);
+// One piece of an agent's log, as `transcript_log` returns it.
+type Entry = { key: string } & (
+  | { kind: "task" | "message"; from: string | null; text: string }
+  | { kind: "text"; text: string }
+  | { kind: "tool"; name: string; arg: string }
+  | { kind: "gap" }
+);
 
-  useEffect(() => {
-    const { term, dispose } = mountTerminal(el.current!, { disableStdin: true, cursorBlink: false });
-    let stopped = false;
-    async function draw() {
-      try {
-        const text = await invoke<string>("capture_pane", { pane });
-        if (stopped) return;
-        // Clear, home, hide the cursor, then the captured screen.
-        term.write("\x1b[2J\x1b[3J\x1b[H\x1b[?25l" + text.replace(/\n$/, "").replace(/\n/g, "\r\n"));
-        setError(null);
-      } catch (e) {
-        if (!stopped) setError(String(e));
-      }
-    }
-    draw();
-    const timer = setInterval(draw, 500);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-      dispose();
-    };
-  }, [pane]);
+// Tool name colour by family; anything else stays muted.
+const TOOL_FAMILY: Record<string, string> = {
+  Read: "file", Edit: "file", Write: "file", MultiEdit: "file", NotebookEdit: "file",
+  Bash: "shell", BashOutput: "shell", KillShell: "shell", Monitor: "shell",
+  Grep: "search", Glob: "search", WebSearch: "search", WebFetch: "search", ToolSearch: "search",
+  Agent: "agent", Task: "agent", SendMessage: "agent", Skill: "agent", TaskCreate: "agent", TaskUpdate: "agent",
+};
 
+// Files and transcripts are untrusted: raw HTML stays text (react-markdown's default without
+// rehype-raw), an image shows as its alt text so nothing remote loads, and only http(s) links do
+// anything, opening in the default browser instead of the app window.
+const MD_PLUGINS = [remarkGfm];
+const MD_COMPONENTS: Components = {
+  img: ({ alt }) => <>{alt}</>,
+  a: ({ href, children }) =>
+    /^https?:\/\//.test(href ?? "") ? (
+      <a href={href} onClick={(e) => (e.preventDefault(), invoke("open_url", { url: href }))}>{children}</a>
+    ) : (
+      <>{children}</>
+    ),
+};
+
+function Markdown({ text }: { text: string }) {
   return (
-    <div className="pane">
-      {error && <p className="error">{error}</p>}
-      <div ref={el} className="term" />
+    <div className="md">
+      <ReactMarkdown remarkPlugins={MD_PLUGINS} components={MD_COMPONENTS}>{text}</ReactMarkdown>
     </div>
   );
 }
 
-// An in-process sub-agent's transcript as a plain log, newest at the bottom, refreshed every second.
+// An entry's content never changes under its key, so a refresh re-parses only new entries.
+const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
+  switch (e.kind) {
+    case "task":
+    case "message":
+      return (
+        <div className="log-message">
+          <div className="log-from">{e.kind === "task" ? "Task" : "Message"}{e.from && ` from ${e.from}`}</div>
+          <Markdown text={e.text} />
+        </div>
+      );
+    case "text":
+      return <div className="log-text"><Markdown text={e.text} /></div>;
+    case "tool":
+      return (
+        <div className="log-tool">
+          <span className={`tool-name ${TOOL_FAMILY[e.name] ?? ""}`}>{e.name}</span> {e.arg}
+        </div>
+      );
+    case "gap":
+      return <div className="log-gap">…</div>;
+  }
+}, (a, b) => a.e.key === b.e.key);
+
+// A sub-agent's or teammate's transcript as a log, newest at the bottom, refreshed every second.
 function LogView({ sessionId, transcript }: { sessionId: string; transcript: string }) {
-  const el = useRef<HTMLPreElement>(null);
-  const [log, setLog] = useState("");
+  const el = useRef<HTMLDivElement>(null);
+  const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let stopped = false;
     const load = () =>
-      invoke<string>("transcript_log", { sessionId, transcript }).then(
+      invoke<Entry[]>("transcript_log", { sessionId, transcript }).then(
         (l) => {
           if (!stopped) {
             setLog(l);
@@ -192,18 +233,304 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
   return (
     <div className="pane">
       {error && <p className="error">{error}</p>}
-      <pre
+      <div
         ref={el}
         className="log"
         tabIndex={0}
-        aria-label="Sub-agent transcript"
+        aria-label="Agent transcript"
         onScroll={(e) => {
           const p = e.currentTarget;
           atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
         }}
       >
-        {log || "No messages yet."}
-      </pre>
+        {log?.length ? log.map((e) => <LogEntry key={e.key} e={e} />) : "No messages yet."}
+      </div>
+    </div>
+  );
+}
+
+// One pull request with its unified diff, as `pull_request_diff` returns it.
+type PullRequestDiff = {
+  number: number;
+  title: string;
+  headRefName: string;
+  headRefOid: string;
+  baseRefName: string;
+  url: string;
+  state: string;
+  isDraft: boolean;
+  mergeable: string;
+  mergeStateStatus: string;
+  checks: PullRequest["checks"];
+  body: string;
+  diff: string;
+};
+
+type DiffLine = { kind: "hunk" | "add" | "del" | "ctx"; text: string; old?: number; new?: number };
+type DiffFile = {
+  path: string;
+  from: string;
+  status: "" | "added" | "deleted" | "renamed";
+  binary: boolean;
+  add: number;
+  del: number;
+  lines: DiffLine[];
+  // Lines past the caps, counted but not drawn.
+  left: number;
+};
+
+// shortcut: draws at most 500 lines of a file and 3000 in all, so a huge pull request cannot freeze
+// the window (GitHub itself refuses diffs over 20,000 lines); page through the rest if that is needed.
+const FILE_LINES = 500;
+const TOTAL_LINES = 3000;
+
+// Parsed here rather than in Rust: one string crosses from Rust, and the caps and drawing live together.
+// shortcut: paths git quotes (with tabs, quotes or non-ASCII) show as git wrote them.
+function parseDiff(text: string): DiffFile[] {
+  const files: DiffFile[] = [];
+  let f: DiffFile | undefined;
+  let inHunk = false;
+  let oldN = 0;
+  let newN = 0;
+  let drawn = 0;
+  for (const l of text.split("\n")) {
+    if (l.startsWith("diff --git ")) {
+      const m = /^diff --git a\/(.*) b\/(.*)$/.exec(l);
+      f = { path: m?.[2] ?? l, from: m?.[1] ?? l, status: "", binary: false, add: 0, del: 0, lines: [], left: 0 };
+      files.push(f);
+      inHunk = false;
+      continue;
+    }
+    if (!f) continue;
+    let line: DiffLine;
+    if (l.startsWith("@@")) {
+      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(l);
+      oldN = Number(m?.[1] ?? 0);
+      newN = Number(m?.[2] ?? 0);
+      inHunk = true;
+      line = { kind: "hunk", text: l };
+    } else if (!inHunk) {
+      // The file's header lines, before its first hunk.
+      if (l.startsWith("new file")) f.status = "added";
+      else if (l.startsWith("deleted file")) f.status = "deleted";
+      else if (l.startsWith("rename from ")) {
+        f.status = "renamed";
+        f.from = l.slice(12);
+      }
+      else if (l.startsWith("rename to ")) f.path = l.slice(10);
+      else if (l.startsWith("Binary files ") || l === "GIT binary patch") f.binary = true;
+      else if (l.startsWith("--- a/")) f.from = l.slice(6);
+      else if (l.startsWith("+++ b/")) f.path = l.slice(6);
+      continue;
+    } else if (l[0] === "+") {
+      f.add++;
+      line = { kind: "add", text: l, new: newN++ };
+    } else if (l[0] === "-") {
+      f.del++;
+      line = { kind: "del", text: l, old: oldN++ };
+    } else if (l[0] === " ") {
+      line = { kind: "ctx", text: l, old: oldN++, new: newN++ };
+    } else continue; // "\ No newline at end of file", and the empty string after the last newline.
+    if (f.lines.length < FILE_LINES && drawn < TOTAL_LINES) {
+      f.lines.push(line);
+      drawn++;
+    } else f.left++;
+  }
+  return files;
+}
+
+const Counts = ({ f }: { f: { add: number; del: number } }) => (
+  <span className="counts">
+    <span className="added">+{f.add}</span> <span className="removed">−{f.del}</span>
+  </span>
+);
+
+// A pull request's diff, one column, refreshed every 15 seconds, with a button to squash-merge it.
+function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: string | null }) {
+  const pr = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, 15000, number);
+  const diff = pr !== null && typeof pr === "object" ? pr.diff : "";
+  // Keyed on the text, so a refresh that changed nothing keeps the same files and draws nothing new.
+  const files = useMemo(() => parseDiff(diff), [diff]);
+  // HTML comments come from description templates; the renderer would show them as text.
+  const body = pr !== null && typeof pr === "object" ? pr.body.replace(/<!--[\s\S]*?-->/g, "").trim() : "";
+  const description = useMemo(() => body && <Markdown text={body} />, [body]);
+  const [asking, setAsking] = useState(false);
+  const [sent, setSent] = useState(false);
+  const requestButton = useRef<HTMLButtonElement>(null);
+  const [shut, setShut] = useState<Set<string>>(() => new Set());
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [merge, setMerge] = useState<"idle" | "confirm" | "merging" | "merged">("idle");
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  const mergeFocus = useRefocus();
+
+  useEffect(() => {
+    if (!sent) return;
+    const timer = setTimeout(() => setSent(false), 3000);
+    return () => clearTimeout(timer);
+  }, [sent]);
+
+  if (pr === null) return <p className="muted">Loading…</p>;
+  if (typeof pr === "string") return <p className="muted">{pr}</p>;
+  if (merge === "merged" || pr.state === "MERGED") return <p className="muted">This pull request was merged.</p>;
+  if (pr.state !== "OPEN") return <p className="muted">This pull request is no longer open.</p>;
+
+  // UNKNOWN mergeability (GitHub still computing it after a push) leaves the button enabled.
+  const blocked = pr.isDraft
+    ? "Draft"
+    : pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY"
+      ? "Has conflicts"
+      : pr.mergeStateStatus === "BLOCKED"
+        ? "Blocked by branch rules"
+        : null;
+  const checksNote =
+    pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
+  const cancel = () => {
+    mergeFocus.arm();
+    setMerge("idle");
+  };
+  const doMerge = () => {
+    setMerge("merging");
+    setMergeError(null);
+    invoke("merge_pull_request", { cwd, number, head: pr.headRefOid }).then(
+      () => setMerge("merged"),
+      (e) => {
+        setMergeError(String(e));
+        mergeFocus.arm();
+        setMerge("idle");
+      },
+    );
+  };
+
+  const toggle = (path: string) =>
+    setShut((s) => {
+      const next = new Set(s);
+      if (!next.delete(path)) next.add(path);
+      return next;
+    });
+
+  return (
+    <div className="pane">
+      <div className="diff" tabIndex={0} aria-label={`Changes in pull request #${pr.number}`}>
+        <header className="diff-head">
+          <h2>
+            #{pr.number} {pr.title}
+          </h2>
+          <div className="muted">
+            {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
+            <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
+          </div>
+          <div className="actions">
+            {merge === "idle" ? (
+              <>
+                <button ref={mergeFocus.ref} className="primary" disabled={blocked !== null} onClick={() => setMerge("confirm")}>
+                  Merge pull request
+                </button>
+                {blocked && <span className="muted">{blocked}</span>}
+              </>
+            ) : (
+              <div
+                className="confirm"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && merge === "confirm") cancel();
+                }}
+              >
+                <span>
+                  Squash and merge #{pr.number} into {pr.baseRefName}?{checksNote}
+                </span>
+                <button className="primary" disabled={merge === "merging"} onClick={doMerge}>
+                  {merge === "merging" ? "Merging…" : "Merge"}
+                </button>
+                <button autoFocus disabled={merge === "merging"} onClick={cancel}>
+                  Cancel
+                </button>
+              </div>
+            )}
+            <button
+              className="open"
+              onClick={() =>
+                invoke("open_pull_request", { cwd, number }).then(() => setOpenError(null), (e) => setOpenError(String(e)))
+              }
+            >
+              Open on GitHub
+            </button>
+            <button ref={requestButton} className="open" disabled={!pane} onClick={() => setAsking(true)}>
+              Request changes
+            </button>
+            {!pane && <span className="muted">This session is not running in tmux</span>}
+            <span className="muted" role="status">
+              {sent && "Sent to the agent"}
+            </span>
+          </div>
+          {mergeError && <p className="error">{mergeError}</p>}
+          {openError && <p className="error">{openError}</p>}
+        </header>
+        {description && <div className="pr-description">{description}</div>}
+        {files.length === 0 ? (
+          <p className="muted diff-note">This pull request changes no files.</p>
+        ) : (
+          <ul className="diff-files">
+            {files.map((f) => (
+              <li key={f.path}>
+                <button onClick={() => document.getElementById(`diff:${f.path}`)?.scrollIntoView()}>
+                  <span className="label">{f.path}</span> <Counts f={f} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {files.map((f) => {
+          const open = !shut.has(f.path);
+          return (
+            <section key={f.path} id={`diff:${f.path}`} className="diff-file">
+              <h3>
+                <button aria-expanded={open} onClick={() => toggle(f.path)}>
+                  <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+                  <span className="label">{f.status === "renamed" ? `${f.from} → ${f.path}` : f.path}</span>
+                  {f.status && <span className="status">{f.status}</span>}
+                  <Counts f={f} />
+                </button>
+              </h3>
+              {open &&
+                (f.binary ? (
+                  <p className="muted diff-note">Binary file, not shown.</p>
+                ) : f.lines.length === 0 && f.left === 0 ? (
+                  <p className="muted diff-note">No changes to the text.</p>
+                ) : (
+                  <>
+                    {f.lines.length > 0 && (
+                      <div className="diff-body">
+                        <table>
+                          <tbody>
+                            {f.lines.map((l, i) => (
+                              <tr key={i} className={l.kind}>
+                                <td className="num">{l.old}</td>
+                                <td className="num">{l.new}</td>
+                                <td className="code">{l.text}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                    {f.left > 0 && <p className="muted diff-note">{f.left} more lines not shown.</p>}
+                  </>
+                ))}
+            </section>
+          );
+        })}
+      </div>
+      {asking && pane && (
+        <RequestDialog
+          label={`What should change in pull request #${pr.number}?`}
+          context={`In pull request #${pr.number} (${pr.title}, branch ${pr.headRefName})`}
+          pane={pane}
+          onSent={() => setSent(true)}
+          onClose={() => {
+            setAsking(false);
+            requestButton.current?.focus();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -220,11 +547,14 @@ function AgentLine({
   selected,
   onSelect,
   icon,
+  mark,
 }: Pick<Agent, "name" | "working" | "fable" | "closed"> & {
   waiting?: boolean;
   selected: boolean;
   onSelect: () => void;
   icon?: ReactNode;
+  // Replaces the state mark, for a folder with no Claude session.
+  mark?: ReactNode;
 }) {
   return (
     <button
@@ -232,7 +562,7 @@ function AgentLine({
       aria-current={selected ? "true" : undefined}
       onClick={onSelect}
     >
-      {closed ? (
+      {mark ?? (closed ? (
         <span className="ring" role="img" aria-label="Closed" />
       ) : working ? (
         <span className="spinner" role="img" aria-label="Working" />
@@ -242,7 +572,7 @@ function AgentLine({
         </span>
       ) : (
         <span className="orb" role="img" aria-label="Ready" />
-      )}
+      ))}
       <span className="label">{name}</span>
       {fable && (
         <span className="fable" role="img" aria-label="Fable">
@@ -298,6 +628,12 @@ const PullIcon = () => (
   </Icon>
 );
 
+const FileIcon = () => (
+  <Icon>
+    <path d="M3 1.5h4l2.5 2.5v6.5h-6.5zM7 1.5V4h2.5" />
+  </Icon>
+);
+
 const BranchIcon = () => (
   <Icon>
     <circle cx="3" cy="2.5" r="1.2" />
@@ -307,20 +643,52 @@ const BranchIcon = () => (
   </Icon>
 );
 
-type Repo = { worktrees: { path: string }[]; branches: { name: string; current: boolean }[] };
-type PullRequest = { number: number; title: string; headRefName: string; url: string };
+type Repo = { worktrees: { path: string }[]; branches: { name: string }[] };
+type PullRequest = {
+  number: number;
+  title: string;
+  headRefName: string;
+  url: string;
+  checks: { state: "pending" | "passed" | "failed" | "none"; failing: string[] };
+};
+
+// The state of a pull request's CI checks, in the agent marks' column; a blank of the same width
+// when it has none but another pull request in the list has a mark, so the titles line up.
+function ChecksMark({ checks, gap }: { checks: PullRequest["checks"]; gap: boolean }) {
+  if (checks.state === "pending")
+    return <span className="spinner" role="img" aria-label="Checks running" title="Checks running" />;
+  if (checks.state === "none") return gap ? <span className="mark" /> : null;
+  const passed = checks.state === "passed";
+  const label = passed ? "Checks passed" : `Checks failed: ${checks.failing.join(", ")}`;
+  return (
+    <svg
+      className={passed ? "mark passed" : "mark failed"}
+      viewBox="0 0 12 12"
+      role="img"
+      aria-label={passed ? "Checks passed" : "Checks failed"}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <title>{label}</title>
+      {passed ? <path d="M2 6.5l2.8 2.8L10 3" /> : <path d="M6 1.5L11 10.5H1zM6 5v2.3M6 9h0" />}
+    </svg>
+  );
+}
 
 // Calls `cmd` for `cwd` now, then again `ms` after each answer while `open`, so calls never overlap
 // and answer in order. Holds null until the first answer, then the result or the error message;
 // keeps the last answer while closed, so the panel slides shut and reopens with it.
-function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number) {
+function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?: number, path?: string) {
   const [result, setResult] = useState<T | string | null>(null);
   useEffect(() => {
     if (!open) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const load = () =>
-      invoke<T>(cmd, { cwd })
+      invoke<T>(cmd, { cwd, number, path })
         .then((r) => !stopped && setResult(r), (e) => !stopped && setResult(String(e)))
         .then(() => {
           if (!stopped) timer = setTimeout(load, ms);
@@ -330,22 +698,24 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number) {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [cmd, cwd, open, ms]);
+  }, [cmd, cwd, open, ms, number, path]);
   return result;
 }
 
 const None = () => <li className="muted">None</li>;
 
-// Slides open under the selected session: its agents, then the git working trees, pull requests and
-// branches of the repository at its folder.
+// Slides open under the selected session: its agents, the pull requests of the repository at its
+// folder, the Markdown and CLAUDE.md files of the folder, then the repository's branches and working trees.
 function SessionPanel({
   session,
+  rowKey,
   open,
   showClosed,
   view,
   onView,
 }: {
   session: Session;
+  rowKey: string;
   open: boolean;
   showClosed: boolean;
   view: View | null;
@@ -353,44 +723,39 @@ function SessionPanel({
 }) {
   const repo = usePoll<Repo>("git_repo", session.cwd, open, 5000);
   // shortcut: one GitHub API call per open panel every 5 s (~720/hour of gh's 5000/hour limit);
-  // if that ever matters, use a longer interval or webhooks.
+  // if that ever matters, use a longer interval or webhooks. The checks rollup makes each answer
+  // larger (every check of every open pull request) and slower in busy repositories, not more calls.
   const prs = usePoll<PullRequest[]>("pull_requests", session.cwd, open, 5000);
+  const files = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
-  const row = (key: string | number, label: ReactNode, icon: ReactNode, title?: string, className = "item") => (
+  const row = (
+    key: string | number,
+    label: ReactNode,
+    icon: ReactNode,
+    title?: string,
+    className = "item",
+    mark?: ReactNode,
+  ) => (
     <li key={key} className={className} title={title}>
+      {mark}
       <span className="label">{label}</span>
       {icon}
     </li>
   );
-  const branchRow = (key: string, name: string, current: boolean, className?: string) =>
-    row(
-      key,
-      <>
-        {current && (
-          <span className="current" role="img" aria-label="Checked out">
-            ✓{" "}
-          </span>
-        )}
-        {name}
-      </>,
-      <BranchIcon />,
-      name,
-      className,
-    );
-  const prBranches = new Set(Array.isArray(prs) ? prs.map((p) => p.headRefName) : []);
+  const markGap = Array.isArray(prs) && prs.some((p) => p.checks.state !== "none");
 
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
-        <h3>Agents</h3>
+        <h3>Sub-agents</h3>
         <ul>
           {agents.map((a, i) => (
             <li key={i}>
               <AgentLine
                 {...a}
                 icon={<AgentIcon />}
-                selected={view?.session === session.bridgeSessionId && view.agent === a.name}
-                onSelect={() => onView({ session: session.bridgeSessionId, agent: a.name })}
+                selected={view?.session === rowKey && view.agent === a.name}
+                onSelect={() => onView({ session: rowKey, agent: a.name })}
               />
             </li>
           ))}
@@ -400,34 +765,61 @@ function SessionPanel({
           <p className="muted">{repo ?? "Loading…"}</p>
         ) : (
           <>
-            <h3>Working trees</h3>
-            <ul>
-              {repo.worktrees.map((w) =>
-                row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path),
-              )}
-              {repo.worktrees.length === 0 && <None />}
-            </ul>
             <h3>Pull requests</h3>
             {prs === null || typeof prs === "string" ? (
               <p className="muted">{prs ?? "Loading…"}</p>
             ) : (
               <ul>
-                {prs.map((p) => [
-                  row(p.number, `#${p.number} ${p.title}`, <PullIcon />, p.title),
-                  branchRow(
-                    `${p.number}:branch`,
-                    p.headRefName,
-                    repo.branches.some((b) => b.current && b.name === p.headRefName),
-                    "item sub",
-                  ),
-                ])}
+                {prs.map((p) => (
+                  <li key={p.number} title={p.title}>
+                    <button
+                      className="item pr"
+                      aria-current={view?.session === rowKey && view.pr === p.number ? "true" : undefined}
+                      onClick={() => onView({ session: rowKey, pr: p.number })}
+                    >
+                      <ChecksMark checks={p.checks} gap={markGap} />
+                      <span className="label">{`#${p.number} ${p.title}`}</span>
+                      <PullIcon />
+                    </button>
+                  </li>
+                ))}
                 {prs.length === 0 && <None />}
               </ul>
             )}
+          </>
+        )}
+        {Array.isArray(files) && files.length > 0 && (
+          <>
+            <h3>Important files</h3>
+            <ul>
+              {files.map((f) => (
+                <li key={f.path} title={f.path}>
+                  <button
+                    className="item file"
+                    aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
+                    onClick={() => onView({ session: rowKey, file: f.path, label: f.label })}
+                  >
+                    <span className="label">{f.label}</span>
+                    <FileIcon />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+        {repo !== null && typeof repo !== "string" && (
+          <>
             <h3>Branches</h3>
             <ul>
-              {repo.branches.filter((b) => !prBranches.has(b.name)).map((b) => branchRow(b.name, b.name, b.current))}
-              {repo.branches.every((b) => prBranches.has(b.name)) && <None />}
+              {repo.branches.map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
+              {repo.branches.length === 0 && <None />}
+            </ul>
+            <h3>Working trees</h3>
+            <ul>
+              {repo.worktrees.map((w) =>
+                row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, "item tree"),
+              )}
+              {repo.worktrees.length === 0 && <None />}
             </ul>
           </>
         )}
@@ -450,7 +842,8 @@ function useRefocus() {
     ref: (el: HTMLElement | null) => {
       if (el && armed.current) {
         armed.current = false;
-        el.focus();
+        // Only when focus was lost with the closed field, not when a click moved it somewhere else.
+        if (!document.activeElement || document.activeElement === document.body) el.focus();
       }
     },
   };
@@ -472,15 +865,35 @@ function NameField({
   const [value, setValue] = useState(initial);
   const [error, setError] = useState<string | null>(null);
   const errorId = `${id}-error`;
+  // Set once Enter, Escape or a blur has acted, so the blur that follows (or the unmount) does not act again.
+  const done = useRef(false);
+
+  async function submit() {
+    done.current = true;
+    const err = await onSubmit(value);
+    if (err) done.current = false;
+    setError(err);
+  }
 
   async function onKeyDown(e: KeyboardEvent<HTMLInputElement>) {
     if (e.key === "Enter" && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      setError(await onSubmit(value));
+      if (!done.current) await submit();
     } else if (e.key === "Escape") {
       e.preventDefault();
+      done.current = true;
       onCancel();
     }
+  }
+
+  // Clicking out saves, unless the name is empty or unchanged; then the field just closes.
+  function onBlur() {
+    // The window losing focus (switching apps) is not clicking out; the field keeps its edit.
+    if (done.current || !document.hasFocus()) return;
+    if (!value.trim() || value.trim() === initial) {
+      done.current = true;
+      onCancel();
+    } else submit();
   }
 
   return (
@@ -492,6 +905,7 @@ function NameField({
         value={value}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={onKeyDown}
+        onBlur={onBlur}
         onFocus={(e) => e.target.select()}
         aria-invalid={error ? true : undefined}
         aria-describedby={error ? errorId : undefined}
@@ -558,13 +972,306 @@ function ConnectDialog({
   );
 }
 
+// Clones a GitHub repository into the project's folder. Suggests the repositories `gh` can see;
+// any owner/name or clone URL can be typed instead.
+function RepoDialog({ onAdd, onClose }: { onAdd: (repo: string) => Promise<string | null>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [repo, setRepo] = useState("");
+  const [repos, setRepos] = useState<string[]>([]);
+  const [note, setNote] = useState<string | null>(null);
+  const [cloning, setCloning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // showModal focuses the field, the first control.
+  useEffect(() => {
+    dialog.current?.showModal();
+    invoke<string[]>("repo_suggestions").then(setRepos, (e) => setNote(`No suggestions: ${e}`));
+  }, []);
+
+  async function add(e: FormEvent) {
+    e.preventDefault();
+    if (!repo.trim() || cloning) return;
+    setCloning(true);
+    const err = await onAdd(repo.trim());
+    if (!err) return dialog.current?.close();
+    setError(err);
+    setCloning(false);
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      className="connect"
+      aria-labelledby="repo-title"
+      onClose={onClose}
+      // Escape waits for the clone, so its result is not lost.
+      onCancel={(e) => cloning && e.preventDefault()}
+    >
+      <h2 id="repo-title">Add repository</h2>
+      <form onSubmit={add}>
+        <label className="repo-label" htmlFor="repo-input">
+          Repository
+        </label>
+        <input
+          id="repo-input"
+          list="repo-list"
+          placeholder="owner/name or clone URL"
+          autoComplete="off"
+          spellCheck={false}
+          // Read-only, not disabled, so focus stays in the field while cloning.
+          readOnly={cloning}
+          value={repo}
+          onChange={(e) => setRepo(e.target.value)}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? "repo-error" : undefined}
+        />
+        <datalist id="repo-list">
+          {repos.map((r) => (
+            <option key={r} value={r} />
+          ))}
+        </datalist>
+        {note && <p className="muted repo-note">{note}</p>}
+        {error && (
+          <p id="repo-error" className="error">
+            {error}
+          </p>
+        )}
+        <div className="settings-row settings-actions">
+          <button type="button" className="close" disabled={cloning} onClick={() => dialog.current?.close()}>
+            Cancel
+          </button>
+          <button className="close" disabled={!repo.trim() || cloning}>
+            {cloning ? "Cloning…" : "Add"}
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}
+
+type Settings = { rules: string; model: string; default_rules: string };
+
+const MODELS = ["fable", "opus", "sonnet", "haiku"];
+const isMac = navigator.platform.startsWith("Mac");
+const SETTINGS_SHORTCUT = isMac ? "⌘," : "Ctrl+,";
+
+function SettingsDialog({ onClose }: { onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Focus goes back here on close; done by hand because xterm's hidden textarea may not get it back.
+  // Read during the first render, so StrictMode's second effect run cannot replace it.
+  const [before] = useState(() => document.activeElement as HTMLElement | null);
+
+  useEffect(() => {
+    dialog.current?.showModal();
+    invoke<Settings>("get_settings").then(setSettings, (e) => setError(String(e)));
+    return () => before?.focus();
+  }, [before]);
+
+  async function save() {
+    if (!settings) return;
+    try {
+      await invoke("save_settings", { rules: settings.rules, model: settings.model });
+      dialog.current?.close();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      className="connect settings"
+      aria-labelledby="settings-title"
+      onClose={onClose}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          save();
+        }
+      }}
+    >
+      <h2 id="settings-title">Settings</h2>
+      <h3 id="rules-title">Rules for agents</h3>
+      <p id="rules-help" className="muted">
+        These instructions are given to every Claude Code session this app starts. Sessions that are already running
+        keep the rules they started with.
+      </p>
+      <textarea
+        aria-labelledby="rules-title"
+        aria-describedby="rules-help"
+        spellCheck={false}
+        // Read-only, not disabled, while loading, so showModal still puts focus here.
+        readOnly={!settings}
+        value={settings?.rules ?? ""}
+        onChange={(e) => settings && setSettings({ ...settings, rules: e.target.value })}
+      />
+      <div className="settings-row">
+        <button
+          className="close"
+          disabled={!settings}
+          onClick={() => settings && setSettings({ ...settings, rules: settings.default_rules })}
+        >
+          Reset to default
+        </button>
+        <label>
+          Starting model{" "}
+          <select
+            disabled={!settings}
+            value={settings?.model ?? ""}
+            onChange={(e) => settings && setSettings({ ...settings, model: e.target.value })}
+          >
+            <option value="">Claude Code's default</option>
+            {MODELS.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {error && <p className="error">{error}</p>}
+      <div className="settings-row settings-actions">
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button className="close" disabled={!settings} onClick={save}>
+          Save
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+// A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
+// show. An unchanged answer draws nothing new, so the reader keeps their place.
+function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: string; pane: string | null }) {
+  const file = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
+  const [asking, setAsking] = useState(false);
+  const [sent, setSent] = useState(false);
+  // Focus returns here when the dialog closes; WebKit does not focus a button on click, so it is not
+  // read from document.activeElement.
+  const button = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!sent) return;
+    const timer = setTimeout(() => setSent(false), 3000);
+    return () => clearTimeout(timer);
+  }, [sent]);
+
+  if (file === null) return <p className="muted">Loading…</p>;
+  if (typeof file === "string") return <p className="muted">{file}</p>;
+  return (
+    <div className="pane file-view">
+      <header className="diff-head">
+        <h2>{name}</h2>
+        <div className="actions">
+          <button ref={button} className="primary" disabled={!pane} onClick={() => setAsking(true)}>
+            Request changes
+          </button>
+          {!pane && <span className="muted">This session is not running in tmux</span>}
+          <span className="muted" role="status">
+            {sent && "Sent to the agent"}
+          </span>
+        </div>
+      </header>
+      <div className="log" tabIndex={0} aria-label={`Contents of ${name}`}>
+        <Markdown text={file.text} />
+        {file.truncated && <p className="muted">This file is longer than 256 KB; the rest is not shown.</p>}
+      </div>
+      {asking && pane && (
+        <RequestDialog
+          label={`What should change in ${name}?`}
+          context={`In ${path}`}
+          pane={pane}
+          onSent={() => setSent(true)}
+          onClose={() => {
+            setAsking(false);
+            button.current?.focus();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+// Asks what should change and types it into the session's main agent, after `context` and a colon.
+function RequestDialog({
+  label,
+  context,
+  pane,
+  onSent,
+  onClose,
+}: {
+  label: string;
+  context: string;
+  pane: string;
+  onSent: () => void;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const instruction = text.trim();
+
+  // showModal focuses the textarea, the first control.
+  useEffect(() => dialog.current?.showModal(), []);
+
+  async function send() {
+    if (!instruction || sending) return;
+    setSending(true);
+    try {
+      await invoke("send_to_pane", { pane, text: `${context}: ${instruction}` });
+      onSent();
+      dialog.current?.close();
+    } catch (e) {
+      setError(String(e));
+      setSending(false);
+    }
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      className="connect settings request"
+      aria-labelledby="request-title"
+      onClose={onClose}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          send();
+        }
+      }}
+    >
+      <h2 id="request-title">{label}</h2>
+      <textarea aria-labelledby="request-title" value={text} onChange={(e) => setText(e.target.value)} />
+      {error && <p className="error">{error}</p>}
+      <div className="settings-row settings-actions">
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button className="close" disabled={!instruction || sending} onClick={send}>
+          {sending ? "Sending…" : "Send to agent"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 function ProjectRow({
   project,
   selected,
-  linked,
+  rows,
   onSelect,
   onRename,
   onArchive,
+  onAddFolder,
+  onAddRepo,
+  onConnect,
+  onStartFolder,
   showClosed,
   onToggleClosed,
   view,
@@ -574,16 +1281,22 @@ function ProjectRow({
   onView: (v: View) => void;
   project: Project;
   selected: boolean;
-  linked: Session[];
+  rows: Row[];
   onSelect: () => void;
   onRename: Submit;
   onArchive: () => Promise<string | null>;
+  onAddFolder: () => Promise<string | null>;
+  onAddRepo: () => void;
+  onConnect: () => void;
+  onStartFolder: (path: string) => Promise<string | null>;
   showClosed: boolean;
   onToggleClosed: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [folderError, setFolderError] = useState<{ path: string; message: string } | null>(null);
+  const [starting, setStarting] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const nameFocus = useRefocus();
@@ -631,6 +1344,18 @@ function ProjectRow({
     setError(await onArchive());
   }
 
+  async function addFolder() {
+    setMenuOpen(false);
+    setError(await onAddFolder());
+  }
+
+  async function start(path: string) {
+    setStarting(true);
+    const message = await onStartFolder(path);
+    setStarting(false);
+    setFolderError(message ? { path, message } : null);
+  }
+
   return (
     <li
       className="row"
@@ -661,13 +1386,20 @@ function ProjectRow({
             aria-describedby={error ? errorId : undefined}
             onClick={onSelect}
             onDoubleClick={() => setRenaming(true)}
+            onKeyDown={(e) => {
+              if (e.key === "F2") {
+                e.preventDefault();
+                setRenaming(true);
+              }
+            }}
           >
-            {linked.length > 0 && <Orb />}
+            {rows.some((r) => r.session) && <Orb />}
             {project.name}
           </button>
         )}
         <button
           ref={trigger}
+          id={`actions-${project.id}`}
           className="more"
           aria-label={`Actions for ${project.name}`}
           aria-haspopup="menu"
@@ -691,15 +1423,29 @@ function ProjectRow({
               if (!menu.current?.contains(e.relatedTarget as Node | null)) setMenuOpen(false);
             }}
           >
+            <button role="menuitem" tabIndex={-1} onClick={addFolder}>
+              Add folder…
+            </button>
             <button
               role="menuitem"
               tabIndex={-1}
               onClick={() => {
                 setMenuOpen(false);
-                setRenaming(true);
+                onAddRepo();
               }}
             >
-              Rename
+              Add repository…
+            </button>
+            <button
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => {
+                setMenuOpen(false);
+                onSelect();
+                onConnect();
+              }}
+            >
+              Add Remote Control session…
             </button>
             <button role="menuitem" tabIndex={-1} onClick={archive}>
               Archive
@@ -721,28 +1467,52 @@ function ProjectRow({
           </div>
         )}
       </div>
-      {linked.length > 0 && (
+      {rows.length > 0 && (
+        <div className="slide" data-open={selected} inert={!selected}>
         <ul className="sessions">
-          {linked.map((s) => (
-              <li key={s.bridgeSessionId}>
-                <AgentLine
-                  name={s.name ?? "Untitled session"}
-                  working={s.working}
-                  fable={s.fable}
-                  waiting={s.agents.some((a) => a.working && !a.closed)}
-                  selected={view?.session === s.bridgeSessionId && !view.agent}
-                  onSelect={() => onView({ session: s.bridgeSessionId })}
-                />
-                <SessionPanel
-                  session={s}
-                  open={view?.session === s.bridgeSessionId}
-                  showClosed={showClosed}
-                  view={view}
-                  onView={onView}
-                />
+          {rows.map((r) => {
+            const s = r.session;
+            const name = s?.name ?? (r.folder ? baseName(r.folder.path) : "Untitled session");
+            const errorFor = r.folder && folderError?.path === r.folder.path ? folderError.message : null;
+            return (
+              <li key={r.key}>
+                <div className="row-line" title={r.folder?.path}>
+                  <AgentLine
+                    name={name}
+                    working={!!s?.working}
+                    fable={!!s?.fable}
+                    waiting={s?.agents.some((a) => a.working && !a.closed)}
+                    mark={s ? undefined : <span className="ring" role="img" aria-label={r.tmux ? "Starting" : "Not running"} />}
+                    selected={view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined}
+                    onSelect={() => onView({ session: r.key })}
+                  />
+                  {r.folder && !r.tmux && (
+                    <button
+                      className="start"
+                      aria-label={`Start Claude Code in ${name}`}
+                      disabled={starting}
+                      onClick={() => start(r.folder!.path)}
+                    >
+                      start
+                    </button>
+                  )}
+                </div>
+                {errorFor && <p className="error">{errorFor}</p>}
+                {s && (
+                  <SessionPanel
+                    session={s}
+                    rowKey={r.key}
+                    open={view?.session === r.key}
+                    showClosed={showClosed}
+                    view={view}
+                    onView={onView}
+                  />
+                )}
               </li>
-          ))}
+            );
+          })}
         </ul>
+        </div>
       )}
       {error && (
         <p id={errorId} className="error">
@@ -790,10 +1560,26 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [connecting, setConnecting] = useState(false);
+  const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
+  // The project whose "Add repository…" or Remote Control dialog is open.
+  const [dialog, setDialog] = useState<{ kind: "repo" | "connect"; id: string } | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(readShowClosed);
   const [view, setView] = useState<View | null>(saved.view);
   const newFocus = useRefocus();
+
+  // Capture phase on the window, so the shortcut works inside a terminal and never reaches xterm.
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "," && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSettingsOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
 
   useEffect(() => {
     try {
@@ -806,12 +1592,21 @@ export default function App() {
     [],
   );
 
-  // Poll so the orb goes out when a linked session ends.
+  const loadTmux = useCallback(
+    () => invoke<string[]>("tmux_sessions").then(setTmuxSessions, () => setTmuxSessions([])),
+    [],
+  );
+
+  // Poll so the orb goes out when a linked session ends, and a folder's start button returns when its tmux session does.
   useEffect(() => {
-    loadSessions();
-    const timer = setInterval(loadSessions, 5000);
+    const refresh = () => {
+      loadSessions();
+      loadTmux();
+    };
+    refresh();
+    const timer = setInterval(refresh, 5000);
     return () => clearInterval(timer);
-  }, [loadSessions]);
+  }, [loadSessions, loadTmux]);
 
   const load = useCallback(
     () =>
@@ -857,6 +1652,50 @@ export default function App() {
     setCreating(false);
   }
 
+  // Starts Claude Code in the folder, then shows its terminal straight away, before Claude Code has
+  // written the session record that sessions are otherwise found by.
+  async function startFolder(p: Project, path: string): Promise<string | null> {
+    try {
+      await invoke<string>("start_folder", { id: p.id, path });
+      await Promise.all([load(), loadTmux()]);
+      setSelectedId(p.id);
+      setView({ session: `folder:${path}` });
+      return null;
+    } catch (e) {
+      return String(e);
+    }
+  }
+
+  async function addFolder(p: Project): Promise<string | null> {
+    try {
+      const path = await invoke<string | null>("pick_folder");
+      return path ? await addPath(p, path) : null;
+    } catch (e) {
+      return String(e);
+    }
+  }
+
+  async function addRepo(p: Project, repo: string): Promise<string | null> {
+    try {
+      return await addPath(p, await invoke<string>("clone_repo", { id: p.id, repo }));
+    } catch (e) {
+      return String(e);
+    }
+  }
+
+  // Adds the folder to the project and starts Claude Code in it; a folder already there is left alone.
+  async function addPath(p: Project, path: string): Promise<string | null> {
+    const added = await invoke<boolean>("add_folder", { id: p.id, path });
+    await load();
+    return added ? await startFolder(p, path) : null;
+  }
+
+  function closeDialog() {
+    setDialog(null);
+    // The menu item that opened the dialog is gone, so focus goes back to the menu's button.
+    document.getElementById(`actions-${dialog?.id}`)?.focus();
+  }
+
   async function unarchive(id: string) {
     const message = await mutate("unarchive_project", { id });
     setUnarchiveError(message ? { id, message } : null);
@@ -865,28 +1704,63 @@ export default function App() {
   const active = projects.filter((p) => !p.archived);
   const archived = projects.filter((p) => p.archived);
   const selected = active.find((p) => p.id === selectedId);
-  const linkedRunning = (p: Project) => sessions.filter((s) => p.session_ids.includes(s.bridgeSessionId));
-  // One terminal per linked running session in tmux, opened as soon as it appears.
-  const linkedIds = new Set(active.flatMap((p) => p.session_ids));
-  const terminals = sessions.filter((s) => s.tmuxSession && linkedIds.has(s.bridgeSessionId));
-  const viewSession = selected && view ? linkedRunning(selected).find((s) => s.bridgeSessionId === view.session) : undefined;
+  const dialogProject = active.find((p) => p.id === dialog?.id);
+  // Folders first, then hand-linked running sessions. A folder whose own tmux session is running
+  // matches the Claude session in that tmux session; otherwise it matches a session whose folder
+  // is the same path. A session matched to a folder is not listed again.
+  function projectRows(p: Project): Row[] {
+    const claimed = new Set<Session>();
+    const folders = p.folders.map((f): Row => {
+      const alive = f.tmux_session && tmuxSessions.includes(f.tmux_session) ? f.tmux_session : null;
+      const session = sessions.find((s) => !claimed.has(s) && (alive ? s.tmuxSession === alive : s.cwd === f.path));
+      if (session) claimed.add(session);
+      return { key: `folder:${f.path}`, folder: f, session, tmux: alive ?? session?.tmuxSession ?? null };
+    });
+    const linked = sessions
+      .filter((s) => !claimed.has(s) && p.session_ids.includes(s.bridgeSessionId))
+      .map((s): Row => ({ key: s.bridgeSessionId, session: s, tmux: s.tmuxSession }));
+    return [...folders, ...linked];
+  }
+  // One terminal per tmux session behind a row, opened as soon as it appears.
+  const terminals = [...new Set(active.flatMap((p) => projectRows(p).flatMap((r) => (r.tmux ? [r.tmux] : []))))];
+  const viewRow = selected && view ? projectRows(selected).find((r) => r.key === view.session) : undefined;
+  const viewSession = viewRow?.session;
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
 
   function paneContent() {
-    if (!viewSession) return <p className="muted">Select a session or sub-agent to show it here.</p>;
+    if (!viewRow) return <p className="muted">Select a session or sub-agent to show it here.</p>;
+    if (view?.file !== undefined)
+      return (
+        <FileView
+          key={`${viewRow.key}/${view.file}`}
+          cwd={viewSession?.cwd ?? viewRow.folder?.path ?? ""}
+          path={view.file}
+          name={view.label ?? view.file}
+          pane={viewSession?.tmuxPane ?? null}
+        />
+      );
+    if (view?.pr !== undefined)
+      return viewSession ? (
+        <DiffView key={`${viewSession.cwd}#${view.pr}`} cwd={viewSession.cwd} number={view.pr} pane={viewSession.tmuxPane ?? null} />
+      ) : (
+        <p className="muted">No session is running in this folder.</p>
+      );
     if (!view?.agent) {
-      return viewSession.tmuxSession ? null : (
+      if (viewRow.tmux) return null;
+      return viewSession ? (
         <p className="muted">This session is not running inside tmux, so it cannot be shown here.</p>
+      ) : (
+        <p className="muted">No session is running in this folder.</p>
       );
     }
+    if (!viewSession) return <p className="muted">This sub-agent is no longer listed.</p>;
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
     if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
-    if (viewAgent.pane && !viewAgent.closed) return <PaneView key={key} pane={viewAgent.pane} />;
     if (viewAgent.transcript && viewSession.sessionId)
       return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} />;
     return (
       <p className="muted">
-        {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent has no terminal or transcript to show."}
+        {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}
       </p>
     );
   }
@@ -920,10 +1794,12 @@ export default function App() {
               key={p.id}
               project={p}
               selected={p.id === selectedId}
-              linked={linkedRunning(p)}
+              rows={projectRows(p)}
               onSelect={() => {
+                if (p.id === selectedId) return;
+                const first = projectRows(p)[0];
                 setSelectedId(p.id);
-                setView(null);
+                setView(first ? { session: first.key } : null);
               }}
               view={p.id === selectedId ? view : null}
               onView={(v) => {
@@ -936,6 +1812,13 @@ export default function App() {
                   setSelectedId((s) => (s === p.id ? null : s)),
                 )
               }
+              onAddFolder={() => addFolder(p)}
+              onAddRepo={() => setDialog({ kind: "repo", id: p.id })}
+              onConnect={() => {
+                loadSessions();
+                setDialog({ kind: "connect", id: p.id });
+              }}
+              onStartFolder={(path) => startFolder(p, path)}
               showClosed={showClosed.includes(p.id)}
               onToggleClosed={() => toggleClosed(p.id)}
             />
@@ -974,38 +1857,27 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
+        <button className="settings-open" onClick={() => setSettingsOpen(true)}>
+          Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
+        </button>
+        {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       </aside>
       <main className="main">
+        {dialog?.kind === "connect" && dialogProject && (
+          <ConnectDialog
+            sessions={sessions}
+            linked={dialogProject.session_ids}
+            onToggle={(sessionId, connected) =>
+              mutate("set_project_session", { id: dialogProject.id, sessionId, connected })
+            }
+            onClose={closeDialog}
+          />
+        )}
+        {dialog?.kind === "repo" && dialogProject && (
+          <RepoDialog onAdd={(repo) => addRepo(dialogProject, repo)} onClose={closeDialog} />
+        )}
         {selected ? (
-          <>
-            <div className="heading">
-              <h1>
-                {selected.name}
-              </h1>
-              <button
-                className="plus"
-                aria-label="Connect to a Remote Control session"
-                title="Connect to a Remote Control session"
-                onClick={() => {
-                  loadSessions();
-                  setConnecting(true);
-                }}
-              >
-                +
-              </button>
-            </div>
-            {connecting && (
-              <ConnectDialog
-                sessions={sessions}
-                linked={selected.session_ids}
-                onToggle={(sessionId, connected) =>
-                  mutate("set_project_session", { id: selected.id, sessionId, connected })
-                }
-                onClose={() => setConnecting(false)}
-              />
-            )}
-            {paneContent()}
-          </>
+          paneContent()
         ) : (
           <div className="empty">
             <p>No project selected.</p>
@@ -1015,12 +1887,8 @@ export default function App() {
           </div>
         )}
         <div className="panes">
-          {terminals.map((s) => (
-            <SessionTerminal
-              key={s.bridgeSessionId}
-              tmuxSession={s.tmuxSession!}
-              shown={!!viewSession && viewSession.bridgeSessionId === s.bridgeSessionId && !view?.agent}
-            />
+          {terminals.map((t) => (
+            <SessionTerminal key={t} tmuxSession={t} shown={viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined} />
           ))}
         </div>
       </main>

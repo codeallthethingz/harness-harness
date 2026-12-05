@@ -72,8 +72,83 @@ The schema version is stored in SQLite's `PRAGMA user_version`. On every launch 
 order, each step in the `MIGRATIONS` list in `src-tauri/src/db.rs` that the file has not had yet.
 To change the schema, append a new step to that list; do not edit steps that have already shipped.
 
+## Folders
+
+A project can have folders. "Add folder…" in a project's `…` menu opens the system folder picker;
+the folder is saved with the project (table `project_folders`) and Claude Code is started in it
+straight away. Adding a folder the project already has does nothing.
+
+"Add repository…" in the same menu asks for a GitHub repository and clones it into the project's
+own folder, at `~/harness-harness/projects/<project id>/<repository name>`, then adds that folder
+and starts Claude Code in it as "Add folder…" does. The Repository field suggests the repositories
+`gh` can see: your own (`gh repo list --limit 200`) and those of each of your organisations
+(`gh org list`, then `gh repo list <org> --limit 200`), fetched each time the dialog opens; at most
+200 are suggested per owner. If they cannot be fetched (`gh` missing or signed out) the dialog says
+why, and you can still type. You can type any `owner/name`, or a clone URL starting with
+`https://`, `git@` or `ssh://`; anything else is refused before anything runs. The clone runs
+`gh repo clone -- <repository> <folder>` and never waits for input: a repository that needs a
+password or an unknown SSH host key fails with git's message instead. If the folder already holds a
+git repository it is used as it is, without cloning; if it holds anything else, nothing is changed
+and the dialog says so.
+
+"Add Remote Control session…" in the same menu selects the project and lists the Claude Code
+sessions with Remote Control running on this computer; tick one to link it to the project.
+
+Starting a folder creates a detached tmux session named `harness-<folder name>` (characters other
+than letters, digits, `-` and `_` become `-`; `-2`, `-3`… is added if the name is taken) whose
+working directory is the folder and which runs your normal shell, then types
+`claude --remote-control` and Enter into it, with the rules and starting model from Settings
+added (see [Settings](#settings)). When Claude Code exits, the pane is left at a shell
+prompt. The app shows that tmux session's terminal at once, so you can answer Claude Code's "do you
+trust this folder?" prompt there, before Claude Code has registered its session.
+
+Each folder is one line under its project, named after the folder (the full path is in its
+tooltip). The app remembers which tmux session it started for each folder, and checks every 5
+seconds which tmux sessions exist (`tmux list-sessions`). The line shows a running Claude session
+like a linked one, with its marks, name and panel, when:
+
+- the folder's own tmux session is running and a Claude session runs inside it, or
+- the folder's own tmux session is not running and a Claude session's folder is exactly this path.
+
+A folder whose tmux session is not running has a "start" button that starts it again. A session
+shown on a folder's line is not listed a second time under the same project. Folders cannot yet be
+removed from a project, and the app never stops or renames a tmux session.
+
+## Settings
+
+Cmd+, (Ctrl+, on Linux and Windows), or the "Settings" button at the bottom of the sidebar, opens
+the Settings dialog. The shortcut works wherever focus is, including inside a terminal. Save (or
+Cmd/Ctrl+Enter) stores the settings; Cancel (or Escape) throws away unsaved edits.
+
+- **Rules for agents**: standing instructions given to every Claude Code session the app starts,
+  one text for all projects. A fresh install uses a default text (`DEFAULT_RULES` in
+  `src-tauri/src/tmux.rs`); "Reset to default" puts it back in the box without saving.
+- **Starting model**: "Claude Code's default", or one of `fable`, `opus`, `sonnet`, `haiku`.
+  A fresh install starts with `fable`.
+
+Both are stored in the `settings` table of `harness.db`. On every save and every start, the rules
+are written to `rules.md` next to `harness.db` (for example
+`~/Library/Application Support/dev.harness.desktop/rules.md`), and starting a folder types:
+
+```sh
+claude --remote-control --model opus --append-system-prompt-file '/Users/you/Library/Application Support/dev.harness.desktop/rules.md'
+```
+
+`--model` is left out for Claude Code's default, and `--append-system-prompt-file` when the rules
+are empty. The rules are added to the end of Claude Code's system prompt, alongside any
+`CLAUDE.md` files.
+
+Limits:
+
+- A session reads the rules once, when it starts. Changing them does not reach sessions that are
+  already running; start a new session to use the new rules.
+- Sessions you start yourself and link with "Add Remote Control session…" never get the
+  rules or the starting model; only folders the app starts do.
+
 ## Session and sub-agent panes
 
+Only the selected project lists its running sessions in the sidebar; selecting another project
+slides its list open and the previous one shut. Clicking a project also shows its first session.
 Click a session or sub-agent under a project in the sidebar to show it in the main area.
 
 - **A session** shows as a live terminal attached to the tmux session Claude Code runs in
@@ -81,15 +156,37 @@ Click a session or sub-agent under a project in the sidebar to show it in the ma
   running session as soon as it appears, so switching between them is instant. Closing the app or
   unlinking the session detaches that tmux client; the tmux session and Claude Code keep running.
   It shows the tmux window as tmux draws it, teammate panes included.
-- **A tmux teammate** shows its pane read-only, redrawn about twice a second (`tmux capture-pane`).
-- **An in-process sub-agent**, or a teammate that has closed, shows the end of its transcript as a
-  plain log: the assistant's text and the names of the tools it called, refreshed every second.
+- **A sub-agent or teammate**, open or closed, shows its transcript read-only as a colour-coded log
+  filling the main area, refreshed every second: the task it was given, messages sent to it, its
+  own text, and each tool call with the file, command, pattern or recipient it was called with.
+  Only the end of a long transcript is shown, after the task. The task, messages and the agent's
+  text are drawn as Markdown, the same way as files (below).
 
-Selecting a session (or one of its sub-agents) slides open a panel under it listing its sub-agents,
-then the git working trees, open pull requests and local branches of the repository in the
-session's folder (`git worktree list`, `gh pr list`, `git branch`). Working trees, branches and
+Selecting a session (or one of its sub-agents) slides open a panel under it listing, in order: its
+sub-agents (**Sub-agents**), the open pull requests of the repository in the session's folder, the
+Markdown files in the folder (**Important files**, below), then the repository's local branches and
+git working trees (`gh pr list`, `git branch`, `git worktree list`). Working trees, branches and
 pull requests refresh every 5 seconds while the panel is open. Pull requests
-need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest.
+need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest. Each pull
+request has a mark for its CI checks: a spinner while any still run, a green check when all
+passed, an amber warning when any failed (its tooltip names up to three), none without checks.
+
+Clicking a pull request shows its diff in the main area (`gh pr diff`), refreshed every 15 seconds:
+its title, branch and totals, an "Open on GitHub" button, the description (as Markdown, without HTML
+comments), a list of the changed files (click one to
+jump to it), then each file's changes in one column, which can be collapsed. Long lines scroll
+sideways. At most 500 lines of a file and 3,000 in all are drawn; the rest is counted as not shown.
+
+The "Merge pull request" button asks first ("Squash and merge #N into main?", noting failing or
+running checks), then runs `gh pr merge <number> --squash --match-head-commit <sha>` in the session's folder, where
+`<sha>` is the commit whose changes are on screen: if commits were pushed since, GitHub refuses the
+merge and the button says to review the updated changes first. The branch is
+not deleted, on GitHub or locally, and the local checkout is left alone. The button is disabled,
+with the reason beside it, for a draft, a pull request with conflicts, or one GitHub reports
+blocked by branch rules.
+
+"Request changes" asks what should change and types it into the session's main agent, prefixed with
+`In pull request #<number> (<title>, branch <branch>): `, as the Markdown file view's button does.
 
 Limits:
 
@@ -97,12 +194,36 @@ Limits:
 - Each open terminal is an extra tmux client. With tmux's default `window-size latest`, the
   window takes the size of whichever client was used last, so typing here can resize the window in
   your other terminal until you use that one again.
-- `tmux`, `git` and `gh` must be on the app's `PATH`. A bundled macOS app started from Finder may not see a
+- `tmux`, `claude`, `git` and `gh` must be on the app's `PATH`. A bundled macOS app started from Finder may not see a
   Homebrew install.
+- A folder's path is compared with a session's folder as text, so a path reached through a symlink
+  (such as `/tmp` against `/private/tmp`) does not match.
 - Session, teammate and transcript details come from Claude Code's own undocumented files under
   `~/.claude`, so a Claude Code update can break them.
 
-## Layout
+## Important files
+
+The panel under a selected session lists, under **Important files**, the Markdown files (`*.md`)
+directly in the session's folder, sorted by name, then Claude Code's instruction files when they
+exist: the folder's `.claude/CLAUDE.md` (shown as `.claude/CLAUDE.md`) and your own
+`~/.claude/CLAUDE.md` (shown as `CLAUDE.md (global)`). Other files in subfolders and files whose
+name starts with a dot are not listed. Hover over a file to see its full path. The list refreshes
+every 5 seconds.
+
+Click a file to show it in the main area, read-only, on a slightly lighter gray than the rest of the
+window. It refreshes every 2 seconds, so edits the agent
+makes appear as it makes them. Only the first 256 KB of a file is shown.
+
+Files are drawn as GitHub-flavoured Markdown: headings, lists, task lists, tables, block quotes,
+code and links. HTML in a file is shown as text, and an image is shown as its alt text, so nothing
+is loaded from the network. Clicking an `http://` or `https://` link opens it in your default
+browser; other links do nothing.
+
+**Request changes** asks what should change and types `In <path of the file>: <what you wrote>` into
+the session's main agent, then presses Enter. The text goes to the agent's own tmux pane, not to the
+pane that is active in its window, so teammates in other panes never receive it. The button is
+turned off when the session is not running in tmux.
+
 
 ```
 index.html, src/          React front end (App.tsx holds all UI, styles.css all styling)
@@ -111,6 +232,8 @@ src-tauri/src/db.rs       All database code; does not depend on Tauri
 src-tauri/src/workspace.rs Where project folders live and creating them; does not depend on Tauri
 src-tauri/src/sessions.rs  Running Claude Code sessions, their sub-agents and transcripts; no Tauri
 src-tauri/src/terminal.rs  Pseudo-terminals running `tmux attach-session`; does not depend on Tauri
+src-tauri/src/tmux.rs      Starting Claude Code in a new tmux session, listing tmux sessions, typing into a pane; no Tauri
+src-tauri/src/files.rs     Listing and reading a session's Markdown and CLAUDE.md files; no Tauri
 src-tauri/src/git.rs       Working trees, branches and pull requests of a folder's repository; no Tauri
 src-tauri/tauri.conf.json App name, identifier, window size, dev server URL
 ```
@@ -120,12 +243,21 @@ src-tauri/tauri.conf.json App name, identifier, window size, dev server URL
 Every control can be reached with Tab.
 
 - **New project**: press Enter on the button, type a name, Enter to create (Escape cancels).
-- **Project row**: Enter selects it. The `…` button (or Shift+F10 or the context-menu key on the
-  row) opens its menu; Up/Down move between Rename, Archive and Show recently closed, Enter
-  chooses, Escape closes.
-- **Rename**: Enter saves, Escape cancels. Double-clicking a name also starts a rename.
-- **Sessions and sub-agents**: each line under a project is a button; Enter shows it in the main
+  Clicking out of the field creates the project too, or cancels if the name is empty.
+- **Project row**: Enter selects it and, like a click, shows its first session, moving focus into
+  that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
+  row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
+  session…, Archive and Show recently closed, Enter chooses, Escape closes.
+- **Rename**: F2 on a project's name, or double-clicking it, starts a rename. Enter or clicking out
+  of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
+  and keeps the field open; clicking out with an empty or unchanged name keeps the old name.
+- **Add repository…**: focus starts in the Repository field; Up/Down pick a suggestion, Enter adds,
+  Escape cancels (except while cloning), and focus returns to the project's `…` button.
+- **Sessions, folders, sub-agents and pull requests**: each line under a project is a button, and a folder with
+  nothing running has a separate "start" button after it; Enter shows it in the main
   area and moves focus into a session's terminal. Inside the terminal, Tab goes to tmux, so click
   the sidebar (or use tmux's own keys) to leave it.
+- **Settings**: Cmd+, (Ctrl+, elsewhere) from anywhere, or the "Settings" button at the bottom
+  of the sidebar. Escape cancels, Cmd/Ctrl+Enter saves, and focus returns where it was.
 - **Archived**: Enter on the "Archived" heading expands or collapses the list; each archived
   project has an Unarchive button.

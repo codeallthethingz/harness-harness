@@ -1,0 +1,140 @@
+//! Starting Claude Code in a folder inside a new tmux session, and listing tmux sessions. No Tauri.
+//!
+//! shortcut: runs `tmux` and `claude` by name, so a bundled app started from Finder may not find a
+//! Homebrew install on its PATH; look them up in known locations if that bites.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+fn tmux(args: &[&str]) -> Result<Output, String> {
+    Command::new("tmux")
+        .args(args)
+        // As in terminal.rs: use the default tmux server, not the one the app may have been started in.
+        .env_remove("TMUX")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            ErrorKind::NotFound => "`tmux` is not installed or not on the app's PATH.".to_string(),
+            _ => e.to_string(),
+        })
+}
+
+fn tmux_ok(args: &[&str]) -> Result<(), String> {
+    let out = tmux(args)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(err.lines().next().unwrap_or("tmux refused the command.").trim().to_string())
+}
+
+/// Types `text` into the tmux pane `pane` (`%<number>`) as one bracketed paste, so several lines
+/// arrive as one prompt, then presses Enter. Changes no other tmux state: no pane is selected,
+/// resized or zoomed.
+pub fn send(pane: &str, text: &str) -> Result<(), String> {
+    if !pane.strip_prefix('%').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("This session is not running in tmux.".into());
+    }
+    let buffer = "harness-send";
+    tmux_ok(&["set-buffer", "-b", buffer, "--", text])?;
+    // -d deletes the buffer once pasted; -p pastes it bracketed.
+    tmux_ok(&["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane])?;
+    tmux_ok(&["send-keys", "-t", pane, "Enter"])
+}
+
+/// Names of every tmux session; none when tmux is missing or no tmux server is running.
+pub fn sessions() -> Vec<String> {
+    match tmux(&["list-sessions", "-F", "#{session_name}"]) {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The `claude --model` aliases the app may pass; nothing else is ever typed after `--model`.
+pub const MODELS: &[&str] = &["fable", "opus", "sonnet", "haiku"];
+
+/// The rules a fresh install gives every session it starts, until the user saves their own.
+pub const DEFAULT_RULES: &str = r#"# How to work in this project
+
+## Models
+- Do coding work on Opus: writing, changing or refactoring code, and fixing bugs.
+- Use Sonnet for mechanical work that needs little judgement: bulk renames, formatting, running checks and summarising their output, searching the codebase.
+- Keep the main session for planning, deciding, and talking to the user. Delegate the coding.
+
+## Sub-agents
+- Give each task its own agent, named for the task. Do not reuse an agent for an unrelated task.
+- An agent that writes or changes files runs as a named teammate in its own tmux pane, so the user can watch it. Resize the pane to half the window after starting it.
+- An agent that only reads (looking something up, searching, fetching documentation) may run in the background without a pane.
+- Brief each agent in full: the goal, the files to read, the constraints, and what to report. It knows nothing you do not tell it.
+- When an agent has reported, shut it down. Do not leave idle agents open.
+
+## Branches and pull requests
+- Make every change on a branch, never directly on the default branch. Create the branch before the first edit, named for the task.
+- When you judge the work done, commit it, push the branch and open a pull request for it with `gh`. Tell the user the pull request's number.
+- Do not merge the pull request; the user merges. Never push to the default branch.
+
+## Working trees
+- By default, create the task's branch in the main checkout.
+- Create a git working tree when a task must not disturb the main checkout: two agents changing the same files at once, work on a different branch while the main checkout has uncommitted changes, or an experiment that may be thrown away.
+- Remove a working tree when its work is merged or abandoned.
+
+## Reporting
+- Say what was changed, what was checked and how, and what was not checked.
+"#;
+
+/// Writes `rules` to `rules.md` in `dir`, replacing it, and returns its path; None when `rules` is
+/// empty, so no file is passed to Claude Code.
+pub fn write_rules(dir: &Path, rules: &str) -> Result<Option<PathBuf>, String> {
+    if rules.trim().is_empty() {
+        return Ok(None);
+    }
+    let path = dir.join("rules.md");
+    std::fs::write(&path, rules).map_err(|e| format!("Could not save the rules file: {e}"))?;
+    Ok(Some(path))
+}
+
+/// Quotes `s` as one word for a POSIX shell: inside single quotes, each `'` becomes `'\''`.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Creates a detached tmux session in `folder` running the user's shell, types
+/// `claude --remote-control` into it (with `--model <model>` and
+/// `--append-system-prompt-file <rules_file>` when given), and returns the session's name:
+/// `harness-<folder name>`, with a number added if that name is taken.
+pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>) -> Result<String, String> {
+    let mut command = String::from("claude --remote-control");
+    if let Some(m) = model.filter(|m| MODELS.contains(m)) {
+        command += &format!(" --model {m}");
+    }
+    if let Some(f) = rules_file {
+        command += &format!(" --append-system-prompt-file {}", shell_quote(&f.to_string_lossy()));
+    }
+    let path = Path::new(folder);
+    if !path.is_dir() {
+        return Err("This folder no longer exists.".into());
+    }
+    let folder_name = path.file_name().unwrap_or_default().to_string_lossy();
+    // tmux reads `.` and `:` in a target as window and pane separators.
+    let base: String = format!("harness-{folder_name}")
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    for i in 1..100 {
+        let name = if i == 1 { base.clone() } else { format!("{base}-{i}") };
+        // new-session refuses a taken name, so an existing session is never touched.
+        let out = tmux(&["new-session", "-d", "-s", &name, "-c", folder])?;
+        if out.status.success() {
+            // The shell reads it once it is ready. If this fails the user is left at a shell prompt
+            // in the folder, which they can see, so the session is still returned.
+            let _ = tmux(&["send-keys", "-t", &format!("={name}:"), &command, "Enter"]);
+            return Ok(name);
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.contains("duplicate session") {
+            return Err(err.lines().next().unwrap_or("tmux could not start a session.").trim().to_string());
+        }
+    }
+    Err(format!("tmux sessions {base} to {base}-99 all exist already."))
+}

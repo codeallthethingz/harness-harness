@@ -6,10 +6,10 @@
 //! replace together with the session records.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +29,9 @@ pub struct Session {
     /// The tmux session name from `tmux`, which the terminal pane attaches to.
     #[serde(skip_deserializing)]
     tmux_session: Option<String>,
+    /// The `%<pane>` id from `tmux`: Claude Code's own pane, where text for it is typed.
+    #[serde(skip_deserializing)]
+    tmux_pane: Option<String>,
     #[serde(skip_deserializing)]
     working: bool,
     #[serde(skip_deserializing)]
@@ -44,10 +47,8 @@ pub struct Agent {
     working: bool,
     fable: bool,
     closed: bool,
-    /// The teammate's tmux pane id, such as `%65`, while it is open.
-    pane: Option<String>,
     /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
-    /// without `.jsonl`. Set for in-process sub-agents and closed teammates.
+    /// without `.jsonl`. None for a teammate whose transcript was not found.
     transcript: Option<String>,
 }
 
@@ -68,6 +69,7 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .filter(|s| s.bridge_session_id.is_some() && is_running(s.pid))
         .map(|mut s| {
             s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
+            s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
                 let (model, working) =
@@ -124,9 +126,38 @@ fn read_tail(path: &Path) -> Option<Vec<Value>> {
     Some(String::from_utf8_lossy(&tail).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
 }
 
-/// The assistant's text and the names of the tools it called, from the end of the transcript
-/// at `<session's projects/ child>/<transcript>.jsonl`, oldest first.
-pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Result<String, String> {
+/// The JSON lines in the first 64 KiB of a transcript, read lazily so a caller can stop early.
+fn read_head(path: &Path) -> Option<impl Iterator<Item = Value>> {
+    let file = std::fs::File::open(path).ok()?;
+    let lines = BufReader::new(file.take(64 * 1024)).split(b'\n').map_while(Result::ok);
+    Some(lines.filter_map(|l| serde_json::from_slice(&l).ok()))
+}
+
+/// One piece of an agent's log, keyed by its transcript record so a refresh keeps it stable.
+#[derive(Serialize)]
+pub struct Entry {
+    key: String,
+    #[serde(flatten)]
+    kind: Kind,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Kind {
+    /// The agent's task: the first message it was given, shown even when outside the tail.
+    Task { from: Option<String>, text: String },
+    /// A prompt (no `from`) or a teammate message.
+    Message { from: Option<String>, text: String },
+    /// The agent's own text, in markdown.
+    Text { text: String },
+    Tool { name: String, arg: String },
+    /// Records left out between the task and the tail.
+    Gap,
+}
+
+/// What an agent was asked, what it said and the tools it called, from the transcript at
+/// `<session's projects/ child>/<transcript>.jsonl`: its task, then the end of the transcript.
+pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Result<Vec<Entry>, String> {
     let safe = |s: &str| {
         !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     };
@@ -135,19 +166,82 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Resu
         return Err("Not a transcript name.".into());
     }
     let dir = project_dir(claude, session_id).ok_or("The session's transcripts were not found.")?;
-    let lines = read_tail(&dir.join(format!("{transcript}.jsonl")))
-        .ok_or("The transcript could not be read.")?;
+    let path = dir.join(format!("{transcript}.jsonl"));
+    let lines = read_tail(&path).ok_or("The transcript could not be read.")?;
+    // A sub-agent's own file is all sidechain; in a teammate's, sidechain lines are someone else's.
+    let sidechain = transcript.contains('/');
+    let ours = |v: &Value| v["isSidechain"] == sidechain;
     let mut out = Vec::new();
-    for v in lines.iter().filter(|v| v["type"] == "assistant") {
-        for b in v["message"]["content"].as_array().into_iter().flatten() {
-            match b["type"].as_str() {
-                Some("text") => out.extend(b["text"].as_str().map(String::from)),
-                Some("tool_use") => out.extend(b["name"].as_str().map(|n| format!("→ {n}"))),
-                _ => {}
+    // shortcut: assumes the task is within the first 64 KiB, as it is (at about 11 KiB) today.
+    let task = read_head(&path).and_then(|mut h| h.find(|v| v["type"] == "user" && ours(v) && !log_lines(v).is_empty()));
+    if let Some(task) = task.filter(|t| !lines.iter().any(|v| v["uuid"] == t["uuid"])) {
+        out.extend(log_lines(&task).into_iter().map(|mut e| {
+            if let Kind::Message { from, text } = e.kind {
+                e.kind = Kind::Task { from, text };
             }
-        }
+            e
+        }));
+        out.push(Entry { key: "gap".into(), kind: Kind::Gap });
     }
-    Ok(out.join("\n"))
+    for v in lines.iter().filter(|v| ours(v)) {
+        out.extend(log_lines(v));
+    }
+    Ok(out)
+}
+
+/// A transcript record as log entries: messages to the agent, its own text and its tool calls.
+/// Tool results, system reminders and other records give none.
+/// shortcut: relies on Claude Code's private transcript records and tool argument names.
+fn log_lines(v: &Value) -> Vec<Entry> {
+    let uuid = v["uuid"].as_str().unwrap_or_default();
+    let entry = |i: usize, kind: Kind| Entry { key: format!("{uuid}:{i}"), kind };
+    let content = &v["message"]["content"];
+    let blocks = content.as_array().into_iter().flatten();
+    if v["type"] == "user" {
+        let texts = content.as_str().into_iter().chain(
+            blocks.filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()),
+        );
+        return texts.filter_map(message).enumerate().map(|(i, k)| entry(i, k)).collect();
+    }
+    if v["type"] != "assistant" {
+        return Vec::new();
+    }
+    blocks
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let kind = match b["type"].as_str()? {
+                "text" => Kind::Text { text: b["text"].as_str()?.trim().to_string() },
+                "tool_use" => {
+                    let input = &b["input"];
+                    let arg = ["file_path", "command", "pattern", "to", "description", "prompt", "query", "url", "path", "skill"]
+                        .iter()
+                        .find_map(|k| input[k].as_str())
+                        .and_then(|a| a.lines().find(|l| !l.trim().is_empty()))
+                        .unwrap_or_default()
+                        .trim();
+                    let arg = match arg.char_indices().nth(200) {
+                        Some((i, _)) => format!("{}…", &arg[..i]),
+                        None => arg.to_string(),
+                    };
+                    Kind::Tool { name: b["name"].as_str()?.to_string(), arg }
+                }
+                _ => return None,
+            };
+            Some(entry(i, kind))
+        })
+        .collect()
+}
+
+/// A prompt or teammate message with who it is from; None for system reminders,
+/// slash-command records, other text in angle brackets and team protocol messages in JSON.
+fn message(text: &str) -> Option<Kind> {
+    let Some(rest) = text.strip_prefix("<teammate-message teammate_id=\"") else {
+        return (!text.starts_with('<')).then(|| Kind::Message { from: None, text: text.trim().to_string() });
+    };
+    let (from, rest) = rest.split_once('"')?;
+    let body = rest.split_once('>')?.1;
+    let body = body.split("</teammate-message>").next()?.trim();
+    (!body.starts_with('{')).then(|| Kind::Message { from: Some(from.to_string()), text: body.to_string() })
 }
 
 /// Model of the last assistant turn, and whether the session is mid-task, from the transcript.
@@ -211,8 +305,16 @@ fn teammates(
         m["backendType"] != "tmux"
             || panes.is_none_or(|p| m["tmuxPaneId"].as_str().is_some_and(|id| p.contains(id)))
     };
-    let recent = match dir {
-        Some(d) if !members.iter().all(|m| live(m)) => recent_teammates(d, &team),
+    // A live teammate's transcript has been written since it joined, however long it has idled;
+    // a closed one is listed only if written within the hour. A missing joinedAt scans everything.
+    let joined = members.iter().filter(|m| live(m)).map(|m| m["joinedAt"].as_u64().unwrap_or(0)).min();
+    let since = joined
+        .map(|ms| UNIX_EPOCH + Duration::from_millis(ms))
+        .into_iter()
+        .chain(SystemTime::now().checked_sub(RECENT))
+        .min();
+    let transcripts = match (dir, since) {
+        (Some(d), Some(since)) => teammate_transcripts(d, &team, since),
         _ => HashMap::new(),
     };
     Some(
@@ -221,7 +323,7 @@ fn teammates(
             .filter_map(|m| {
                 let name = m["name"].as_str()?;
                 let closed = !live(m);
-                let transcript = recent.get(name).cloned();
+                let transcript = transcripts.get(name).cloned();
                 if closed && transcript.is_none() {
                     return None;
                 }
@@ -230,7 +332,6 @@ fn teammates(
                     working: !closed && m["isActive"] == true,
                     fable: is_fable(m["model"].as_str().or(session_model)),
                     closed,
-                    pane: m["tmuxPaneId"].as_str().filter(|_| !closed).map(String::from),
                     transcript,
                 })
             })
@@ -238,24 +339,23 @@ fn teammates(
     )
 }
 
-/// Names of `team`'s teammates whose transcript in `dir` was written within the hour, each with
+/// Names of `team`'s teammates whose transcript in `dir` was written at or after `since`, each with
 /// its transcript's file stem. A teammate's transcript is named by its own id, so match on the
 /// names in its first lines.
-fn recent_teammates(dir: &Path, team: &str) -> HashMap<String, String> {
+fn teammate_transcripts(dir: &Path, team: &str, since: SystemTime) -> HashMap<String, String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return HashMap::new();
     };
     entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && is_recent(p))
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "jsonl")
+                && std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t >= since)
+        })
         .filter_map(|p| {
-            let mut head = Vec::new();
-            std::fs::File::open(&p).ok()?.take(64 * 1024).read_to_end(&mut head).ok()?;
-            let line = String::from_utf8_lossy(&head)
-                .lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .find(|v| v["agentName"].is_string() && v["teamName"].is_string())?;
+            // In a teammate's transcript the names are on the second line, so stop reading there.
+            let line = read_head(&p)?.find(|v| v["agentName"].is_string() && v["teamName"].is_string())?;
             let name = line["agentName"].as_str().filter(|_| line["teamName"] == team)?;
             Some((name.to_string(), p.file_stem()?.to_str()?.to_string()))
         })
@@ -291,7 +391,6 @@ fn subagents(dir: &Path, id: &str, session_model: Option<&str>) -> Option<Vec<Ag
                     working: !closed,
                     fable: is_fable(m["model"].as_str().or(session_model)),
                     closed,
-                    pane: None,
                     transcript: Some(format!("{id}/subagents/{stem}")),
                 })
             })
