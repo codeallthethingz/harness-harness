@@ -497,6 +497,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   const mergeFocus = useRefocus();
   const [approve, setApprove] = useState<"idle" | "approving" | "approved">("idle");
   const [approveError, setApproveError] = useState<string | null>(null);
+  const [readying, setReadying] = useState(false);
 
   useEffect(() => {
     if (!sent) return;
@@ -648,6 +649,23 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
                     }}
                   >
                     Update branch
+                  </button>
+                )}
+                {pr.isDraft && (
+                  <button
+                    disabled={readying}
+                    onClick={() => {
+                      setReadying(true);
+                      setMergeError(null);
+                      invoke("ready_pull_request", { cwd, number })
+                        .catch((e) => setMergeError(String(e)))
+                        .finally(() => {
+                          setReadying(false);
+                          setReload((n) => n + 1);
+                        });
+                    }}
+                  >
+                    {readying ? "Marking ready…" : "Ready for review"}
                   </button>
                 )}
                 {blocked && <span className="muted">{blocked}</span>}
