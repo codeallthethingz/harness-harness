@@ -31,6 +31,8 @@ type Session = {
   name: string | null;
   cwd: string;
   working: boolean;
+  // Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
+  asking: boolean;
   sessionId: string | null;
   // The tmux session Claude Code runs in, or null when it is not inside tmux.
   tmuxSession: string | null;
@@ -54,6 +56,8 @@ type Agent = {
 // running cloud session (`cloud`), or a hand-linked session. `tmux` is the tmux session its
 // terminal attaches to, if one is running.
 type Row = { key: string; folder?: Folder; cloud?: Folder; session?: Session; tmux: string | null };
+// The folders whose pull request lists stand for a row: its own folder and its session's.
+const rowCwds = (r: Row) => [...new Set([r.folder?.path, r.session?.cwd].filter((c): c is string => !!c))];
 
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
 // the pull requests of the repository at its session's folder by number, or one of the Markdown
@@ -708,7 +712,10 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   );
 }
 
-const Orb = () => <span className="orb" role="img" aria-label="Connected" />;
+const ORB_LABELS = { connected: "Connected", asking: "Waiting for your answer", dependabot: "Dependabot pull request open" };
+const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
+  <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
+);
 
 // A session or sub-agent line in the sidebar; the name truncates, the marks do not.
 function AgentLine({
@@ -1004,6 +1011,8 @@ const prCache = new Map<string, PullRequest[]>(
     }
   })(),
 );
+
+const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
 // Slides open under the selected session: its agents, the pull requests of the repository at its
 // folder, the Markdown and CLAUDE.md files of the folder, then the repository's branches (less
@@ -1921,6 +1930,7 @@ function ProjectRow({
   project,
   selected,
   rows,
+  dependabot,
   onSelect,
   onRename,
   onArchive,
@@ -1944,6 +1954,8 @@ function ProjectRow({
   project: Project;
   selected: boolean;
   rows: Row[];
+  // A folder of the project has an open Dependabot pull request.
+  dependabot: boolean;
   onSelect: () => void;
   onRename: Submit;
   onArchive: () => Promise<string | null>;
@@ -2063,7 +2075,11 @@ function ProjectRow({
               }
             }}
           >
-            {rows.some((r) => r.session) && <Orb />}
+            {dependabot ? (
+              <Orb state="dependabot" />
+            ) : (
+              rows.some((r) => r.session) && <Orb state={rows.some((r) => r.session?.asking) ? "asking" : "connected"} />
+            )}
             {project.name}
           </button>
         )}
@@ -2267,6 +2283,8 @@ function readSelection(): { project: string | null; view: View | null } {
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
+  // Folders found by the sweep below to have an open Dependabot pull request.
+  const [dependabotCwds, setDependabotCwds] = useState<Set<string>>(new Set());
   const [saved] = useState(readSelection);
   const [selectedId, setSelectedId] = useState<string | null>(saved.project);
   const [creating, setCreating] = useState(false);
@@ -2460,6 +2478,31 @@ export default function App() {
       .map((s): Row => ({ key: s.bridgeSessionId, session: s, tmux: s.tmuxSession }));
     return [...folders, ...cloud, ...linked];
   }
+  // Every sidebar project's folders, checked one after another every 5 minutes, from when the
+  // projects have loaded, for an open Dependabot pull request; only the answer is kept, in memory.
+  // The orb also reads an open session panel's own list, which it refreshes every 5 s.
+  const sweepCwds = useRef<string[]>([]);
+  sweepCwds.current = [...new Set(active.flatMap((p) => projectRows(p).flatMap(rowCwds)))];
+  const projectsLoaded = projects.length > 0;
+  useEffect(() => {
+    if (!projectsLoaded) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const sweep = async () => {
+      for (const cwd of sweepCwds.current) {
+        if (stopped) return;
+        // A folder that is not a GitHub repository, or a failed call, counts as none.
+        const open = await invoke<boolean>("dependabot_open", { cwd }).catch(() => false);
+        setDependabotCwds((s) => (s.has(cwd) === open ? s : open ? new Set(s).add(cwd) : new Set([...s].filter((c) => c !== cwd))));
+      }
+      if (!stopped) timer = setTimeout(sweep, 5 * 60_000);
+    };
+    sweep();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [projectsLoaded]);
   // One terminal per tmux session behind a row, opened as soon as it appears.
   const terminals = [...new Set(active.flatMap((p) => projectRows(p).flatMap((r) => (r.tmux ? [r.tmux] : []))))];
   const viewRow = selected && view ? projectRows(selected).find((r) => r.key === view.session) : undefined;
@@ -2534,6 +2577,7 @@ export default function App() {
               project={p}
               selected={p.id === selectedId}
               rows={projectRows(p)}
+              dependabot={projectRows(p).some((r) => rowCwds(r).some((c) => dependabotCwds.has(c) || !!prCache.get(c)?.some(isDependabot)))}
               onSelect={() => {
                 if (p.id === selectedId) return;
                 const first = projectRows(p)[0];

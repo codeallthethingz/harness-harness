@@ -233,6 +233,11 @@ async fn pull_requests(cwd: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || git::pull_requests(Path::new(&cwd))).await.map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn dependabot_open(cwd: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || git::dependabot_open(Path::new(&cwd))).await.map_err(|e| e.to_string())?
+}
+
 // `number` is a u32, so anything but a whole number is refused before `gh` sees it.
 #[tauri::command]
 async fn pull_request_diff(cwd: String, number: u32) -> Result<serde_json::Value, String> {
@@ -381,6 +386,7 @@ fn main() {
             transcript_log,
             git_repo,
             pull_requests,
+            dependabot_open,
             commented_pull_requests,
             pull_request_diff,
             open_pull_request,
