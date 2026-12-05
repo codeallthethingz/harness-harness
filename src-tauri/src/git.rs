@@ -57,6 +57,7 @@ pub fn repo(cwd: &Path) -> Result<Repo, String> {
 /// of gh's statusCheckRollup.
 pub fn pull_requests(cwd: &Path) -> Result<Value, String> {
     let fields = "number,title,headRefName,url,statusCheckRollup";
+    // shortcut: gh lists at most 30 open pull requests by default; raise `--limit` if a repository has more.
     let out = run("gh", cwd, &["pr", "list", "--state", "open", "--json", fields])?;
     let mut prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     for pr in &mut prs {

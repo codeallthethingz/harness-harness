@@ -171,7 +171,7 @@ but the default branch and those that are the head of an open pull request) and 
 pull requests refresh every 5 seconds while the panel is open. Pull requests
 need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest. Each pull
 request has a mark for its CI checks: a spinner while any still run, a green check when all
-passed, an amber warning when any failed (its tooltip names up to three), none without checks.
+passed, an amber warning when any failed (its tooltip names up to three), none without checks. The first five pull requests show; an "N more…" button below them lists the rest (at most 30), and "Show fewer" folds them back.
 
 Clicking a pull request shows its diff in the main area (`gh pr diff`), refreshed every 15 seconds:
 its title, branch and totals, an "Open on GitHub" button, the description (as Markdown, without HTML

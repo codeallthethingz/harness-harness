@@ -716,6 +716,9 @@ type PullRequest = {
 
 // The state of a pull request's CI checks, in the agent marks' column; a blank of the same width
 // when it has none but another pull request in the list has a mark, so the titles line up.
+// Pull requests shown before the "N more…" button.
+const PR_ROWS = 5;
+
 function ChecksMark({ checks, gap }: { checks: PullRequest["checks"]; gap: boolean }) {
   if (checks.state === "pending")
     return <span className="spinner" role="img" aria-label="Checks running" title="Checks running" />;
@@ -803,7 +806,13 @@ function SessionPanel({
       {icon}
     </li>
   );
+  // All pull requests, not only the shown ones, so titles do not shift when the list expands.
   const markGap = Array.isArray(prs) && prs.some((p) => p.checks.state !== "none");
+  const [prsExpanded, setPrsExpanded] = useState(false);
+  // The selected pull request stays visible even when it is past the first few.
+  const selectedHidden =
+    Array.isArray(prs) && view?.session === rowKey && prs.findIndex((p) => p.number === view.pr) >= PR_ROWS;
+  const showAllPrs = prsExpanded || selectedHidden;
 
   return (
     <div className="slide" data-open={open} inert={!open}>
@@ -830,7 +839,7 @@ function SessionPanel({
               <p className="muted">{prs ?? "Loading…"}</p>
             ) : (
               <ul>
-                {prs.map((p) => (
+                {(showAllPrs ? prs : prs.slice(0, PR_ROWS)).map((p) => (
                   <li key={p.number} title={p.title}>
                     <button
                       className="item pr"
@@ -843,6 +852,20 @@ function SessionPanel({
                     </button>
                   </li>
                 ))}
+                {prs.length > PR_ROWS && (
+                  <li>
+                    <button
+                      className="item muted"
+                      aria-expanded={showAllPrs}
+                      disabled={selectedHidden}
+                      title={selectedHidden ? "The open pull request is past the first five" : undefined}
+                      onClick={() => setPrsExpanded(!showAllPrs)}
+                    >
+                      {markGap && <span className="mark" />}
+                      <span className="label">{showAllPrs ? "Show fewer" : `${prs.length - PR_ROWS} more…`}</span>
+                    </button>
+                  </li>
+                )}
               </ul>
             )}
           </>
