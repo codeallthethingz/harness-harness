@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -219,10 +219,12 @@ function AgentLine({
   waiting,
   selected,
   onSelect,
+  icon,
 }: Pick<Agent, "name" | "working" | "fable" | "closed"> & {
   waiting?: boolean;
   selected: boolean;
   onSelect: () => void;
+  icon?: ReactNode;
 }) {
   return (
     <button
@@ -247,7 +249,173 @@ function AgentLine({
           🧠
         </span>
       )}
+      {icon}
     </button>
+  );
+}
+
+// 12px line icons that mark a panel row's type, drawn in the text colour.
+function Icon({ children }: { children: ReactNode }) {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 12 12"
+      width="12"
+      height="12"
+      aria-hidden="true"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {children}
+    </svg>
+  );
+}
+
+const AgentIcon = () => (
+  <Icon>
+    <rect x="2" y="4" width="8" height="6" rx="1.5" />
+    <path d="M6 4V2" />
+    <circle cx="4.5" cy="7" r="0.5" />
+    <circle cx="7.5" cy="7" r="0.5" />
+  </Icon>
+);
+
+const TreeIcon = () => (
+  <Icon>
+    <path d="M1.5 3h3l1 1.2h5v5.3h-9z" />
+  </Icon>
+);
+
+const PullIcon = () => (
+  <Icon>
+    <circle cx="3" cy="2.5" r="1.2" />
+    <circle cx="3" cy="9.5" r="1.2" />
+    <circle cx="9" cy="9.5" r="1.2" />
+    <path d="M3 3.7v4.6M9 8.3V5a1.5 1.5 0 0 0-1.5-1.5H5.5M7 2 5.5 3.5 7 5" />
+  </Icon>
+);
+
+const BranchIcon = () => (
+  <Icon>
+    <circle cx="3" cy="2.5" r="1.2" />
+    <circle cx="3" cy="9.5" r="1.2" />
+    <circle cx="9" cy="3.5" r="1.2" />
+    <path d="M3 3.7v4.6M9 4.7c0 2.3-6 1.8-6 3.6" />
+  </Icon>
+);
+
+type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string; current: boolean }[] };
+type PullRequest = { number: number; title: string; headRefName: string; url: string };
+
+// Calls `cmd` for `cwd` now and every `ms` while `open`. Holds null until the first answer, then
+// the result or the error message; keeps the last answer while closed so the panel can slide shut.
+function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number) {
+  const [result, setResult] = useState<T | string | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    let stopped = false;
+    const load = () => invoke<T>(cmd, { cwd }).then((r) => !stopped && setResult(r), (e) => !stopped && setResult(String(e)));
+    load();
+    const timer = setInterval(load, ms);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [cmd, cwd, open, ms]);
+  return result;
+}
+
+const None = () => <li className="muted">None</li>;
+
+// Slides open under the selected session: its agents, then the git working trees, pull requests and
+// branches of the repository at its folder.
+function SessionPanel({
+  session,
+  open,
+  showClosed,
+  view,
+  onView,
+}: {
+  session: Session;
+  open: boolean;
+  showClosed: boolean;
+  view: View | null;
+  onView: (v: View) => void;
+}) {
+  const repo = usePoll<Repo>("git_repo", session.cwd, open, 5000);
+  const prs = usePoll<PullRequest[]>("pull_requests", session.cwd, open, 60000);
+  const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
+  const row = (key: string | number, label: ReactNode, icon: ReactNode, title?: string, detail?: string) => (
+    <li key={key} className="item" title={title}>
+      <span className="label">{label}</span>
+      {detail && <span className="detail">{detail}</span>}
+      {icon}
+    </li>
+  );
+
+  return (
+    <div className="slide" data-open={open} inert={!open}>
+      <div className="panel">
+        <h3>Agents</h3>
+        <ul>
+          {agents.map((a, i) => (
+            <li key={i}>
+              <AgentLine
+                {...a}
+                icon={<AgentIcon />}
+                selected={view?.session === session.bridgeSessionId && view.agent === a.name}
+                onSelect={() => onView({ session: session.bridgeSessionId, agent: a.name })}
+              />
+            </li>
+          ))}
+          {agents.length === 0 && <None />}
+        </ul>
+        {repo === null || typeof repo === "string" ? (
+          <p className="muted">{repo ?? "Loading…"}</p>
+        ) : (
+          <>
+            <h3>Working trees</h3>
+            <ul>
+              {repo.worktrees.map((w) =>
+                row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, w.branch ?? "detached"),
+              )}
+              {repo.worktrees.length === 0 && <None />}
+            </ul>
+            <h3>Pull requests</h3>
+            {prs === null || typeof prs === "string" ? (
+              <p className="muted">{prs ?? "Loading…"}</p>
+            ) : (
+              <ul>
+                {prs.map((p) => row(p.number, `#${p.number} ${p.title}`, <PullIcon />, p.title))}
+                {prs.length === 0 && <None />}
+              </ul>
+            )}
+            <h3>Branches</h3>
+            <ul>
+              {repo.branches.map((b) =>
+                row(
+                  b.name,
+                  <>
+                    {b.current && (
+                      <span className="current" role="img" aria-label="Checked out">
+                        ✓{" "}
+                      </span>
+                    )}
+                    {b.name}
+                  </>,
+                  <BranchIcon />,
+                  b.name,
+                ),
+              )}
+              {repo.branches.length === 0 && <None />}
+            </ul>
+          </>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -538,9 +706,7 @@ function ProjectRow({
       </div>
       {linked.length > 0 && (
         <ul className="sessions">
-          {linked.map((s) => {
-            const agents = showClosed ? s.agents : s.agents.filter((a) => !a.closed);
-            return (
+          {linked.map((s) => (
               <li key={s.bridgeSessionId}>
                 <AgentLine
                   name={s.name ?? "Untitled session"}
@@ -550,22 +716,15 @@ function ProjectRow({
                   selected={view?.session === s.bridgeSessionId && !view.agent}
                   onSelect={() => onView({ session: s.bridgeSessionId })}
                 />
-                {agents.length > 0 && (
-                  <ul className="agents">
-                    {agents.map((a, i) => (
-                      <li key={i}>
-                        <AgentLine
-                          {...a}
-                          selected={view?.session === s.bridgeSessionId && view.agent === a.name}
-                          onSelect={() => onView({ session: s.bridgeSessionId, agent: a.name })}
-                        />
-                      </li>
-                    ))}
-                  </ul>
-                )}
+                <SessionPanel
+                  session={s}
+                  open={view?.session === s.bridgeSessionId}
+                  showClosed={showClosed}
+                  view={view}
+                  onView={onView}
+                />
               </li>
-            );
-          })}
+          ))}
         </ul>
       )}
       {error && (

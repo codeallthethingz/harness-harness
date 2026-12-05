@@ -182,11 +182,72 @@ span.name {
   margin-left: 4px;
 }
 
-.agents {
-  list-style: none;
-  margin: 0;
+/* The selected session's panel slides open: 0fr to 1fr animates to the content's height unmeasured. */
+.slide {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 180ms ease;
+}
+
+.slide[data-open="true"] {
+  grid-template-rows: 1fr;
+}
+
+.panel {
+  min-height: 0;
+  overflow: hidden;
   padding-left: 14px;
   font-size: 11px;
+}
+
+.panel h3 {
+  margin: 6px 0 1px 4px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.8;
+}
+
+.panel ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.panel .muted {
+  margin: 0;
+  padding: 1px 4px;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 4px;
+}
+
+.item .label,
+.item .detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.item .detail {
+  flex-shrink: 1000;
+  opacity: 0.7;
+}
+
+.current {
+  color: var(--ok);
+}
+
+.icon {
+  flex: none;
+  margin-left: auto;
+  padding-left: 4px;
+  box-sizing: content-box;
 }
 
 .spinner {
@@ -235,6 +296,10 @@ span.name {
 @media (prefers-reduced-motion: reduce) {
   .spinner {
     animation: none;
+  }
+
+  .slide {
+    transition: none;
   }
 }
 

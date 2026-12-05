@@ -1,9 +1,10 @@
 mod db;
+mod git;
 mod sessions;
 mod terminal;
 mod workspace;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use db::Project;
@@ -77,6 +78,17 @@ fn capture_pane(pane: String) -> Result<String, String> {
     terminal::capture_pane(&pane)
 }
 
+// Async and on a blocking thread, so a slow `git` or `gh` never holds up the window or other commands.
+#[tauri::command]
+async fn git_repo(cwd: String) -> Result<git::Repo, String> {
+    tauri::async_runtime::spawn_blocking(move || git::repo(Path::new(&cwd))).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pull_requests(cwd: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || git::pull_requests(Path::new(&cwd))).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn open_terminal(
     terms: State<Terminals>,
@@ -132,6 +144,8 @@ fn main() {
             list_remote_sessions,
             transcript_log,
             capture_pane,
+            git_repo,
+            pull_requests,
             open_terminal,
             write_terminal,
             resize_terminal,
