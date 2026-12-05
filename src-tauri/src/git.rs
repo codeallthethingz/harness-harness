@@ -479,6 +479,14 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
     Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Cloning failed.").trim().to_string())
 }
 
+/// Whether the repository has an open pull request from a `dependabot/` branch. For the sidebar's
+/// sweep of every project: lighter than `pull_requests`, which also asks for checks and reviews.
+pub fn dependabot_open(cwd: &Path) -> Result<bool, String> {
+    let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", "headRefName"])?;
+    let prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    Ok(prs.iter().any(|p| p["headRefName"].as_str().is_some_and(|b| b.starts_with("dependabot/"))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::repo_name;

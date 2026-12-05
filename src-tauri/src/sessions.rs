@@ -34,6 +34,9 @@ pub struct Session {
     tmux_pane: Option<String>,
     #[serde(skip_deserializing)]
     working: bool,
+    /// Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
+    #[serde(skip_deserializing)]
+    asking: bool,
     #[serde(skip_deserializing)]
     fable: bool,
     /// Live teammates, then unfinished in-process sub-agents, then those closed within the hour.
@@ -79,9 +82,10 @@ pub fn list(claude: &Path) -> Vec<Session> {
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working) =
+                let (model, working, asking) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
                 s.working = working;
+                s.asking = asking;
                 s.fable = is_fable(model.as_deref());
                 s.agents = teammates(claude, dir.as_deref(), id, panes.as_ref()).unwrap_or_default();
                 let subagents = dir.and_then(|d| subagents(&d, id));
@@ -300,7 +304,7 @@ fn message(text: &str) -> Option<Kind> {
 
 /// Model of the last assistant turn, and whether the session is mid-task, from the transcript.
 /// The session record's own `status` goes stale, so it is not used.
-fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool)> {
+fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool)> {
     let path = dir.join(format!("{id}.jsonl"));
     let recent = is_recent(&path, STALE);
     let mut lines = read_tail(&path)?;
@@ -331,7 +335,19 @@ fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool)> {
                 .chain(blocks.filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()));
             !texts.any(|t| t.starts_with("[Request interrupted"))
         });
-    Some((model, working))
+    // Each content block is its own record, and an answered or declined question writes a user
+    // tool_result record, so a last turn holding the AskUserQuestion means it is unanswered.
+    let asking = last_turn.is_some_and(|v| {
+        let mut blocks = v["message"]["content"].as_array().into_iter().flatten();
+        let ends_in_question = |t: &str| {
+            t.trim_end_matches(|c: char| c.is_whitespace() || "*_)\"'”’".contains(c)).ends_with('?')
+        };
+        let last_text = blocks.clone().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).last();
+        v["type"] == "assistant"
+            && (blocks.any(|b| b["type"] == "tool_use" && b["name"] == "AskUserQuestion")
+                || !working && last_text.is_some_and(ends_in_question))
+    });
+    Some((model, working, asking))
 }
 
 /// Teammates whose pane is alive, plus those whose pane is gone and who closed within the hour.
