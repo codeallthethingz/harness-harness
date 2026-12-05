@@ -173,8 +173,13 @@ Markdown files in the folder (**Important files**, below), then the repository's
 but the default branch and those that are the head of an open pull request) and its linked git working trees
 (made with `git worktree add`; the original checkout is left out) (`gh pr list`, `git branch`, `git worktree list`). Working trees, branches and
 pull requests refresh every 5 seconds while the panel is open. Pull requests also refresh each time
-the panel opens, and the last list fetched for a folder shows at once until the new one arrives; a
-spinner beside the "Pull requests" heading shows while a fetch runs. Pull requests
+the panel opens, and the last list fetched for a folder shows at once until the new one arrives; each
+heading in the panel (Sub-agents, Pull requests, Important files, Branches, Working trees) briefly lightens
+letter by letter, left to right, each time a fetch of its contents starts; if the fetch is still
+running 2 seconds after that, a spinner shows beside the heading until it finishes. Clicking a
+heading's name (or Enter or Space on it) hides that group's contents under every session, and the
+app remembers this after a restart; a hidden group's heading neither lightens nor spins, though its
+contents keep refreshing. Pull requests
 need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest. Each pull
 request has a mark for its CI checks: a spinner while any still run, a green check when all
 passed, an amber warning when any failed (its tooltip names up to three), none without checks. The first five pull requests show; an "N more…" button below them lists the rest (at most 30), and "Show fewer" folds them back.

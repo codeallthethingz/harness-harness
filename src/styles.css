@@ -300,10 +300,39 @@ span.name {
   color: rgb(168 162 158 / 0.8); /* --muted at 80%, so the band stays full strength */
 }
 
+/* The words collapse the group; they keep the heading's look. */
+.panel h3 button {
+  padding: 0;
+  border: 0;
+  font-weight: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+}
+
+.panel h3 button:hover {
+  background: none;
+}
+
+/* The sidebar draws focus inside its controls; these words have no padding, so draw it outside. */
+.panel h3 button:focus-visible {
+  outline-offset: 1px;
+}
+
 /* Negative margins keep the spinner from growing the heading's line. */
 .panel h3 .spinner {
   margin: -3px 0 -3px 6px;
   vertical-align: middle;
+}
+
+/* Each letter lightens a step in turn as a fetch starts, one pass of about 0.6 s. */
+.wave span {
+  animation: wave 0.3s ease-in-out;
+}
+
+@keyframes wave {
+  50% {
+    color: color-mix(in srgb, var(--muted) 50%, var(--fg));
+  }
 }
 
 .panel h3:not(:first-child) {
@@ -441,6 +470,10 @@ button.item {
 
   .slide {
     transition: none;
+  }
+
+  .wave span {
+    animation: none;
   }
 }
 

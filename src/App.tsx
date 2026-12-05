@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -405,7 +405,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
   // Bumped to reload the pull request at once.
   const [reload, setReload] = useState(0);
-  const pr = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 15000, number, undefined, reload);
+  const [pr] = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 15000, number, undefined, reload);
   const diff = pr !== null && typeof pr === "object" ? pr.diff : "";
   // Keyed on the text, so a refresh that changed nothing keeps the same files and draws nothing new.
   const files = useMemo(() => parseDiff(diff), [diff]);
@@ -857,25 +857,96 @@ function ChecksMark({ checks, gap }: { checks: PullRequest["checks"]; gap: boole
 // Calls `cmd` for `cwd` now, then again `ms` after each answer while `open`, so calls never overlap
 // and answer in order. Holds null until the first answer, then the result or the error message;
 // keeps the last answer while closed, so the panel slides shut and reopens with it.
+// Also returns how many calls have started and whether one is in flight, for a heading.
 function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?: number, path?: string, reload = 0) {
   const [result, setResult] = useState<T | string | null>(null);
+  const [fetches, setFetches] = useState(0);
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (!open) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
-    const load = () =>
+    const load = () => {
+      setFetches((n) => n + 1);
+      setBusy(true);
       invoke<T>(cmd, { cwd, number, path })
         .then((r) => !stopped && setResult(r), (e) => !stopped && setResult(String(e)))
         .then(() => {
-          if (!stopped) timer = setTimeout(load, ms);
+          if (stopped) return;
+          setBusy(false);
+          timer = setTimeout(load, ms);
         });
+    };
     load();
     return () => {
       stopped = true;
       clearTimeout(timer);
+      setBusy(false);
     };
   }, [cmd, cwd, open, ms, number, path, reload]);
-  return result;
+  return [result, fetches, busy] as const;
+}
+
+// Panel group names whose contents are hidden, shared by every panel of every session and project.
+// shortcut: lives in the webview's localStorage, so the development build and a bundled app each
+// remember their own; move it to the settings table in the database if that matters.
+const COLLAPSED_KEY = "collapsedGroups";
+let collapsed: string[] = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+})();
+const collapsedListeners = new Set<() => void>();
+function toggleCollapsed(name: string) {
+  collapsed = collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name];
+  try {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify(collapsed));
+  } catch {}
+  collapsedListeners.forEach((l) => l());
+}
+function subscribeCollapsed(l: () => void) {
+  collapsedListeners.add(l);
+  return () => collapsedListeners.delete(l);
+}
+
+// The wave's timing: each letter's lightening lasts WAVE_MS (as .wave span in styles.css) and
+// starts WAVE_STEP after the one before.
+const WAVE_MS = 300;
+const WAVE_STEP = 25;
+
+// A panel group: a heading that collapses its contents when clicked. Each fetch start bumps `fetches`,
+// which remounts the letters so they play one whole wave, lightening in turn; if the fetch is still
+// `busy` 2 s after the wave ends, a spinner shows until it finishes. Collapsed, neither plays, and
+// expanding plays one pass. Screen readers get the words from the label.
+function Group({ text, fetches, busy, children }: { text: string; fetches: number; busy: boolean; children: ReactNode }) {
+  const shut = useSyncExternalStore(subscribeCollapsed, () => collapsed.includes(text));
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (shut || !busy) return;
+    const timer = setTimeout(() => setSlow(true), WAVE_MS + WAVE_STEP * (text.length - 1) + 2000);
+    return () => clearTimeout(timer);
+  }, [fetches, busy, shut, text]);
+  return (
+    <>
+      <h3>
+        <button aria-label={text} aria-expanded={!shut} onClick={() => toggleCollapsed(text)}>
+          <span key={fetches} className={shut ? undefined : "wave"} aria-hidden="true">
+            {[...text].map((c, i) => (
+              <span key={i} style={{ animationDelay: `${i * WAVE_STEP}ms` }}>
+                {c}
+              </span>
+            ))}
+          </span>
+        </button>
+        {slow && <span className="spinner" role="status" aria-label={`Loading ${text.toLowerCase()}`} />}
+      </h3>
+      {!shut && children}
+    </>
+  );
 }
 
 // The last pull request list per folder, so a panel shows it at once; in memory only.
@@ -889,6 +960,8 @@ function SessionPanel({
   rowKey,
   open,
   showClosed,
+  sessionsFetches,
+  sessionsBusy,
   view,
   onView,
 }: {
@@ -896,17 +969,20 @@ function SessionPanel({
   rowKey: string;
   open: boolean;
   showClosed: boolean;
+  sessionsFetches: number;
+  sessionsBusy: boolean;
   view: View | null;
   onView: (v: View) => void;
 }) {
-  const repo = usePoll<Repo>("git_repo", session.cwd, open, 5000);
+  const [repo, repoFetches, repoBusy] = usePoll<Repo>("git_repo", session.cwd, open, 5000);
   // shortcut: one GitHub API call per open panel every 5 s (~720/hour of gh's 5000/hour limit);
   // if that ever matters, use a longer interval or webhooks. The checks rollup makes each answer
   // larger (every check of every open pull request) and slower in busy repositories, not more calls.
   // The cached list shows at once; a fresh fetch starts on every opening and then every 5 s.
   const prs = prCache.get(session.cwd);
   const [prsError, setPrsError] = useState<string | null>(null);
-  const [prsLoading, setPrsLoading] = useState(false);
+  const [prsFetch, setPrsFetch] = useState(0);
+  const [prsBusy, setPrsBusy] = useState(false);
   const [prsNote, setPrsNote] = useState<string | null>(null);
   useEffect(() => {
     if (!open) return;
@@ -916,7 +992,8 @@ function SessionPanel({
     setPrsError(null);
     setPrsNote(null);
     const load = () => {
-      setPrsLoading(true);
+      setPrsFetch((n) => n + 1);
+      setPrsBusy(true);
       invoke<PullRequest[]>("pull_requests", { cwd })
         // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
         .then(
@@ -940,7 +1017,7 @@ function SessionPanel({
         )
         .then(() => {
           if (stopped) return;
-          setPrsLoading(false);
+          setPrsBusy(false);
           timer = setTimeout(load, 5000);
         });
     };
@@ -948,9 +1025,10 @@ function SessionPanel({
     return () => {
       stopped = true;
       clearTimeout(timer);
+      setPrsBusy(false);
     };
   }, [session.cwd, open]);
-  const files = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
+  const [files, filesFetches, filesBusy] = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
   const row = (
     key: string | number,
@@ -977,27 +1055,24 @@ function SessionPanel({
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
-        <h3>Sub-agents</h3>
-        <ul>
-          {agents.map((a, i) => (
-            <li key={i}>
-              <AgentLine
-                {...a}
-                icon={<AgentIcon />}
-                selected={view?.session === rowKey && view.agent === a.name}
-                onSelect={() => onView({ session: rowKey, agent: a.name })}
-              />
-            </li>
-          ))}
-        </ul>
+        <Group text="Sub-agents" fetches={sessionsFetches} busy={sessionsBusy}>
+          <ul>
+            {agents.map((a, i) => (
+              <li key={i}>
+                <AgentLine
+                  {...a}
+                  icon={<AgentIcon />}
+                  selected={view?.session === rowKey && view.agent === a.name}
+                  onSelect={() => onView({ session: rowKey, agent: a.name })}
+                />
+              </li>
+            ))}
+          </ul>
+        </Group>
         {repo === null || typeof repo === "string" ? (
           <p className="muted">{repo ?? "Loading…"}</p>
         ) : (
-          <>
-            <h3>
-              Pull requests
-              {prsLoading && <span className="spinner" role="status" aria-label="Loading pull requests" />}
-            </h3>
+          <Group text="Pull requests" fetches={prsFetch} busy={prsBusy}>
             {prsError && <p className="muted">{prsError}</p>}
             {prsNote && <p className="muted">{prsNote}</p>}
             {prs && (
@@ -1031,11 +1106,10 @@ function SessionPanel({
                 )}
               </ul>
             )}
-          </>
+          </Group>
         )}
         {Array.isArray(files) && files.length > 0 && (
-          <>
-            <h3>Important files</h3>
+          <Group text="Important files" fetches={filesFetches} busy={filesBusy}>
             <ul>
               {files.map((f) => (
                 <li key={f.path} title={f.path}>
@@ -1050,24 +1124,26 @@ function SessionPanel({
                 </li>
               ))}
             </ul>
-          </>
+          </Group>
         )}
         {repo !== null && typeof repo !== "string" && (
           <>
-            <h3>Branches</h3>
-            <ul>
-              {repo.branches
-                // The pull request row stands for its branch; while pull requests load or fail, all branches show.
-                // shortcut: a pull request from a fork with the same branch name also hides the local branch.
-                .filter((b) => !prs || !prs.some((p) => p.headRefName === b.name))
-                .map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
-            </ul>
-            <h3>Working trees</h3>
-            <ul>
-              {repo.worktrees.map((w) =>
-                row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, "item tree"),
-              )}
-            </ul>
+            <Group text="Branches" fetches={repoFetches} busy={repoBusy}>
+              <ul>
+                {repo.branches
+                  // The pull request row stands for its branch; while pull requests load or fail, all branches show.
+                  // shortcut: a pull request from a fork with the same branch name also hides the local branch.
+                  .filter((b) => !prs || !prs.some((p) => p.headRefName === b.name))
+                  .map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
+              </ul>
+            </Group>
+            <Group text="Working trees" fetches={repoFetches} busy={repoBusy}>
+              <ul>
+                {repo.worktrees.map((w) =>
+                  row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, "item tree"),
+                )}
+              </ul>
+            </Group>
           </>
         )}
       </div>
@@ -1395,7 +1471,7 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
 // A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
 function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: string; pane: string | null }) {
-  const file = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
+  const [file] = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
   const [asking, setAsking] = useState(false);
   const [sent, setSent] = useState(false);
   // Focus returns here when the dialog closes; WebKit does not focus a button on click, so it is not
@@ -1520,6 +1596,8 @@ function ProjectRow({
   onConnect,
   onStartFolder,
   showClosed,
+  sessionsFetches,
+  sessionsBusy,
   onToggleClosed,
   view,
   onView,
@@ -1537,6 +1615,8 @@ function ProjectRow({
   onConnect: () => void;
   onStartFolder: (path: string) => Promise<string | null>;
   showClosed: boolean;
+  sessionsFetches: number;
+  sessionsBusy: boolean;
   onToggleClosed: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
@@ -1756,6 +1836,8 @@ function ProjectRow({
                     rowKey={r.key}
                     open={open}
                     showClosed={showClosed}
+                    sessionsFetches={sessionsFetches}
+              sessionsBusy={sessionsBusy}
                     view={view}
                     onView={onView}
                   />
@@ -1812,6 +1894,10 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionsFetches, setSessionsFetches] = useState(0);
+  // Calls answered, so overlapping calls (the 5 s poll and refreshes after actions) count as in flight until all answer.
+  const [sessionsDone, setSessionsDone] = useState(0);
+  const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
   // The project whose "Add repository…" or Remote Control dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "connect"; id: string } | null>(null);
@@ -1840,7 +1926,12 @@ export default function App() {
   }, [selectedId, view]);
 
   const loadSessions = useCallback(
-    () => invoke<Session[]>("list_remote_sessions").then(setSessions, () => setSessions([])),
+    () => {
+      setSessionsFetches((n) => n + 1);
+      return invoke<Session[]>("list_remote_sessions")
+        .then(setSessions, () => setSessions([]))
+        .finally(() => setSessionsDone((n) => n + 1));
+    },
     [],
   );
 
@@ -2072,6 +2163,8 @@ export default function App() {
               }}
               onStartFolder={(path) => startFolder(p, path)}
               showClosed={showClosed.includes(p.id)}
+              sessionsFetches={sessionsFetches}
+              sessionsBusy={sessionsBusy}
               onToggleClosed={() => toggleClosed(p.id)}
             />
           ))}
