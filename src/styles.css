@@ -298,6 +298,12 @@ span.name {
   color: rgb(168 162 158 / 0.8); /* --muted at 80%, so the band stays full strength */
 }
 
+/* Negative margins keep the spinner from growing the heading's line. */
+.panel h3 .spinner {
+  margin: -3px 0 -3px 6px;
+  vertical-align: middle;
+}
+
 .panel h3:not(:first-child) {
   margin-top: 10px;
 }

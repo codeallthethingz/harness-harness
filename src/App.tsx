@@ -777,6 +777,9 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
   return result;
 }
 
+// The last pull request list per folder, so a panel shows it at once; in memory only.
+const prCache = new Map<string, PullRequest[]>();
+
 // Slides open under the selected session: its agents, the pull requests of the repository at its
 // folder, the Markdown and CLAUDE.md files of the folder, then the repository's branches (less
 // those with an open pull request) and linked working trees.
@@ -799,7 +802,39 @@ function SessionPanel({
   // shortcut: one GitHub API call per open panel every 5 s (~720/hour of gh's 5000/hour limit);
   // if that ever matters, use a longer interval or webhooks. The checks rollup makes each answer
   // larger (every check of every open pull request) and slower in busy repositories, not more calls.
-  const prs = usePoll<PullRequest[]>("pull_requests", session.cwd, open, 5000);
+  // The cached list shows at once; a fresh fetch starts on every opening and then every 5 s.
+  const prs = prCache.get(session.cwd);
+  const [prsError, setPrsError] = useState<string | null>(null);
+  const [prsLoading, setPrsLoading] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const cwd = session.cwd;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    setPrsError(null);
+    const load = () => {
+      setPrsLoading(true);
+      invoke<PullRequest[]>("pull_requests", { cwd })
+        // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
+        .then(
+          (r) => {
+            prCache.set(cwd, r);
+            if (!stopped) setPrsError(null);
+          },
+          (e) => !stopped && setPrsError(String(e)),
+        )
+        .then(() => {
+          if (stopped) return;
+          setPrsLoading(false);
+          timer = setTimeout(load, 5000);
+        });
+    };
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [session.cwd, open]);
   const files = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
   const row = (
@@ -817,11 +852,11 @@ function SessionPanel({
     </li>
   );
   // All pull requests, not only the shown ones, so titles do not shift when the list expands.
-  const markGap = Array.isArray(prs) && prs.some((p) => p.checks.state !== "none");
+  const markGap = !!prs && prs.some((p) => p.checks.state !== "none");
   const [prsExpanded, setPrsExpanded] = useState(false);
   // The selected pull request stays visible even when it is past the first few.
   const selectedHidden =
-    Array.isArray(prs) && view?.session === rowKey && prs.findIndex((p) => p.number === view.pr) >= PR_ROWS;
+    !!prs && view?.session === rowKey && prs.findIndex((p) => p.number === view.pr) >= PR_ROWS;
   const showAllPrs = prsExpanded || selectedHidden;
 
   return (
@@ -844,10 +879,12 @@ function SessionPanel({
           <p className="muted">{repo ?? "Loading…"}</p>
         ) : (
           <>
-            <h3>Pull requests</h3>
-            {prs === null || typeof prs === "string" ? (
-              <p className="muted">{prs ?? "Loading…"}</p>
-            ) : (
+            <h3>
+              Pull requests
+              {prsLoading && <span className="spinner" role="status" aria-label="Loading pull requests" />}
+            </h3>
+            {prsError && <p className="muted">{prsError}</p>}
+            {prs && (
               <ul>
                 {(showAllPrs ? prs : prs.slice(0, PR_ROWS)).map((p) => (
                   <li key={p.number} title={p.title}>
@@ -906,7 +943,7 @@ function SessionPanel({
               {repo.branches
                 // The pull request row stands for its branch; while pull requests load or fail, all branches show.
                 // shortcut: a pull request from a fork with the same branch name also hides the local branch.
-                .filter((b) => !Array.isArray(prs) || !prs.some((p) => p.headRefName === b.name))
+                .filter((b) => !prs || !prs.some((p) => p.headRefName === b.name))
                 .map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
             </ul>
             <h3>Working trees</h3>
