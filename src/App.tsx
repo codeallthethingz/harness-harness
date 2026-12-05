@@ -469,13 +469,15 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   return (
     <div className="pane">
       <div className="diff" tabIndex={0} aria-label={`Changes in pull request #${pr.number}`}>
-        <header className="diff-head">
-          <h2>
-            #{pr.number} {pr.title}
-          </h2>
-          <div className="muted">
-            {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
-            <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
+        <header className="diff-head pr-head">
+          <div className="pr-title">
+            <h2>
+              #{pr.number} {pr.title}
+            </h2>
+            <div className="muted">
+              {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
+              <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
+            </div>
           </div>
           <div className="actions">
             {merge === "idle" ? (
