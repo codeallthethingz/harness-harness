@@ -47,7 +47,7 @@ with "Add repository…" are cloned into the project folder.
 
 **Sidebar**
 - Create, rename (F2 or double-click), archive and unarchive projects.
-- Each project's `…` menu: Add folder…, Add repository… (clone from GitHub), Add Remote Control
+- Each project's ☰ menu: Add folder…, Add repository… (clone from GitHub), Add Remote Control
   session… (link a session you started yourself), Add Claude cloud session…, Project settings…,
   Archive.
 - Switches in the same menu, per project: "Show recently closed agents", "Only Relevant PRs", and
@@ -107,7 +107,7 @@ with "Add repository…" are cloned into the project folder.
 ## Keyboard use
 
 Every control can be reached with Tab. Shift+F10 or the context-menu key on a project row opens its
-`…` menu. Inside a terminal, Tab goes to tmux; click the sidebar to leave it.
+☰ menu. Inside a terminal, Tab goes to tmux; click the sidebar to leave it.
 
 ## Important files
 
