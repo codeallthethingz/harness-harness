@@ -56,6 +56,8 @@ type Agent = {
 // running cloud session (`cloud`), or a hand-linked session. `tmux` is the tmux session its
 // terminal attaches to, if one is running.
 type Row = { key: string; folder?: Folder; cloud?: Folder; session?: Session; tmux: string | null };
+// The folders whose pull request lists stand for a row: its own folder and its session's.
+const rowCwds = (r: Row) => [...new Set([r.folder?.path, r.session?.cwd].filter((c): c is string => !!c))];
 
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
 // the pull requests of the repository at its session's folder by number, or one of the Markdown
@@ -710,8 +712,9 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   );
 }
 
-const Orb = ({ asking }: { asking: boolean }) => (
-  <span className={asking ? "orb asking" : "orb"} role="img" aria-label={asking ? "Waiting for your answer" : "Connected"} />
+const ORB_LABELS = { connected: "Connected", asking: "Waiting for your answer", dependabot: "Dependabot pull request open" };
+const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
+  <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
 );
 
 // A session or sub-agent line in the sidebar; the name truncates, the marks do not.
@@ -975,6 +978,29 @@ const prCache = new Map<string, PullRequest[]>(
   })(),
 );
 
+// Fetches a folder's open pull requests into `prCache`, for the session panel and the sidebar's sweep.
+// A pull request gone from the list may have been merged elsewhere: tidy up after it as the Merge
+// button does. The cached list survives a restart, so a merge while the app was closed is cleaned up
+// on the folder's first fetch. shortcut: only for pull requests in the last list stored for the
+// folder; a merge from the app's own button also comes through here once and finds nothing left.
+function refreshPrs(cwd: string, onNote = (_: string) => {}, onError = (_: string) => {}) {
+  return invoke<PullRequest[]>("pull_requests", { cwd }).then((r) => {
+    for (const old of prCache.get(cwd) ?? []) {
+      if (r.some((p) => p.number === old.number)) continue;
+      invoke<string>("clean_up_merged", { cwd, number: old.number }).then(
+        (note) => note && onNote(`Pull request #${old.number} was merged. ${note}`),
+        (e) => onError(String(e)),
+      );
+    }
+    prCache.set(cwd, r);
+    try {
+      localStorage.setItem(PR_CACHE_KEY, JSON.stringify(Object.fromEntries(prCache)));
+    } catch {}
+  });
+}
+
+const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
+
 // Slides open under the selected session: its agents, the pull requests of the repository at its
 // folder, the Markdown and CLAUDE.md files of the folder, then the repository's branches (less
 // those with an open pull request) and linked working trees.
@@ -1019,28 +1045,14 @@ function SessionPanel({
     const load = () => {
       setPrsFetch((n) => n + 1);
       setPrsBusy(true);
-      invoke<PullRequest[]>("pull_requests", { cwd })
-        // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
+      // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
+      refreshPrs(
+        cwd,
+        (note) => !stopped && setPrsNote(note),
+        (e) => !stopped && setPrsError(e),
+      )
         .then(
-          (r) => {
-            // A pull request gone from the list may have been merged elsewhere: tidy up after it as the
-            // Merge button does. The cached list survives a restart, so a merge while the app was closed
-            // is cleaned up on the folder's first fetch. shortcut: only for pull requests in the last list
-            // stored for the folder, and only once a panel for it is fetching; a merge from the app's own
-            // button also comes through here once and finds nothing left.
-            for (const old of prCache.get(cwd) ?? []) {
-              if (r.some((p) => p.number === old.number)) continue;
-              invoke<string>("clean_up_merged", { cwd, number: old.number }).then(
-                (note) => !stopped && note && setPrsNote(`Pull request #${old.number} was merged. ${note}`),
-                (e) => !stopped && setPrsError(String(e)),
-              );
-            }
-            prCache.set(cwd, r);
-            try {
-              localStorage.setItem(PR_CACHE_KEY, JSON.stringify(Object.fromEntries(prCache)));
-            } catch {}
-            if (!stopped) setPrsError(null);
-          },
+          () => !stopped && setPrsError(null),
           (e) => !stopped && setPrsError(String(e)),
         )
         .then(() => {
@@ -1930,7 +1942,11 @@ function ProjectRow({
               }
             }}
           >
-            {rows.some((r) => r.session) && <Orb asking={rows.some((r) => r.session?.asking)} />}
+            {rows.some((r) => rowCwds(r).some((cwd) => prCache.get(cwd)?.some(isDependabot))) ? (
+              <Orb state="dependabot" />
+            ) : (
+              rows.some((r) => r.session) && <Orb state={rows.some((r) => r.session?.asking) ? "asking" : "connected"} />
+            )}
             {project.name}
           </button>
         )}
@@ -2327,6 +2343,28 @@ export default function App() {
       .map((s): Row => ({ key: s.bridgeSessionId, session: s, tmux: s.tmuxSession }));
     return [...folders, ...cloud, ...linked];
   }
+  // Every sidebar project's folders, swept one after another every 5 minutes so each project's orb
+  // can show an open Dependabot pull request; an open session panel also refreshes its own every 5 s.
+  // shortcut: the first sweep waits 10 s for projects and sessions to load; the orb shows the
+  // cached lists until then. An orb redraws with the sessions poll, every 5 s.
+  const sweepCwds = useRef<string[]>([]);
+  sweepCwds.current = [...new Set(active.flatMap((p) => projectRows(p).flatMap(rowCwds)))];
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const sweep = async () => {
+      for (const cwd of sweepCwds.current) {
+        if (stopped) return;
+        await refreshPrs(cwd).catch(() => {});
+      }
+      if (!stopped) timer = setTimeout(sweep, 5 * 60_000);
+    };
+    timer = setTimeout(sweep, 10_000);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, []);
   // One terminal per tmux session behind a row, opened as soon as it appears.
   const terminals = [...new Set(active.flatMap((p) => projectRows(p).flatMap((r) => (r.tmux ? [r.tmux] : []))))];
   const viewRow = selected && view ? projectRows(selected).find((r) => r.key === view.session) : undefined;
