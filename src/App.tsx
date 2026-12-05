@@ -2213,10 +2213,12 @@ function ProjectRow({
           aria-expanded={menuOpen}
           onClick={() => setMenuOpen(true)}
         >
-          …
+          <Icon>
+            <path d="M2 3h8M2 6h8M2 9h8" />
+          </Icon>
         </button>
         {menuOpen && (
-          // Takes every click outside the open menu, the … button's included: it only closes the menu.
+          // Takes every click outside the open menu, the menu button's included: it only closes the menu.
           <div
             className="menu-backdrop"
             onMouseDown={(e) => {

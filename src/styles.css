@@ -173,7 +173,7 @@ span.name {
   color: var(--muted);
 }
 
-/* The whole row, so the band also runs behind the … button to the column's edge. */
+/* The whole row, so the band also runs behind the menu button to the column's edge. */
 .row-main:has(> .name[aria-current="true"]) {
   background: var(--selected);
 }
@@ -182,6 +182,12 @@ span.name {
   flex: none;
   padding-right: 16px;
   color: var(--muted);
+}
+
+/* Centred on the text line, without the panel icons' left padding. */
+.more .icon {
+  padding: 0;
+  vertical-align: middle;
 }
 
 /* Fixed, so the sidebar list's scroll clip does not cut it off; App.tsx sets left and top on opening.

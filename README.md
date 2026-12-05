@@ -75,7 +75,7 @@ To change the schema, append a new step to that list; do not edit steps that hav
 
 ## Folders
 
-Each project row in the sidebar has a `…` button. Its menu opens to the right of the sidebar, level
+Each project row in the sidebar has a menu button (☰). Its menu opens to the right of the sidebar, level
 with the row, so it does not cover the sidebar. Below a line under its actions are three on/off
 switches, each remembered for that project: "Show recently closed agents", "Only Relevant PRs" and
 a third that reads "Prototype", the switch, then "Production" (off is Prototype, on is Production).
@@ -85,7 +85,7 @@ third switch does nothing yet; it only remembers whether it is on.
 Choosing an action closes the menu; flipping a switch leaves it open. A click anywhere outside the
 menu closes it and does nothing else.
 
-A project can have folders. "Add folder…" in a project's `…` menu opens the system folder picker;
+A project can have folders. "Add folder…" in a project's ☰ menu opens the system folder picker;
 the folder is saved with the project (table `project_folders`) and Claude Code is started in it
 straight away. Adding a folder the project already has does nothing.
 
@@ -169,7 +169,7 @@ Limits:
 
 ## Project settings
 
-"Project settings…" in a project's `…` menu opens that project's settings, which work like
+"Project settings…" in a project's ☰ menu opens that project's settings, which work like
 Settings: Save (or Cmd/Ctrl+Enter) stores them, Cancel (or Escape) throws away unsaved edits.
 
 - **Project-specific instructions**: text given to the Orchestrator (the Claude Code session the
@@ -238,7 +238,7 @@ are running too, the row still shows one spinner, labelled "Checks running"; whi
 it takes the place of the pass or fail mark. At the right of a pull request's row, a magnifying glass
 ("You are a reviewer") shows when a review is asked of you or you have submitted one, and a speech bubble
 ("You have commented") when you have commented on it, in the conversation or in a submitted review (as the
-user `gh` is signed in as; GitHub is searched for these comments once a minute while the panel is open). The first five pull requests show; an "N more…" button below them lists the rest (at most 200), and "Show fewer" folds them back. Turning on "Only Relevant PRs" in a project's `…` menu lists only the pull requests you wrote, were asked to review, have reviewed or have commented on (as the user `gh` is signed in as; a review asked of a team you are on does not count), or whose branch is checked out in one of the repository's linked working trees, plus the one open in the main area. "N more…" then counts only those, and once they are all listed a "Show all" button below them adds the others. That does not change the menu option: leaving the session (choosing another session or project, or folding this one) folds the list back to the first five you are involved in.
+user `gh` is signed in as; GitHub is searched for these comments once a minute while the panel is open). The first five pull requests show; an "N more…" button below them lists the rest (at most 200), and "Show fewer" folds them back. Turning on "Only Relevant PRs" in a project's ☰ menu lists only the pull requests you wrote, were asked to review, have reviewed or have commented on (as the user `gh` is signed in as; a review asked of a team you are on does not count), or whose branch is checked out in one of the repository's linked working trees, plus the one open in the main area. "N more…" then counts only those, and once they are all listed a "Show all" button below them adds the others. That does not change the menu option: leaving the session (choosing another session or project, or folding this one) folds the list back to the first five you are involved in.
 
 Clicking a pull request shows its diff in the main area (`gh pr diff`), refreshed every 15 seconds:
 its title, branch and totals, an "Open on GitHub" button, the description (as Markdown, without HTML
@@ -363,7 +363,7 @@ Every control can be reached with Tab.
 - **New project**: press Enter on the button, type a name, Enter to create (Escape cancels).
   Clicking out of the field creates the project too, or cancels if the name is empty.
 - **Project row**: Enter selects it and, like a click, shows its first session, moving focus into
-  that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
+  that session's terminal. The ☰ button (or Shift+F10 or the context-menu key on the
   row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
   session…, Add Claude cloud session…, Project settings…, Archive, and the switches Show recently closed agents, Only Relevant PRs and
   Prototype/Production, and the "?" after it; Enter chooses an action, flips a switch or shows the explanation (the menu stays open for the last two), Escape or Tab closes.
@@ -371,7 +371,7 @@ Every control can be reached with Tab.
   of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
   and keeps the field open; clicking out with an empty or unchanged name keeps the old name.
 - **Add repository…**: focus starts in the Repository field; Up/Down pick a suggestion, Enter adds,
-  Escape cancels (except while cloning), and focus returns to the project's `…` button.
+  Escape cancels (except while cloning), and focus returns to the project's ☰ button.
 - **Sessions, folders, sub-agents and pull requests**: each line under a project is a button, and a folder with
   nothing running has a separate "start" button after it; Enter shows it in the main
   area and moves focus into a session's terminal. Inside the terminal, Tab goes to tmux, so click
@@ -379,6 +379,6 @@ Every control can be reached with Tab.
 - **Settings**: Cmd+, (Ctrl+, elsewhere) from anywhere, or the "Settings" button at the bottom
   of the sidebar. Escape cancels, Cmd/Ctrl+Enter saves, and focus returns where it was.
 - **Project settings…**: focus starts in the instructions field; Escape cancels, Cmd/Ctrl+Enter
-  saves, and focus returns to the project's `…` button.
+  saves, and focus returns to the project's ☰ button.
 - **Archived**: Enter on the "Archived" heading expands or collapses the list; each archived
   project has an Unarchive button.
