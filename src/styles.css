@@ -1079,6 +1079,12 @@ li.muted {
   justify-content: flex-end;
 }
 
+.settings-move {
+  display: flex;
+  gap: 8px;
+  margin-right: auto;
+}
+
 .settings-open {
   margin: 0 8px 8px;
   color: var(--muted);

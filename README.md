@@ -167,6 +167,11 @@ Settings: Save (or Cmd/Ctrl+Enter) stores them, Cancel (or Escape) throws away u
   in this project's folders, after the rules from Settings, under the heading
   `## Instructions for this project`. Empty by default. Leading and trailing blank space is removed
   on save.
+- **Move to CLAUDE.md**: sends the text in the box, unsaved edits included, to the project's
+  Orchestrator, asking it to add the text to its repository's `CLAUDE.md` on a branch and open a
+  pull request for you to merge. Once sent, the project's instructions are cleared and saved
+  empty. When several of the project's folders have an Orchestrator, a list beside the button picks
+  the folder. The button is off while the box is empty or no Orchestrator is running in tmux.
 
 The instructions are stored in the `settings` table of `harness.db`. When a project has
 instructions, starting one of its folders writes the rules and the instructions to
