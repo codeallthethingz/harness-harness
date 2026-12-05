@@ -267,8 +267,13 @@ pub fn clean_up_merged(cwd: &Path, number: u32) -> Result<String, String> {
     Ok(clean_up_pull_request(cwd, &pr, pr["headRefOid"].as_str().unwrap_or("")))
 }
 
+/// Clean-ups run one at a time: the Merge button and the pull request list both start one for the same
+/// merge, and two at once both see the branch, so the slower one reports git's "not found".
+static CLEAN_UP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `clean_up` for a pull request as `gh pr view` gives headRefName, baseRefName and isCrossRepository.
 fn clean_up_pull_request(cwd: &Path, pr: &Value, head: &str) -> String {
+    let _one_at_a_time = CLEAN_UP.lock().unwrap_or_else(|e| e.into_inner());
     let s = |k: &str| pr[k].as_str().unwrap_or("").to_string();
     // Without origin/HEAD, the branch the pull request went into stands in for the default branch.
     let default = default_branch(cwd).unwrap_or_else(|| s("baseRefName"));
@@ -355,13 +360,17 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
     let target = format!("branch refs/heads/{branch}");
     for entry in list.split("\n\n").skip(1).filter(|e| e.lines().any(|l| l == target)) {
         let Some(path) = entry.lines().find_map(|l| l.strip_prefix("worktree ")) else { continue };
-        if git(&["worktree", "remove", path]).is_err() {
+        // Gone anyway (another git process removed it first) counts as removed.
+        if git(&["worktree", "remove", path]).is_err() && Path::new(path).exists() {
             notes.push(format!("The working tree at {path} and its branch `{branch}` were kept: it has uncommitted changes."));
             return notes;
         }
     }
     if let Err(e) = git(&["branch", "-D", branch]) {
-        notes.push(format!("The local branch `{branch}` was not deleted: {e}"));
+        // Another git process may have deleted it since the check above; that is not a failure.
+        if git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
+            notes.push(format!("The local branch `{branch}` was not deleted: {e}"));
+        }
     }
     notes
 }
