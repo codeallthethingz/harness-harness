@@ -289,6 +289,7 @@ span.name {
 
 .panel h3 {
   margin: 6px 0 1px;
+  padding: 3px 16px 3px 37px; /* text in line with the session's; the band spans the column */
   background: var(--heading-bg);
   font-size: 10px;
   font-weight: 600;
@@ -297,23 +298,28 @@ span.name {
   color: rgb(168 162 158 / 0.8); /* --muted at 80%, so the band stays full strength */
 }
 
-/* The whole band collapses the group; it keeps the heading's look. */
+/* The words collapse the group; they keep the heading's look. */
 .panel h3 button {
-  display: block;
-  width: 100%;
-  padding: 3px 16px 3px 37px; /* text in line with the session's; the band spans the column */
+  padding: 0;
   border: 0;
-  border-radius: 0;
   font-weight: inherit;
   letter-spacing: inherit;
   text-transform: inherit;
 }
 
-/* Sits in the left padding, so the words stay put whichever way it points. */
-.panel h3 .mark {
-  display: inline-block;
-  width: 12px;
-  margin-left: -12px;
+.panel h3 button:hover {
+  background: none;
+}
+
+/* The sidebar draws focus inside its controls; these words have no padding, so draw it outside. */
+.panel h3 button:focus-visible {
+  outline-offset: 1px;
+}
+
+/* Negative margins keep the spinner from growing the heading's line. */
+.panel h3 .spinner {
+  margin: -3px 0 -3px 6px;
+  vertical-align: middle;
 }
 
 /* Each letter lightens a step in turn as a fetch starts, one pass of about 0.6 s. */

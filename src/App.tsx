@@ -756,29 +756,34 @@ function ChecksMark({ checks, gap }: { checks: PullRequest["checks"]; gap: boole
 // Calls `cmd` for `cwd` now, then again `ms` after each answer while `open`, so calls never overlap
 // and answer in order. Holds null until the first answer, then the result or the error message;
 // keeps the last answer while closed, so the panel slides shut and reopens with it.
-// Also returns how many calls have started, for a heading's wave.
+// Also returns how many calls have started and whether one is in flight, for a heading.
 function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?: number, path?: string) {
   const [result, setResult] = useState<T | string | null>(null);
   const [fetches, setFetches] = useState(0);
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (!open) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const load = () => {
       setFetches((n) => n + 1);
+      setBusy(true);
       invoke<T>(cmd, { cwd, number, path })
         .then((r) => !stopped && setResult(r), (e) => !stopped && setResult(String(e)))
         .then(() => {
-          if (!stopped) timer = setTimeout(load, ms);
+          if (stopped) return;
+          setBusy(false);
+          timer = setTimeout(load, ms);
         });
     };
     load();
     return () => {
       stopped = true;
       clearTimeout(timer);
+      setBusy(false);
     };
   }, [cmd, cwd, open, ms, number, path]);
-  return [result, fetches] as const;
+  return [result, fetches, busy] as const;
 }
 
 // Panel group names whose contents are hidden, shared by every panel of every session and project.
@@ -806,26 +811,37 @@ function subscribeCollapsed(l: () => void) {
   return () => collapsedListeners.delete(l);
 }
 
+// The wave's timing: each letter's lightening lasts WAVE_MS (as .wave span in styles.css) and
+// starts WAVE_STEP after the one before.
+const WAVE_MS = 300;
+const WAVE_STEP = 25;
+
 // A panel group: a heading that collapses its contents when clicked. Each fetch start bumps `fetches`,
-// which remounts the letters so they play one whole wave, lightening in turn; collapsed, the letters
-// do not wave, and expanding plays one pass. Screen readers get the words from the label.
-function Group({ text, fetches, children }: { text: string; fetches: number; children: ReactNode }) {
+// which remounts the letters so they play one whole wave, lightening in turn; if the fetch is still
+// `busy` 2 s after the wave ends, a spinner shows until it finishes. Collapsed, neither plays, and
+// expanding plays one pass. Screen readers get the words from the label.
+function Group({ text, fetches, busy, children }: { text: string; fetches: number; busy: boolean; children: ReactNode }) {
   const shut = useSyncExternalStore(subscribeCollapsed, () => collapsed.includes(text));
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (shut || !busy) return;
+    const timer = setTimeout(() => setSlow(true), WAVE_MS + WAVE_STEP * (text.length - 1) + 2000);
+    return () => clearTimeout(timer);
+  }, [fetches, busy, shut, text]);
   return (
     <>
       <h3>
         <button aria-label={text} aria-expanded={!shut} onClick={() => toggleCollapsed(text)}>
-          <span className="mark" aria-hidden="true">
-            {shut ? "▸" : "▾"}
-          </span>
           <span key={fetches} className={shut ? undefined : "wave"} aria-hidden="true">
             {[...text].map((c, i) => (
-              <span key={i} style={{ animationDelay: `${i * 25}ms` }}>
+              <span key={i} style={{ animationDelay: `${i * WAVE_STEP}ms` }}>
                 {c}
               </span>
             ))}
           </span>
         </button>
+        {slow && <span className="spinner" role="status" aria-label={`Loading ${text.toLowerCase()}`} />}
       </h3>
       {!shut && children}
     </>
@@ -844,6 +860,7 @@ function SessionPanel({
   open,
   showClosed,
   sessionsFetches,
+  sessionsBusy,
   view,
   onView,
 }: {
@@ -852,10 +869,11 @@ function SessionPanel({
   open: boolean;
   showClosed: boolean;
   sessionsFetches: number;
+  sessionsBusy: boolean;
   view: View | null;
   onView: (v: View) => void;
 }) {
-  const [repo, repoFetches] = usePoll<Repo>("git_repo", session.cwd, open, 5000);
+  const [repo, repoFetches, repoBusy] = usePoll<Repo>("git_repo", session.cwd, open, 5000);
   // shortcut: one GitHub API call per open panel every 5 s (~720/hour of gh's 5000/hour limit);
   // if that ever matters, use a longer interval or webhooks. The checks rollup makes each answer
   // larger (every check of every open pull request) and slower in busy repositories, not more calls.
@@ -863,6 +881,7 @@ function SessionPanel({
   const prs = prCache.get(session.cwd);
   const [prsError, setPrsError] = useState<string | null>(null);
   const [prsFetch, setPrsFetch] = useState(0);
+  const [prsBusy, setPrsBusy] = useState(false);
   const [prsNote, setPrsNote] = useState<string | null>(null);
   useEffect(() => {
     if (!open) return;
@@ -873,6 +892,7 @@ function SessionPanel({
     setPrsNote(null);
     const load = () => {
       setPrsFetch((n) => n + 1);
+      setPrsBusy(true);
       invoke<PullRequest[]>("pull_requests", { cwd })
         // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
         .then(
@@ -896,6 +916,7 @@ function SessionPanel({
         )
         .then(() => {
           if (stopped) return;
+          setPrsBusy(false);
           timer = setTimeout(load, 5000);
         });
     };
@@ -903,9 +924,10 @@ function SessionPanel({
     return () => {
       stopped = true;
       clearTimeout(timer);
+      setPrsBusy(false);
     };
   }, [session.cwd, open]);
-  const [files, filesFetches] = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
+  const [files, filesFetches, filesBusy] = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
   const row = (
     key: string | number,
@@ -932,7 +954,7 @@ function SessionPanel({
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
-        <Group text="Sub-agents" fetches={sessionsFetches}>
+        <Group text="Sub-agents" fetches={sessionsFetches} busy={sessionsBusy}>
           <ul>
             {agents.map((a, i) => (
               <li key={i}>
@@ -949,7 +971,7 @@ function SessionPanel({
         {repo === null || typeof repo === "string" ? (
           <p className="muted">{repo ?? "Loading…"}</p>
         ) : (
-          <Group text="Pull requests" fetches={prsFetch}>
+          <Group text="Pull requests" fetches={prsFetch} busy={prsBusy}>
             {prsError && <p className="muted">{prsError}</p>}
             {prsNote && <p className="muted">{prsNote}</p>}
             {prs && (
@@ -986,7 +1008,7 @@ function SessionPanel({
           </Group>
         )}
         {Array.isArray(files) && files.length > 0 && (
-          <Group text="Important files" fetches={filesFetches}>
+          <Group text="Important files" fetches={filesFetches} busy={filesBusy}>
             <ul>
               {files.map((f) => (
                 <li key={f.path} title={f.path}>
@@ -1005,7 +1027,7 @@ function SessionPanel({
         )}
         {repo !== null && typeof repo !== "string" && (
           <>
-            <Group text="Branches" fetches={repoFetches}>
+            <Group text="Branches" fetches={repoFetches} busy={repoBusy}>
               <ul>
                 {repo.branches
                   // The pull request row stands for its branch; while pull requests load or fail, all branches show.
@@ -1014,7 +1036,7 @@ function SessionPanel({
                   .map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
               </ul>
             </Group>
-            <Group text="Working trees" fetches={repoFetches}>
+            <Group text="Working trees" fetches={repoFetches} busy={repoBusy}>
               <ul>
                 {repo.worktrees.map((w) =>
                   row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, "item tree"),
@@ -1474,6 +1496,7 @@ function ProjectRow({
   onStartFolder,
   showClosed,
   sessionsFetches,
+  sessionsBusy,
   onToggleClosed,
   view,
   onView,
@@ -1492,6 +1515,7 @@ function ProjectRow({
   onStartFolder: (path: string) => Promise<string | null>;
   showClosed: boolean;
   sessionsFetches: number;
+  sessionsBusy: boolean;
   onToggleClosed: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
@@ -1712,6 +1736,7 @@ function ProjectRow({
                     open={open}
                     showClosed={showClosed}
                     sessionsFetches={sessionsFetches}
+              sessionsBusy={sessionsBusy}
                     view={view}
                     onView={onView}
                   />
@@ -1769,6 +1794,9 @@ export default function App() {
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionsFetches, setSessionsFetches] = useState(0);
+  // Calls answered, so overlapping calls (the 5 s poll and refreshes after actions) count as in flight until all answer.
+  const [sessionsDone, setSessionsDone] = useState(0);
+  const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
   // The project whose "Add repository…" or Remote Control dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "connect"; id: string } | null>(null);
@@ -1799,7 +1827,9 @@ export default function App() {
   const loadSessions = useCallback(
     () => {
       setSessionsFetches((n) => n + 1);
-      return invoke<Session[]>("list_remote_sessions").then(setSessions, () => setSessions([]));
+      return invoke<Session[]>("list_remote_sessions")
+        .then(setSessions, () => setSessions([]))
+        .finally(() => setSessionsDone((n) => n + 1));
     },
     [],
   );
@@ -2033,6 +2063,7 @@ export default function App() {
               onStartFolder={(path) => startFolder(p, path)}
               showClosed={showClosed.includes(p.id)}
               sessionsFetches={sessionsFetches}
+              sessionsBusy={sessionsBusy}
               onToggleClosed={() => toggleClosed(p.id)}
             />
           ))}
