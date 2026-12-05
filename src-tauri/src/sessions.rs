@@ -45,7 +45,6 @@ pub struct Session {
 pub struct Agent {
     name: String,
     working: bool,
-    fable: bool,
     closed: bool,
     /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
     /// without `.jsonl`. None for a teammate whose transcript was not found.
@@ -81,11 +80,9 @@ pub fn list(claude: &Path) -> Vec<Session> {
                 let (model, working) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
                 s.working = working;
-                let model = model.as_deref();
-                s.fable = is_fable(model);
-                s.agents =
-                    teammates(claude, dir.as_deref(), id, panes.as_ref(), model).unwrap_or_default();
-                let subagents = dir.and_then(|d| subagents(&d, id, model));
+                s.fable = is_fable(model.as_deref());
+                s.agents = teammates(claude, dir.as_deref(), id, panes.as_ref()).unwrap_or_default();
+                let subagents = dir.and_then(|d| subagents(&d, id));
                 s.agents.extend(subagents.unwrap_or_default());
                 s.agents.sort_by_key(|a| a.closed);
             }
@@ -292,7 +289,6 @@ fn teammates(
     dir: Option<&Path>,
     id: &str,
     panes: Option<&HashSet<String>>,
-    session_model: Option<&str>,
 ) -> Option<Vec<Agent>> {
     let team = format!("session-{}", id.get(..8)?);
     let config = read_json(&claude.join("teams").join(&team).join("config.json"))?;
@@ -331,10 +327,6 @@ fn teammates(
         .map(|n| Agent {
             name: n.clone(),
             working: false,
-            // The teammate's own model, from its transcript; its config entry is gone.
-            fable: is_fable(
-                dir.and_then(|d| read_transcript(d, &transcripts[n])?.0).as_deref().or(session_model),
-            ),
             closed: true,
             transcript: Some(transcripts[n].clone()),
         })
@@ -352,7 +344,6 @@ fn teammates(
                 Some(Agent {
                     name: name.to_string(),
                     working: !closed && m["isActive"] == true,
-                    fable: is_fable(m["model"].as_str().or(session_model)),
                     closed,
                     transcript,
                 })
@@ -389,7 +380,7 @@ fn teammate_transcripts(dir: &Path, team: &str, since: SystemTime) -> HashMap<St
 }
 
 /// In-process sub-agents of session `id`, whose project directory is `dir`.
-fn subagents(dir: &Path, id: &str, session_model: Option<&str>) -> Option<Vec<Agent>> {
+fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
     let mut paths: Vec<_> = std::fs::read_dir(dir.join(id).join("subagents"))
         .ok()?
         .flatten()
@@ -418,7 +409,6 @@ fn subagents(dir: &Path, id: &str, session_model: Option<&str>) -> Option<Vec<Ag
                 Some(Agent {
                     name: name.to_string(),
                     working: !closed,
-                    fable: is_fable(m["model"].as_str().or(session_model)),
                     closed,
                     transcript: Some(format!("{id}/subagents/{stem}")),
                 })
