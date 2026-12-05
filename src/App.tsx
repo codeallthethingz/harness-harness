@@ -1514,12 +1514,15 @@ function SettingsForm<T>({
   save,
   onClose,
   children,
+  actions,
 }: {
   title: string;
   load: () => Promise<T>;
   save: (values: T) => Promise<unknown>;
   onClose: () => void;
   children: (values: T | null, set: (values: T) => void) => ReactNode;
+  // Extra controls at the start of the Cancel/Save row.
+  actions?: (values: T | null, set: (values: T) => void) => ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   // Unique, so the app Settings opened over a project's settings (Cmd+,) has its own title.
@@ -1564,6 +1567,7 @@ function SettingsForm<T>({
       {children(values, setValues)}
       {error && <p className="error">{error}</p>}
       <div className="settings-row settings-actions">
+        {actions?.(values, setValues)}
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
@@ -1631,13 +1635,85 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
 
 type ProjectSettings = { instructions: string };
 
-function ProjectSettingsDialog({ project, onClose }: { project: Project; onClose: () => void }) {
+// The prompt that asks an Orchestrator to move a project's instructions into its repository's CLAUDE.md.
+const moveToClaudeMdPrompt = (path: string, text: string) => `Please add the standing instructions below to the CLAUDE.md at the root of the repository in ${path}. Create CLAUDE.md if it does not exist.
+
+Background: the user wrote these instructions in the Harness app, which until now added them to the startup rules of every Claude Code session it started in this project, so you may recognise them from your own rules. They are not in CLAUDE.md yet. The app has now removed them from its settings, so CLAUDE.md will be the only place they live.
+
+- Put each instruction where it fits in the file's existing sections instead of appending everything at the end. Keep the user's wording unless it must change to fit.
+- Leave out anything CLAUDE.md already says.
+- Work as you normally do: make the change on a new branch, open a pull request, and leave the merge to the user.
+
+The instructions are everything between the BEGIN and END lines:
+
+----- BEGIN INSTRUCTIONS -----
+${text}
+----- END INSTRUCTIONS -----`;
+
+// `orchestrators`: the project's folders whose Claude Code session runs in a tmux pane.
+function ProjectSettingsDialog({
+  project,
+  orchestrators,
+  onClose,
+}: {
+  project: Project;
+  orchestrators: { path: string; pane: string }[];
+  onClose: () => void;
+}) {
+  const [choice, setChoice] = useState<string | null>(null);
+  const [moving, setMoving] = useState(false);
+  const [moveError, setMoveError] = useState<string | null>(null);
+  const [moved, setMoved] = useState(false);
+  const target = orchestrators.find((o) => o.path === choice) ?? orchestrators[0];
+
+  async function move(settings: ProjectSettings, setSettings: (s: ProjectSettings) => void) {
+    if (!target) return;
+    setMoving(true);
+    setMoveError(null);
+    setMoved(false);
+    try {
+      await invoke("send_to_pane", { pane: target.pane, text: moveToClaudeMdPrompt(target.path, settings.instructions) });
+    } catch (e) {
+      setMoveError(String(e));
+      setMoving(false);
+      return;
+    }
+    setMoved(true);
+    setSettings({ ...settings, instructions: "" });
+    try {
+      await invoke("save_project_settings", { id: project.id, instructions: "" });
+    } catch (e) {
+      setMoveError(`Sent to the Orchestrator, but clearing the saved instructions failed: ${e}`);
+    }
+    setMoving(false);
+  }
+
   return (
     <SettingsForm
       title={`${project.name} settings`}
       load={() => invoke<ProjectSettings>("get_project_settings", { id: project.id })}
       save={(s) => invoke("save_project_settings", { id: project.id, instructions: s.instructions })}
       onClose={onClose}
+      actions={(settings, setSettings) => (
+        <span className="settings-move">
+          {orchestrators.length > 1 && (
+            <select aria-label="Folder whose CLAUDE.md gets the text" value={target?.path} onChange={(e) => setChoice(e.target.value)}>
+              {orchestrators.map((o) => (
+                <option key={o.path} value={o.path}>
+                  {baseName(o.path)}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            className="close"
+            disabled={!target || !settings?.instructions.trim() || moving}
+            onClick={() => settings && move(settings, setSettings)}
+          >
+            {moving ? "Sending…" : "Move to CLAUDE.md"}
+          </button>
+        </span>
+      )}
     >
       {(settings, setSettings) => (
         <>
@@ -1658,6 +1734,11 @@ function ProjectSettingsDialog({ project, onClose }: { project: Project; onClose
             value={settings?.instructions ?? ""}
             onChange={(e) => settings && setSettings({ ...settings, instructions: e.target.value })}
           />
+          {orchestrators.length === 0 && <p className="muted">Start an Orchestrator in this project to move the text.</p>}
+          <p className="muted" role="status">
+            {moved && "Sent to the Orchestrator. It will open a pull request that adds this to CLAUDE.md."}
+          </p>
+          {moveError && <p className="error">{moveError}</p>}
         </>
       )}
     </SettingsForm>
@@ -2492,7 +2573,13 @@ export default function App() {
           />
         )}
         {dialog?.kind === "settings" && dialogProject && (
-          <ProjectSettingsDialog project={dialogProject} onClose={closeDialog} />
+          <ProjectSettingsDialog
+            project={dialogProject}
+            orchestrators={projectRows(dialogProject).flatMap((r) =>
+              r.folder && r.session?.tmuxPane ? [{ path: r.folder.path, pane: r.session.tmuxPane }] : [],
+            )}
+            onClose={closeDialog}
+          />
         )}
         {selected ? (
           paneContent()
