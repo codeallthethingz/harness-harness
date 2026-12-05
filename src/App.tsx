@@ -607,12 +607,15 @@ function AgentLine({
   closed,
   waiting,
   selected,
+  expanded,
   onSelect,
   icon,
   mark,
 }: Pick<Agent, "name" | "working" | "fable" | "closed"> & {
   waiting?: boolean;
   selected: boolean;
+  // Whether the panel under a session line is open; left out for sub-agent lines.
+  expanded?: boolean;
   onSelect: () => void;
   icon?: ReactNode;
   // Replaces the state mark, for a folder with no Claude session.
@@ -622,6 +625,7 @@ function AgentLine({
     <button
       className={closed ? "line closed" : "line"}
       aria-current={selected ? "true" : undefined}
+      aria-expanded={expanded}
       onClick={onSelect}
     >
       {mark ?? (closed ? (
@@ -1358,6 +1362,8 @@ function ProjectRow({
   const [error, setError] = useState<string | null>(null);
   const [folderError, setFolderError] = useState<{ path: string; message: string } | null>(null);
   const [starting, setStarting] = useState(false);
+  // The view whose session panel the user hid; any new view (a later click) shows it again.
+  const [hidden, setHidden] = useState<View | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const nameFocus = useRefocus();
@@ -1535,6 +1541,7 @@ function ProjectRow({
             const s = r.session;
             const name = s?.name ?? (r.folder ? baseName(r.folder.path) : "Untitled session");
             const errorFor = r.folder && folderError?.path === r.folder.path ? folderError.message : null;
+            const open = !!s && view?.session === r.key && hidden !== view;
             return (
               <li key={r.key}>
                 <div className="row-line" title={r.folder?.path}>
@@ -1545,7 +1552,8 @@ function ProjectRow({
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.tmux ? "Starting" : "Not running"} />}
                     selected={view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined}
-                    onSelect={() => onView({ session: r.key })}
+                    expanded={s ? open : undefined}
+                    onSelect={() => (open ? setHidden(view) : onView({ session: r.key }))}
                   />
                   {r.folder && !r.tmux && (
                     <button
@@ -1563,7 +1571,7 @@ function ProjectRow({
                   <SessionPanel
                     session={s}
                     rowKey={r.key}
-                    open={view?.session === r.key}
+                    open={open}
                     showClosed={showClosed}
                     view={view}
                     onView={onView}
