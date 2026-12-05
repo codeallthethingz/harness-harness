@@ -1,0 +1,366 @@
+:root {
+  color-scheme: dark;
+  --bg: #1c1c1e;
+  --sidebar-bg: #242426;
+  --fg: #e7e5e4;
+  --muted: #a8a29e;
+  --border: #3a3a3c;
+  --hover: #333335;
+  --selected: #1e3a5f;
+  --accent: #60a5fa;
+  --error: #f87171;
+  --menu-bg: #2c2c2e;
+  --ok: #4ade80;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 14px;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 4px 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+button:hover {
+  background: var(--hover);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+input {
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+}
+
+input[aria-invalid="true"] {
+  border-color: var(--error);
+}
+
+.app {
+  display: flex;
+  height: 100vh;
+}
+
+.sidebar {
+  width: 240px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--border);
+}
+
+.sidebar-top {
+  padding: 8px;
+}
+
+.new {
+  width: 100%;
+  border-color: var(--border);
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0 8px;
+}
+
+.sidebar > .list {
+  flex: 1;
+  overflow-y: auto;
+}
+
+.row-main {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.row .name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+span.name {
+  padding: 4px 8px;
+  color: var(--muted);
+}
+
+.name[aria-current="true"] {
+  background: var(--selected);
+}
+
+.more {
+  flex: none;
+  color: var(--muted);
+}
+
+.menu {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 120px;
+  padding: 4px;
+  background: var(--menu-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
+}
+
+.menu .check {
+  display: inline-block;
+  width: 1.2em;
+}
+
+.sessions {
+  list-style: none;
+  margin: 0;
+  padding: 0 8px 4px 24px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.line {
+  display: flex;
+  align-items: center;
+}
+
+.line .orb,
+.line .spinner,
+.line .hourglass {
+  flex: none;
+}
+
+.line .label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fable {
+  flex: none;
+  margin-left: 4px;
+}
+
+.agents {
+  list-style: none;
+  margin: 0;
+  padding-left: 14px;
+  font-size: 11px;
+}
+
+.spinner {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border: 1.5px solid var(--muted);
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Same footprint as .orb so the name does not move. */
+.hourglass {
+  display: inline-block;
+  width: 8px;
+  margin-right: 6px;
+  font-size: 8px;
+  line-height: 1;
+  text-align: center;
+}
+
+/* A full ring, thinner and darker than the spinner's open one. */
+.ring {
+  flex: none;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border: 1px solid #6b6b6e;
+  border-radius: 50%;
+}
+
+.line.closed {
+  opacity: 0.55;
+}
+
+/* A still open ring, still distinct from the filled green dot. */
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+}
+
+.archived {
+  border-top: 1px solid var(--border);
+  padding: 8px 0;
+  max-height: 40%;
+  overflow-y: auto;
+}
+
+.disclosure {
+  margin: 0 8px;
+  color: var(--muted);
+}
+
+.unarchive {
+  flex: none;
+  color: var(--muted);
+}
+
+.field .error,
+.error {
+  margin: 4px 8px;
+  color: var(--error);
+  font-size: 12px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+li.muted {
+  padding: 4px 8px;
+}
+
+.main {
+  flex: 1;
+  padding: 24px 32px;
+  overflow: auto;
+}
+
+.heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.path {
+  margin: 0 0 8px;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.plus {
+  border-color: var(--border);
+  line-height: 1;
+}
+
+.orb {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+.connect {
+  width: 420px;
+  max-width: 90vw;
+  padding: 16px;
+  color: var(--fg);
+  background: var(--menu-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.connect::backdrop {
+  background: rgb(0 0 0 / 0.3);
+}
+
+.connect h2 {
+  margin: 0 0 12px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.connect .list {
+  padding: 0;
+  margin-bottom: 12px;
+}
+
+.session {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.session:hover {
+  background: var(--hover);
+}
+
+.session input {
+  width: auto;
+  flex: none;
+  margin: 0;
+}
+
+.session > span {
+  display: flex;
+  flex-direction: column;
+}
+
+.close {
+  border-color: var(--border);
+}
+
+.main h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.empty {
+  margin-top: 20vh;
+  text-align: center;
+}

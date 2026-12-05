@@ -1,0 +1,189 @@
+//! All database access. Plain functions over a `rusqlite::Connection`, no Tauri,
+//! so a later daemon can use this module directly.
+
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub archived: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Remote Control sessions this project is linked to.
+    pub session_ids: Vec<String>,
+}
+
+pub const MAX_NAME_CHARS: usize = 80;
+
+/// Schema steps in order. Step N (1-based) brings `PRAGMA user_version` to N.
+/// Append new steps; never edit a shipped one.
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE projects (
+        id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );",
+    "ALTER TABLE projects ADD COLUMN session_id TEXT;",
+    "CREATE TABLE project_sessions (
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        session_id TEXT NOT NULL,
+        PRIMARY KEY (project_id, session_id)
+    );
+    INSERT INTO project_sessions (project_id, session_id)
+        SELECT id, session_id FROM projects WHERE session_id IS NOT NULL;
+    ALTER TABLE projects DROP COLUMN session_id;",
+];
+
+const COLUMNS: &str = "id, name, archived, created_at, updated_at";
+
+// ISO 8601 UTC with milliseconds, e.g. 2026-12-05T14:03:07.412Z.
+const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+
+/// Opens (creating if needed) the database at `path` and brings its schema up to date.
+/// Pass ":memory:" for an in-memory database.
+pub fn open(path: impl AsRef<Path>) -> Result<Connection, String> {
+    let mut conn = Connection::open(path).map_err(err)?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+pub fn migrate(conn: &mut Connection) -> Result<(), String> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(err)?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        let tx = conn.transaction().map_err(err)?;
+        tx.execute_batch(sql).map_err(err)?;
+        tx.pragma_update(None, "user_version", i as i64 + 1)
+            .map_err(err)?;
+        tx.commit().map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Trims `name` and checks it is 1 to 80 characters (not bytes).
+pub fn validate_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    match name.chars().count() {
+        0 => Err("Project name cannot be empty.".into()),
+        n if n > MAX_NAME_CHARS => Err(format!(
+            "Project name must be {MAX_NAME_CHARS} characters or fewer (it is {n})."
+        )),
+        _ => Ok(name),
+    }
+}
+
+/// Most recently updated first.
+pub fn list_projects(conn: &Connection, include_archived: bool) -> Result<Vec<Project>, String> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM projects WHERE archived = 0 OR ?1
+         ORDER BY updated_at DESC, rowid DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let rows = stmt
+        .query_map([include_archived], to_project)
+        .map_err(err)?;
+    let projects: Vec<Project> = rows.collect::<Result<_, _>>().map_err(err)?;
+    projects.into_iter().map(|p| with_sessions(conn, p)).collect()
+}
+
+pub fn create_project(conn: &Connection, name: &str) -> Result<Project, String> {
+    let name = validate_name(name)?;
+    let sql = format!(
+        "INSERT INTO projects (id, name, archived, created_at, updated_at)
+         VALUES (?1, ?2, 0, {NOW}, {NOW}) RETURNING {COLUMNS}"
+    );
+    conn.query_row(
+        &sql,
+        params![uuid::Uuid::new_v4().to_string(), name],
+        to_project,
+    )
+    .map_err(err)
+}
+
+pub fn rename_project(conn: &Connection, id: &str, name: &str) -> Result<Project, String> {
+    let name = validate_name(name)?;
+    update(conn, id, "name = ?2", params![id, name])
+}
+
+pub fn archive_project(conn: &Connection, id: &str) -> Result<Project, String> {
+    update(conn, id, "archived = 1", params![id])
+}
+
+pub fn unarchive_project(conn: &Connection, id: &str) -> Result<Project, String> {
+    update(conn, id, "archived = 0", params![id])
+}
+
+/// Links or unlinks one session. Leaves `updated_at` alone so the sidebar order does not change.
+pub fn set_project_session(
+    conn: &Connection,
+    id: &str,
+    session_id: &str,
+    connected: bool,
+) -> Result<Project, String> {
+    let project = conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM projects WHERE id = ?1"),
+            [id],
+            to_project,
+        )
+        .optional()
+        .map_err(err)?
+        .ok_or_else(|| format!("No project with id {id}."))?;
+    let sql = if connected {
+        "INSERT OR IGNORE INTO project_sessions (project_id, session_id) VALUES (?1, ?2)"
+    } else {
+        "DELETE FROM project_sessions WHERE project_id = ?1 AND session_id = ?2"
+    };
+    conn.execute(sql, params![id, session_id]).map_err(err)?;
+    with_sessions(conn, project)
+}
+
+fn update(
+    conn: &Connection,
+    id: &str,
+    set: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Project, String> {
+    let sql =
+        format!("UPDATE projects SET {set}, updated_at = {NOW} WHERE id = ?1 RETURNING {COLUMNS}");
+    let project = conn
+        .query_row(&sql, params, to_project)
+        .optional()
+        .map_err(err)?
+        .ok_or_else(|| format!("No project with id {id}."))?;
+    with_sessions(conn, project)
+}
+
+fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, String> {
+    let mut stmt = conn
+        .prepare("SELECT session_id FROM project_sessions WHERE project_id = ?1 ORDER BY rowid")
+        .map_err(err)?;
+    project.session_ids = stmt
+        .query_map([&project.id], |r| r.get(0))
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+    Ok(project)
+}
+
+fn to_project(row: &Row) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        archived: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        session_ids: Vec::new(),
+    })
+}
+
+fn err(e: rusqlite::Error) -> String {
+    format!("Database error: {e}")
+}
