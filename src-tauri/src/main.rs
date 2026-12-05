@@ -196,6 +196,11 @@ async fn merge_pull_request(cwd: String, number: u32, head: String) -> Result<St
 }
 
 #[tauri::command]
+async fn clean_up_merged(cwd: String, number: u32) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git::clean_up_merged(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn approve_pull_request(cwd: String, number: u32) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || git::approve_pull_request(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
 }
@@ -313,6 +318,7 @@ fn main() {
             open_pull_request,
             open_url,
             merge_pull_request,
+            clean_up_merged,
             approve_pull_request,
             add_reviewer_and_approve,
             markdown_files,
