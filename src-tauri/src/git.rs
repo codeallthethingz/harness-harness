@@ -239,8 +239,7 @@ fn clean_up_pull_request(cwd: &Path, pr: &Value, head: &str) -> String {
 
 /// After the merge of `branch` at `head`: fast-forwards the local default branch, deletes `branch` on
 /// GitHub if its tip there is still `head`, removes a clean working tree that has it checked out, and deletes the local branch if its
-/// tip is still `head`. A folder on `branch` is switched to the default branch only if that tip is
-/// `head`. Never forces anything, so uncommitted or unmerged work stays. Returns a note
+/// tip is `head` or an ancestor of it (no commits of its own). A folder on `branch` is switched to the default branch only then. Never forces anything, so uncommitted or unmerged work stays. Returns a note
 /// for each step left undone.
 fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool) -> Vec<String> {
     let mut notes = Vec::new();
@@ -253,7 +252,15 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
     // None if there is no local branch. Checked before anything else, so a branch with commits made
     // after the merge is never switched away from.
     let tip = git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok();
-    let tip_merged = tip.as_ref().is_some_and(|t| !head.is_empty() && t.trim().eq_ignore_ascii_case(head));
+    // After "Update and merge" the tip is behind `head`, a commit GitHub made, so `head` is fetched
+    // (by commit, so a fork's works too) before the branch on GitHub is deleted; if that fails, only an equal tip counts.
+    let tip_merged = tip.as_ref().is_some_and(|t| {
+        let t = t.trim();
+        !head.is_empty()
+            && (t.eq_ignore_ascii_case(head)
+                || (git(&["cat-file", "-e", &format!("{head}^{{commit}}")]).is_ok() || git(&["fetch", "--quiet", "origin", head]).is_ok())
+                    && git(&["merge-base", "--is-ancestor", t, head]).is_ok())
+    });
 
     // 1. The local default branch: fast-forward only, never a merge commit.
     let updated = if current == default {
@@ -291,7 +298,7 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         }
     }
 
-    // 3. The local branch, only if its tip is the merged commit.
+    // 3. The local branch, only if its tip is the merged commit or an ancestor of it.
     if tip.is_none() {
         return notes; // No local branch.
     }

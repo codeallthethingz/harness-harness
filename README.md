@@ -210,8 +210,8 @@ above, with the new head commit. It stops without merging, and the view shows wh
 request gets conflicts, a check fails, it is closed or merged elsewhere, or the checks finish and
 GitHub still refuses (for example because the update dismissed an approval). If the update itself
 fails, its error shows under the buttons. Leaving the pull request view stops the wait; nothing is
-merged later. After such a merge the local branch is kept and the folder stays on it, because its
-tip is the commit before the update, not the merged one.
+merged later. The tidy-up treats a local branch whose tip is an ancestor of the merged commit (as
+it is after an update) the same as one whose tip is the merged commit.
 
 When GitHub says your review of the pull request is requested (`gh pr list --search review-requested:@me`,
 which includes requests to a team you are on), an "LGTM" button approves it in one click with
