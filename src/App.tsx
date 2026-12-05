@@ -413,6 +413,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   const [openError, setOpenError] = useState<string | null>(null);
   const [merge, setMerge] = useState<"idle" | "confirm" | "merging" | "merged">("idle");
   const [mergeError, setMergeError] = useState<string | null>(null);
+  const [mergeNote, setMergeNote] = useState("");
   const mergeFocus = useRefocus();
   const [approve, setApprove] = useState<"idle" | "approving" | "approved">("idle");
   const [approveError, setApproveError] = useState<string | null>(null);
@@ -425,7 +426,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
 
   if (pr === null) return <p className="muted">Loading…</p>;
   if (typeof pr === "string") return <p className="muted">{pr}</p>;
-  if (merge === "merged" || pr.state === "MERGED") return <p className="muted">This pull request was merged.</p>;
+  if (merge === "merged" || pr.state === "MERGED") return <p className="muted">This pull request was merged. {mergeNote}</p>;
   if (pr.state !== "OPEN") return <p className="muted">This pull request is no longer open.</p>;
 
   // UNKNOWN mergeability (GitHub still computing it after a push) leaves the button enabled.
@@ -445,8 +446,11 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   const doMerge = () => {
     setMerge("merging");
     setMergeError(null);
-    invoke("merge_pull_request", { cwd, number, head: pr.headRefOid }).then(
-      () => setMerge("merged"),
+    invoke<string>("merge_pull_request", { cwd, number, head: pr.headRefOid }).then(
+      (note) => {
+        setMergeNote(note);
+        setMerge("merged");
+      },
       (e) => {
         setMergeError(String(e));
         mergeFocus.arm();

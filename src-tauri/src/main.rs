@@ -191,7 +191,7 @@ async fn pull_request_diff(cwd: String, number: u32) -> Result<serde_json::Value
 }
 
 #[tauri::command]
-async fn merge_pull_request(cwd: String, number: u32, head: String) -> Result<(), String> {
+async fn merge_pull_request(cwd: String, number: u32, head: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || git::merge_pull_request(Path::new(&cwd), number, &head)).await.map_err(|e| e.to_string())?
 }
 

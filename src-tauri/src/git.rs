@@ -37,9 +37,7 @@ pub fn repo(cwd: &Path) -> Result<Repo, String> {
         .skip(1)
         .map(|path| Worktree { path: path.into() })
         .collect();
-    let default = run("git", cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .ok()
-        .and_then(|r| r.trim().strip_prefix("origin/").map(String::from));
+    let default = default_branch(cwd);
     let is_default = |l: &str| match &default {
         Some(d) => l == d,
         None => l == "main" || l == "master",
@@ -51,6 +49,13 @@ pub fn repo(cwd: &Path) -> Result<Repo, String> {
         .map(|l| Branch { name: l.into() })
         .collect();
     Ok(Repo { worktrees, branches })
+}
+
+/// The branch `origin/HEAD` points at, if that ref is set.
+fn default_branch(cwd: &Path) -> Option<String> {
+    run("git", cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .ok()
+        .and_then(|r| r.trim().strip_prefix("origin/").map(String::from))
 }
 
 /// Open pull requests as `gh` returns them (number, title, headRefName, url), with `checks` in place
@@ -176,20 +181,103 @@ pub fn add_reviewer_and_approve(cwd: &Path, number: u32) -> Result<(), String> {
     approve_pull_request(cwd, number)
 }
 
-/// Squash-merges the pull request on GitHub. No --delete-branch: it also switches the local checkout,
-/// which would change files under a running session. `head` is the commit whose diff was shown;
-/// GitHub refuses the merge if the branch has moved past it.
-pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<(), String> {
+/// Squash-merges the pull request on GitHub, then tidies the local repository (see `clean_up`) and
+/// returns a note on whatever clean-up was left undone, empty if none. `head` is the commit whose diff
+/// was shown; GitHub refuses the merge if the branch has moved past it.
+///
+/// Not `gh pr merge --delete-branch`: it deletes the local branch with `git branch -D` even when that
+/// branch has commits the pull request lacks.
+pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<String, String> {
     if !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid head commit.".into());
     }
-    run("gh", cwd, &["pr", "merge", &number.to_string(), "--squash", "--match-head-commit", head]).map(|_| ()).map_err(|e| {
+    let n = number.to_string();
+    run("gh", cwd, &["pr", "merge", &n, "--squash", "--match-head-commit", head]).map_err(|e| {
         if e.contains("Head branch was modified") {
-            "The branch has new commits. Review the updated changes, then merge again.".into()
+            "The branch has new commits. Review the updated changes, then merge again.".to_string()
         } else {
             e
         }
-    })
+    })?;
+    // The merge is done; from here on a failure only adds to the note.
+    let pr = run("gh", cwd, &["pr", "view", &n, "--json", "headRefName,baseRefName,isCrossRepository"])
+        .ok()
+        .and_then(|out| serde_json::from_str::<Value>(&out).ok());
+    let Some(pr) = pr else {
+        return Ok("The branch was not cleaned up: GitHub did not say which branch it was.".into());
+    };
+    let s = |k: &str| pr[k].as_str().unwrap_or("").to_string();
+    // Without origin/HEAD, the branch the pull request went into stands in for the default branch.
+    let default = default_branch(cwd).unwrap_or_else(|| s("baseRefName"));
+    Ok(clean_up(cwd, &s("headRefName"), &default, head, pr["isCrossRepository"] == true).join(" "))
+}
+
+/// After the merge of `branch` at `head`: fast-forwards the local default branch, deletes `branch` on
+/// GitHub, removes a clean working tree that has it checked out, and deletes the local branch if its
+/// tip is still `head`. Never forces anything, so uncommitted or unmerged work stays. Returns a note
+/// for each step left undone.
+fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    if branch.is_empty() || default.is_empty() || branch == default {
+        return vec!["The branch was not cleaned up: its name or the default branch's is unknown.".into()];
+    }
+    let git = |args: &[&str]| run("git", cwd, args);
+    let current = git(&["branch", "--show-current"]).unwrap_or_default().trim().to_string();
+    let clean = git(&["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|s| s.is_empty());
+
+    // 1. The local default branch: fast-forward only, never a merge commit.
+    let updated = if current == default {
+        git(&["fetch", "origin", default]).and_then(|_| git(&["merge", "--ff-only", &format!("origin/{default}")]))
+    } else if current == branch && clean {
+        git(&["fetch", "origin", default])
+            .and_then(|_| git(&["checkout", default]))
+            .and_then(|_| git(&["merge", "--ff-only", &format!("origin/{default}")]))
+    } else {
+        // Refused by git if the default branch is checked out in another working tree or has diverged.
+        git(&["fetch", "origin", &format!("{default}:{default}")])
+    };
+    if updated.is_err() {
+        notes.push(format!("The local `{default}` was not updated: it has diverged from GitHub's or is checked out elsewhere."));
+    }
+
+    // 2. The branch on GitHub. A fork's branch is not on origin; GitHub may already have deleted it.
+    if !from_fork {
+        let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{branch}");
+        if let Err(e) = run("gh", cwd, &["api", "-X", "DELETE", &path]) {
+            if !e.contains("Reference does not exist") {
+                notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}"));
+            }
+        }
+    }
+
+    // 3. The local branch, only if its tip is the merged commit.
+    let Ok(tip) = git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]) else {
+        return notes; // No local branch.
+    };
+    if !tip.trim().eq_ignore_ascii_case(head) {
+        notes.push(format!("The local branch `{branch}` was kept: it has commits that are not in the pull request."));
+        return notes;
+    }
+    let now = git(&["branch", "--show-current"]).unwrap_or_default();
+    if now.trim() == branch {
+        notes.push(format!("The local branch `{branch}` was kept: it is still checked out in this folder."));
+        return notes;
+    }
+    // 4. A linked working tree with the branch checked out goes first; without --force git refuses
+    // if it has uncommitted or untracked files. The first entry is the main working tree, never removed.
+    let list = git(&["worktree", "list", "--porcelain"]).unwrap_or_default();
+    let target = format!("branch refs/heads/{branch}");
+    for entry in list.split("\n\n").skip(1).filter(|e| e.lines().any(|l| l == target)) {
+        let Some(path) = entry.lines().find_map(|l| l.strip_prefix("worktree ")) else { continue };
+        if git(&["worktree", "remove", path]).is_err() {
+            notes.push(format!("The working tree at {path} and its branch `{branch}` were kept: it has uncommitted changes."));
+            return notes;
+        }
+    }
+    if let Err(e) = git(&["branch", "-D", branch]) {
+        notes.push(format!("The local branch `{branch}` was not deleted: {e}"));
+    }
+    notes
 }
 
 /// The pull request's GitHub page, asked of `gh` rather than taken from the window, so only that is opened.
