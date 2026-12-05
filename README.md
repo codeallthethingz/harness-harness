@@ -156,6 +156,24 @@ Limits:
 - Sessions you start yourself and link with "Add Remote Control session…" never get the
   rules or the starting model; only folders the app starts do.
 
+## Project settings
+
+"Project settings…" in a project's `…` menu opens that project's settings, which work like
+Settings: Save (or Cmd/Ctrl+Enter) stores them, Cancel (or Escape) throws away unsaved edits.
+
+- **Project-specific instructions**: text given to the Orchestrator (the Claude Code session the
+  app starts in a folder, which talks to you and hands work to sub-agents) of every session started
+  in this project's folders, after the rules from Settings, under the heading
+  `## Instructions for this project`. Empty by default. Leading and trailing blank space is removed
+  on save.
+
+The instructions are stored in the `settings` table of `harness.db`. When a project has
+instructions, starting one of its folders writes the rules and the instructions to
+`rules-<project id>.md` next to `harness.db` and passes that file instead of `rules.md`, so
+projects never overwrite each other's file. The instructions are passed even when the rules in
+Settings are empty. Like the rules, they are read once when a session starts: sessions already
+running keep the instructions they were started with.
+
 ## Session and sub-agent panes
 
 Only the selected project lists its running sessions in the sidebar; selecting another project
@@ -253,7 +271,7 @@ which includes requests to a team you are on), an "LGTM" button approves it in o
 On an open pull request you did not write and were not asked to review, the button reads "Add me as reviewer and LGTM":
 it runs `gh pr edit <number> --add-reviewer <your login>` (the login from `gh api user`), then the same approval, and stops if adding you fails.
 
-"Request changes" asks what should change and types it into the session's main agent, prefixed with
+"Request changes" asks what should change and types it into the session's Orchestrator, prefixed with
 `In pull request #<number> (<title>, branch <branch>): `, as the Markdown file view's button does.
 
 Limits:
@@ -288,7 +306,7 @@ is loaded from the network. Clicking an `http://` or `https://` link opens it in
 browser; other links do nothing.
 
 **Request changes** asks what should change and types `In <path of the file>: <what you wrote>` into
-the session's main agent, then presses Enter. The text goes to the agent's own tmux pane, not to the
+the session's Orchestrator, then presses Enter. The text goes to the Orchestrator's own tmux pane, not to the
 pane that is active in its window, so teammates in other panes never receive it. The button is
 turned off when the session is not running in tmux.
 
@@ -315,7 +333,7 @@ Every control can be reached with Tab.
 - **Project row**: Enter selects it and, like a click, shows its first session, moving focus into
   that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
   row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
-  session…, Add Claude cloud session…, Archive, Show recently closed and Only pull requests with a working tree, Enter chooses, Escape closes.
+  session…, Add Claude cloud session…, Project settings…, Archive, Show recently closed and Only pull requests with a working tree, Enter chooses, Escape closes.
 - **Rename**: F2 on a project's name, or double-clicking it, starts a rename. Enter or clicking out
   of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
   and keeps the field open; clicking out with an empty or unchanged name keeps the old name.
@@ -327,5 +345,7 @@ Every control can be reached with Tab.
   the sidebar (or use tmux's own keys) to leave it.
 - **Settings**: Cmd+, (Ctrl+, elsewhere) from anywhere, or the "Settings" button at the bottom
   of the sidebar. Escape cancels, Cmd/Ctrl+Enter saves, and focus returns where it was.
+- **Project settings…**: focus starts in the instructions field; Escape cancels, Cmd/Ctrl+Enter
+  saves, and focus returns to the project's `…` button.
 - **Archived**: Enter on the "Archived" heading expands or collapses the list; each archived
   project has an Unarchive button.
