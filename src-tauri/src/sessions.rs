@@ -29,9 +29,6 @@ pub struct Session {
     /// The tmux session name from `tmux`, which the terminal pane attaches to.
     #[serde(skip_deserializing)]
     tmux_session: Option<String>,
-    /// The session's own (lead) tmux pane id from `tmux`, such as `%62`.
-    #[serde(skip_deserializing)]
-    tmux_pane: Option<String>,
     #[serde(skip_deserializing)]
     working: bool,
     #[serde(skip_deserializing)]
@@ -71,7 +68,6 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .filter(|s| s.bridge_session_id.is_some() && is_running(s.pid))
         .map(|mut s| {
             s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
-            s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit_once('.')).map(|(_, p)| p.to_string());
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
                 let (model, working) =

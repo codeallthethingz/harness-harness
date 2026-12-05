@@ -78,11 +78,6 @@ fn capture_pane(pane: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn crop_rows(pane: String) -> Result<u16, String> {
-    terminal::crop_rows(&pane)
-}
-
-#[tauri::command]
 fn open_terminal(
     terms: State<Terminals>,
     id: String,
@@ -137,7 +132,6 @@ fn main() {
             list_remote_sessions,
             transcript_log,
             capture_pane,
-            crop_rows,
             open_terminal,
             write_terminal,
             resize_terminal,
