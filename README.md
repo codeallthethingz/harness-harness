@@ -217,6 +217,10 @@ requests. If the update fails, its error shows under the buttons and nothing els
 update worked but auto-merge could not be switched on, the error says the branch was updated but
 the merge was not scheduled.
 
+Beside it, an "Update branch" button runs only `gh pr update-branch <number>`, without a
+confirmation, shows "Updating the branch…" while it runs, then reloads the pull request; it never
+merges or schedules a merge. Its error shows under the buttons.
+
 When the repository does not allow auto-merge (GitHub answers "Auto merge is not allowed for this
 repository"), the view waits instead: it reloads the pull request every 5 seconds, showing
 "Updating the branch…" and then "Waiting for checks…", and once the checks have finished and GitHub

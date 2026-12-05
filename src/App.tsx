@@ -558,6 +558,23 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
                 <button ref={mergeFocus.ref} className="primary" disabled={blocked !== null} onClick={() => setMerge("confirm")}>
                   {behind ? "Update and merge" : "Merge pull request"}
                 </button>
+                {behind && (
+                  <button
+                    onClick={() => {
+                      // "updating" hides both buttons until this returns.
+                      setMerge("updating");
+                      setMergeError(null);
+                      invoke("update_pull_request_branch", { cwd, number })
+                        .catch((e) => setMergeError(String(e)))
+                        .finally(() => {
+                          setMerge("idle");
+                          setReload((n) => n + 1);
+                        });
+                    }}
+                  >
+                    Update branch
+                  </button>
+                )}
                 {blocked && <span className="muted">{blocked}</span>}
               </>
             ) : merge === "updating" || merge === "waiting" ? (

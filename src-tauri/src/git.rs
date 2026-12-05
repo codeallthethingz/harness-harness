@@ -162,14 +162,18 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
 
 /// Merges the base branch into the pull request's branch on GitHub, for a base branch whose rules
 /// require pull requests to be up to date before they merge.
-/// Then asks GitHub to squash-merge it with auto-merge, which merges at once if nothing is pending
+pub fn update_pull_request_branch(cwd: &Path, number: u32) -> Result<(), String> {
+    run("gh", cwd, &["pr", "update-branch", &number.to_string()]).map(|_| ())
+}
+
+/// `update_pull_request_branch`, then asks GitHub to squash-merge it with auto-merge, which merges at once if nothing is pending
 /// and otherwise when the requirements are met, so the merge happens even if the app is closed.
 /// `head` is the head commit the view showed. Returns "merged" with the clean-up note (see
 /// `merge_pull_request`), "scheduled" if GitHub will merge it later, or "wait" if the repository
 /// does not allow auto-merge, so the view waits and merges itself.
 pub fn update_and_merge(cwd: &Path, number: u32, head: &str) -> Result<Value, String> {
     let n = number.to_string();
-    run("gh", cwd, &["pr", "update-branch", &n])?;
+    update_pull_request_branch(cwd, number)?;
     let not_scheduled = |e: String| format!("The branch was updated but the merge was not scheduled: {e}");
     // GitHub may take a moment to show the commit the update made.
     let mut new_head = String::new();
