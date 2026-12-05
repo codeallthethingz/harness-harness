@@ -31,6 +31,8 @@ type Session = {
   name: string | null;
   cwd: string;
   working: boolean;
+  // Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
+  asking: boolean;
   sessionId: string | null;
   // The tmux session Claude Code runs in, or null when it is not inside tmux.
   tmuxSession: string | null;
@@ -708,7 +710,9 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   );
 }
 
-const Orb = () => <span className="orb" role="img" aria-label="Connected" />;
+const Orb = ({ asking }: { asking: boolean }) => (
+  <span className={asking ? "orb asking" : "orb"} role="img" aria-label={asking ? "Waiting for your answer" : "Connected"} />
+);
 
 // A session or sub-agent line in the sidebar; the name truncates, the marks do not.
 function AgentLine({
@@ -1926,7 +1930,7 @@ function ProjectRow({
               }
             }}
           >
-            {rows.some((r) => r.session) && <Orb />}
+            {rows.some((r) => r.session) && <Orb asking={rows.some((r) => r.session?.asking)} />}
             {project.name}
           </button>
         )}

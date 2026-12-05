@@ -11,6 +11,7 @@
   --error: #f87171;
   --menu-bg: #2c2c2e;
   --ok: #4ade80;
+  --ok-light: #bbf7d0;
   /* Failed CI checks: amber, apart from the --error red of app errors and the pastel rows. */
   --warn: #f59e0b;
   /* Session panel: group headings a touch darker than the sidebar, and one pastel or gray per kind of row. */
@@ -964,6 +965,25 @@ li.muted {
   margin-right: 6px;
   border-radius: 50%;
   background: var(--ok);
+}
+
+/* The Orchestrator is waiting on an answer. */
+.orb.asking {
+  animation: ask 1.5s ease-in-out infinite;
+}
+
+@keyframes ask {
+  50% {
+    background: var(--ok-light);
+  }
+}
+
+/* Here rather than in the reduced-motion block above, which this file order would override. */
+@media (prefers-reduced-motion: reduce) {
+  .orb.asking {
+    animation: none;
+    background: var(--ok-light);
+  }
 }
 
 .connect {
