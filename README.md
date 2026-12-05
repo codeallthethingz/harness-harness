@@ -78,8 +78,12 @@ To change the schema, append a new step to that list; do not edit steps that hav
 Each project row in the sidebar has a `…` button. Its menu opens to the right of the sidebar, level
 with the row, so it does not cover the sidebar. Below a line under its actions are three on/off
 switches, each remembered for that project: "Show recently closed agents", "Only Relevant PRs" and
-"Production Quality". "Production Quality" does nothing yet; it only remembers whether it is on.
-Choosing an action or flipping a switch closes the menu.
+a third that reads "Prototype", the switch, then "Production" (off is Prototype, on is Production).
+Its "?" button shows an explanation under it: Prototype means very fast changes with no testing,
+Production means fully production-grade code with pull requests that do not need human review. The
+third switch does nothing yet; it only remembers whether it is on.
+Choosing an action closes the menu; flipping a switch leaves it open. A click anywhere outside the
+menu closes it and does nothing else.
 
 A project can have folders. "Add folder…" in a project's `…` menu opens the system folder picker;
 the folder is saved with the project (table `project_folders`) and Claude Code is started in it
@@ -362,7 +366,7 @@ Every control can be reached with Tab.
   that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
   row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
   session…, Add Claude cloud session…, Project settings…, Archive, and the switches Show recently closed agents, Only Relevant PRs and
-  Production Quality; Enter chooses or flips a switch, Escape closes.
+  Prototype/Production, and the "?" after it; Enter chooses an action, flips a switch or shows the explanation (the menu stays open for the last two), Escape or Tab closes.
 - **Rename**: F2 on a project's name, or double-clicking it, starts a rename. Enter or clicking out
   of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
   and keeps the field open; clicking out with an empty or unchanged name keeps the old name.

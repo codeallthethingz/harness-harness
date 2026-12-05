@@ -2080,6 +2080,7 @@ function ProjectRow({
 }) {
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [qualityHelp, setQualityHelp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [folderError, setFolderError] = useState<{ path: string; message: string } | null>(null);
   const [starting, setStarting] = useState(false);
@@ -2106,6 +2107,7 @@ function ProjectRow({
     return () => {
       sidebar.removeEventListener("scroll", close, true);
       window.removeEventListener("resize", close);
+      setQualityHelp(false);
     };
   }, [menuOpen]);
 
@@ -2211,12 +2213,29 @@ function ProjectRow({
           aria-label={`Actions for ${project.name}`}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
-          // Keep focus in the open menu so its blur handler does not close it before this click toggles it.
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => (menuOpen ? closeMenu() : setMenuOpen(true))}
+          onClick={() => setMenuOpen(true)}
         >
           …
         </button>
+        {menuOpen && (
+          // Takes every click outside the open menu, the … button's included: it only closes the menu.
+          <div
+            className="menu-backdrop"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              closeMenu();
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              closeMenu();
+            }}
+          />
+        )}
         {menuOpen && (
           <div
             ref={menu}
@@ -2224,8 +2243,9 @@ function ProjectRow({
             aria-label={`Actions for ${project.name}`}
             className="menu"
             onKeyDown={onMenuKeyDown}
-            // WebKit does not focus buttons on click, so stop mousedown from blurring the menu first.
+            // Mousedown would blur the menu (WebKit does not focus a clicked button), so keep focus where it is.
             onMouseDown={(e) => e.preventDefault()}
+            // Tab or Shift+Tab out of the menu, or the window losing focus, closes it.
             onBlur={(e) => {
               if (!menu.current?.contains(e.relatedTarget as Node | null)) setMenuOpen(false);
             }}
@@ -2282,9 +2302,9 @@ function ProjectRow({
               role="menuitemcheckbox"
               aria-checked={showClosed}
               tabIndex={-1}
-              onClick={() => {
+              onClick={(e) => {
                 onToggleClosed();
-                closeMenu();
+                e.currentTarget.focus();
               }}
             >
               Show recently closed agents
@@ -2294,26 +2314,51 @@ function ProjectRow({
               role="menuitemcheckbox"
               aria-checked={worktreePrsOnly}
               tabIndex={-1}
-              onClick={() => {
+              onClick={(e) => {
                 onToggleWorktreePrs();
-                closeMenu();
+                e.currentTarget.focus();
               }}
             >
               Only Relevant PRs
               <span className="switch" aria-hidden="true" />
             </button>
-            <button
-              role="menuitemcheckbox"
-              aria-checked={productionQuality}
-              tabIndex={-1}
-              onClick={() => {
-                onToggleProductionQuality();
-                closeMenu();
-              }}
-            >
-              Production Quality
-              <span className="switch" aria-hidden="true" />
-            </button>
+            {/* A row holding two menu items, since the "?" cannot be a button inside the switch's button. */}
+            <div role="none" className="quality-row">
+              <button
+                role="menuitemcheckbox"
+                aria-checked={productionQuality}
+                aria-label="Production quality"
+                aria-describedby={qualityHelp ? `quality-help-${project.id}` : undefined}
+                tabIndex={-1}
+                onClick={(e) => {
+                  onToggleProductionQuality();
+                  e.currentTarget.focus();
+                }}
+              >
+                <span className={productionQuality ? "off" : undefined}>Prototype</span>
+                <span className="switch" aria-hidden="true" />
+                <span className={productionQuality ? undefined : "off"}>Production</span>
+              </button>
+              <button
+                role="menuitem"
+                className="help"
+                aria-label="What does this switch do?"
+                aria-expanded={qualityHelp}
+                tabIndex={-1}
+                onClick={(e) => {
+                  setQualityHelp(!qualityHelp);
+                  e.currentTarget.focus();
+                }}
+              >
+                ?
+              </button>
+            </div>
+            {qualityHelp && (
+              <p id={`quality-help-${project.id}`} className="menu-note">
+                Prototype: very fast changes with no testing. Production: fully production-grade code, with pull
+                requests that do not need human review. This switch does not change anything yet.
+              </p>
+            )}
           </div>
         )}
       </div>
