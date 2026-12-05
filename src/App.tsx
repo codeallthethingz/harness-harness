@@ -953,8 +953,21 @@ function Group({ text, fetches, busy, children }: { text: string; fetches: numbe
   );
 }
 
-// The last pull request list per folder, so a panel shows it at once; in memory only.
-const prCache = new Map<string, PullRequest[]>();
+// The last pull request list per folder, so a panel shows it at once, also after a restart.
+// Stored lists of another shape (an older version of the app) are dropped, as is unreadable data.
+// shortcut: a folder that no longer exists keeps its entry (a few hundred bytes); prune if that grows.
+const PR_CACHE_KEY = "pullRequests";
+const prCache = new Map<string, PullRequest[]>(
+  (() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(PR_CACHE_KEY) ?? "{}");
+      const ok = (p: any) => typeof p?.number === "number" && typeof p.checks?.state === "string" && Array.isArray(p.checks.failing);
+      return Object.entries(v ?? {}).filter((e): e is [string, PullRequest[]] => Array.isArray(e[1]) && e[1].every(ok));
+    } catch {
+      return [];
+    }
+  })(),
+);
 
 // Slides open under the selected session: its agents, the pull requests of the repository at its
 // folder, the Markdown and CLAUDE.md files of the folder, then the repository's branches (less
@@ -1005,10 +1018,10 @@ function SessionPanel({
         .then(
           (r) => {
             // A pull request gone from the list may have been merged elsewhere: tidy up after it as the
-            // Merge button does. shortcut: only notices pull requests cached during this run of the app
-            // while a panel for the folder is fetching, so a merge while the app is closed is not cleaned
-            // up; a merge from the app's own button also comes through here once and finds nothing left.
-            // Fetch the open pull requests at app start instead if missed merges ever matter.
+            // Merge button does. The cached list survives a restart, so a merge while the app was closed
+            // is cleaned up on the folder's first fetch. shortcut: only for pull requests in the last list
+            // stored for the folder, and only once a panel for it is fetching; a merge from the app's own
+            // button also comes through here once and finds nothing left.
             for (const old of prCache.get(cwd) ?? []) {
               if (r.some((p) => p.number === old.number)) continue;
               invoke<string>("clean_up_merged", { cwd, number: old.number }).then(
@@ -1017,6 +1030,9 @@ function SessionPanel({
               );
             }
             prCache.set(cwd, r);
+            try {
+              localStorage.setItem(PR_CACHE_KEY, JSON.stringify(Object.fromEntries(prCache)));
+            } catch {}
             if (!stopped) setPrsError(null);
           },
           (e) => !stopped && setPrsError(String(e)),
