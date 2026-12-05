@@ -20,22 +20,32 @@ pub struct Branch {
     name: String,
 }
 
+/// The repository's working trees and its local branches, less the default branch.
 #[derive(Serialize)]
 pub struct Repo {
     worktrees: Vec<Worktree>,
     branches: Vec<Branch>,
 }
 
+/// The default branch is the one `origin/HEAD` points at; without that ref (no remote, or never set),
+/// `main` and `master` are both taken as default.
 pub fn repo(cwd: &Path) -> Result<Repo, String> {
     let worktrees = run("git", cwd, &["worktree", "list", "--porcelain"])?
         .lines()
         .filter_map(|l| l.strip_prefix("worktree "))
         .map(|path| Worktree { path: path.into() })
         .collect();
+    let default = run("git", cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .ok()
+        .and_then(|r| r.trim().strip_prefix("origin/").map(String::from));
+    let is_default = |l: &str| match &default {
+        Some(d) => l == d,
+        None => l == "main" || l == "master",
+    };
     let branches = run("git", cwd, &["branch", "--format=%(refname:short)"])?
         .lines()
         // Skips the "(HEAD detached at …)" line git adds when no branch is checked out.
-        .filter(|l| !l.is_empty() && !l.starts_with('('))
+        .filter(|l| !l.is_empty() && !l.starts_with('(') && !is_default(l))
         .map(|l| Branch { name: l.into() })
         .collect();
     Ok(Repo { worktrees, branches })
