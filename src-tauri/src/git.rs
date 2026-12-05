@@ -13,6 +13,8 @@ use serde_json::Value;
 #[derive(Serialize)]
 pub struct Worktree {
     path: String,
+    /// The branch checked out there; None when the working tree is detached.
+    branch: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -30,12 +32,16 @@ pub struct Repo {
 /// The default branch is the one `origin/HEAD` points at; without that ref (no remote, or never set),
 /// `main` and `master` are both taken as default.
 pub fn repo(cwd: &Path) -> Result<Repo, String> {
+    // Porcelain output is one blank-line-separated block per working tree.
     let worktrees = run("git", cwd, &["worktree", "list", "--porcelain"])?
-        .lines()
-        .filter_map(|l| l.strip_prefix("worktree "))
+        .split("\n\n")
+        .filter_map(|b| {
+            let path = b.lines().find_map(|l| l.strip_prefix("worktree "))?;
+            let branch = b.lines().find_map(|l| l.strip_prefix("branch refs/heads/")).map(String::from);
+            Some(Worktree { path: path.into(), branch })
+        })
         // The first entry is always the main working tree (or the bare directory); only linked ones are listed.
         .skip(1)
-        .map(|path| Worktree { path: path.into() })
         .collect();
     let default = default_branch(cwd);
     let is_default = |l: &str| match &default {
