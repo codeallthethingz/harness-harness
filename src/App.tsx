@@ -1571,6 +1571,7 @@ function ProjectRow({
             const name = s?.name ?? (r.folder ? baseName(r.folder.path) : "Untitled session");
             const errorFor = r.folder && folderError?.path === r.folder.path ? folderError.message : null;
             const open = !!s && view?.session === r.key && hidden !== view;
+            const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined;
             return (
               <li key={r.key}>
                 <div className="row-line" title={r.folder?.path}>
@@ -1580,9 +1581,9 @@ function ProjectRow({
                     fable={!!s?.fable}
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.tmux ? "Starting" : "Not running"} />}
-                    selected={view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined}
+                    selected={selected}
                     expanded={s ? open : undefined}
-                    onSelect={() => (open ? setHidden(view) : onView({ session: r.key }))}
+                    onSelect={() => (open && selected ? setHidden(view) : onView({ session: r.key }))}
                   />
                   {r.folder && !r.tmux && (
                     <button
