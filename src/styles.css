@@ -199,6 +199,13 @@ span.name {
   box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
 }
 
+/* Under the open menu, over everything else (the terminal's layers reach z-index 11). */
+.menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 99;
+}
+
 .menu hr {
   margin: 4px 0;
   border: 0;

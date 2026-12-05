@@ -2211,12 +2211,29 @@ function ProjectRow({
           aria-label={`Actions for ${project.name}`}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
-          // Keep focus in the open menu so its blur handler does not close it before this click toggles it.
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => (menuOpen ? closeMenu() : setMenuOpen(true))}
+          onClick={() => setMenuOpen(true)}
         >
           …
         </button>
+        {menuOpen && (
+          // Takes every click outside the open menu, the … button's included: it only closes the menu.
+          <div
+            className="menu-backdrop"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              closeMenu();
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              closeMenu();
+            }}
+          />
+        )}
         {menuOpen && (
           <div
             ref={menu}
@@ -2224,8 +2241,9 @@ function ProjectRow({
             aria-label={`Actions for ${project.name}`}
             className="menu"
             onKeyDown={onMenuKeyDown}
-            // WebKit does not focus buttons on click, so stop mousedown from blurring the menu first.
+            // Mousedown would blur the menu (WebKit does not focus a clicked button), so keep focus where it is.
             onMouseDown={(e) => e.preventDefault()}
+            // Tab or Shift+Tab out of the menu, or the window losing focus, closes it.
             onBlur={(e) => {
               if (!menu.current?.contains(e.relatedTarget as Node | null)) setMenuOpen(false);
             }}
@@ -2282,9 +2300,9 @@ function ProjectRow({
               role="menuitemcheckbox"
               aria-checked={showClosed}
               tabIndex={-1}
-              onClick={() => {
+              onClick={(e) => {
                 onToggleClosed();
-                closeMenu();
+                e.currentTarget.focus();
               }}
             >
               Show recently closed agents
@@ -2294,9 +2312,9 @@ function ProjectRow({
               role="menuitemcheckbox"
               aria-checked={worktreePrsOnly}
               tabIndex={-1}
-              onClick={() => {
+              onClick={(e) => {
                 onToggleWorktreePrs();
-                closeMenu();
+                e.currentTarget.focus();
               }}
             >
               Only Relevant PRs
@@ -2306,9 +2324,9 @@ function ProjectRow({
               role="menuitemcheckbox"
               aria-checked={productionQuality}
               tabIndex={-1}
-              onClick={() => {
+              onClick={(e) => {
                 onToggleProductionQuality();
-                closeMenu();
+                e.currentTarget.focus();
               }}
             >
               Production Quality

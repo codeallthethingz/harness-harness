@@ -79,7 +79,8 @@ Each project row in the sidebar has a `…` button. Its menu opens to the right 
 with the row, so it does not cover the sidebar. Below a line under its actions are three on/off
 switches, each remembered for that project: "Show recently closed agents", "Only Relevant PRs" and
 "Production Quality". "Production Quality" does nothing yet; it only remembers whether it is on.
-Choosing an action or flipping a switch closes the menu.
+Choosing an action closes the menu; flipping a switch leaves it open. A click anywhere outside the
+menu closes it and does nothing else.
 
 A project can have folders. "Add folder…" in a project's `…` menu opens the system folder picker;
 the folder is saved with the project (table `project_folders`) and Claude Code is started in it
@@ -362,7 +363,7 @@ Every control can be reached with Tab.
   that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
   row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
   session…, Add Claude cloud session…, Project settings…, Archive, and the switches Show recently closed agents, Only Relevant PRs and
-  Production Quality; Enter chooses or flips a switch, Escape closes.
+  Production Quality; Enter chooses an action or flips a switch (the menu stays open), Escape or Tab closes.
 - **Rename**: F2 on a project's name, or double-clicking it, starts a rename. Enter or clicking out
   of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
   and keeps the field open; clicking out with an empty or unchanged name keeps the old name.
