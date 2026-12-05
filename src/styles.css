@@ -192,6 +192,7 @@ span.name {
   display: flex;
   flex-direction: column;
   min-width: 120px;
+  max-width: 300px;
   padding: 4px;
   background: var(--menu-bg);
   border: 1px solid var(--border);
@@ -218,6 +219,39 @@ span.name {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+}
+
+/* Prototype, switch, Production, then "?"; the word for the state that is not chosen is muted. */
+.quality-row {
+  display: flex;
+  align-items: center;
+}
+
+.quality-row [role="menuitemcheckbox"] {
+  flex: 1;
+  gap: 8px;
+}
+
+.quality-row .off,
+.menu-note {
+  color: var(--muted);
+}
+
+.menu .help {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  text-align: center;
+  line-height: 1;
+}
+
+.menu-note {
+  margin: 0;
+  padding: 4px 8px;
+  font-size: 12px;
 }
 
 .sessions {

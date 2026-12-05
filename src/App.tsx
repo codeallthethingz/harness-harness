@@ -2080,6 +2080,7 @@ function ProjectRow({
 }) {
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [qualityHelp, setQualityHelp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [folderError, setFolderError] = useState<{ path: string; message: string } | null>(null);
   const [starting, setStarting] = useState(false);
@@ -2106,6 +2107,7 @@ function ProjectRow({
     return () => {
       sidebar.removeEventListener("scroll", close, true);
       window.removeEventListener("resize", close);
+      setQualityHelp(false);
     };
   }, [menuOpen]);
 
@@ -2320,18 +2322,43 @@ function ProjectRow({
               Only Relevant PRs
               <span className="switch" aria-hidden="true" />
             </button>
-            <button
-              role="menuitemcheckbox"
-              aria-checked={productionQuality}
-              tabIndex={-1}
-              onClick={(e) => {
-                onToggleProductionQuality();
-                e.currentTarget.focus();
-              }}
-            >
-              Production Quality
-              <span className="switch" aria-hidden="true" />
-            </button>
+            {/* A row holding two menu items, since the "?" cannot be a button inside the switch's button. */}
+            <div role="none" className="quality-row">
+              <button
+                role="menuitemcheckbox"
+                aria-checked={productionQuality}
+                aria-label="Production quality"
+                aria-describedby={qualityHelp ? `quality-help-${project.id}` : undefined}
+                tabIndex={-1}
+                onClick={(e) => {
+                  onToggleProductionQuality();
+                  e.currentTarget.focus();
+                }}
+              >
+                <span className={productionQuality ? "off" : undefined}>Prototype</span>
+                <span className="switch" aria-hidden="true" />
+                <span className={productionQuality ? undefined : "off"}>Production</span>
+              </button>
+              <button
+                role="menuitem"
+                className="help"
+                aria-label="What does this switch do?"
+                aria-expanded={qualityHelp}
+                tabIndex={-1}
+                onClick={(e) => {
+                  setQualityHelp(!qualityHelp);
+                  e.currentTarget.focus();
+                }}
+              >
+                ?
+              </button>
+            </div>
+            {qualityHelp && (
+              <p id={`quality-help-${project.id}`} className="menu-note">
+                Prototype: very fast changes with no testing. Production: fully production-grade code, with pull
+                requests that do not need human review. This switch does not change anything yet.
+              </p>
+            )}
           </div>
         )}
       </div>
