@@ -85,13 +85,19 @@ Click a session or sub-agent under a project in the sidebar to show it in the ma
 - **An in-process sub-agent**, or a teammate that has closed, shows the end of its transcript as a
   plain log: the assistant's text and the names of the tools it called, refreshed every second.
 
+Selecting a session (or one of its sub-agents) slides open a panel under it listing its sub-agents,
+then the git working trees, open pull requests and local branches of the repository in the
+session's folder (`git worktree list`, `gh pr list`, `git branch`). Working trees, branches and
+pull requests refresh every 5 seconds while the panel is open. Pull requests
+need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest.
+
 Limits:
 
 - A session not started inside tmux cannot be shown.
 - Each open terminal is an extra tmux client. With tmux's default `window-size latest`, the
   window takes the size of whichever client was used last, so typing here can resize the window in
   your other terminal until you use that one again.
-- `tmux` must be on the app's `PATH`. A bundled macOS app started from Finder may not see a
+- `tmux`, `git` and `gh` must be on the app's `PATH`. A bundled macOS app started from Finder may not see a
   Homebrew install.
 - Session, teammate and transcript details come from Claude Code's own undocumented files under
   `~/.claude`, so a Claude Code update can break them.
@@ -105,6 +111,7 @@ src-tauri/src/db.rs       All database code; does not depend on Tauri
 src-tauri/src/workspace.rs Where project folders live and creating them; does not depend on Tauri
 src-tauri/src/sessions.rs  Running Claude Code sessions, their sub-agents and transcripts; no Tauri
 src-tauri/src/terminal.rs  Pseudo-terminals running `tmux attach-session`; does not depend on Tauri
+src-tauri/src/git.rs       Working trees, branches and pull requests of a folder's repository; no Tauri
 src-tauri/tauri.conf.json App name, identifier, window size, dev server URL
 ```
 
