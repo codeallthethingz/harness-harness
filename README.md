@@ -273,10 +273,6 @@ Beside it, an "Update branch" button runs only `gh pr update-branch <number>`, w
 confirmation, shows "Updating the branch…" while it runs, then reloads the pull request; it never
 merges or schedules a merge. Its error shows under the buttons.
 
-On a draft, a "Ready for review" button runs `gh pr ready <number>`, without a confirmation, shows
-"Marking ready…" while it runs, then reloads the pull request, so the "Draft" note goes and the
-Merge button is enabled if nothing else blocks it. GitHub's error, if any, shows under the buttons.
-
 When the repository does not allow auto-merge (GitHub answers "Auto merge is not allowed for this
 repository"), the view waits instead: it reloads the pull request every 5 seconds, showing
 "Updating the branch…" and then "Waiting for checks…", and once the checks have finished and GitHub
@@ -286,6 +282,10 @@ elsewhere, or the checks finish and GitHub still refuses (for example because th
 an approval). Leaving the pull request view stops this wait; nothing is merged later. The tidy-up
 treats a local branch whose tip is an ancestor of the merged commit (as it is after an update) the
 same as one whose tip is the merged commit.
+
+On a draft, a "Ready for review" button runs `gh pr ready <number>`, without a confirmation, shows
+"Marking ready…" while it runs, then reloads the pull request, so the "Draft" note goes and the
+Merge button is enabled if nothing else blocks it. GitHub's error, if any, shows under the buttons.
 
 When GitHub says your review of the pull request is requested (`gh pr list --search review-requested:@me`,
 which includes requests to a team you are on), an "LGTM" button approves it in one click with
