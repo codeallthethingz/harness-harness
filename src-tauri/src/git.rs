@@ -130,7 +130,7 @@ fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
         "Not a git repository.".into()
     } else if err.contains("gh auth login") {
         "`gh` is not signed in to GitHub.".into()
-    } else if err.contains("remote") {
+    } else if err.contains("no git remotes") {
         "No GitHub remote.".into()
     } else {
         err.lines().next().unwrap_or("Failed.").trim().to_string()
@@ -161,6 +161,12 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
         .is_some_and(|prs| prs.iter().any(|p| p["number"] == number))
         .into();
     Ok(pr)
+}
+
+/// Merges the base branch into the pull request's branch on GitHub, for a base branch whose rules
+/// require pull requests to be up to date before they merge.
+pub fn update_pull_request_branch(cwd: &Path, number: u32) -> Result<(), String> {
+    run("gh", cwd, &["pr", "update-branch", &number.to_string()]).map(|_| ())
 }
 
 /// Approves the pull request on GitHub with the body "LGTM".

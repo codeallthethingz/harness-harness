@@ -201,6 +201,18 @@ else) while that session's panel is open; anything left undone shows under Pull 
 with the reason beside it, for a draft, a pull request with conflicts, or one GitHub reports
 blocked by branch rules.
 
+When the base branch's rules require pull requests to be up to date with it and this one is not
+(GitHub reports it as `BEHIND`), the button reads "Update and merge". Confirming runs
+`gh pr update-branch <number>`, which merges the base branch into the pull request's branch on
+GitHub, then reloads the pull request every 5 seconds, showing "Updating the branch…" and then
+"Waiting for checks…". Once the checks have finished and GitHub allows the merge, it merges as
+above, with the new head commit. It stops without merging, and the view shows why, if the pull
+request gets conflicts, a check fails, it is closed or merged elsewhere, or the checks finish and
+GitHub still refuses (for example because the update dismissed an approval). If the update itself
+fails, its error shows under the buttons. Leaving the pull request view stops the wait; nothing is
+merged later. After such a merge the local branch is kept and the folder stays on it, because its
+tip is the commit before the update, not the merged one.
+
 When GitHub says your review of the pull request is requested (`gh pr list --search review-requested:@me`,
 which includes requests to a team you are on), an "LGTM" button approves it in one click with
 `gh pr review <number> --approve --body LGTM`; if GitHub refuses (as it does for your own pull request), its message shows below.

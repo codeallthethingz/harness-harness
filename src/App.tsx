@@ -397,9 +397,11 @@ const DiffBody = memo(function DiffBody({ f }: { f: DiffFile }) {
   );
 });
 
-// A pull request's diff, one column, refreshed every 15 seconds, with a button to squash-merge it.
+// A pull request's diff, one column, refreshed every 15 seconds (5 while waiting to merge), with a
+// button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: string | null }) {
-  const pr = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, 15000, number);
+  const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged">("idle");
+  const pr = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 15000, number);
   const diff = pr !== null && typeof pr === "object" ? pr.diff : "";
   // Keyed on the text, so a refresh that changed nothing keeps the same files and draws nothing new.
   const files = useMemo(() => parseDiff(diff), [diff]);
@@ -411,7 +413,8 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   const requestButton = useRef<HTMLButtonElement>(null);
   const [shut, setShut] = useState<Set<string>>(() => new Set());
   const [openError, setOpenError] = useState<string | null>(null);
-  const [merge, setMerge] = useState<"idle" | "confirm" | "merging" | "merged">("idle");
+  // The head commit before the update; until GitHub shows a newer one, the loaded state is stale.
+  const [updatedFrom, setUpdatedFrom] = useState("");
   const [mergeError, setMergeError] = useState<string | null>(null);
   const [mergeNote, setMergeNote] = useState("");
   const mergeFocus = useRefocus();
@@ -423,6 +426,42 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
     const timer = setTimeout(() => setSent(false), 3000);
     return () => clearTimeout(timer);
   }, [sent]);
+
+  const mergeAt = (head: string) => {
+    setMerge("merging");
+    setMergeError(null);
+    invoke<string>("merge_pull_request", { cwd, number, head }).then(
+      (note) => {
+        setMergeNote(note);
+        setMerge("merged");
+      },
+      (e) => {
+        setMergeError(String(e));
+        mergeFocus.arm();
+        setMerge("idle");
+      },
+    );
+  };
+
+  // After "Update and merge": merges once GitHub allows it with checks done, else stops and the
+  // view shows why. shortcut: the wait lives in this view, so leaving it stops the wait and nothing
+  // is merged; move it to the backend if merges should carry on in the background.
+  useEffect(() => {
+    if (merge !== "waiting" || pr === null || typeof pr !== "object" || pr.headRefOid === updatedFrom) return;
+    if (pr.state !== "OPEN" || pr.isDraft || pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
+      setMerge("idle");
+    } else if (pr.checks.state === "failed") {
+      setMergeError("Checks are failing.");
+      setMerge("idle");
+    } else if (pr.checks.state === "pending" || pr.mergeStateStatus === "UNKNOWN") {
+      // Still running or still being worked out by GitHub: the next reload decides.
+    } else if (pr.mergeStateStatus === "BLOCKED" || pr.mergeStateStatus === "BEHIND") {
+      // Checks are done, so this will not change by itself (a dismissed approval, or the base moved again).
+      setMerge("idle");
+    } else {
+      mergeAt(pr.headRefOid);
+    }
+  }, [merge, pr]);
 
   if (pr === null) return <p className="muted">Loading…</p>;
   if (typeof pr === "string") return <p className="muted">{pr}</p>;
@@ -443,14 +482,14 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
     mergeFocus.arm();
     setMerge("idle");
   };
-  const doMerge = () => {
-    setMerge("merging");
+  // Branch rules that require the branch to be up to date with the base make GitHub refuse the merge until it is.
+  const behind = pr.mergeStateStatus === "BEHIND";
+  const updateAndMerge = () => {
+    setMerge("updating");
     setMergeError(null);
-    invoke<string>("merge_pull_request", { cwd, number, head: pr.headRefOid }).then(
-      (note) => {
-        setMergeNote(note);
-        setMerge("merged");
-      },
+    setUpdatedFrom(pr.headRefOid);
+    invoke("update_pull_request_branch", { cwd, number }).then(
+      () => setMerge("waiting"),
       (e) => {
         setMergeError(String(e));
         mergeFocus.arm();
@@ -481,10 +520,14 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
             {merge === "idle" ? (
               <>
                 <button ref={mergeFocus.ref} className="primary" disabled={blocked !== null} onClick={() => setMerge("confirm")}>
-                  Merge pull request
+                  {behind ? "Update and merge" : "Merge pull request"}
                 </button>
                 {blocked && <span className="muted">{blocked}</span>}
               </>
+            ) : merge === "updating" || merge === "waiting" ? (
+              <span className="muted" role="status">
+                {merge === "updating" || pr.headRefOid === updatedFrom ? "Updating the branch…" : "Waiting for checks…"}
+              </span>
             ) : (
               <div
                 className="confirm"
@@ -493,10 +536,13 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
                 }}
               >
                 <span>
-                  Squash and merge #{pr.number} into {pr.baseRefName}?{checksNote}
+                  {behind
+                    ? `Update #${pr.number} with ${pr.baseRefName}, then squash and merge it?`
+                    : `Squash and merge #${pr.number} into ${pr.baseRefName}?`}
+                  {checksNote}
                 </span>
-                <button className="primary" disabled={merge === "merging"} onClick={doMerge}>
-                  {merge === "merging" ? "Merging…" : "Merge"}
+                <button className="primary" disabled={merge === "merging"} onClick={behind ? updateAndMerge : () => mergeAt(pr.headRefOid)}>
+                  {merge === "merging" ? "Merging…" : behind ? "Update and merge" : "Merge"}
                 </button>
                 <button autoFocus disabled={merge === "merging"} onClick={cancel}>
                   Cancel
