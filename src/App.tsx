@@ -1210,7 +1210,7 @@ function SessionPanel({
   const [commented] = usePoll<number[]>("commented_pull_requests", session.cwd, open, 60000);
   const commentedOn = (p: PullRequest) => Array.isArray(commented) && commented.includes(p.number);
   // With the option on, only pull requests I am involved in (author, reviewer, commenter, or branch checked
-  // out in a linked working tree), plus the open one, until "Show all pull requests" appends the others;
+  // out in a linked working tree), plus the open one, until "Show all" appends the others;
   // unfiltered until the repository loads. The Branches group still uses the full list.
   const [prsAll, setPrsAll] = useState(false);
   const trees = worktreePrsOnly && repo && typeof repo !== "string" ? repo.worktrees.map((w) => w.branch) : null;
@@ -1310,7 +1310,7 @@ function SessionPanel({
                       }}
                     >
                       {markGap && <span className="mark" />}
-                      <span className="label">{`Show all pull requests (${otherPrs.length} more)`}</span>
+                      <span className="label">Show all</span>
                     </button>
                   </li>
                 )}
