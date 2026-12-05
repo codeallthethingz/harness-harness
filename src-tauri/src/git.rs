@@ -117,7 +117,7 @@ fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// One pull request's number, title, body, headRefName, headRefOid, baseRefName, url, state, isDraft, mergeable and
-/// mergeStateStatus as `gh pr view` returns them, with `checks` as `pull_requests` gives it and
+/// mergeStateStatus as `gh pr view` returns them, with `reviewRequested`: whether review is asked of the `gh` user, `checks` as `pull_requests` gives it and
 /// `diff`: the unified diff `gh pr diff` prints. The diff is parsed by the front end, which draws it.
 pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     let n = number.to_string();
@@ -128,7 +128,19 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
     // Fetched after headRefOid, so the diff may be newer than it; then the merge is refused, which is safe.
     pr["diff"] = run("gh", cwd, &["pr", "diff", &n, "--color", "never"])?.into();
+    // review-requested also matches a team the user is on; GitHub drops the request once they review.
+    let requested = run("gh", cwd, &["pr", "list", "--search", "review-requested:@me", "--state", "open", "--json", "number", "--limit", "100"]);
+    pr["reviewRequested"] = requested
+        .ok()
+        .and_then(|out| serde_json::from_str::<Vec<Value>>(&out).ok())
+        .is_some_and(|prs| prs.iter().any(|p| p["number"] == number))
+        .into();
     Ok(pr)
+}
+
+/// Approves the pull request on GitHub with the body "LGTM".
+pub fn approve_pull_request(cwd: &Path, number: u32) -> Result<(), String> {
+    run("gh", cwd, &["pr", "review", &number.to_string(), "--approve", "--body", "LGTM"]).map(|_| ())
 }
 
 /// Squash-merges the pull request on GitHub. No --delete-branch: it also switches the local checkout,

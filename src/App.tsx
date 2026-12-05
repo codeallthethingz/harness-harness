@@ -278,6 +278,7 @@ type PullRequestDiff = {
   isDraft: boolean;
   mergeable: string;
   mergeStateStatus: string;
+  reviewRequested: boolean;
   checks: PullRequest["checks"];
   body: string;
   diff: string;
@@ -412,6 +413,8 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   const [merge, setMerge] = useState<"idle" | "confirm" | "merging" | "merged">("idle");
   const [mergeError, setMergeError] = useState<string | null>(null);
   const mergeFocus = useRefocus();
+  const [approve, setApprove] = useState<"idle" | "approving" | "approved">("idle");
+  const [approveError, setApproveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!sent) return;
@@ -495,6 +498,28 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
                 </button>
               </div>
             )}
+            {pr.reviewRequested &&
+              (approve === "approved" ? (
+                <span className="muted">Approved</span>
+              ) : (
+                <button
+                  className="open"
+                  disabled={approve === "approving"}
+                  onClick={() => {
+                    setApprove("approving");
+                    setApproveError(null);
+                    invoke("approve_pull_request", { cwd, number }).then(
+                      () => setApprove("approved"),
+                      (e) => {
+                        setApproveError(String(e));
+                        setApprove("idle");
+                      },
+                    );
+                  }}
+                >
+                  {approve === "approving" ? "Approving…" : "LGTM"}
+                </button>
+              ))}
             <button
               className="open"
               onClick={() =>
@@ -512,6 +537,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
             </span>
           </div>
           {mergeError && <p className="error">{mergeError}</p>}
+          {approveError && <p className="error">{approveError}</p>}
           {openError && <p className="error">{openError}</p>}
         </header>
         {description && <div className="pr-description">{description}</div>}
