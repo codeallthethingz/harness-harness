@@ -184,11 +184,11 @@ span.name {
   color: var(--muted);
 }
 
+/* Fixed, so the sidebar list's scroll clip does not cut it off; App.tsx sets left and top on opening.
+   Above the main area's sticky headings and terminal layers. */
 .menu {
-  position: absolute;
-  right: 0;
-  top: 100%;
-  z-index: 1;
+  position: fixed;
+  z-index: 100;
   display: flex;
   flex-direction: column;
   min-width: 120px;
@@ -199,9 +199,18 @@ span.name {
   box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
 }
 
-.menu .check {
-  display: inline-block;
-  width: 1.2em;
+.menu hr {
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+/* Label on the left, the drawn switch on the right. */
+.menu [role="menuitemcheckbox"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
 }
 
 .sessions {
@@ -740,7 +749,8 @@ li.muted {
   white-space: nowrap;
 }
 
-/* An on/off switch on a checkbox with role="switch". Its own width and padding replace the
+/* An on/off switch on a checkbox with role="switch", or drawn (aria-hidden) inside a menu item
+   with aria-checked, which carries the state. Its own width and padding replace the
    global input rule's 100% width, which put the label's text on a line of its own. */
 .switch {
   appearance: none;
@@ -770,12 +780,14 @@ li.muted {
   transition: transform 0.15s, background-color 0.15s;
 }
 
-.switch:checked {
+.switch:checked,
+[aria-checked="true"] > .switch {
   border-color: var(--ok);
   background: var(--ok);
 }
 
-.switch:checked::before {
+.switch:checked::before,
+[aria-checked="true"] > .switch::before {
   transform: translateX(14px);
   background: var(--bg);
 }

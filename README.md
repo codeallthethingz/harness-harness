@@ -75,6 +75,12 @@ To change the schema, append a new step to that list; do not edit steps that hav
 
 ## Folders
 
+Each project row in the sidebar has a `…` button. Its menu opens to the right of the sidebar, level
+with the row, so it does not cover the sidebar. Below a line under its actions are three on/off
+switches, each remembered for that project: "Show recently closed agents", "Only Relevant PRs" and
+"Production Quality". "Production Quality" does nothing yet; it only remembers whether it is on.
+Choosing an action or flipping a switch closes the menu.
+
 A project can have folders. "Add folder…" in a project's `…` menu opens the system folder picker;
 the folder is saved with the project (table `project_folders`) and Claude Code is started in it
 straight away. Adding a folder the project already has does nothing.
@@ -228,7 +234,7 @@ are running too, the row still shows one spinner, labelled "Checks running"; whi
 it takes the place of the pass or fail mark. At the right of a pull request's row, a magnifying glass
 ("You are a reviewer") shows when a review is asked of you or you have submitted one, and a speech bubble
 ("You have commented") when you have commented on it, in the conversation or in a submitted review (as the
-user `gh` is signed in as; GitHub is searched for these comments once a minute while the panel is open). The first five pull requests show; an "N more…" button below them lists the rest (at most 200), and "Show fewer" folds them back. Ticking "Only Relevant PRs" in a project's `…` menu lists only the pull requests you wrote, were asked to review, have reviewed or have commented on (as the user `gh` is signed in as; a review asked of a team you are on does not count), or whose branch is checked out in one of the repository's linked working trees, plus the one open in the main area. "N more…" then counts only those, and once they are all listed a "Show all" button below them adds the others. That does not change the menu option: leaving the session (choosing another session or project, or folding this one) folds the list back to the first five you are involved in.
+user `gh` is signed in as; GitHub is searched for these comments once a minute while the panel is open). The first five pull requests show; an "N more…" button below them lists the rest (at most 200), and "Show fewer" folds them back. Turning on "Only Relevant PRs" in a project's `…` menu lists only the pull requests you wrote, were asked to review, have reviewed or have commented on (as the user `gh` is signed in as; a review asked of a team you are on does not count), or whose branch is checked out in one of the repository's linked working trees, plus the one open in the main area. "N more…" then counts only those, and once they are all listed a "Show all" button below them adds the others. That does not change the menu option: leaving the session (choosing another session or project, or folding this one) folds the list back to the first five you are involved in.
 
 Clicking a pull request shows its diff in the main area (`gh pr diff`), refreshed every 15 seconds:
 its title, branch and totals, an "Open on GitHub" button, the description (as Markdown, without HTML
@@ -355,7 +361,8 @@ Every control can be reached with Tab.
 - **Project row**: Enter selects it and, like a click, shows its first session, moving focus into
   that session's terminal. The `…` button (or Shift+F10 or the context-menu key on the
   row) opens its menu; Up/Down move between Add folder…, Add repository…, Add Remote Control
-  session…, Add Claude cloud session…, Project settings…, Archive, Show recently closed agents and Only Relevant PRs, Enter chooses, Escape closes.
+  session…, Add Claude cloud session…, Project settings…, Archive, and the switches Show recently closed agents, Only Relevant PRs and
+  Production Quality; Enter chooses or flips a switch, Escape closes.
 - **Rename**: F2 on a project's name, or double-clicking it, starts a rename. Enter or clicking out
   of the field saves, Escape cancels. A name cannot be empty: Enter on an empty name shows an error
   and keeps the field open; clicking out with an empty or unchanged name keeps the old name.
