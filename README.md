@@ -185,8 +185,12 @@ extensions and lines over 2,000 characters stay plain.
 The "Merge pull request" button asks first ("Squash and merge #N into main?", noting failing or
 running checks), then runs `gh pr merge <number> --squash --match-head-commit <sha>` in the session's folder, where
 `<sha>` is the commit whose changes are on screen: if commits were pushed since, GitHub refuses the
-merge and the button says to review the updated changes first. The branch is
-not deleted, on GitHub or locally, and the local checkout is left alone. The button is disabled,
+merge and the button says to review the updated changes first. After the merge it tidies up
+without forcing anything: the local default branch is fast-forwarded from GitHub (the folder switches
+to it only if it had the merged branch checked out with no uncommitted changes), the branch is
+deleted on GitHub, a working tree that has it checked out is removed if it is clean, and the local
+branch is deleted if its tip is the merged commit. Anything left undone is named after "This pull
+request was merged." The button is disabled,
 with the reason beside it, for a draft, a pull request with conflicts, or one GitHub reports
 blocked by branch rules.
 
