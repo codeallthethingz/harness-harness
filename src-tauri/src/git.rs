@@ -219,6 +219,11 @@ pub fn update_and_merge(cwd: &Path, number: u32, head: &str) -> Result<Value, St
     })
 }
 
+/// Marks a draft pull request as ready for review.
+pub fn ready_pull_request(cwd: &Path, number: u32) -> Result<(), String> {
+    run("gh", cwd, &["pr", "ready", &number.to_string()]).map(|_| ())
+}
+
 /// Turns off GitHub's auto-merge for the pull request.
 pub fn disable_auto_merge(cwd: &Path, number: u32) -> Result<(), String> {
     run("gh", cwd, &["pr", "merge", &number.to_string(), "--disable-auto"]).map(|_| ())

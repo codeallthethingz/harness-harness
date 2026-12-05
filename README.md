@@ -273,6 +273,10 @@ Beside it, an "Update branch" button runs only `gh pr update-branch <number>`, w
 confirmation, shows "Updating the branch…" while it runs, then reloads the pull request; it never
 merges or schedules a merge. Its error shows under the buttons.
 
+On a draft, a "Ready for review" button runs `gh pr ready <number>`, without a confirmation, shows
+"Marking ready…" while it runs, then reloads the pull request, so the "Draft" note goes and the
+Merge button is enabled if nothing else blocks it. GitHub's error, if any, shows under the buttons.
+
 When the repository does not allow auto-merge (GitHub answers "Auto merge is not allowed for this
 repository"), the view waits instead: it reloads the pull request every 5 seconds, showing
 "Updating the branch…" and then "Waiting for checks…", and once the checks have finished and GitHub
