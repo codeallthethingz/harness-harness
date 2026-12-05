@@ -193,6 +193,8 @@ blocked by branch rules.
 When GitHub says your review of the pull request is requested (`gh pr list --search review-requested:@me`,
 which includes requests to a team you are on), an "LGTM" button approves it in one click with
 `gh pr review <number> --approve --body LGTM`; if GitHub refuses (as it does for your own pull request), its message shows below.
+On an open pull request you did not write and were not asked to review, the button reads "Add me as reviewer and LGTM":
+it runs `gh pr edit <number> --add-reviewer <your login>` (the login from `gh api user`), then the same approval, and stops if adding you fails.
 
 "Request changes" asks what should change and types it into the session's main agent, prefixed with
 `In pull request #<number> (<title>, branch <branch>): `, as the Markdown file view's button does.

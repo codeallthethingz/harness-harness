@@ -279,6 +279,7 @@ type PullRequestDiff = {
   mergeable: string;
   mergeStateStatus: string;
   reviewRequested: boolean;
+  mine: boolean;
   checks: PullRequest["checks"];
   body: string;
   diff: string;
@@ -498,7 +499,8 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
                 </button>
               </div>
             )}
-            {pr.reviewRequested &&
+            {/* Without a request, offer to add yourself first; GitHub refuses reviews of your own pull request. */}
+            {(pr.reviewRequested || !pr.mine) &&
               (approve === "approved" ? (
                 <span className="muted">Approved</span>
               ) : (
@@ -508,7 +510,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
                   onClick={() => {
                     setApprove("approving");
                     setApproveError(null);
-                    invoke("approve_pull_request", { cwd, number }).then(
+                    invoke(pr.reviewRequested ? "approve_pull_request" : "add_reviewer_and_approve", { cwd, number }).then(
                       () => setApprove("approved"),
                       (e) => {
                         setApproveError(String(e));
@@ -517,7 +519,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
                     );
                   }}
                 >
-                  {approve === "approving" ? "Approving…" : "LGTM"}
+                  {approve === "approving" ? "Approving…" : pr.reviewRequested ? "LGTM" : "Add me as reviewer and LGTM"}
                 </button>
               ))}
             <button

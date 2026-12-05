@@ -200,6 +200,11 @@ async fn approve_pull_request(cwd: String, number: u32) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || git::approve_pull_request(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn add_reviewer_and_approve(cwd: String, number: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || git::add_reviewer_and_approve(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
+}
+
 // Called from Rust only, like the dialog, so the webview needs no opener permission.
 #[tauri::command]
 async fn open_pull_request(app: AppHandle, cwd: String, number: u32) -> Result<(), String> {
@@ -309,6 +314,7 @@ fn main() {
             open_url,
             merge_pull_request,
             approve_pull_request,
+            add_reviewer_and_approve,
             markdown_files,
             read_markdown,
             send_to_pane,
