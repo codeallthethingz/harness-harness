@@ -134,13 +134,13 @@ fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
     })
 }
 
-/// One pull request's number, title, body, headRefName, headRefOid, baseRefName, url, state, isDraft, mergeable and
+/// One pull request's number, title, body, headRefName, headRefOid, baseRefName, url, state, isDraft, mergeable, autoMergeRequest and
 /// mergeStateStatus as `gh pr view` returns them, with `reviewRequested`: whether review is asked of the `gh` user, `mine`: whether
 /// the `gh` user wrote it, `checks` as `pull_requests` gives it and
 /// `diff`: the unified diff `gh pr diff` prints. The diff is parsed by the front end, which draws it.
 pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     let n = number.to_string();
-    let fields = "number,title,body,headRefName,headRefOid,baseRefName,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author";
+    let fields = "number,title,body,headRefName,headRefOid,baseRefName,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author,autoMergeRequest";
     let out = run("gh", cwd, &["pr", "view", &n, "--json", fields])?;
     let mut pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let rollup = pr.as_object_mut().and_then(|o| o.remove("statusCheckRollup"));
@@ -162,8 +162,45 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
 
 /// Merges the base branch into the pull request's branch on GitHub, for a base branch whose rules
 /// require pull requests to be up to date before they merge.
-pub fn update_pull_request_branch(cwd: &Path, number: u32) -> Result<(), String> {
-    run("gh", cwd, &["pr", "update-branch", &number.to_string()]).map(|_| ())
+/// Then asks GitHub to squash-merge it with auto-merge, which merges at once if nothing is pending
+/// and otherwise when the requirements are met, so the merge happens even if the app is closed.
+/// `head` is the head commit the view showed. Returns "merged" with the clean-up note (see
+/// `merge_pull_request`), "scheduled" if GitHub will merge it later, or "wait" if the repository
+/// does not allow auto-merge, so the view waits and merges itself.
+pub fn update_and_merge(cwd: &Path, number: u32, head: &str) -> Result<Value, String> {
+    let n = number.to_string();
+    run("gh", cwd, &["pr", "update-branch", &n])?;
+    let not_scheduled = |e: String| format!("The branch was updated but the merge was not scheduled: {e}");
+    // GitHub may take a moment to show the commit the update made.
+    let mut new_head = String::new();
+    for _ in 0..10 {
+        new_head = run("gh", cwd, &["pr", "view", &n, "--json", "headRefOid", "--jq", ".headRefOid"]).map_err(not_scheduled)?.trim().to_string();
+        if new_head != head {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    if new_head == head {
+        return Err(not_scheduled("GitHub still shows the old head commit.".into()));
+    }
+    if let Err(e) = run("gh", cwd, &["pr", "merge", &n, "--squash", "--auto", "--match-head-commit", &new_head]) {
+        // GraphQL: "Auto merge is not allowed for this repository".
+        let l = e.to_lowercase();
+        return if l.contains("auto") && l.contains("not allowed") { Ok(serde_json::json!({ "state": "wait" })) } else { Err(not_scheduled(e)) };
+    }
+    let pr = run("gh", cwd, &["pr", "view", &n, "--json", "state,headRefName,baseRefName,isCrossRepository"])
+        .ok()
+        .and_then(|out| serde_json::from_str::<Value>(&out).ok());
+    Ok(match pr {
+        Some(pr) if pr["state"] == "MERGED" => serde_json::json!({ "state": "merged", "note": clean_up_pull_request(cwd, &pr, &new_head) }),
+        // Not merged yet (or unknown): the pull request list tidies up once GitHub has merged it.
+        _ => serde_json::json!({ "state": "scheduled" }),
+    })
+}
+
+/// Turns off GitHub's auto-merge for the pull request.
+pub fn disable_auto_merge(cwd: &Path, number: u32) -> Result<(), String> {
+    run("gh", cwd, &["pr", "merge", &number.to_string(), "--disable-auto"]).map(|_| ())
 }
 
 /// Approves the pull request on GitHub with the body "LGTM".

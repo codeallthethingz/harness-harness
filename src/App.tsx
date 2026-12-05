@@ -278,6 +278,8 @@ type PullRequestDiff = {
   isDraft: boolean;
   mergeable: string;
   mergeStateStatus: string;
+  // Non-null once auto-merge is on: GitHub merges the pull request when its requirements are met.
+  autoMergeRequest: object | null;
   reviewRequested: boolean;
   mine: boolean;
   checks: PullRequest["checks"];
@@ -400,8 +402,10 @@ const DiffBody = memo(function DiffBody({ f }: { f: DiffFile }) {
 // A pull request's diff, one column, refreshed every 15 seconds (5 while waiting to merge), with a
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: string | null }) {
-  const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged">("idle");
-  const pr = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 15000, number);
+  const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
+  // Bumped to reload the pull request at once.
+  const [reload, setReload] = useState(0);
+  const pr = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 15000, number, undefined, reload);
   const diff = pr !== null && typeof pr === "object" ? pr.diff : "";
   // Keyed on the text, so a refresh that changed nothing keeps the same files and draws nothing new.
   const files = useMemo(() => parseDiff(diff), [diff]);
@@ -443,9 +447,10 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
     );
   };
 
-  // After "Update and merge": merges once GitHub allows it with checks done, else stops and the
-  // view shows why. shortcut: the wait lives in this view, so leaving it stops the wait and nothing
-  // is merged; move it to the backend if merges should carry on in the background.
+  // After "Update and merge" in a repository that does not allow auto-merge: merges once GitHub
+  // allows it with checks done, else stops and the view shows why. shortcut: for repositories
+  // without auto-merge only, the wait lives in this view, so leaving it stops the wait and nothing
+  // is merged; move it to the backend if those merges should carry on in the background.
   useEffect(() => {
     if (merge !== "waiting" || pr === null || typeof pr !== "object" || pr.headRefOid === updatedFrom) return;
     if (pr.state !== "OPEN" || pr.isDraft || pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
@@ -488,8 +493,18 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
     setMerge("updating");
     setMergeError(null);
     setUpdatedFrom(pr.headRefOid);
-    invoke("update_pull_request_branch", { cwd, number }).then(
-      () => setMerge("waiting"),
+    invoke<{ state: "merged" | "scheduled" | "wait"; note?: string }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
+      (r) => {
+        if (r.state === "merged") {
+          setMergeNote(r.note ?? "");
+          setMerge("merged");
+        } else if (r.state === "wait") {
+          setMerge("waiting");
+        } else {
+          setMerge("idle");
+          setReload((n) => n + 1);
+        }
+      },
       (e) => {
         setMergeError(String(e));
         mergeFocus.arm();
@@ -517,7 +532,28 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
             <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
           </div>
           <div className="actions">
-            {merge === "idle" ? (
+            {pr.autoMergeRequest ? (
+              <>
+                <span className="muted" role="status">
+                  GitHub will merge this when its checks pass.
+                </span>
+                <button
+                  disabled={merge === "cancelling"}
+                  onClick={() => {
+                    setMerge("cancelling");
+                    setMergeError(null);
+                    invoke("disable_auto_merge", { cwd, number })
+                      .catch((e) => setMergeError(String(e)))
+                      .finally(() => {
+                        setMerge("idle");
+                        setReload((n) => n + 1);
+                      });
+                  }}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : merge === "idle" ? (
               <>
                 <button ref={mergeFocus.ref} className="primary" disabled={blocked !== null} onClick={() => setMerge("confirm")}>
                   {behind ? "Update and merge" : "Merge pull request"}
@@ -802,7 +838,7 @@ function ChecksMark({ checks, gap }: { checks: PullRequest["checks"]; gap: boole
 // Calls `cmd` for `cwd` now, then again `ms` after each answer while `open`, so calls never overlap
 // and answer in order. Holds null until the first answer, then the result or the error message;
 // keeps the last answer while closed, so the panel slides shut and reopens with it.
-function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?: number, path?: string) {
+function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?: number, path?: string, reload = 0) {
   const [result, setResult] = useState<T | string | null>(null);
   useEffect(() => {
     if (!open) return;
@@ -819,7 +855,7 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
       stopped = true;
       clearTimeout(timer);
     };
-  }, [cmd, cwd, open, ms, number, path]);
+  }, [cmd, cwd, open, ms, number, path, reload]);
   return result;
 }
 
