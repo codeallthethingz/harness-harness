@@ -206,15 +206,35 @@ pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<String,
     let Some(pr) = pr else {
         return Ok("The branch was not cleaned up: GitHub did not say which branch it was.".into());
     };
+    Ok(clean_up_pull_request(cwd, &pr, head))
+}
+
+/// For a pull request merged anywhere (GitHub's website, `gh`, someone else): if `gh` says it is merged,
+/// tidies the local repository as `merge_pull_request` does, with its last head commit as the merged
+/// one. Returns the note on what was left undone; empty if nothing was, or if it is not merged (a
+/// closed pull request keeps its branch).
+pub fn clean_up_merged(cwd: &Path, number: u32) -> Result<String, String> {
+    let fields = "state,headRefOid,headRefName,baseRefName,isCrossRepository";
+    let out = run("gh", cwd, &["pr", "view", &number.to_string(), "--json", fields])?;
+    let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    if pr["state"] != "MERGED" {
+        return Ok(String::new());
+    }
+    Ok(clean_up_pull_request(cwd, &pr, pr["headRefOid"].as_str().unwrap_or("")))
+}
+
+/// `clean_up` for a pull request as `gh pr view` gives headRefName, baseRefName and isCrossRepository.
+fn clean_up_pull_request(cwd: &Path, pr: &Value, head: &str) -> String {
     let s = |k: &str| pr[k].as_str().unwrap_or("").to_string();
     // Without origin/HEAD, the branch the pull request went into stands in for the default branch.
     let default = default_branch(cwd).unwrap_or_else(|| s("baseRefName"));
-    Ok(clean_up(cwd, &s("headRefName"), &default, head, pr["isCrossRepository"] == true).join(" "))
+    clean_up(cwd, &s("headRefName"), &default, head, pr["isCrossRepository"] == true).join(" ")
 }
 
 /// After the merge of `branch` at `head`: fast-forwards the local default branch, deletes `branch` on
-/// GitHub, removes a clean working tree that has it checked out, and deletes the local branch if its
-/// tip is still `head`. Never forces anything, so uncommitted or unmerged work stays. Returns a note
+/// GitHub if its tip there is still `head`, removes a clean working tree that has it checked out, and deletes the local branch if its
+/// tip is still `head`. A folder on `branch` is switched to the default branch only if that tip is
+/// `head`. Never forces anything, so uncommitted or unmerged work stays. Returns a note
 /// for each step left undone.
 fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool) -> Vec<String> {
     let mut notes = Vec::new();
@@ -224,11 +244,15 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
     let git = |args: &[&str]| run("git", cwd, args);
     let current = git(&["branch", "--show-current"]).unwrap_or_default().trim().to_string();
     let clean = git(&["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|s| s.is_empty());
+    // None if there is no local branch. Checked before anything else, so a branch with commits made
+    // after the merge is never switched away from.
+    let tip = git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok();
+    let tip_merged = tip.as_ref().is_some_and(|t| !head.is_empty() && t.trim().eq_ignore_ascii_case(head));
 
     // 1. The local default branch: fast-forward only, never a merge commit.
     let updated = if current == default {
         git(&["fetch", "origin", default]).and_then(|_| git(&["merge", "--ff-only", &format!("origin/{default}")]))
-    } else if current == branch && clean {
+    } else if current == branch && clean && tip_merged {
         git(&["fetch", "origin", default])
             .and_then(|_| git(&["checkout", default]))
             .and_then(|_| git(&["merge", "--ff-only", &format!("origin/{default}")]))
@@ -240,21 +264,32 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         notes.push(format!("The local `{default}` was not updated: it has diverged from GitHub's or is checked out elsewhere."));
     }
 
-    // 2. The branch on GitHub. A fork's branch is not on origin; GitHub may already have deleted it.
+    // 2. The branch on GitHub, only if its tip is the merged commit, so commits pushed after the merge
+    // stay. A fork's branch is not on origin; GitHub may already have deleted it (404).
     if !from_fork {
-        let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{branch}");
-        if let Err(e) = run("gh", cwd, &["api", "-X", "DELETE", &path]) {
-            if !e.contains("Reference does not exist") {
-                notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}"));
+        let remote = run("gh", cwd, &["api", &format!("repos/{{owner}}/{{repo}}/git/ref/heads/{branch}"), "--jq", ".object.sha"]);
+        match remote {
+            Err(e) if e.contains("Not Found") => {}
+            Err(e) => notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}")),
+            Ok(sha) if head.is_empty() || !sha.trim().eq_ignore_ascii_case(head) => {
+                notes.push(format!("The branch `{branch}` was kept on GitHub: it has commits pushed after the merge."))
+            }
+            Ok(_) => {
+                let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{branch}");
+                if let Err(e) = run("gh", cwd, &["api", "-X", "DELETE", &path]) {
+                    if !e.contains("Reference does not exist") {
+                        notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}"));
+                    }
+                }
             }
         }
     }
 
     // 3. The local branch, only if its tip is the merged commit.
-    let Ok(tip) = git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]) else {
+    if tip.is_none() {
         return notes; // No local branch.
-    };
-    if !tip.trim().eq_ignore_ascii_case(head) {
+    }
+    if !tip_merged {
         notes.push(format!("The local branch `{branch}` was kept: it has commits that are not in the pull request."));
         return notes;
     }

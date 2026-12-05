@@ -806,18 +806,32 @@ function SessionPanel({
   const prs = prCache.get(session.cwd);
   const [prsError, setPrsError] = useState<string | null>(null);
   const [prsLoading, setPrsLoading] = useState(false);
+  const [prsNote, setPrsNote] = useState<string | null>(null);
   useEffect(() => {
     if (!open) return;
     const cwd = session.cwd;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     setPrsError(null);
+    setPrsNote(null);
     const load = () => {
       setPrsLoading(true);
       invoke<PullRequest[]>("pull_requests", { cwd })
         // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
         .then(
           (r) => {
+            // A pull request gone from the list may have been merged elsewhere: tidy up after it as the
+            // Merge button does. shortcut: only notices pull requests cached during this run of the app
+            // while a panel for the folder is fetching, so a merge while the app is closed is not cleaned
+            // up; a merge from the app's own button also comes through here once and finds nothing left.
+            // Fetch the open pull requests at app start instead if missed merges ever matter.
+            for (const old of prCache.get(cwd) ?? []) {
+              if (r.some((p) => p.number === old.number)) continue;
+              invoke<string>("clean_up_merged", { cwd, number: old.number }).then(
+                (note) => !stopped && note && setPrsNote(`Pull request #${old.number} was merged. ${note}`),
+                (e) => !stopped && setPrsError(String(e)),
+              );
+            }
             prCache.set(cwd, r);
             if (!stopped) setPrsError(null);
           },
@@ -884,6 +898,7 @@ function SessionPanel({
               {prsLoading && <span className="spinner" role="status" aria-label="Loading pull requests" />}
             </h3>
             {prsError && <p className="muted">{prsError}</p>}
+            {prsNote && <p className="muted">{prsNote}</p>}
             {prs && (
               <ul>
                 {(showAllPrs ? prs : prs.slice(0, PR_ROWS)).map((p) => (
