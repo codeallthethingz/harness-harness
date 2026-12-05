@@ -174,7 +174,9 @@ but the default branch and those that are the head of an open pull request) and 
 pull requests refresh every 5 seconds while the panel is open. Pull requests also refresh each time
 the panel opens, and the last list fetched for a folder shows at once until the new one arrives; each
 heading in the panel (Sub-agents, Pull requests, Important files, Branches, Working trees) briefly lightens
-letter by letter, left to right, each time a fetch of its contents starts. Pull requests
+letter by letter, left to right, each time a fetch of its contents starts. Clicking a heading (or
+Enter or Space on it) hides that group's contents under every session, and the app remembers this after a
+restart; a hidden group's heading stays still, though its contents keep refreshing. Pull requests
 need the GitHub CLI (`gh`) signed in; without it the panel says why and shows the rest. Each pull
 request has a mark for its CI checks: a spinner while any still run, a green check when all
 passed, an amber warning when any failed (its tooltip names up to three), none without checks. The first five pull requests show; an "N more…" button below them lists the rest (at most 30), and "Show fewer" folds them back.

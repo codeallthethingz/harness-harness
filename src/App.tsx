@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -781,19 +781,54 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
   return [result, fetches] as const;
 }
 
-// A panel group's heading. Each fetch start bumps `fetches`, which remounts the letters so they play
-// one whole wave, lightening in turn; screen readers get the words from the label.
-function Heading({ text, fetches }: { text: string; fetches: number }) {
+// Panel group names whose contents are hidden, shared by every panel of every session and project.
+// shortcut: lives in the webview's localStorage, so the development build and a bundled app each
+// remember their own; move it to the settings table in the database if that matters.
+const COLLAPSED_KEY = "collapsedGroups";
+let collapsed: string[] = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+})();
+const collapsedListeners = new Set<() => void>();
+function toggleCollapsed(name: string) {
+  collapsed = collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name];
+  try {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify(collapsed));
+  } catch {}
+  collapsedListeners.forEach((l) => l());
+}
+function subscribeCollapsed(l: () => void) {
+  collapsedListeners.add(l);
+  return () => collapsedListeners.delete(l);
+}
+
+// A panel group: a heading that collapses its contents when clicked. Each fetch start bumps `fetches`,
+// which remounts the letters so they play one whole wave, lightening in turn; collapsed, the letters
+// do not wave, and expanding plays one pass. Screen readers get the words from the label.
+function Group({ text, fetches, children }: { text: string; fetches: number; children: ReactNode }) {
+  const shut = useSyncExternalStore(subscribeCollapsed, () => collapsed.includes(text));
   return (
-    <h3 aria-label={text}>
-      <span key={fetches} className="wave" aria-hidden="true">
-        {[...text].map((c, i) => (
-          <span key={i} style={{ animationDelay: `${i * 25}ms` }}>
-            {c}
+    <>
+      <h3>
+        <button aria-label={text} aria-expanded={!shut} onClick={() => toggleCollapsed(text)}>
+          <span className="mark" aria-hidden="true">
+            {shut ? "▸" : "▾"}
           </span>
-        ))}
-      </span>
-    </h3>
+          <span key={fetches} className={shut ? undefined : "wave"} aria-hidden="true">
+            {[...text].map((c, i) => (
+              <span key={i} style={{ animationDelay: `${i * 25}ms` }}>
+                {c}
+              </span>
+            ))}
+          </span>
+        </button>
+      </h3>
+      {!shut && children}
+    </>
   );
 }
 
@@ -897,24 +932,24 @@ function SessionPanel({
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
-        <Heading text="Sub-agents" fetches={sessionsFetches} />
-        <ul>
-          {agents.map((a, i) => (
-            <li key={i}>
-              <AgentLine
-                {...a}
-                icon={<AgentIcon />}
-                selected={view?.session === rowKey && view.agent === a.name}
-                onSelect={() => onView({ session: rowKey, agent: a.name })}
-              />
-            </li>
-          ))}
-        </ul>
+        <Group text="Sub-agents" fetches={sessionsFetches}>
+          <ul>
+            {agents.map((a, i) => (
+              <li key={i}>
+                <AgentLine
+                  {...a}
+                  icon={<AgentIcon />}
+                  selected={view?.session === rowKey && view.agent === a.name}
+                  onSelect={() => onView({ session: rowKey, agent: a.name })}
+                />
+              </li>
+            ))}
+          </ul>
+        </Group>
         {repo === null || typeof repo === "string" ? (
           <p className="muted">{repo ?? "Loading…"}</p>
         ) : (
-          <>
-            <Heading text="Pull requests" fetches={prsFetch} />
+          <Group text="Pull requests" fetches={prsFetch}>
             {prsError && <p className="muted">{prsError}</p>}
             {prsNote && <p className="muted">{prsNote}</p>}
             {prs && (
@@ -948,11 +983,10 @@ function SessionPanel({
                 )}
               </ul>
             )}
-          </>
+          </Group>
         )}
         {Array.isArray(files) && files.length > 0 && (
-          <>
-            <Heading text="Important files" fetches={filesFetches} />
+          <Group text="Important files" fetches={filesFetches}>
             <ul>
               {files.map((f) => (
                 <li key={f.path} title={f.path}>
@@ -967,24 +1001,26 @@ function SessionPanel({
                 </li>
               ))}
             </ul>
-          </>
+          </Group>
         )}
         {repo !== null && typeof repo !== "string" && (
           <>
-            <Heading text="Branches" fetches={repoFetches} />
-            <ul>
-              {repo.branches
-                // The pull request row stands for its branch; while pull requests load or fail, all branches show.
-                // shortcut: a pull request from a fork with the same branch name also hides the local branch.
-                .filter((b) => !prs || !prs.some((p) => p.headRefName === b.name))
-                .map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
-            </ul>
-            <Heading text="Working trees" fetches={repoFetches} />
-            <ul>
-              {repo.worktrees.map((w) =>
-                row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, "item tree"),
-              )}
-            </ul>
+            <Group text="Branches" fetches={repoFetches}>
+              <ul>
+                {repo.branches
+                  // The pull request row stands for its branch; while pull requests load or fail, all branches show.
+                  // shortcut: a pull request from a fork with the same branch name also hides the local branch.
+                  .filter((b) => !prs || !prs.some((p) => p.headRefName === b.name))
+                  .map((b) => row(b.name, b.name, <BranchIcon />, b.name, "item branch"))}
+              </ul>
+            </Group>
+            <Group text="Working trees" fetches={repoFetches}>
+              <ul>
+                {repo.worktrees.map((w) =>
+                  row(w.path, w.path.split("/").pop() || w.path, <TreeIcon />, w.path, "item tree"),
+                )}
+              </ul>
+            </Group>
           </>
         )}
       </div>
