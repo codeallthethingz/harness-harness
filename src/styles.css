@@ -476,14 +476,26 @@ span.name {
   color: var(--tree);
 }
 
-/* A folder row's remove button: right after the name, which truncates before it; no taller than the row. */
-.item .remove {
+/* An artifact row: its main button opens the artifact in a window of the app, the button at its end in the browser. */
+.artifact-row {
+  display: flex;
+}
+
+.artifact-row .item {
+  min-width: 0;
+}
+
+/* A folder row's remove button (and an artifact row's open-in-browser button): right after the name, which
+   truncates before it; no taller than the row. */
+.item .remove,
+.artifact-row .remove {
   flex: none;
   padding: 0 4px;
   color: var(--muted);
 }
 
-.item .remove .icon {
+.item .remove .icon,
+.artifact-row .remove .icon {
   padding: 0;
 }
 

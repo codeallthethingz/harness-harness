@@ -410,6 +410,34 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
+// An artifact's claude.ai page in a window of the app, one window per artifact. No capability names these
+// windows, and Tauri refuses every command from a remote page that no `remote` capability allows, so the page
+// gets no access to the app.
+// shortcut: sign-in pop-ups (window.open) are dropped, since no new-window handler is set; add one if sign-in needs it.
+#[tauri::command]
+async fn open_artifact(app: AppHandle, url: String, title: String) -> Result<(), String> {
+    if !url.starts_with("https://claude.ai/") {
+        return Err(format!("not a claude.ai link: {url}"));
+    }
+    let parsed: tauri::Url = url.parse().map_err(|e| format!("{url}: {e}"))?;
+    let id = parsed.path_segments().and_then(|mut s| s.next_back()).unwrap_or_default();
+    // Window labels allow only letters, digits, `-`, `/`, `:` and `_`.
+    let label: String = format!("artifact-{id}")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    if let Some(window) = app.get_webview_window(&label) {
+        let _ = window.unminimize();
+        return window.set_focus().map_err(|e| e.to_string());
+    }
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed))
+        .title(title)
+        .inner_size(1000.0, 800.0)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn markdown_files(app: AppHandle, cwd: String) -> Result<Vec<files::Entry>, String> {
     let home = home(&app)?;
@@ -511,6 +539,7 @@ fn main() {
             pull_request_diff,
             open_pull_request,
             open_url,
+            open_artifact,
             merge_pull_request,
             ready_pull_request,
             update_and_merge,
