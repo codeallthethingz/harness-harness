@@ -2337,6 +2337,8 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             >
               Reset to default
             </button>
+          </div>
+          <div className="settings-row">
             <label>
               Starting model{" "}
               <select
@@ -4051,13 +4053,17 @@ export default function App() {
           >
             ☰
           </button>
-          <span className="main-title">
-            {!view || !viewRow
-              ? selected?.name ?? "Harness"
-              : view.label ??
-                view.agent ??
-                (view.pr !== undefined ? `Pull request #${view.pr}` : viewRow.orchestrator ? "Orchestrator" : viewSession?.name ?? "Session")}
-          </span>
+          <h1 className="main-title">
+            <span className="main-project">{selected?.name ?? "Harness"}</span>
+            {view && viewRow && (
+              <span className="muted">
+                ·{" "}
+                {view.label ??
+                  view.agent ??
+                  (view.pr !== undefined ? `Pull request #${view.pr}` : viewRow.orchestrator ? "Orchestrator" : viewSession?.name ?? "Session")}
+              </span>
+            )}
+          </h1>
         </div>
         {dialog?.kind === "connect" && dialogProject && (
           <ConnectDialog

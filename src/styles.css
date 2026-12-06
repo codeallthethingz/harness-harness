@@ -1317,8 +1317,9 @@ li.muted,
   font-weight: 600;
 }
 
-.settings p.muted {
-  margin: 4px 0 8px;
+/* One spacing scale: 4px from a heading or control to its help, 12px between controls. */
+.settings p {
+  margin: 4px 0 0;
 }
 
 .settings textarea {
@@ -1327,6 +1328,7 @@ li.muted,
   height: 50vh;
   padding: 6px;
   font-family: ui-monospace, Menlo, monospace;
+  margin-top: 12px;
   font-size: 12px;
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -1336,7 +1338,7 @@ li.muted,
 
 .settings select,
 .connect select {
-  padding: 3px 4px;
+  padding: 4px;
   border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--bg);
@@ -1352,6 +1354,19 @@ li.muted,
 
 .settings-actions {
   justify-content: flex-end;
+}
+
+.settings-row label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The global input rule makes inputs fill their box, which put the checkbox on a line of its own. */
+.settings-row input[type="checkbox"]:not(.switch) {
+  flex: none;
+  width: auto;
+  margin: 0;
 }
 
 /* The QR code is the dialog's main content; the controls under it are quieter. */
@@ -1557,15 +1572,26 @@ li.muted,
     background: var(--bg);
   }
 
+  /* The project name gives way to the view's label, which stays whole. */
   .main-title {
+    display: flex;
+    gap: 6px;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    margin: 0;
+    font-size: inherit;
     white-space: nowrap;
     font-weight: 600;
   }
 
+  .main-project {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   button,
+  .connect select,
+  .settings-row label,
   .session,
   .repo-options li {
     min-height: 44px;
