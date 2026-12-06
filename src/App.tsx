@@ -1712,8 +1712,8 @@ function RepoDialog({ onAdd, onClose }: { onAdd: (repo: string) => Promise<strin
   );
 }
 
-// Starts `claude --cloud <text>` in one of the project's folders: a new cloud session from a task
-// description, or an existing one by its ID or claude.ai/code link.
+// Starts `claude --cloud <text>` in one of the project's folders, or the home folder if it has none: mainly to attach to an existing cloud
+// session by its claude.ai/code link (a bare session ID also works), or a new one from a task description.
 function CloudDialog({
   folders,
   onStart,
@@ -1724,17 +1724,21 @@ function CloudDialog({
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const input = useRef<HTMLInputElement>(null);
   const [text, setText] = useState("");
   const [path, setPath] = useState(folders[0]?.path ?? "");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // showModal focuses the field, the first control.
-  useEffect(() => dialog.current?.showModal(), []);
+  // showModal would focus the link above the field; put focus in the field instead.
+  useEffect(() => {
+    dialog.current?.showModal();
+    input.current?.focus();
+  }, []);
 
   async function start(e: FormEvent) {
     e.preventDefault();
-    if (!text.trim() || !path || starting) return;
+    if (!text.trim() || starting) return;
     setStarting(true);
     const err = await onStart(path, text.trim());
     if (!err) return dialog.current?.close();
@@ -1745,57 +1749,63 @@ function CloudDialog({
   return (
     <dialog ref={dialog} className="connect" aria-labelledby="cloud-title" onClose={onClose}>
       <h2 id="cloud-title">Add Claude cloud session</h2>
-      {folders.length === 0 ? (
-        <p className="muted">A cloud session works on a repository. Add a folder or repository to this project first.</p>
-      ) : (
-        <form onSubmit={start}>
-          <label className="repo-label" htmlFor="cloud-input">
-            Task description, or the ID or claude.ai/code link of an existing cloud session
-          </label>
-          <input
-            id="cloud-input"
-            autoComplete="off"
-            spellCheck={false}
-            readOnly={starting}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            aria-invalid={error ? true : undefined}
-            aria-describedby={error ? "cloud-error" : undefined}
-          />
-          {folders.length > 1 && (
-            <div className="settings-row">
-              <label>
-                Run in{" "}
-                <select value={path} disabled={starting} onChange={(e) => setPath(e.target.value)}>
-                  {folders.map((f) => (
-                    <option key={f.path} value={f.path}>
-                      {baseName(f.path)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          )}
-          {error && (
-            <p id="cloud-error" className="error">
-              {error}
-            </p>
-          )}
-          <div className="settings-row settings-actions">
-            <button type="button" className="close" disabled={starting} onClick={() => dialog.current?.close()}>
-              Cancel
-            </button>
-            <button className="close" disabled={!text.trim() || starting}>
-              {starting ? "Starting…" : "Start"}
-            </button>
+      <form onSubmit={start}>
+        <p className="muted">
+          Open{" "}
+          <a
+            href="https://claude.ai/code"
+            onClick={(e) => (e.preventDefault(), invoke("open_url", { url: "https://claude.ai/code" }))}
+          >
+            your cloud sessions
+          </a>
+          , open the one you want, and paste its address here.
+        </p>
+        <label className="repo-label" htmlFor="cloud-input">
+          Session address
+        </label>
+        <input
+          ref={input}
+          id="cloud-input"
+          placeholder="https://claude.ai/code/session_…"
+          autoComplete="off"
+          spellCheck={false}
+          readOnly={starting}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? "cloud-hint cloud-error" : "cloud-hint"}
+        />
+        <p id="cloud-hint" className="muted">
+          Or type a task to start a new cloud session.
+        </p>
+        {folders.length > 1 && (
+          <div className="settings-row">
+            <label>
+              Run in{" "}
+              <select value={path} disabled={starting} onChange={(e) => setPath(e.target.value)}>
+                {folders.map((f) => (
+                  <option key={f.path} value={f.path}>
+                    {baseName(f.path)}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
-        </form>
-      )}
-      {folders.length === 0 && (
-        <button className="close" onClick={() => dialog.current?.close()}>
-          Close
-        </button>
-      )}
+        )}
+        {error && (
+          <p id="cloud-error" className="error">
+            {error}
+          </p>
+        )}
+        <div className="settings-row settings-actions">
+          <button type="button" className="close" disabled={starting} onClick={() => dialog.current?.close()}>
+            Cancel
+          </button>
+          <button className="close" disabled={!text.trim() || starting}>
+            {starting ? "Starting…" : "Start"}
+          </button>
+        </div>
+      </form>
     </dialog>
   );
 }
@@ -2501,13 +2511,13 @@ function ProjectRow({
           {rows.map((r) => {
             const s = r.session;
             const name =
-              r.folder && s ? "Orchestrator" : s?.name ?? (r.folder ? baseName(r.folder.path) : r.cloud ? `${baseName(r.cloud.path)} (cloud)` : "Untitled session");
+              r.folder && s ? "Orchestrator" : s?.name ?? (r.folder ? baseName(r.folder.path) : r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
             const errorFor = r.folder && folderError?.path === r.folder.path ? folderError.message : null;
             const open = !!s && view?.session === r.key && hidden !== view;
             const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined;
             return (
               <li key={r.key}>
-                <div className="row-line" title={(r.folder ?? r.cloud)?.path}>
+                <div className="row-line" title={(r.folder ?? r.cloud)?.path || undefined}>
                   <AgentLine
                     name={name}
                     working={!!s?.working}
