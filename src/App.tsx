@@ -490,7 +490,7 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 // `cwd` is its repository's folder; `to` is the session that gets requests and the merge notice;
 // `multi` names the repository wherever the number is shown, for a project with several folders.
-function DiffView({ cwd, number, to, multi }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; multi: boolean }) {
+function DiffView({ cwd, number, to, multi, onMerged }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; multi: boolean; onMerged: () => void }) {
   const pane = to.pane;
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
@@ -522,6 +522,14 @@ function DiffView({ cwd, number, to, multi }: { cwd: string; number: number; to:
     const timer = setTimeout(() => setSent(false), 3000);
     return () => clearTimeout(timer);
   }, [sent]);
+
+  // Three seconds on the merged screen, then back to the session's terminal.
+  const merged = merge === "merged" || (pr !== null && typeof pr === "object" && pr.state === "MERGED");
+  useEffect(() => {
+    if (!merged) return;
+    const timer = setTimeout(onMerged, 3000);
+    return () => clearTimeout(timer);
+  }, [merged]);
 
   const mergeAt = (head: string) => {
     setMerge("merging");
@@ -563,7 +571,7 @@ function DiffView({ cwd, number, to, multi }: { cwd: string; number: number; to:
 
   if (pr === null) return <p className="muted">Loading…</p>;
   if (typeof pr === "string") return <p className="muted">{pr}</p>;
-  if (merge === "merged" || pr.state === "MERGED") return <p className="muted">This pull request was merged. {mergeNote}</p>;
+  if (merged) return <p className="muted">This pull request was merged. {mergeNote}</p>;
   if (pr.state !== "OPEN") return <p className="muted">This pull request is no longer open.</p>;
 
   // UNKNOWN mergeability (GitHub still computing it after a push) leaves the button enabled.
@@ -3137,6 +3145,7 @@ export default function App() {
           number={view.pr}
           to={{ cwd: viewSession.cwd, pane: viewSession.tmuxPane }}
           multi={viewRow.cwds.length > 1}
+          onMerged={() => setView((v) => (v && v.pr === view.pr && v.cwd === view.cwd && v.session === view.session ? { session: v.session } : v))}
         />
       ) : (
         <p className="muted">This session is not running.</p>
