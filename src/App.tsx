@@ -1116,25 +1116,32 @@ const prCache = new Map<string, PullRequest[]>(
   })(),
 );
 
-// Notices that a pull request was merged, to type into the pane of the session in its folder (the
-// Orchestrator) so it shuts down the sub-agent it kept and updates its other pull requests. Stored,
-// as a merge in this repository often restarts the app; a sent notice stays (`sent`) so the second
-// path that reports the same merge does not queue it again. Unreadable or day-old entries are dropped.
-type MergeNotice = { pane: string; cwd: string; number: number; title: string; branch: string; at: number; sent?: true };
+// Notices to type into the pane of the session in a folder (the Orchestrator): that a pull request
+// was merged, so it shuts down the sub-agent it kept and updates its other pull requests, or that its
+// project's Prototype / Production toggle flipped. Stored, as a merge in this repository often
+// restarts the app; a sent merge notice stays (`sent`) so the second path that reports the same merge
+// does not queue it again. Unreadable or day-old entries are dropped.
+type Notice = { pane: string; cwd: string; at: number; sent?: true } & (
+  | { kind?: undefined; number: number; title: string; branch: string }
+  | { kind: "quality"; production: boolean }
+);
+type MergeNotice = Extract<Notice, { number: number }>;
 const MERGE_NOTICES_KEY = "mergeNotices";
 const DAY = 24 * 60 * 60 * 1000;
-let mergeNotices: MergeNotice[] = (() => {
+let mergeNotices: Notice[] = (() => {
   try {
     const v = JSON.parse(localStorage.getItem(MERGE_NOTICES_KEY) ?? "[]");
     const ok = (n: any) =>
-      typeof n?.pane === "string" && typeof n.cwd === "string" && typeof n.number === "number" &&
-      typeof n.title === "string" && typeof n.branch === "string" && typeof n.at === "number" && Date.now() - n.at < DAY;
+      typeof n?.pane === "string" && typeof n.cwd === "string" && typeof n.at === "number" && Date.now() - n.at < DAY &&
+      (n.kind === "quality"
+        ? typeof n.production === "boolean"
+        : typeof n.number === "number" && typeof n.title === "string" && typeof n.branch === "string");
     return Array.isArray(v) ? v.filter(ok) : [];
   } catch {
     return [];
   }
 })();
-const saveMergeNotices = (q: MergeNotice[]) => {
+const saveMergeNotices = (q: Notice[]) => {
   mergeNotices = q;
   try {
     localStorage.setItem(MERGE_NOTICES_KEY, JSON.stringify(q));
@@ -1142,8 +1149,19 @@ const saveMergeNotices = (q: MergeNotice[]) => {
 };
 // Called by both the Merge button and the pull request list; a session outside tmux gets no notice.
 const queueMergeNotice = (cwd: string, pane: string | null, number: number, title: string, branch: string) => {
-  if (!pane || mergeNotices.some((n) => n.cwd === cwd && n.number === number)) return;
+  if (!pane || mergeNotices.some((n) => n.cwd === cwd && !n.kind && n.number === number)) return;
   saveMergeNotices([...mergeNotices, { pane, cwd, number, title, branch, at: Date.now() }]);
+};
+// On a flip of the toggle, for each of the project's sessions in tmux. A session holds at most one
+// unsent quality notice, and it always says the opposite of what the session was last told (or of the
+// toggle's state before the first flip), so a second flip before it is sent cancels it.
+const flipQualityNotices = (targets: { cwd: string; pane: string }[], production: boolean) => {
+  const pending = (n: Notice, t: { cwd: string; pane: string }) => n.kind === "quality" && !n.sent && n.pane === t.pane && n.cwd === t.cwd;
+  const fresh = targets.filter((t) => !mergeNotices.some((n) => pending(n, t)));
+  saveMergeNotices([
+    ...mergeNotices.filter((n) => !targets.some((t) => pending(n, t))),
+    ...fresh.map((t): Notice => ({ kind: "quality", ...t, production, at: Date.now() })),
+  ]);
 };
 // Pane -> when the last notice was typed there; cleared once a later poll shows the session working.
 const mergeNoticeHolds = new Map<string, number>();
@@ -1151,8 +1169,8 @@ const mergeNoticeHolds = new Map<string, number>();
 // The notices to type now, by pane, judged from a sessions poll started at `asked`: unsent ones queued
 // before that poll started, for a session it shows neither working nor asking (typing into a question
 // or permission prompt could answer it), and no sooner than 30 s after the last notice to that pane.
-function mergeNoticesDue(queue: MergeNotice[], sessions: Session[], asked: number, now: number, holds: Map<string, number>) {
-  const due = new Map<string, MergeNotice[]>();
+function mergeNoticesDue(queue: Notice[], sessions: Session[], asked: number, now: number, holds: Map<string, number>) {
+  const due = new Map<string, Notice[]>();
   for (const n of queue) {
     const s = sessions.find((s) => s.tmuxPane === n.pane && s.cwd === n.cwd);
     if (n.sent || n.at >= asked || !s || s.working || s.asking || now - (holds.get(n.pane) ?? -Infinity) < 30000) continue;
@@ -1168,18 +1186,48 @@ const mergeNoticeText = (ns: MergeNotice[]) => {
     : `Pull requests ${ns.map(pr).join("; ")} were merged. The Harness app has already removed their branches and working trees and updated the default branch. Do the rest of your clean-up after a merge now: shut down the sub-agents kept for those pull requests, then bring your other open pull requests up to date with the default branch.`;
 };
 
+// The bullets of the Production rules, read from the backend so the text lives only there; asked
+// again after a failure.
+let productionBullets: Promise<string> | null = null;
+const getProductionBullets = () =>
+  (productionBullets ??= invoke<Settings>("get_settings").then(
+    (s) => s.production_rules.split("\n").filter((l) => l.startsWith("- ")).join("\n"),
+    (e) => {
+      productionBullets = null;
+      throw e;
+    },
+  ));
+
+// Merge notices and a quality notice for the same pane go as one message.
+async function noticeText(ns: Notice[]) {
+  const merges = ns.filter((n): n is MergeNotice => !n.kind);
+  const quality = ns.find((n) => n.kind === "quality");
+  return [
+    merges.length ? mergeNoticeText(merges) : "",
+    !quality
+      ? ""
+      : quality.production
+        ? `This project is now in Production mode. From now on, follow these rules for everything new you build:\n${await getProductionBullets()}`
+        : "This project is back in Prototype mode. The Production quality rules no longer apply.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 // Run with each sessions poll that answered. A notice whose session is gone is dropped; one whose
-// send failed is kept for a later poll.
+// send failed is kept for a later poll. A sent quality notice is dropped, as nothing checks it again.
 function sendMergeNotices(sessions: Session[], asked: number) {
   for (const s of sessions) if (s.working && s.tmuxPane && (mergeNoticeHolds.get(s.tmuxPane) ?? Infinity) < asked) mergeNoticeHolds.delete(s.tmuxPane);
   const now = Date.now();
   saveMergeNotices(mergeNotices.filter((n) => now - n.at < DAY && (n.sent || sessions.some((s) => s.tmuxPane === n.pane && s.cwd === n.cwd))));
   for (const [pane, ns] of mergeNoticesDue(mergeNotices, sessions, asked, now, mergeNoticeHolds)) {
     mergeNoticeHolds.set(pane, now);
-    invoke("send_to_pane", { pane, text: mergeNoticeText(ns) }).then(
-      () => saveMergeNotices(mergeNotices.map((n) => (ns.some((m) => m.cwd === n.cwd && m.number === n.number) ? { ...n, sent: true } : n))),
-      () => mergeNoticeHolds.delete(pane),
-    );
+    noticeText(ns)
+      .then((text) => invoke("send_to_pane", { pane, text }))
+      .then(
+        () => saveMergeNotices(mergeNotices.flatMap((n) => (!ns.includes(n) ? [n] : n.kind ? [] : [{ ...n, sent: true as const }]))),
+        () => mergeNoticeHolds.delete(pane),
+      );
   }
 }
 
@@ -1741,7 +1789,7 @@ function CloudDialog({
   );
 }
 
-type Settings = { rules: string; model: string; default_rules: string };
+type Settings = { rules: string; model: string; default_rules: string; production_rules: string };
 
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
 const isMac = navigator.platform.startsWith("Mac");
@@ -2276,6 +2324,11 @@ function ProjectRow({
               rows.some((r) => r.session) && <Orb state={rows.some((r) => r.session?.asking) ? "asking" : "connected"} />
             )}
             {project.name}
+            {productionQuality && (
+              <span className="fable" role="img" aria-label="Production quality">
+                💪
+              </span>
+            )}
           </button>
         )}
         <button
@@ -2423,8 +2476,9 @@ function ProjectRow({
                 ?
               </button>
               <span id={`quality-help-${project.id}`} role="tooltip" className="tip">
-                Prototype: very fast changes with no testing. Production: fully production-grade code, with pull
-                requests that do not need human review. This switch does not change anything yet.
+                Production adds three rules for new work: run the code clean-up skill (deklonk) on it, keep pull
+                request descriptions short and factual, and attach before and after screenshots of screen changes.
+                Orchestrators already running are told when the switch flips, once they are idle.
               </span>
             </div>
           </div>
@@ -2499,7 +2553,7 @@ function ProjectRow({
 // Each holds the ids of the projects with that "…" menu option turned on.
 const SHOW_CLOSED_KEY = "showClosed";
 const WORKTREE_PRS_KEY = "worktreePrsOnly";
-// Nothing reads this one yet: the "Production Quality" option only remembers its state.
+// Read by start_folder (Production rules) and the 💪 on the project heading.
 const PRODUCTION_QUALITY_KEY = "productionQuality";
 
 function readIds(key: string): string[] {
@@ -2648,7 +2702,7 @@ export default function App() {
   // written the session record that sessions are otherwise found by.
   async function startFolder(p: Project, path: string): Promise<string | null> {
     try {
-      await invoke<string>("start_folder", { id: p.id, path });
+      await invoke<string>("start_folder", { id: p.id, path, production: productionQuality.includes(p.id) });
       await Promise.all([load(), loadTmux()]);
       setSelectedId(p.id);
       setView({ session: `folder:${path}` });
@@ -2861,7 +2915,13 @@ export default function App() {
               onToggleClosed={() => toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, p.id)}
               onToggleWorktreePrs={() => toggleId(WORKTREE_PRS_KEY, worktreePrs, setWorktreePrs, p.id)}
               productionQuality={productionQuality.includes(p.id)}
-              onToggleProductionQuality={() => toggleId(PRODUCTION_QUALITY_KEY, productionQuality, setProductionQuality, p.id)}
+              onToggleProductionQuality={() => {
+                flipQualityNotices(
+                  projectRows(p).flatMap((r) => (r.session?.tmuxPane ? [{ cwd: r.session.cwd, pane: r.session.tmuxPane }] : [])),
+                  !productionQuality.includes(p.id),
+                );
+                toggleId(PRODUCTION_QUALITY_KEY, productionQuality, setProductionQuality, p.id);
+              }}
             />
           ))}
         </ul>
