@@ -3,6 +3,7 @@
 //! never on a command line, where other processes could read it. No Tauri.
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use rusqlite::Connection;
@@ -13,6 +14,38 @@ const SERVICE: &str = "dev.harness.desktop.claude-token";
 const SECURITY: &str = "/usr/bin/security";
 /// Settings key of the saved names, a JSON array in the order they were added.
 const NAMES: &str = "claude_accounts";
+/// The main login where an account name is expected (`tmux::Launch`, usage.rs); a name cannot hold `@`.
+pub const MAIN: &str = "@main";
+/// A project's choice that means: the first account in `order` with usage left (see `pick`).
+pub const AUTO: &str = "@auto";
+
+/// Automatic's order: the main login, then the saved accounts as Settings lists them.
+pub fn order(c: &Connection) -> Result<Vec<String>, String> {
+    Ok(std::iter::once(MAIN.to_string()).chain(names(c)?).collect())
+}
+
+/// The account a project's session starts on for its saved choice (`None` or "" for the main login): for Automatic,
+/// the first in `order` not at a limit, or when all are, the one whose usage comes back first.
+pub fn pick(c: &Connection, choice: Option<&str>, usage: &Path) -> Result<String, String> {
+    Ok(match choice.filter(|a| !a.is_empty()) {
+        None => MAIN.into(),
+        Some(AUTO) => {
+            let now = crate::usage::now();
+            let order = order(c)?;
+            let until = |a: &String| crate::usage::limited_until(usage, a, now);
+            match order.iter().find(|a| until(*a).is_none()) {
+                Some(a) => a.clone(),
+                None => order.iter().min_by_key(|a| until(*a)).cloned().unwrap_or_else(|| MAIN.into()),
+            }
+        }
+        Some(name) => name.into(),
+    })
+}
+
+/// The token for `account`, None for the main login.
+pub fn token_for(account: &str) -> Result<Option<String>, String> {
+    (account != MAIN).then(|| token(account)).transpose()
+}
 
 pub fn names(c: &Connection) -> Result<Vec<String>, String> {
     let saved = db::get_setting(c, NAMES)?;

@@ -24,9 +24,26 @@ type Project = {
   folders: Folder[];
   // Cloud sessions the app started, each with its folder and tmux session (they may have ended).
   cloud_sessions: Folder[];
-  // The saved Claude account its sessions start under; null for the main login.
+  // The saved Claude account its sessions start under, "@auto" for Automatic; null for the main login.
   account: string | null;
 };
+
+// A project on Automatic whose Orchestrator runs (see account_states): its account ("@main" for the main login), when
+// that account's usage comes back if it is at a limit, and the earlier account it moves back to and when (null: once idle).
+type AccountState = { id: string; current: string; limited_until: number | null; back_to: string | null; back_at: number | null };
+const accountLabel = (a: string) => (a === "@main" ? "Main login" : a);
+const clock = (secs: number) => new Date(secs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+// The faded text after a project's name: its saved account, or on Automatic, the account now and when it moves back.
+function accountTag(project: Project, state: AccountState | undefined): string | null {
+  if (project.account !== "@auto") return project.account;
+  if (!state) return null;
+  if (state.back_to) {
+    return `${accountLabel(state.current)} · back to ${accountLabel(state.back_to)} ${state.back_at ? `at ${clock(state.back_at)}` : "when idle"}`;
+  }
+  if (state.limited_until) return `${accountLabel(state.current)} · at its limit until ${clock(state.limited_until)}`;
+  return state.current === "@main" ? null : state.current;
+}
 
 // A folder added to a project, with the tmux session an older version of the app last started in it,
 // one Orchestrator per folder (it may have ended).
@@ -2742,7 +2759,7 @@ function PairingCode({ link }: { link: string }) {
   );
 }
 
-// `account` is "" for the main login; `accounts` are the saved names to choose from.
+// `account` is "" for the main login, "@auto" for Automatic; `accounts` are the saved names to choose from.
 type ProjectSettings = { instructions: string; account: string; accounts: string[] };
 
 // The prompt that asks an Orchestrator to move a project's instructions into its repository's CLAUDE.md.
@@ -2761,7 +2778,7 @@ ${text}
 ----- END INSTRUCTIONS -----`;
 
 // `orchestrators`: each of the project's folders with the pane of its Orchestrator, while that runs in tmux.
-// `onAccount` stores a changed account and restarts the Orchestrator under it if it runs.
+// `onAccount` stores a changed account; Harness restarts a running Orchestrator on it, in the same conversation.
 function ProjectSettingsDialog({
   project,
   orchestrators,
@@ -2869,6 +2886,7 @@ function ProjectSettingsDialog({
                 value={settings?.account ?? ""}
                 onChange={(e) => settings && setSettings({ ...settings, account: e.target.value })}
               >
+                <option value="@auto">Automatic</option>
                 <option value="">Main login</option>
                 {settings?.accounts.map((a) => (
                   <option key={a} value={a}>
@@ -2879,9 +2897,11 @@ function ProjectSettingsDialog({
             </label>
           </div>
           <p id="account-help" className="muted">
-            Saving a change restarts this project's Orchestrator under that account, in a new conversation; type /resume
-            in it to continue the previous one. The project's other sessions use the account the next time they start.
-            Sessions on an added account cannot use Remote Control or the claude.ai connectors. Add accounts in Settings.
+            Automatic uses Main login, then the accounts added in Settings in the order listed there: when the account in
+            use reaches its usage limit, the Orchestrator moves to the next one and carries on, and it moves back once the
+            earlier account has usage again. Saving a change restarts the Orchestrator on the new account in the same
+            conversation; other sessions of the project pick it up when they next start. Sessions on an added account
+            cannot use Remote Control or the claude.ai connectors.
           </p>
         </>
       )}
@@ -3128,6 +3148,7 @@ function ProjectRow({
   sessionsBusy,
   onToggleClosed,
   productionQuality,
+  accountTag,
   onToggleProductionQuality,
   view,
   onView,
@@ -3158,6 +3179,7 @@ function ProjectRow({
   sessionsBusy: boolean;
   onToggleClosed: () => void;
   productionQuality: boolean;
+  accountTag: string | null;
   onToggleProductionQuality: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
@@ -3287,7 +3309,7 @@ function ProjectRow({
               rows.some((r) => r.session) && <Orb state={rows.some((r) => r.session?.asking) ? "asking" : "connected"} />
             )}
             {project.name}
-            {project.account && <span className="account-tag">{project.account}</span>}
+            {accountTag && <span className="account-tag">{accountTag}</span>}
             {productionQuality && (
               <span className="fable" role="img" aria-label="Production quality">
                 💪
@@ -3582,6 +3604,7 @@ export default function App() {
   const [sessionsDone, setSessionsDone] = useState(0);
   const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
+  const [accountStates, setAccountStates] = useState<AccountState[]>([]);
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "connect" | "cloud" | "settings" | "delete"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -3673,6 +3696,7 @@ export default function App() {
     const refresh = () => {
       loadSessions();
       loadTmux();
+      invoke<AccountState[]>("account_states").then(setAccountStates, () => setAccountStates([]));
     };
     refresh();
     const timer = setInterval(refresh, 5000);
@@ -4121,6 +4145,7 @@ export default function App() {
               sessionsBusy={sessionsBusy}
               onToggleClosed={() => toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, p.id)}
               productionQuality={productionQuality.includes(p.id)}
+              accountTag={accountTag(p, accountStates.find((a) => a.id === p.id))}
               onToggleProductionQuality={() => {
                 flipQualityNotices(
                   projectRows(p).flatMap((r) => (r.session?.tmuxPane ? [{ cwd: r.session.cwd, pane: r.session.tmuxPane }] : [])),
@@ -4241,10 +4266,8 @@ export default function App() {
               return pane ? [{ path: f.path, pane }] : [];
             })}
             onAccount={async (account) => {
-              if (await invoke<boolean>("set_project_account", { id: dialogProject.id, account })) {
-                const err = await startOrchestrator(dialogProject);
-                if (err) throw err;
-              } else await load();
+              await invoke("set_project_account", { id: dialogProject.id, account });
+              await Promise.all([load(), loadTmux()]);
             }}
             onClose={closeDialog}
           />

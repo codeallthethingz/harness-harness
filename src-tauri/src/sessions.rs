@@ -20,24 +20,24 @@ use serde_json::Value;
 pub struct Session {
     pid: u32,
     /// Present only while Remote Control is on for the session; a cloud session has none.
-    bridge_session_id: Option<String>,
-    name: Option<String>,
+    pub bridge_session_id: Option<String>,
+    pub name: Option<String>,
     cwd: String,
-    session_id: Option<String>,
+    pub session_id: Option<String>,
     /// `<tmux session name>:@<window>.%<pane>`, present when Claude Code runs inside tmux.
     #[serde(skip_serializing)]
     tmux: Option<String>,
     /// The tmux session name from `tmux`, which the terminal pane attaches to.
     #[serde(skip_deserializing)]
-    tmux_session: Option<String>,
+    pub tmux_session: Option<String>,
     /// The `%<pane>` id from `tmux`: Claude Code's own pane, where text for it is typed.
     #[serde(skip_deserializing)]
     tmux_pane: Option<String>,
     #[serde(skip_deserializing)]
-    working: bool,
+    pub working: bool,
     /// Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
     #[serde(skip_deserializing)]
-    asking: bool,
+    pub asking: bool,
     #[serde(skip_deserializing)]
     fable: bool,
     /// Live teammates, then unfinished in-process sub-agents, then those closed within the hour.
@@ -47,8 +47,8 @@ pub struct Session {
 
 #[derive(Debug, Serialize)]
 pub struct Agent {
-    name: String,
-    working: bool,
+    pub name: String,
+    pub working: bool,
     closed: bool,
     /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
     /// without `.jsonl`. None for a teammate whose transcript was not found.
