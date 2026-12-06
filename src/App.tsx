@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote } from "./transport";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -177,31 +177,23 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
   // last word to backspace into it, and replaces it to autocorrect; iOS rewrites "  " to ". ". xterm assumes the text
   // only grows, so it resends or loses text and the line drifts from what the keyboard shows. On a touch screen the
   // textarea is the line instead: each change to it goes to the terminal as a backspace per character from the first
-  // change on, then the new text, and xterm's own handling of that text is stopped. Keys with a real key code (Enter,
-  // Backspace on an empty textarea, iOS letters) and paste stay xterm's. A desktop keyboard, and its IME, keep xterm's.
+  // change on, then the new text. xterm never sees a key that types text, even one with a real key code (iOS letters,
+  // Gboard's space, a paired keyboard), since it would send the character itself and the correction would be lost.
+  // Keys that do not type text (Enter, Backspace, arrows, Ctrl) and paste stay xterm's. A desktop keyboard keeps xterm's.
   if (matchMedia("(pointer: coarse)").matches) {
     const ta = term.textarea!;
     // Corrections and suggestions on; capitals stay off, since a command, a path or a "y" should not start with one.
     ta.setAttribute("autocorrect", "on");
     ta.setAttribute("spellcheck", "true");
     let line = ""; // the textarea's text as the terminal has it
-    let keyDown = false;
     let composing = false;
     let sending = false;
     const own = { capture: true, signal: touch.signal };
     const compose = (e: Event) => (e.stopPropagation(), (composing = e.type !== "compositionend"));
     for (const type of ["compositionstart", "compositionupdate", "compositionend"]) el.addEventListener(type, compose, own);
-    el.addEventListener(
-      "keydown",
-      (e) => {
-        const soft = e.keyCode === 229 || e.key === "Unidentified";
-        if (soft) e.stopPropagation();
-        keyDown = !soft; // assigned, not only set, so a keyup lost to the keyboard closing cannot leave it stuck
-      },
-      own,
-    );
-    el.addEventListener("keyup", () => (keyDown = false), own);
-    ta.addEventListener("blur", () => (keyDown = composing = false), { signal: touch.signal });
+    const types = (e: globalThis.KeyboardEvent) => e.keyCode === 229 || e.key === "Unidentified" || (/^.$/u.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey);
+    for (const type of ["keydown", "keypress"]) el.addEventListener(type as "keydown", (e) => types(e) && e.stopPropagation(), own);
+    ta.addEventListener("blur", () => (composing = false), { signal: touch.signal });
     const send = (data: string) => ((sending = true), term.input(data), (sending = false));
     // Backspace on an empty textarea changes nothing, so no input event follows.
     el.addEventListener("beforeinput", (e) => !ta.value && (e as InputEvent).inputType === "deleteContentBackward" && send("\x7f"), own);
@@ -209,7 +201,7 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
       "input",
       (e) => {
         const after = ta.value;
-        if (!keyDown && !/Paste|Drop/.test((e as InputEvent).inputType)) {
+        if (!/Paste|Drop/.test((e as InputEvent).inputType)) {
           e.stopPropagation();
           let same = 0;
           while (same < line.length && line[same] === after[same]) same++;
@@ -2568,7 +2560,7 @@ type UpdateReport = {
     | { state: "failed"; reason: string };
 };
 
-// published: an ISO date, only in the About dialog's list. items is empty for releases before 0.4.0.
+// published: an ISO date, only in the About dialog's list. items is empty for releases before 0.4.0, which the dialog leaves out.
 type ReleaseNotes = { version: string; items: string[]; published?: string };
 
 // Plain text from the release pages (see whats_new in update.rs), never rendered as HTML or Markdown.
@@ -2581,13 +2573,11 @@ function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
             Version {n.version}
             {n.published && <span className="muted"> · {new Date(n.published).toLocaleDateString()}</span>}
           </h3>
-          {n.items.length > 0 && (
-            <ul>
-              {n.items.map((item, i) => (
-                <li key={i}>{item}</li>
-              ))}
-            </ul>
-          )}
+          <ul>
+            {n.items.map((item, i) => (
+              <li key={i}>{item}</li>
+            ))}
+          </ul>
         </section>
       ))}
     </div>
@@ -2647,7 +2637,6 @@ const SHARE_LINK = "https://github.com/codeallthethingz/harness-harness/releases
 // Opened from the version line. The notes are fetched from GitHub each time it opens (see history in update.rs).
 function AboutDialog({ version, onClose }: { version: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const link = useRef<HTMLInputElement>(null);
   const [notes, setNotes] = useState<ReleaseNotes[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -2658,23 +2647,36 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
     invoke<ReleaseNotes[]>("release_history").then(setNotes, (e) => setError(String(e)));
     return () => before?.focus();
   }, [before]);
-  async function copy() {
+  async function copy(e: MouseEvent<HTMLButtonElement>) {
+    const button = e.currentTarget;
     try {
       await navigator.clipboard.writeText(SHARE_LINK);
     } catch {
-      // A phone on the plain-HTTP address has no navigator.clipboard; the older copy command works on a selection.
-      link.current?.select();
-      if (!document.execCommand("copy")) return setCopied("Could not copy. Select the link and copy it.");
+      // A phone on the plain-HTTP address has no navigator.clipboard; the older copy command works on a selection, here
+      // of a hidden text box. It goes inside the modal dialog, since nothing outside it can take focus.
+      const area = document.createElement("textarea");
+      area.value = SHARE_LINK;
+      area.readOnly = true; // no keyboard on a phone
+      area.style.cssText = "position: fixed; left: -9999px";
+      dialog.current?.append(area);
+      area.select();
+      area.setSelectionRange(0, SHARE_LINK.length); // iOS ignores select() on a read-only box
+      const ok = document.execCommand("copy");
+      area.remove();
+      button.focus();
+      if (!ok) return setCopied("Could not copy the link.");
     }
     setCopied("Copied");
     setTimeout(() => setCopied(null), 2000);
   }
+  const shown = notes?.filter((n) => n.items.length > 0);
   return (
     <dialog ref={dialog} className="connect about" aria-labelledby="about-title" onClose={onClose}>
       <h2 id="about-title">Harness {version}</h2>
-      <label htmlFor="share-link">Share link</label>
-      <div className="settings-row about-link">
-        <input id="share-link" ref={link} readOnly value={SHARE_LINK} onFocus={(e) => e.target.select()} />
+      <p className="muted about-tagline">Your projects and their Claude Code sessions in one window, on your Mac and your phone.</p>
+      <label id="share-link-label">Share link</label>
+      <div className="settings-row about-link" role="group" aria-labelledby="share-link-label">
+        <span className="about-url">{SHARE_LINK}</span>
         <button className="close" onClick={copy}>
           Copy link
         </button>
@@ -2685,8 +2687,10 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
       <h3>Release notes</h3>
       {error ? (
         <p className="error">Could not load the release notes: {error}</p>
-      ) : notes ? (
-        <WhatsNewList notes={notes} />
+      ) : shown?.length ? (
+        <WhatsNewList notes={shown} />
+      ) : shown ? (
+        <p className="muted">No release notes yet.</p>
       ) : (
         <p className="muted">Loading release notes…</p>
       )}
