@@ -2710,10 +2710,11 @@ type UpdateReport = {
   version: string;
   status:
     | { state: "unchecked" | "checking" | "up_to_date" | "dev" }
-    | { state: "downloading"; version: string }
-    // notes: what is new in each version after the running one, newest first; empty when the releases say nothing.
-    // busy: a newer version is being looked for or installed in its place.
-    | { state: "ready"; version: string; notes: ReleaseNotes[]; busy: boolean }
+    // Not downloaded yet. notes: what is new in each version after the running one, newest first; empty when the
+    // releases say nothing. failed: why the last click or check could not finish.
+    | { state: "available"; version: string; notes: ReleaseNotes[]; failed: string | null }
+    // After a click on the upgrade button.
+    | { state: "updating" | "restarting"; version: string }
     | { state: "failed"; reason: string };
 };
 
@@ -2860,37 +2861,32 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
   );
 }
 
-// Restarting is left to the user, who may be typing in a terminal.
-// The sidebar's upgrade button, labelled with the new version number.
-function RestartToUpdate({ className, version }: { className: string; version: string }) {
-  const [restarting, setRestarting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+// Downloading and restarting are left to the user, who may be typing in a terminal.
+// The sidebar's upgrade button, labelled with the new version number; a failure shows on the version line.
+function RestartToUpdate({ className, version, state }: { className: string; version: string; state: string }) {
+  const [clicked, setClicked] = useState(false);
+  const busy = clicked || state !== "available";
   return (
-    <>
-      <button
-        className={className}
-        disabled={restarting}
-        aria-label={!restarting ? `Restart${isRemote ? " Harness on your Mac" : ""} to update to ${version}` : undefined}
-        onClick={() => {
-          setRestarting(true);
-          setError(null);
-          invoke("restart_to_update").catch(async (e) => {
-            // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
-            if (isRemote && (await checkConnection(), !connection.reachable())) return;
-            setRestarting(false);
-            setError(String(e));
-          });
-        }}
-      >
-        {restarting ? "Restarting…" : `↑ ${version}`}
-      </button>
-      {error && <p className="error">{error}</p>}
-    </>
+    <button
+      className={className}
+      disabled={busy}
+      aria-label={!busy ? `Update${isRemote ? " Harness on your Mac" : ""} to ${version} and restart` : undefined}
+      onClick={() => {
+        setClicked(true);
+        invoke("restart_to_update").catch(async () => {
+          // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
+          if (isRemote && (await checkConnection(), !connection.reachable())) return;
+          setClicked(false);
+        });
+      }}
+    >
+      {state === "restarting" ? "Restarting…" : busy ? "Downloading…" : `↑ ${version}`}
+    </button>
   );
 }
 
-// The sidebar's version line, which follows the update check and download (see update.rs), with an upgrade
-// button once a new version is installed; checks go on after that, and a newer one replaces it.
+// The sidebar's version line, which follows the update check (see update.rs), with an upgrade button once a newer
+// version is found; checks go on after that, and a newer one replaces it. Nothing is downloaded before a click.
 function Updates() {
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -2899,14 +2895,15 @@ function Updates() {
     // Not while hidden, so a phone in a pocket does not wake its radio.
     const load = () => document.hidden || invoke<UpdateReport>("update_status").then(setReport, () => {});
     load();
-    // Often enough to follow a check and download as they happen; update_status only reads a lock.
+    // Often enough to follow a check and an update as they happen; update_status only reads a lock.
     const timer = setInterval(load, 2000);
     return () => clearInterval(timer);
   }, []);
   const s = report?.status;
   if (!report || !s) return null;
-  const busy = s.state === "checking" || s.state === "downloading" || (s.state === "ready" && s.busy);
-  const failure = error ?? (s.state === "failed" ? `Could not update: ${s.reason}` : null);
+  const busy = s.state === "checking" || s.state === "updating" || s.state === "restarting";
+  const reason = s.state === "failed" ? s.reason : s.state === "available" ? s.failed : null;
+  const failure = error ?? (reason ? `Could not update: ${reason}` : null);
   // Shown only when it is a failure; otherwise read out by screen readers alone.
   const text =
     failure ??
@@ -2914,11 +2911,13 @@ function Updates() {
       ? "Checking…"
       : s.state === "up_to_date"
         ? "Up to date"
-        : s.state === "downloading"
+        : s.state === "updating"
           ? `Downloading ${s.version}…`
-          : s.state === "ready"
-            ? `Version ${s.version} is ready${isRemote ? " on your Mac" : ""}`
-            : "");
+          : s.state === "restarting"
+            ? `Restarting into ${s.version}…`
+            : s.state === "available"
+              ? `Version ${s.version} is available${isRemote ? " for your Mac" : ""}`
+              : "");
   return (
     <div className="muted version">
       <button className="about-open" aria-label={`About Harness ${report.version}`} onClick={() => setAbout(true)}>
@@ -2942,10 +2941,10 @@ function Updates() {
           <path d="M3.2 11V8.8h2.2M8.8 1v2.2H6.6" />
         </Icon>
       </button>
-      {s.state === "ready" && (
+      {(s.state === "available" || s.state === "updating" || s.state === "restarting") && (
         <>
-          <RestartToUpdate className="update-restart" version={s.version} />
-          {s.notes.length > 0 && <WhatsNew version={s.version} notes={s.notes} />}
+          <RestartToUpdate key={s.version} className="update-restart" version={s.version} state={s.state} />
+          {s.state === "available" && s.notes.length > 0 && <WhatsNew version={s.version} notes={s.notes} />}
         </>
       )}
       <span role="status" className={failure ? "update-failed" : "sr-only"}>
