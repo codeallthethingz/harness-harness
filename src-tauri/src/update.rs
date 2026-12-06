@@ -1,4 +1,4 @@
-//! Keeps an installed Harness up to date: a few seconds after start and every few hours, asks GitHub for this
+//! Keeps an installed Harness up to date: a few seconds after start and every 10 seconds, asks GitHub for this
 //! repository's latest release and, when it is newer, downloads its .dmg and puts the app inside in place of the
 //! installed one. The new version runs from the next start, or at once when the user clicks Restart.
 //!
@@ -14,11 +14,14 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 
 const LATEST: &str = "https://api.github.com/repos/codeallthethingz/harness-harness/releases/latest";
+/// The web page, not the API: it redirects to the latest release's tag and has no 60-an-hour limit.
+const LATEST_PAGE: &str = "https://github.com/codeallthethingz/harness-harness/releases/latest";
+const TAGS: &str = "https://github.com/codeallthethingz/harness-harness/releases/tag/";
 const RELEASES: &str = "https://api.github.com/repos/codeallthethingz/harness-harness/releases?per_page=30";
 /// shortcut: GitHub's largest page, so the About dialog lists only the 100 newest releases; page through once there are more.
 const ALL_RELEASES: &str = "https://api.github.com/repos/codeallthethingz/harness-harness/releases?per_page=100";
@@ -29,7 +32,8 @@ const MAX_ITEM_CHARS: usize = 200;
 const DOWNLOADS: &str = "https://github.com/codeallthethingz/harness-harness/releases/download/";
 const IDENTIFIER: &str = "dev.harness.desktop";
 const FIRST_CHECK: Duration = Duration::from_secs(5);
-const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
+const RECHECK: Duration = Duration::from_secs(10);
+const RETRY: Duration = Duration::from_secs(10 * 60);
 /// Bytes; the .dmg is about 5 MB.
 const MAX_DMG: &str = "200000000";
 
@@ -76,7 +80,7 @@ pub fn report(app: &AppHandle) -> Report {
     Report { version: app.package_info().version.to_string(), status: lock(app).clone() }
 }
 
-/// Checks now and then every `RECHECK`, for as long as the app runs.
+/// Every `RECHECK`, for as long as the app runs, looks for a newer version without showing it, and updates when there is one.
 pub fn start(app: AppHandle) {
     if cfg!(debug_assertions) {
         *lock(&app) = State::Dev;
@@ -84,8 +88,18 @@ pub fn start(app: AppHandle) {
     }
     std::thread::spawn(move || {
         std::thread::sleep(FIRST_CHECK);
+        let mut tried: Option<Instant> = None;
         loop {
-            check(&app);
+            // After a failed update, retried at most once per RETRY, timed from this loop's own last attempt.
+            let wait = match *lock(&app) {
+                State::Unchecked | State::UpToDate => false,
+                State::Failed { .. } => tried.is_some_and(|t| t.elapsed() < RETRY),
+                _ => true,
+            };
+            if !wait && newer(&app) {
+                tried = Some(Instant::now());
+                check(&app);
+            }
             std::thread::sleep(RECHECK);
         }
     });
@@ -122,6 +136,18 @@ pub fn restart(app: &AppHandle) -> Result<(), String> {
     }
     app.request_restart();
     Ok(())
+}
+
+/// Whether the release page redirects to a newer version than this one; no on any failure or unexpected answer.
+fn newer(app: &AppHandle) -> bool {
+    let args = ["--no-location", "--max-time", "5", "--output", "/dev/null", "--write-out", "%{redirect_url}", LATEST_PAGE];
+    let Ok(target) = curl(&args) else { return false };
+    let running = &app.package_info().version;
+    std::str::from_utf8(&target)
+        .ok()
+        .and_then(|t| t.strip_prefix(TAGS))
+        .and_then(|tag| parse(tag.strip_prefix('v').unwrap_or(tag)))
+        .is_some_and(|latest| latest > [running.major, running.minor, running.patch])
 }
 
 /// The installed version, if a newer one was installed; None when this one is the latest.
@@ -335,7 +361,7 @@ fn parse(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(v)
 }
 
-/// HTTPS only, redirects included; `--disable` (first) skips the user's ~/.curlrc. The User-Agent names only the app.
+/// HTTPS only, redirects included unless `--no-location` follows; `--disable` (first) skips the user's ~/.curlrc. The User-Agent names only the app.
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     let out = Command::new("/usr/bin/curl")
         .args(["--disable", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https"])

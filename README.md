@@ -25,7 +25,7 @@ It looks for them on the `PATH` your login shell sets up, as a Terminal window w
 
 ### Updates
 
-An installed Harness updates itself. A few seconds after it starts, and every six hours, it asks
+An installed Harness updates itself. A few seconds after it starts, and every 10 seconds, it asks
 GitHub for this repository's latest release. When that is newer than itself, it downloads the
 release's `.dmg`, checks it, and puts the app inside in place of the installed one. The version
 line at the bottom of the sidebar then shows a button with the new version number, which
