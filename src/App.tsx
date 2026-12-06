@@ -512,7 +512,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
     setMergeError(null);
     invoke<string>("merge_pull_request", { cwd, number, head }).then(
       (note) => {
-        if (pr !== null && typeof pr === "object") queueMergeNotice(cwd, pane, number, pr.title, pr.headRefName);
+        if (pr !== null && typeof pr === "object") queueMergeNotice(cwd, pane, number, pr.title, pr.headRefName, note);
         setMergeNote(note);
         setMerge("merged");
       },
@@ -573,7 +573,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
     invoke<{ state: "merged" | "scheduled" | "wait"; note?: string }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
       (r) => {
         if (r.state === "merged") {
-          queueMergeNotice(cwd, pane, number, pr.title, pr.headRefName);
+          queueMergeNotice(cwd, pane, number, pr.title, pr.headRefName, r.note ?? "");
           setMergeNote(r.note ?? "");
           setMerge("merged");
         } else if (r.state === "wait") {
@@ -1122,7 +1122,7 @@ const prCache = new Map<string, PullRequest[]>(
 // restarts the app; a sent merge notice stays (`sent`) so the second path that reports the same merge
 // does not queue it again. Unreadable or day-old entries are dropped.
 type Notice = { pane: string; cwd: string; at: number; sent?: true } & (
-  | { kind?: undefined; number: number; title: string; branch: string }
+  | { kind?: undefined; number: number; title: string; branch: string; note?: string }
   | { kind: "quality"; production: boolean }
 );
 type MergeNotice = Extract<Notice, { number: number }>;
@@ -1135,7 +1135,7 @@ let mergeNotices: Notice[] = (() => {
       typeof n?.pane === "string" && typeof n.cwd === "string" && typeof n.at === "number" && Date.now() - n.at < DAY &&
       (n.kind === "quality"
         ? typeof n.production === "boolean"
-        : typeof n.number === "number" && typeof n.title === "string" && typeof n.branch === "string");
+        : typeof n.number === "number" && typeof n.title === "string" && typeof n.branch === "string" && (n.note === undefined || typeof n.note === "string"));
     return Array.isArray(v) ? v.filter(ok) : [];
   } catch {
     return [];
@@ -1148,9 +1148,10 @@ const saveMergeNotices = (q: Notice[]) => {
   } catch {}
 };
 // Called by both the Merge button and the pull request list; a session outside tmux gets no notice.
-const queueMergeNotice = (cwd: string, pane: string | null, number: number, title: string, branch: string) => {
+// `note` is what the clean-up left undone, empty if nothing.
+const queueMergeNotice = (cwd: string, pane: string | null, number: number, title: string, branch: string, note: string) => {
   if (!pane || mergeNotices.some((n) => n.cwd === cwd && !n.kind && n.number === number)) return;
-  saveMergeNotices([...mergeNotices, { pane, cwd, number, title, branch, at: Date.now() }]);
+  saveMergeNotices([...mergeNotices, { pane, cwd, number, title, branch, ...(note ? { note } : {}), at: Date.now() }]);
 };
 // On a flip of the toggle, for each of the project's sessions in tmux. A session holds at most one
 // unsent quality notice, and it always says the opposite of what the session was last told (or of the
@@ -1181,9 +1182,20 @@ function mergeNoticesDue(queue: Notice[], sessions: Session[], asked: number, no
 
 const mergeNoticeText = (ns: MergeNotice[]) => {
   const pr = (n: MergeNotice) => `#${n.number} (${n.title}, branch ${n.branch})`;
-  return ns.length === 1
-    ? `Pull request ${pr(ns[0])} was merged. The Harness app has already removed its branch and working tree and updated the default branch. Do the rest of your clean-up after a merge now: shut down the sub-agent kept for that pull request, then bring your other open pull requests up to date with the default branch.`
-    : `Pull requests ${ns.map(pr).join("; ")} were merged. The Harness app has already removed their branches and working trees and updated the default branch. Do the rest of your clean-up after a merge now: shut down the sub-agents kept for those pull requests, then bring your other open pull requests up to date with the default branch.`;
+  const one = ns.length === 1;
+  // A pull request whose clean-up left something gets the app's note instead of the claim that all was removed.
+  const done = ns.every((n) => !n.note)
+    ? `The Harness app has already removed ${one ? "its branch and working tree" : "their branches and working trees"} and updated the default branch.`
+    : ns
+        .map((n) =>
+          !n.note
+            ? `The Harness app has removed the branch and working tree of #${n.number}.`
+            : one
+              ? `The app's clean-up reported: ${n.note}`
+              : `For #${n.number}, the app's clean-up reported: ${n.note}`,
+        )
+        .join(" ");
+  return `${one ? "Pull request" : "Pull requests"} ${ns.map(pr).join("; ")} ${one ? "was" : "were"} merged. ${done} Do the rest of your clean-up after a merge now: shut down the ${one ? "sub-agent kept for that pull request" : "sub-agents kept for those pull requests"}, then bring your other open pull requests up to date with the default branch.`;
 };
 
 // The bullets of the Production rules, read from the backend so the text lives only there; asked
@@ -1266,7 +1278,6 @@ function SessionPanel({
   const [prsError, setPrsError] = useState<string | null>(null);
   const [prsFetch, setPrsFetch] = useState(0);
   const [prsBusy, setPrsBusy] = useState(false);
-  const [prsNote, setPrsNote] = useState<string | null>(null);
   useEffect(() => {
     if (!open) return;
     const cwd = session.cwd;
@@ -1274,7 +1285,6 @@ function SessionPanel({
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     setPrsError(null);
-    setPrsNote(null);
     const load = () => {
       setPrsFetch((n) => n + 1);
       setPrsBusy(true);
@@ -1289,11 +1299,9 @@ function SessionPanel({
             // button also comes through here once and finds nothing left.
             for (const old of prCache.get(cwd) ?? []) {
               if (r.some((p) => p.number === old.number)) continue;
-              // null: not merged (closed), so no note and no notice. "": merged and fully tidied, so a notice but no note.
+              // null: not merged (closed), so no notice.
               invoke<string | null>("clean_up_merged", { cwd, number: old.number }).then((note) => {
-                if (note === null) return;
-                queueMergeNotice(cwd, pane, old.number, old.title, old.headRefName);
-                if (!stopped && note) setPrsNote(`Pull request #${old.number} was merged. ${note}`);
+                if (note !== null) queueMergeNotice(cwd, pane, old.number, old.title, old.headRefName, note);
               },
                 (e) => !stopped && setPrsError(String(e)),
               );
@@ -1384,7 +1392,6 @@ function SessionPanel({
         ) : (
           <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsBusy}>
             {prsError && <p className="muted">{prsError}</p>}
-            {prsNote && <p className="muted">{prsNote}</p>}
             {shownPrs && (
               <ul>
                 {(showAllPrs ? shownPrs : shownPrs.slice(0, PR_ROWS)).map((p) => (
