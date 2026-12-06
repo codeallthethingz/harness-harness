@@ -2369,7 +2369,6 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
             whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
           </p>
-          <Updates />
         </>
       )}
     </SettingsForm>
@@ -2386,38 +2385,44 @@ type UpdateReport = {
 };
 
 // Restarting is left to the user, who may be typing in a terminal.
-function RestartToUpdate({ version, className }: { version: string; className?: string }) {
+function RestartToUpdate({ className }: { className?: string }) {
+  const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
     <>
       <button
         className={className}
-        onClick={() =>
+        disabled={restarting}
+        onClick={() => {
+          setRestarting(true);
+          setError(null);
           invoke("restart_to_update").catch(async (e) => {
             // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
             if (isRemote && (await checkConnection(), !connection.reachable())) return;
+            setRestarting(false);
             setError(String(e));
-          })
-        }
+          });
+        }}
       >
-        Restart to update to {version}
+        {restarting ? `Restarting Harness${isRemote ? " on your Mac" : ""}…` : "Restart to update"}
       </button>
       {error && <p className="error">{error}</p>}
     </>
   );
 }
 
-// The sidebar's Restart button, once a new version is installed (see update.rs), and a prompt to restart,
-// shown once per version for as long as this window runs.
-function UpdateReady() {
+// The sidebar's version line, which follows the update check and download (see update.rs), and a prompt to
+// restart once a new version is installed, shown once per version for as long as this window runs.
+function Updates() {
   const [report, setReport] = useState<UpdateReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [asked, setAsked] = useState<string | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     // Not while hidden, so a phone in a pocket does not wake its radio.
     const load = () => document.hidden || invoke<UpdateReport>("update_status").then(setReport, () => {});
     load();
-    // Often enough that the prompt follows a check started in Settings; update_status only reads a lock.
+    // Often enough to follow a check and download as they happen; update_status only reads a lock.
     const timer = setInterval(load, 2000);
     return () => clearInterval(timer);
   }, []);
@@ -2427,11 +2432,57 @@ function UpdateReady() {
   useEffect(() => {
     if (ask) dialog.current?.showModal();
   }, [ask]);
-  if (s?.state !== "ready") return null;
+  if (!report || !s) return null;
+  const check = (label: string) => (
+    <button
+      className="update-check"
+      onClick={() =>
+        invoke<UpdateReport>("check_for_updates").then(
+          (r) => (setReport(r), setError(null)),
+          (e) => setError(String(e)),
+        )
+      }
+    >
+      {label}
+    </button>
+  );
+  const failure = error ?? (s.state === "failed" ? `Could not update: ${s.reason}` : null);
+  const text =
+    failure ??
+    (s.state === "checking"
+      ? "Checking…"
+      : s.state === "up_to_date"
+        ? "Up to date"
+        : s.state === "downloading"
+          ? `Downloading ${s.version}…`
+          : s.state === "ready"
+            ? `Version ${s.version} is ready${isRemote ? " on your Mac" : ""}`
+            : null);
+  const action =
+    s.state === "ready" ? (
+      <RestartToUpdate className="update-restart" />
+    ) : failure ? (
+      check("Try again")
+    ) : s.state === "unchecked" || s.state === "up_to_date" ? (
+      check("Check for updates")
+    ) : null;
+  const dot = <span aria-hidden="true"> · </span>;
   return (
     <>
-      <RestartToUpdate version={s.version} className="update-restart" />
-      {ask && (
+      <div className="muted version">
+        Harness {report.version}
+        <span role="status">
+          {text && (
+            <>
+              {dot}
+              <span className={failure ? "update-failed" : s.state === "ready" ? "update-ready" : undefined}>{text}</span>
+            </>
+          )}
+        </span>
+        {/* No dot before it: the underline marks it, and it may wrap to the next line. */}
+        {action && <> {action}</>}
+      </div>
+      {ask && s.state === "ready" && (
         <dialog ref={dialog} className="connect" aria-labelledby="update-title" onClose={() => setAsked(s.version)}>
           <h2 id="update-title">Harness {s.version} is ready{isRemote && " on your Mac"}</h2>
           <p>{isRemote ? "Restart it now?" : "Restart Harness now to use it?"} Your sessions keep running.</p>
@@ -2439,71 +2490,10 @@ function UpdateReady() {
             <button className="close" onClick={() => dialog.current?.close()}>
               Later
             </button>
-            <RestartToUpdate version={s.version} className="close" />
+            <RestartToUpdate className="close" />
           </div>
         </dialog>
       )}
-    </>
-  );
-}
-
-function Updates() {
-  const [report, setReport] = useState<UpdateReport | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const run = (call: Promise<UpdateReport>) => call.then((r) => (setReport(r), setError(null)), (e) => setError(String(e)));
-  // Polled, to follow a check and download as they happen.
-  useEffect(() => {
-    const load = () => run(invoke<UpdateReport>("update_status"));
-    load();
-    const timer = setInterval(load, 2000);
-    return () => clearInterval(timer);
-  }, []);
-  const s = report?.status;
-  const message =
-    s?.state === "checking"
-      ? "Checking for a new version…"
-      : s?.state === "up_to_date"
-        ? "Harness is up to date."
-        : s?.state === "downloading"
-          ? `Downloading ${s.version}…`
-          : s?.state === "ready"
-            ? `Version ${s.version} is ready. Restart Harness to use it.`
-            : s?.state === "failed"
-              ? s.reason
-              : null;
-  return (
-    <>
-      <h3>Updates</h3>
-      {report && <p>{isRemote ? "Your Mac runs" : "This is"} Harness {report.version}.</p>}
-      {s?.state === "dev" ? (
-        <p className="muted">This is a development build; it does not update itself.</p>
-      ) : (
-        <>
-          <p className="muted">
-            Harness looks for a new version when it starts and every few hours, and installs it by itself. The new
-            version runs once you restart Harness.
-          </p>
-          <div className="settings-row">
-            {s?.state === "ready" ? (
-              <RestartToUpdate version={s.version} className="close" />
-            ) : (
-              <button
-                className="close"
-                disabled={!s || s.state === "checking" || s.state === "downloading"}
-                onClick={() => run(invoke<UpdateReport>("check_for_updates"))}
-              >
-                Check for updates
-              </button>
-            )}
-          </div>
-          {message && (
-            <p className={s?.state === "failed" ? "error" : undefined} role="status">
-              {message}
-            </p>
-          )}
-        </>
-      )}
-      {error && <p className="error">{error}</p>}
     </>
   );
 }
@@ -3441,7 +3431,6 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(saved.project);
   const [creating, setCreating] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
-  const [version, setVersion] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
   const [addError, setAddError] = useState<{ id: string; message: string } | null>(null);
@@ -3472,9 +3461,6 @@ export default function App() {
   const sidebarRef = useRef<HTMLElement>(null);
   const navButtonRef = useRef<HTMLButtonElement>(null);
   const navWasOpen = useRef(false);
-  useEffect(() => {
-    invoke<string>("app_version").then(setVersion, () => {});
-  }, []);
   useEffect(() => {
     // Not again when the entry is already there: after a reload, or React's second development mount.
     if (navOpen && !history.state?.nav) history.pushState({ nav: true }, "");
@@ -4005,7 +3991,7 @@ export default function App() {
             />
           ))}
         </ul>
-        {version && <p className="muted version">Harness {version}</p>}
+        <Updates />
         <section className="archived">
           <button
             className="disclosure"
@@ -4039,7 +4025,6 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
-        <UpdateReady />
         {!isRemote && (
           <button className="settings-open" onClick={() => setPairOpen(true)}>
             Pair phone
