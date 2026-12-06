@@ -2367,19 +2367,25 @@ type UpdateReport = {
 // Restarting is left to the user, who may be typing in a terminal.
 function RestartToUpdate({ version, className }: { version: string; className?: string }) {
   const [error, setError] = useState<string | null>(null);
+  // Phone only: the Mac app quits, and the "Can't connect" screen follows within seconds.
+  const [restarting, setRestarting] = useState(false);
   return (
     <>
       <button
         className={className}
+        disabled={restarting}
         onClick={() =>
-          invoke("restart_to_update").catch(async (e) => {
-            // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
-            if (isRemote && (await checkConnection(), !connection.reachable())) return;
-            setError(String(e));
-          })
+          invoke("restart_to_update").then(
+            () => setRestarting(isRemote),
+            async (e) => {
+              // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
+              if (isRemote && (await checkConnection(), !connection.reachable())) return;
+              setError(String(e));
+            },
+          )
         }
       >
-        Restart to update to {version}
+        {restarting ? "Restarting Harness on your Mac…" : `Restart to update to ${version}`}
       </button>
       {error && <p className="error">{error}</p>}
     </>
@@ -2446,7 +2452,7 @@ function Updates() {
         : s?.state === "downloading"
           ? `Downloading ${s.version}…`
           : s?.state === "ready"
-            ? `Version ${s.version} is ready. Restart Harness to use it.`
+            ? `Version ${s.version} is ready. Restart Harness${isRemote ? " on your Mac" : ""} to use it.`
             : s?.state === "failed"
               ? s.reason
               : null;
@@ -2459,8 +2465,8 @@ function Updates() {
       ) : (
         <>
           <p className="muted">
-            Harness looks for a new version when it starts and every few hours, and installs it by itself. The new
-            version runs once you restart Harness.
+            Harness{isRemote && " on your Mac"} looks for a new version when it starts and every few hours, and
+            installs it by itself. The new version runs once you restart {isRemote ? "it" : "Harness"}.
           </p>
           <div className="settings-row">
             {s?.state === "ready" ? (
