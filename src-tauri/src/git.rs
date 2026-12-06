@@ -86,11 +86,13 @@ pub fn pull_requests(cwd: &Path) -> Result<Value, String> {
     Ok(Value::Array(prs))
 }
 
-/// Reduces a pull request's check runs and commit statuses to `{state, failing}`: state is pending,
-/// passed, failed or none (no checks), failing the names of up to three failed checks. A failure
-/// wins over checks still running: the build is already broken, so it is worth looking at now.
+/// Reduces a pull request's check runs and commit statuses to `{state, failing, running}`: state is
+/// pending, passed, failed or none (no checks), failing the names of up to three failed checks,
+/// running the names of all checks still running. A failure wins over checks still running in
+/// `state`: the build is already broken, so it is worth looking at now.
 fn checks(rollup: &[Value]) -> Value {
-    let (mut pending, mut failing) = (false, Vec::new());
+    let name = |c: &Value| c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string();
+    let (mut running, mut failing) = (Vec::new(), Vec::new());
     for c in rollup {
         let s = |k: &str| c[k].as_str().unwrap_or("").to_string();
         // A commit status has a state; a check run has a status, then a conclusion once completed.
@@ -102,22 +104,22 @@ fn checks(rollup: &[Value]) -> Value {
             s("conclusion")
         };
         match state.as_str() {
-            "PENDING" | "EXPECTED" => pending = true,
+            "PENDING" | "EXPECTED" => running.push(name(c)),
             // Neutral, skipped and stale (abandoned by GitHub) checks neither pass nor fail.
             "SUCCESS" | "NEUTRAL" | "SKIPPED" | "STALE" => {}
             // FAILURE, ERROR, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STARTUP_FAILURE, or a value
             // GitHub adds later: anything not known to be fine.
-            _ => failing.push(c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string()),
+            _ => failing.push(name(c)),
         }
     }
     let state = match () {
         _ if rollup.is_empty() => "none",
         _ if !failing.is_empty() => "failed",
-        _ if pending => "pending",
+        _ if !running.is_empty() => "pending",
         _ => "passed",
     };
     failing.truncate(3);
-    serde_json::json!({ "state": state, "failing": failing })
+    serde_json::json!({ "state": state, "failing": failing, "running": running })
 }
 
 fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {

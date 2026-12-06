@@ -1709,7 +1709,7 @@ li.muted,
   margin-right: auto;
 }
 
-/* Above the Orchestrator's terminal on the desktop layout; the phone layout has the drawer's entries instead. */
+/* Above the Orchestrator's terminal on the desktop layout; the phone layout has AskMenu's "⋯" in the top bar instead. */
 .ask-bar {
   flex: none;
   display: flex;
@@ -1728,10 +1728,6 @@ li.muted,
 
 .ask-status p {
   margin: 0;
-}
-
-.ask-menu {
-  display: none;
 }
 
 /* The terminal key bar, the main area's top bar and the drawer's backdrop exist on the phone layout only. */
@@ -1973,15 +1969,27 @@ li.muted,
     display: none;
   }
 
-  .ask-menu {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
-    padding: 0 8px 8px;
+  /* At the top bar's right end, away from the ☰ on its left. */
+  .ask-menu-button {
+    flex: none;
+    min-width: 44px;
+    position: relative;
+    margin-left: auto;
+    font-size: 20px;
   }
 
-  .ask-menu .ask-open {
+  /* A saved draft: a badge at the top right, so it does not read as a fourth dot. */
+  .ask-dot {
+    position: absolute;
+    top: 8px;
+    right: 6px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .menu [role="menuitem"] {
     text-align: left;
   }
 

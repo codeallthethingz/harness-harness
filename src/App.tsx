@@ -3,6 +3,7 @@ import { Channel, checkConnection, connection, invoke, isRemote } from "./transp
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { createPortal } from "react-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
@@ -686,7 +687,7 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 // `cwd` is its repository's folder; `to` is the session that gets requests and the merge notice;
 // `multi` names the repository wherever the number is shown, for a project with several folders.
-function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; multi: boolean; onMerged: () => void; onSent: () => void }) {
+function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void }) {
   const pane = to.pane;
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
@@ -711,6 +712,7 @@ function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; n
   const [approve, setApprove] = useState<"idle" | "approving" | "approved">("idle");
   const [approveError, setApproveError] = useState<string | null>(null);
   const [readying, setReadying] = useState(false);
+  const worktrees = useSyncExternalStore(subscribeWorktrees, () => worktreesOf)[cwd];
 
   // Three seconds on the merged screen, then back to the session's terminal.
   const merged = merge === "merged" || (pr !== null && typeof pr === "object" && pr.state === "MERGED");
@@ -771,6 +773,12 @@ function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; n
       : pr.mergeStateStatus === "BLOCKED"
         ? "Blocked by branch rules"
         : null;
+  const running = pr.checks.running ?? [];
+  const busy = [
+    running.length > 0 &&
+      `Checks running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? ` and ${running.length - 3} more` : ""}`,
+    ...agentsOn(agents, cwd, worktrees ?? [], pr.headRefName).map((a) => `Sub-agent ${a.name} is working on this`),
+  ].filter((t) => t !== false);
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
   const cancel = () => {
@@ -837,6 +845,12 @@ function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; n
                       .join(", ")}`}
               </div>
             )}
+            {busy.map((t) => (
+              <div key={t} className="muted">
+                <span className="spinner" role="img" aria-label="In progress" />
+                {t}
+              </div>
+            ))}
           </div>
           <div className="actions">
             {pr.autoMergeRequest ? (
@@ -1177,12 +1191,35 @@ const BranchIcon = () => (
 );
 
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
+
+// The sub-agents working in a linked working tree (never the repository's own folder `cwd`) that has
+// `branch` checked out: the folder their transcript last named is that tree or inside it.
+const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
+  agents.filter(
+    (a) => a.working && !a.closed && worktrees.some((w) => w.path !== cwd && w.branch === branch && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))),
+  );
+
+// Each repository's working trees as the open session panel last polled them, so the pull request
+// page can call agentsOn without polling git a second time.
+let worktreesOf: Record<string, Repo["worktrees"]> = {};
+const worktreesListeners = new Set<() => void>();
+function setWorktrees(cwd: string, worktrees: Repo["worktrees"]) {
+  if (JSON.stringify(worktreesOf[cwd]) === JSON.stringify(worktrees)) return;
+  worktreesOf = { ...worktreesOf, [cwd]: worktrees };
+  worktreesListeners.forEach((l) => l());
+}
+function subscribeWorktrees(l: () => void) {
+  worktreesListeners.add(l);
+  return () => worktreesListeners.delete(l);
+}
 type PullRequest = {
   number: number;
   title: string;
   headRefName: string;
   url: string;
-  checks: { state: "pending" | "passed" | "failed" | "none"; failing: string[] };
+  // `running` names every check still running, even when `state` is "failed"; missing from lists
+  // stored by an older version of the app.
+  checks: { state: "pending" | "passed" | "failed" | "none"; failing: string[]; running?: string[] };
   // Missing from lists stored by an older version of the app; counted as involved until the first fetch.
   involved?: boolean;
   // Whether a review is asked of me or I have reviewed it; missing like `involved`, then no icon shows.
@@ -1823,14 +1860,11 @@ function SessionPanel({
     }),
     ...shownPrs.filter((p) => !shared(p)),
   ];
-  // Branches of linked working trees (never a repository's own folder) that a working sub-agent last named.
-  const agentBranches = repoList.flatMap((r) =>
-    r.worktrees
-      .filter((w) => w.path !== r.cwd)
-      .filter((w) => session.agents.some((a) => a.working && !a.closed && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))))
-      .map((w) => at(r.cwd, w.branch)),
-  );
-  const agentOn = (p: FolderPr) => agentBranches.includes(at(p.cwd, p.headRefName));
+  useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
+  const agentOn = (p: FolderPr) => {
+    const r = repoList.find((r) => r.cwd === p.cwd);
+    return !!r && agentsOn(session.agents, r.cwd, r.worktrees, p.headRefName).length > 0;
+  };
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
   const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentOn(p));
   const [prsExpanded, setPrsExpanded] = useState(false);
@@ -3551,20 +3585,20 @@ function RequestDialog({
   );
 }
 
-// The Bug and Feature buttons for a project's running Orchestrator (`phone`: the drawer's entries instead),
+// The Bug and Feature buttons for a project's running Orchestrator (the phone layout hides them for AskMenu),
 // and any message of the project waiting to be sent, or back in its draft as the Orchestrator closed.
-function AskControls({ project, buttons, phone, onOpen }: { project: string; buttons: boolean; phone?: boolean; onOpen: (kind: Ask) => void }) {
+function AskControls({ project, buttons, onOpen }: { project: string; buttons: boolean; onOpen: (kind: Ask) => void }) {
   const held = useSyncExternalStore(subscribeHeld, () => heldMessages).filter((h) => h.project === project);
   const waiting = held.filter((h) => !h.gone);
   if (!buttons && !held.length) return null;
   return (
-    <div className={phone ? "ask-menu" : "ask-bar"} role="group" aria-label="Send to the Orchestrator">
+    <div className="ask-bar" role="group" aria-label="Send to the Orchestrator">
       {buttons && (["bug", "feature"] as const).map((kind) => {
         const draft = !!readDraft(project, kind);
         return (
           <button key={kind} className="ask-open" aria-label={`${ASKS[kind].title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
-            {phone ? ASKS[kind].menu : ASKS[kind].button}
-            {draft && <span className="muted" aria-hidden="true">{phone ? " (draft)" : " •"}</span>}
+            {ASKS[kind].button}
+            {draft && <span className="muted" aria-hidden="true"> •</span>}
           </button>
         );
       })}
@@ -3590,6 +3624,63 @@ function AskControls({ project, buttons, phone, onOpen }: { project: string; but
           </div>
         ))}
     </div>
+  );
+}
+
+// The phone layout's Bug and Feature entries: a "⋯" button at the right of the top bar, its dot for a saved draft.
+// The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
+function AskMenu({ project, onOpen }: { project: string; onOpen: (kind: Ask) => void }) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const kinds = ["bug", "feature"] as const;
+  const drafts = kinds.filter((k) => readDraft(project, k));
+  useLayoutEffect(() => {
+    if (!open) return;
+    const r = trigger.current!.getBoundingClientRect();
+    menu.current!.style.top = `${r.bottom}px`;
+    menu.current!.style.right = `${window.innerWidth - r.right}px`;
+    menu.current!.querySelector("button")?.focus();
+  }, [open]);
+  const close = () => {
+    setOpen(false);
+    trigger.current?.focus();
+  };
+  return (
+    <>
+      <button
+        ref={trigger}
+        className="ask-menu-button"
+        aria-label={`Report a bug or request a feature${drafts.length ? ", draft saved" : ""}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(true)}
+      >
+        ⋯{drafts.length > 0 && <span className="ask-dot" aria-hidden="true" />}
+      </button>
+      {open &&
+        createPortal(
+          <>
+            <div className="menu-backdrop" onClick={close} />
+            <div ref={menu} role="menu" aria-label="Send to the Orchestrator" className="menu" onKeyDown={(e) => e.key === "Escape" && close()}>
+              {kinds.map((k) => (
+                <button
+                  key={k}
+                  role="menuitem"
+                  onClick={() => {
+                    setOpen(false);
+                    onOpen(k);
+                  }}
+                >
+                  {ASKS[k].menu}
+                  {drafts.includes(k) && <span className="muted"> (draft)</span>}
+                </button>
+              ))}
+            </div>
+          </>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -4660,6 +4751,8 @@ export default function App() {
   }
   const askProject = active.find((p) => p.id === ask?.project);
   const orchestratorPane = (p: Project) => orchestrator(p).session?.tmuxPane ?? null;
+  // Bug and Feature show on the selected project's running Orchestrator only.
+  const askHere = !!selected && !!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected);
   // Typed at once while the Orchestrator is idle or working (Claude Code queues it); held while it shows a prompt.
   async function sendAsk(p: Project, kind: Ask, text: string) {
     const pane = orchestratorPane(p);
@@ -4733,6 +4826,7 @@ export default function App() {
           cwd={view.cwd}
           number={view.pr}
           to={{ cwd: viewSession.cwd, pane: viewSession.tmuxPane }}
+          agents={viewSession.agents}
           multi={viewRow.cwds.length > 1}
           onMerged={showTerminal}
           onSent={showTerminal}
@@ -4792,7 +4886,6 @@ export default function App() {
             </button>
           )}
         </div>
-        {selected && orchestratorPane(selected) && <AskControls project={selected.id} buttons phone onOpen={(k) => openAsk(selected.id, k)} />}
         {loadError && <p className="error">{loadError}</p>}
         <ul className="list" aria-label="Projects">
           {active.map((p) => (
@@ -4914,6 +5007,7 @@ export default function App() {
               </span>
             )}
           </h1>
+          {selected && askHere && <AskMenu project={selected.id} onOpen={(k) => openAsk(selected.id, k)} />}
         </div>
         {dialog?.kind === "connect" && dialogProject && (
           <ConnectDialog
@@ -4988,7 +5082,7 @@ export default function App() {
         {selected && (
           <AskControls
             project={selected.id}
-            buttons={!!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected)}
+            buttons={askHere}
             onOpen={(k) => openAsk(selected.id, k)}
           />
         )}
