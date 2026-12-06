@@ -476,13 +476,21 @@ span.name {
   color: var(--tree);
 }
 
-/* An artifact row: its main button opens the artifact in a window of the app, the button at its end in the browser. */
+/* An artifact row: its main button shows the artifact in the main area, the button right after the name in the
+   browser. The row, not the button, carries the selected band, so it runs to the panel's edge. */
 .artifact-row {
   display: flex;
+  padding-right: 15px;
+}
+
+.artifact-row:has(> .item[aria-current="true"]) {
+  background: var(--selected);
 }
 
 .artifact-row .item {
+  width: auto;
   min-width: 0;
+  padding-right: 6px; /* .item's gap, as before a folder row's remove button */
 }
 
 /* A folder row's remove button (and an artifact row's open-in-browser button): right after the name, which

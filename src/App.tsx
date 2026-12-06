@@ -67,7 +67,7 @@ type Row = { key: string; orchestrator?: true; old?: Folder; cloud?: Folder; ses
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
 // the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
 // of the folder `cwd`. `file` is an important file's absolute path and `label` its row label.
-type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; label?: string };
+type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; artifact?: string; label?: string };
 
 const baseName = (path: string) => path.split("/").pop() || path;
 
@@ -1673,7 +1673,11 @@ function SessionPanel({
             <ul>
               {artifacts.map((a) => (
                 <li key={a.url} className="artifact-row" title={a.url}>
-                  <button className="item artifact" onClick={() => invoke("open_artifact", { url: a.url, title: a.title })}>
+                  <button
+                    className="item artifact"
+                    aria-current={view?.session === rowKey && view.artifact === a.url ? "true" : undefined}
+                    onClick={() => onView({ session: rowKey, artifact: a.url, label: a.title })}
+                  >
                     <span className="label">{a.title}</span>
                   </button>
                   <button className="remove" aria-label="Open in browser" title="Open in browser" onClick={() => invoke("open_url", { url: a.url })}>
@@ -2302,6 +2306,48 @@ function ProjectSettingsDialog({
 
 // A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
+// The artifact webview's calls, one at a time, so a hide never lands after the show that followed it.
+let artifactCalls: Promise<unknown> = Promise.resolve();
+function artifactCall(cmd: string, args: Record<string, unknown>) {
+  const call = artifactCalls.then(() => invoke(cmd, args));
+  artifactCalls = call.catch(() => {});
+  return call;
+}
+
+// An artifact's claude.ai page: a native webview (see open_artifact in main.rs) laid over this placeholder. It draws
+// above all HTML, so it hides while a dialog or menu is open, and when the view changes.
+function ArtifactView({ url }: { url: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const el = box.current!;
+    let covered = false;
+    const place = () => {
+      covered = !!document.querySelector("dialog[open], [role=menu]");
+      const r = el.getBoundingClientRect();
+      artifactCall("place_artifact", { bounds: covered ? null : [r.x, r.y, r.width, r.height] });
+    };
+    const r = el.getBoundingClientRect();
+    setError(null);
+    artifactCall("open_artifact", { url, bounds: [r.x, r.y, r.width, r.height] }).then(place, (e) => setError(String(e)));
+    const resize = new ResizeObserver(place);
+    resize.observe(el);
+    window.addEventListener("resize", place);
+    // Every DOM change lands here; only a dialog or menu opening or closing moves the webview.
+    const overlays = new MutationObserver(() => {
+      if (covered !== !!document.querySelector("dialog[open], [role=menu]")) place();
+    });
+    overlays.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
+    return () => {
+      resize.disconnect();
+      window.removeEventListener("resize", place);
+      overlays.disconnect();
+      artifactCall("place_artifact", { bounds: null });
+    };
+  }, [url]);
+  return <div ref={box} className="pane">{error && <p className="error">{error}</p>}</div>;
+}
+
 function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: string; pane: string | null }) {
   const [file] = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
   const [asking, setAsking] = useState(false);
@@ -2836,7 +2882,7 @@ function ProjectRow({
                 : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
             const errorFor = r.orchestrator ? startError : null;
             const open = !!s && view?.session === r.key && hidden !== view;
-            const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined;
+            const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined;
             return (
               <li key={r.key}>
                 <div className="row-line" title={(r.old ?? r.cloud)?.path || undefined}>
@@ -3334,6 +3380,7 @@ export default function App() {
           pane={viewSession?.tmuxPane ?? null}
         />
       );
+    if (view?.artifact !== undefined) return <ArtifactView url={view.artifact} />;
     if (view?.pr !== undefined)
       return viewSession && view.cwd ? (
         <DiffView
@@ -3530,7 +3577,7 @@ export default function App() {
         )}
         <div className="panes">
           {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined} />
+            <SessionTerminal key={t} tmuxSession={t} shown={viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} />
           ))}
         </div>
       </main>
