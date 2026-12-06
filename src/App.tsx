@@ -2440,7 +2440,7 @@ function ClaudeAccounts() {
   const [error, setError] = useState<string | null>(null);
 
   const reload = () => invoke<string[]>("list_claude_accounts").then(setNames, (e) => setError(String(e)));
-  useEffect(() => void reload(), []);
+  useEffect(() => void (!isRemote && reload()), []);
 
   async function run(call: () => Promise<unknown>) {
     setBusy(true);
@@ -2463,31 +2463,35 @@ function ClaudeAccounts() {
     });
   }
 
+  if (isRemote)
+    return (
+      <div className="accounts">
+        <h3>Multiple Claude accounts</h3>
+        <p className="muted">For security reasons, you can only add or remove Claude accounts in Harness on your Mac.</p>
+      </div>
+    );
+
   return (
     <div className="accounts">
-      <h3>Claude accounts</h3>
+      <h3>Multiple Claude accounts</h3>
       <p className="muted">
-        Each project's sessions run on the account chosen in its settings.
-        {!isRemote && " To add another Claude account (Pro, Max, Team or Enterprise):"}
+        Each project's sessions run on the account chosen in its settings. To add another Claude account (Pro, Max, Team or
+        Enterprise):
       </p>
-      {!isRemote && (
-        <>
-          <ol className="muted">
-            <li>In your web browser, sign in to claude.ai with that account.</li>
-            <li>
-              In Terminal, run <code>claude setup-token</code>. It opens the browser: approve access there with that account.
-            </li>
-            <li>Copy the token it prints and paste it below with a short name.</li>
-          </ol>
-          <p className="muted">
-            The token lasts one year and is stored only in this Mac's Keychain. The account signed in on this Mac stays as it
-            is. Sessions on an added account cannot use Remote Control or the claude.ai connectors.
-          </p>
-        </>
-      )}
+      <ol className="muted">
+        <li>In your web browser, sign in to claude.ai with that account.</li>
+        <li>
+          In Terminal, run <code>claude setup-token</code>. It opens the browser: approve access there with that account.
+        </li>
+        <li>Copy the token it prints and paste it below with a short name.</li>
+      </ol>
+      <p className="muted">
+        The token lasts one year and is stored only in this Mac's Keychain. The account signed in on this Mac stays as it is.
+        Sessions on an added account cannot use Remote Control or the claude.ai connectors.
+      </p>
       <ul className="list accounts-list">
         <li className="settings-row">
-          <span>Main login (the account signed in on {isRemote ? "your" : "this"} Mac)</span>
+          <span>Main login (the account signed in on this Mac)</span>
         </li>
         {names.map((n) => (
           <li key={n} className="settings-row">
@@ -2506,27 +2510,21 @@ function ClaudeAccounts() {
             ) : (
               <>
                 <span>{n}</span>
-                {!isRemote && (
-                  <button className="close" aria-label={`Remove ${n}`} onClick={() => setConfirming(n)}>
-                    Remove
-                  </button>
-                )}
+                <button className="close" aria-label={`Remove ${n}`} onClick={() => setConfirming(n)}>
+                  Remove
+                </button>
               </>
             )}
           </li>
         ))}
       </ul>
-      {isRemote ? (
-        <p className="muted">For security reasons, you can only add or remove Claude accounts in Harness on your Mac.</p>
-      ) : (
-        <form className="settings-row accounts-form" onSubmit={add}>
-          <input aria-label="Account name" placeholder="Name" maxLength={32} value={name} onChange={(e) => setName(e.target.value)} />
-          <input ref={token} type="password" aria-label="Token" placeholder="Token" autoComplete="off" spellCheck={false} />
-          <button className="close" type="submit" disabled={busy || !name.trim()}>
-            Add account
-          </button>
-        </form>
-      )}
+      <form className="settings-row accounts-form" onSubmit={add}>
+        <input aria-label="Account name" placeholder="Name" maxLength={32} value={name} onChange={(e) => setName(e.target.value)} />
+        <input ref={token} type="password" aria-label="Token" placeholder="Token" autoComplete="off" spellCheck={false} />
+        <button className="close" type="submit" disabled={busy || !name.trim()}>
+          Add account
+        </button>
+      </form>
       {error && <p className="error">{error}</p>}
     </div>
   );
