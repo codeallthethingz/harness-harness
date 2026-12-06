@@ -34,15 +34,22 @@ type AccountState = { id: string; current: string; limited_until: number | null;
 const accountLabel = (a: string) => (a === "@main" ? "Main login" : a);
 const clock = (secs: number) => new Date(secs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-// The faded text after a project's name: its saved account, or on Automatic, the account now and when it moves back.
-function accountTag(project: Project, state: AccountState | undefined): string | null {
-  if (project.account !== "@auto") return project.account;
+// The faded line under a project's name, short, and the full sentence for its tooltip: its saved account, or on
+// Automatic, the account now and when it moves back.
+function accountTag(project: Project, state: AccountState | undefined): [string, string] | null {
+  if (project.account !== "@auto") return project.account ? [project.account, `On the Claude account ${project.account}`] : null;
   if (!state) return null;
+  const now = accountLabel(state.current);
   if (state.back_to) {
-    return `${accountLabel(state.current)} · back to ${accountLabel(state.back_to)} ${state.back_at ? `at ${clock(state.back_at)}` : "when idle"}`;
+    const back = accountLabel(state.back_to);
+    const when = state.back_at ? clock(state.back_at) : "when idle";
+    return [`${now} → ${back} ${when}`, `On ${now}; back to ${back} ${state.back_at ? `at ${when}` : "once the Orchestrator is idle"}`];
   }
-  if (state.limited_until) return `${accountLabel(state.current)} · at its limit until ${clock(state.limited_until)}`;
-  return state.current === "@main" ? null : state.current;
+  if (state.limited_until) {
+    const until = clock(state.limited_until);
+    return [`${now} · limit until ${until}`, `On ${now}, which is at its usage limit until ${until}, like every other account`];
+  }
+  return state.current === "@main" ? null : [now, `On the Claude account ${now}`];
 }
 
 // A folder added to a project, with the tmux session an older version of the app last started in it,
@@ -3179,7 +3186,8 @@ function ProjectRow({
   sessionsBusy: boolean;
   onToggleClosed: () => void;
   productionQuality: boolean;
-  accountTag: string | null;
+  // Short text and tooltip; see accountTag.
+  accountTag: [string, string] | null;
   onToggleProductionQuality: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
@@ -3309,10 +3317,14 @@ function ProjectRow({
               rows.some((r) => r.session) && <Orb state={rows.some((r) => r.session?.asking) ? "asking" : "connected"} />
             )}
             {project.name}
-            {accountTag && <span className="account-tag">{accountTag}</span>}
             {productionQuality && (
               <span className="fable" role="img" aria-label="Production quality">
                 💪
+              </span>
+            )}
+            {accountTag && (
+              <span className="account-tag" title={accountTag[1]}>
+                {accountTag[0]}
               </span>
             )}
           </button>

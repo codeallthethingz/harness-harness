@@ -1379,9 +1379,11 @@ li.muted,
   flex: none;
 }
 
-/* A project on an added Claude account: its name, faded, after the project's. */
+/* A project's Claude account when not the main login: a faded line under its name. */
 .account-tag {
-  margin-left: 6px;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11px;
   color: var(--muted);
 }
