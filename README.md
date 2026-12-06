@@ -29,8 +29,9 @@ An installed Harness updates itself. A few seconds after it starts, and every 10
 GitHub for this repository's latest release. When that is newer than itself, it downloads the
 release's `.dmg`, checks it, and puts the app inside in place of the installed one. The version
 line at the bottom of the sidebar then shows a button with the new version number, which
-restarts Harness into it; the new version also runs from the next start. "Check for updates" on the same
-line asks GitHub straight away.
+restarts Harness into it; the new version also runs from the next start. It keeps asking while that
+button shows: when an even newer release comes out, it replaces the one waiting, and the button shows
+the newer number. "Check for updates" on the same line asks GitHub straight away.
 
 Before the app inside replaces the installed one, Harness checks that the download matches the
 checksum GitHub lists for it, that it contains `Harness.app` with this app's bundle identifier and

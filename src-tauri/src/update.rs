@@ -46,7 +46,14 @@ pub enum State {
     UpToDate,
     Downloading { version: String },
     /// Installed; it runs from the next start. `notes` lists what is new since the running version, newest first.
-    Ready { version: String, notes: Vec<Notes> },
+    /// `busy` while a newer one is looked for or installed over it; `failed` is when that last failed.
+    Ready {
+        version: String,
+        notes: Vec<Notes>,
+        busy: bool,
+        #[serde(skip_serializing)]
+        failed: Option<Instant>,
+    },
     Failed { reason: String },
     Dev,
 }
@@ -63,6 +70,9 @@ pub struct Notes {
 
 #[derive(Default)]
 pub struct Updates(Mutex<State>);
+
+/// Held for the whole of each update, and by `restart` from then on, so Harness never quits in the middle of one.
+static WORK: Mutex<()> = Mutex::new(());
 
 /// What Settings and the sidebar show.
 #[derive(serde::Serialize)]
@@ -94,6 +104,7 @@ pub fn start(app: AppHandle) {
             let wait = match *lock(&app) {
                 State::Unchecked | State::UpToDate => false,
                 State::Failed { .. } => tried.is_some_and(|t| t.elapsed() < RETRY),
+                State::Ready { busy, failed, .. } => busy || failed.is_some_and(|t| t.elapsed() < RETRY),
                 _ => true,
             };
             if !wait && newer(&app) {
@@ -105,49 +116,75 @@ pub fn start(app: AppHandle) {
     });
 }
 
-/// Starts a check on its own thread, unless one is running or an update is already installed, and returns at once.
+/// Starts a check on its own thread, unless one is running, and returns at once. With an update already installed,
+/// that one stays ready, and its button shown, whatever the check finds.
 pub fn check(app: &AppHandle) {
     {
         let mut state = lock(app);
-        if matches!(*state, State::Dev | State::Checking | State::Downloading { .. } | State::Ready { .. }) {
-            return;
+        match &mut *state {
+            State::Dev | State::Checking | State::Downloading { .. } | State::Ready { busy: true, .. } => return,
+            State::Ready { busy, .. } => *busy = true,
+            other => *other = State::Checking,
         }
-        *state = State::Checking;
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        let state = match update(&app) {
-            Ok(None) => State::UpToDate,
-            Ok(Some(version)) => State::Ready { notes: notes(&app, &version), version },
-            Err(reason) => {
-                eprintln!("Harness could not update itself: {reason}");
-                State::Failed { reason }
-            }
+        let _work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let result = update(&app);
+        if let Err(reason) = &result {
+            eprintln!("Harness could not update itself: {reason}");
+        }
+        // Fetched before taking the lock: it asks GitHub.
+        let new_notes = match &result {
+            Ok(Some(version)) => notes(&app, version),
+            _ => Vec::new(),
         };
-        *lock(&app) = state;
+        let mut state = lock(&app);
+        *state = match (result, std::mem::take(&mut *state)) {
+            (Ok(Some(version)), _) => State::Ready { version, notes: new_notes, busy: false, failed: None },
+            (result, State::Ready { version, notes, .. }) => {
+                State::Ready { version, notes, busy: false, failed: result.err().map(|_| Instant::now()) }
+            }
+            (Ok(None), _) => State::UpToDate,
+            (Err(reason), _) => State::Failed { reason },
+        };
     });
 }
 
 /// Quits and opens the installed app, which is now the new version. Through the normal exit, so the Exit hook in
 /// main.rs runs first; Tauri then relaunches the bundle at the path this process started from with `open -n`.
+/// Waits first for an update under way, up to its download's time limit, and restarts into whichever version is then installed.
 pub fn restart(app: &AppHandle) -> Result<(), String> {
+    // Never released, so no update starts before the relaunch.
+    let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(*lock(app), State::Ready { .. }) {
         return Err("No new version is installed yet.".into());
     }
+    std::mem::forget(work);
     app.request_restart();
     Ok(())
 }
 
-/// Whether the release page redirects to a newer version than this one; no on any failure or unexpected answer.
+/// Whether the release page redirects to a newer version than the installed one; no on any failure or unexpected answer.
 fn newer(app: &AppHandle) -> bool {
     let args = ["--no-location", "--max-time", "5", "--output", "/dev/null", "--write-out", "%{redirect_url}", LATEST_PAGE];
     let Ok(target) = curl(&args) else { return false };
-    let running = &app.package_info().version;
+    let installed = installed_version(app);
     std::str::from_utf8(&target)
         .ok()
         .and_then(|t| t.strip_prefix(TAGS))
         .and_then(|tag| parse(tag.strip_prefix('v').unwrap_or(tag)))
-        .is_some_and(|latest| latest > [running.major, running.minor, running.patch])
+        .is_some_and(|latest| latest > installed)
+}
+
+/// The version waiting for a restart, if there is one, else the running version.
+fn installed_version(app: &AppHandle) -> [u64; 3] {
+    let running = &app.package_info().version;
+    let running = [running.major, running.minor, running.patch];
+    match &*lock(app) {
+        State::Ready { version, .. } => parse(version).unwrap_or(running),
+        _ => running,
+    }
 }
 
 /// The installed version, if a newer one was installed; None when this one is the latest.
@@ -159,8 +196,7 @@ fn update(app: &AppHandle) -> Result<Option<String>, String> {
     let tag = release["tag_name"].as_str().unwrap_or_default();
     let version = tag.strip_prefix('v').unwrap_or(tag);
     let latest = parse(version).ok_or_else(|| format!("The latest release, \"{tag}\", is not named as a version."))?;
-    let running = &app.package_info().version;
-    if latest <= [running.major, running.minor, running.patch] {
+    if latest <= installed_version(app) {
         return Ok(None);
     }
     let parent = installed.parent().ok_or("Harness is not in a folder.")?;
@@ -181,7 +217,12 @@ fn update(app: &AppHandle) -> Result<Option<String>, String> {
         .filter(|u| u.starts_with(DOWNLOADS))
         .ok_or_else(|| format!("Version {version}'s download is not on this project's release page."))?;
 
-    *lock(app) = State::Downloading { version: version.into() };
+    {
+        let mut state = lock(app);
+        if !matches!(*state, State::Ready { .. }) {
+            *state = State::Downloading { version: version.into() };
+        }
+    }
     let mut scratch = Scratch::new()?;
     let dmg = scratch.dir.join("Harness.dmg");
     let dmg_arg = dmg.to_str().ok_or("The temporary folder's name is not text.")?;
@@ -224,6 +265,8 @@ fn update(app: &AppHandle) -> Result<Option<String>, String> {
     let _ = std::fs::remove_dir_all(&staged);
     scratch.staged = Some(staged.clone());
     run(Command::new("/usr/bin/ditto").arg(&new).arg(&staged)).map_err(|e| format!("Could not copy version {version}: {e}"))?;
+    // A copy an earlier update in this process could not remove would make the first rename fail.
+    let _ = std::fs::remove_dir_all(&old);
     std::fs::rename(&installed, &old).map_err(|e| format!("Could not move the installed Harness aside: {e}"))?;
     if let Err(e) = std::fs::rename(&staged, &installed) {
         let _ = std::fs::rename(&old, &installed);

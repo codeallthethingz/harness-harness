@@ -1473,7 +1473,7 @@ li.muted,
   justify-content: space-between;
 }
 
-/* The sidebar's version line: the check button, or the upgrade button and the "?" with its notes. */
+/* The sidebar's version line: the check button, then, once a new version is installed, the upgrade button and the "?" with its notes. */
 .version {
   position: relative;
   display: flex;

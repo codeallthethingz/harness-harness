@@ -2712,7 +2712,8 @@ type UpdateReport = {
     | { state: "unchecked" | "checking" | "up_to_date" | "dev" }
     | { state: "downloading"; version: string }
     // notes: what is new in each version after the running one, newest first; empty when the releases say nothing.
-    | { state: "ready"; version: string; notes: ReleaseNotes[] }
+    // busy: a newer version is being looked for or installed in its place.
+    | { state: "ready"; version: string; notes: ReleaseNotes[]; busy: boolean }
     | { state: "failed"; reason: string };
 };
 
@@ -2889,7 +2890,7 @@ function RestartToUpdate({ className, version }: { className: string; version: s
 }
 
 // The sidebar's version line, which follows the update check and download (see update.rs), with an upgrade
-// button once a new version is installed.
+// button once a new version is installed; checks go on after that, and a newer one replaces it.
 function Updates() {
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -2904,7 +2905,7 @@ function Updates() {
   }, []);
   const s = report?.status;
   if (!report || !s) return null;
-  const busy = s.state === "checking" || s.state === "downloading";
+  const busy = s.state === "checking" || s.state === "downloading" || (s.state === "ready" && s.busy);
   const failure = error ?? (s.state === "failed" ? `Could not update: ${s.reason}` : null);
   // Shown only when it is a failure; otherwise read out by screen readers alone.
   const text =
@@ -2924,29 +2925,28 @@ function Updates() {
         Harness {report.version}
       </button>
       {about && <AboutDialog version={report.version} onClose={() => setAbout(false)} />}
-      {s.state === "ready" ? (
+      <button
+        className={`update-check${busy ? " busy" : ""}`}
+        aria-label="Check for updates"
+        title="Check for updates"
+        disabled={busy}
+        onClick={() =>
+          invoke<UpdateReport>("check_for_updates").then(
+            (r) => (setReport(r), setError(null)),
+            (e) => setError(String(e)),
+          )
+        }
+      >
+        <Icon>
+          <path d="M10 6a4 4 0 0 1-6.8 2.8M2 6a4 4 0 0 1 6.8-2.8" />
+          <path d="M3.2 11V8.8h2.2M8.8 1v2.2H6.6" />
+        </Icon>
+      </button>
+      {s.state === "ready" && (
         <>
           <RestartToUpdate className="update-restart" version={s.version} />
           {s.notes.length > 0 && <WhatsNew version={s.version} notes={s.notes} />}
         </>
-      ) : (
-        <button
-          className={`update-check${busy ? " busy" : ""}`}
-          aria-label="Check for updates"
-          title="Check for updates"
-          disabled={busy}
-          onClick={() =>
-            invoke<UpdateReport>("check_for_updates").then(
-              (r) => (setReport(r), setError(null)),
-              (e) => setError(String(e)),
-            )
-          }
-        >
-          <Icon>
-            <path d="M10 6a4 4 0 0 1-6.8 2.8M2 6a4 4 0 0 1 6.8-2.8" />
-            <path d="M3.2 11V8.8h2.2M8.8 1v2.2H6.6" />
-          </Icon>
-        </button>
       )}
       <span role="status" className={failure ? "update-failed" : "sr-only"}>
         {text}
