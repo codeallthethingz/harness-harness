@@ -85,6 +85,8 @@ type Agent = {
   transcript?: string | null;
   // While working: the working tree (or a folder in it) its transcript last named.
   worktree?: string | null;
+  // A teammate's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
+  pane?: string | null;
 };
 
 // A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
@@ -591,8 +593,15 @@ function Time({ iso }: { iso: string }) {
 }
 
 // A sub-agent's or teammate's transcript as a log, newest at the bottom, refreshed every second.
-function LogView({ sessionId, transcript }: { sessionId: string; transcript: string }) {
+// On a touch screen Return adds a line, as in the Bug and Feature boxes, and the Send button sends.
+const touch = matchMedia("(pointer: coarse)").matches;
+
+function LogView({ sessionId, transcript, agent }: { sessionId: string; transcript: string; agent: Agent }) {
   const el = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // shortcut: same localStorage store as showClosed.
@@ -608,7 +617,8 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
             setError(null);
           }
         },
-        (e) => !stopped && setError(String(e)),
+        // As usePoll: the phone keeps the last log while the Mac cannot be reached.
+        (e) => !stopped && e !== UNREACHABLE && setError(String(e)),
       );
     load();
     const timer = setInterval(load, 1000);
@@ -623,6 +633,41 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
   useEffect(() => {
     if (atBottom.current && el.current) el.current.scrollTop = el.current.scrollHeight;
   }, [log]);
+  // The field growing, or a phone's keyboard opening, shortens the log: keep its last line in view.
+  useEffect(() => {
+    const p = el.current;
+    if (!p) return;
+    const o = new ResizeObserver(() => atBottom.current && (p.scrollTop = p.scrollHeight));
+    o.observe(p);
+    return () => o.disconnect();
+  }, []);
+  // One row that grows with its text, up to the max-height in styles.css.
+  useEffect(() => {
+    const t = box.current;
+    if (!t) return;
+    t.style.height = "auto";
+    t.style.height = `${t.scrollHeight + t.offsetHeight - t.clientHeight}px`;
+  }, [text, agent.pane]);
+
+  async function send() {
+    const pane = agent.pane;
+    if (!pane || !text.trim() || sending) return;
+    setSending(true);
+    setSendError(null);
+    try {
+      // Typed text and Enter would answer the prompt instead.
+      if (await invoke<boolean>("pane_prompting", { pane }))
+        setSendError("Not sent: the sub-agent is asking a question or for permission in its terminal. Answer it there, then send again. Your text is kept.");
+      else {
+        await invoke("send_to_pane", { pane, text });
+        setText("");
+      }
+    } catch (e) {
+      setSendError(`Not sent: ${String(e)} Your text is kept.`);
+    } finally {
+      setSending(false);
+    }
+  }
 
   return (
     <div className="pane">
@@ -661,6 +706,45 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
             ))
           : "No messages yet."}
       </div>
+      {agent.pane ? (
+        <div className="log-send">
+          {sendError && (
+            <p id="log-send-error" className="error" role="alert">
+              {sendError}
+            </p>
+          )}
+          <div className="log-send-row">
+            <textarea
+              ref={box}
+              rows={1}
+              aria-label={`Message to ${agent.name}`}
+              aria-describedby={sendError ? "log-send-error" : undefined}
+              placeholder={`Message ${agent.name}`}
+              value={text}
+              readOnly={sending}
+              spellCheck
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  send();
+                }
+              }}
+            />
+            <button className="close" disabled={!text.trim() || sending} onClick={send}>
+              {sending ? "Sending…" : "Send"}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <p className="log-send muted">
+          {agent.closed
+            ? "This sub-agent has closed, so messages cannot be sent to it."
+            : "This sub-agent has no terminal of its own, so messages cannot be typed to it."}
+        </p>
+      )}
     </div>
   );
 }
@@ -1658,14 +1742,18 @@ const mergeNoticeText = (ns: MergeNotice[]) => {
   return `${one ? "Pull request" : "Pull requests"} ${ns.map(pr).join("; ")} ${one ? "was" : "were"} merged. ${done} Do the rest of your clean-up after a merge now: shut down the ${one ? "sub-agent kept for that pull request" : "sub-agents kept for those pull requests"}, then bring your other open pull requests up to date with the default branch.`;
 };
 
-// Bug and Feature messages for a project's Orchestrator. Their drafts are saved on every keystroke on
+// Bug, Feature and Research messages for a project's Orchestrator. Their drafts are saved on every keystroke on
 // this device, as a reload or a lost connection must lose nothing, and cleared only once the Mac has them.
-type Ask = "bug" | "feature";
+type Ask = "bug" | "feature" | "research";
 const ASKS = {
   bug: { title: "Report a bug", button: "Bug", menu: "Report a bug…", noun: "bug report", prefix: "Bug", placeholder: "What happened, and what did you expect to happen?" },
   feature: { title: "Request a feature", button: "Feature", menu: "Request a feature…", noun: "feature request", prefix: "Feature", placeholder: "What should it do, and why?" },
+  research: { title: "Ask for research", button: "Research", menu: "Ask for research…", noun: "research request", prefix: "Research", placeholder: "What should be looked into, and what do you want to know?" },
 };
-const isAsk = (k: unknown): k is Ask => k === "bug" || k === "feature";
+const ASK_KINDS = Object.keys(ASKS) as Ask[];
+// How long after a Research request is sent the app waits for its sub-agent before it stops looking.
+const RESEARCH_WAIT = 5 * 60 * 1000;
+const isAsk = (k: unknown): k is Ask => ASK_KINDS.includes(k as Ask);
 const draftKey = (project: string, kind: Ask) => `draft:${project}:${kind}`;
 const readDraft = (project: string, kind: Ask) => {
   try {
@@ -3747,7 +3835,7 @@ function AskControls({ project, buttons, onOpen, production, onToggleProduction 
   if (!buttons && !held.length) return null;
   return (
     <div className="ask-bar" role="group" aria-label="Send to the Orchestrator">
-      {buttons && (["bug", "feature"] as const).map((kind) => {
+      {buttons && ASK_KINDS.map((kind) => {
         const draft = !!readDraft(project, kind);
         return (
           <button key={kind} className="ask-open" aria-label={`${ASKS[kind].title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
@@ -3800,7 +3888,7 @@ function AskMenu({ project, onOpen, production, onToggleProduction }: AskProps) 
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  const kinds = ["bug", "feature"] as const;
+  const kinds = ASK_KINDS;
   const drafts = kinds.filter((k) => readDraft(project, k));
   useLayoutEffect(() => {
     if (!open) return;
@@ -3818,7 +3906,7 @@ function AskMenu({ project, onOpen, production, onToggleProduction }: AskProps) 
       <button
         ref={trigger}
         className="ask-menu-button"
-        aria-label={`Report a bug or request a feature${drafts.length ? ", draft saved" : ""}`}
+        aria-label={`Report a bug, request a feature or ask for research${drafts.length ? ", draft saved" : ""}`}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(true)}
@@ -4477,6 +4565,8 @@ const phoneLayout = matchMedia("(max-width: 700px)");
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
+  // The project whose Research request is waiting for its sub-agent, and the names listed when it was sent; see sendAsk.
+  const researchWatch = useRef<{ project: string; known: Set<string>; until: number } | null>(null);
   // Folders found by the sweep below to have an open Dependabot pull request.
   const [dependabotCwds, setDependabotCwds] = useState<Set<string>>(new Set());
   const [saved] = useState(readSelection);
@@ -5001,7 +5091,25 @@ export default function App() {
       saveHeld([...heldMessages, { project: p.id, kind, pane, text, at: Date.now() }]);
     else await invoke("send_to_pane", { pane, text: askText(kind, text) });
     saveDraft(p.id, kind, "");
+    if (kind === "research") researchWatch.current = { project: p.id, known: new Set(orchestrator(p).session?.agents.map((a) => a.name)), until: Date.now() + RESEARCH_WAIT };
   }
+  // After a Research request, open the first `research-…` sub-agent of that project's Orchestrator that was not
+  // listed at submit, once. Waits while a dialog or menu is open or a field outside a terminal has the focus;
+  // stops if another project is selected. A held request keeps the watch going until it is sent.
+  // shortcut: the watch lives in memory, so a reload drops it; the agent's row is still there to click.
+  useEffect(() => {
+    const w = researchWatch.current;
+    if (!w) return;
+    if (heldMessages.some((h) => h.project === w.project && h.kind === "research" && !h.gone)) w.until = Date.now() + RESEARCH_WAIT;
+    const p = projects.find((p) => p.id === w.project);
+    if (!p || selectedId !== w.project || Date.now() > w.until) return void (researchWatch.current = null);
+    const agent = orchestrator(p).session?.agents.find((a) => a.name.startsWith("research-") && !w.known.has(a.name));
+    const focus = document.activeElement;
+    const busy = document.querySelector('dialog[open], [role="menu"]') || (focus?.matches("input, textarea, select, [contenteditable]") && !focus.closest(".term"));
+    if (!agent || busy) return;
+    researchWatch.current = null;
+    setView({ session: orchestrator(p).key, agent: agent.name });
+  }, [sessions]);
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
 
   // The project menu's Add items, shared with the buttons shown for an empty project.
@@ -5085,7 +5193,7 @@ export default function App() {
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
     if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
-      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} />;
+      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} />;
     return (
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}

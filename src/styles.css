@@ -742,6 +742,34 @@ li.muted,
   -webkit-user-select: text;
 }
 
+/* Below a sub-agent's log, so the log's last line stays above it. */
+.log-send {
+  flex: none;
+  margin: 0;
+  padding: 6px 32px;
+  border-top: 1px solid var(--border);
+}
+
+.log-send .error {
+  margin: 0 0 6px;
+}
+
+.log-send-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.log-send textarea {
+  flex: 1;
+  max-height: 40dvh;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  resize: none;
+}
+
 /* A pull request's description sits outside .log, so its code is listed beside the log's. */
 .log code,
 .log pre,
@@ -2012,6 +2040,7 @@ li.muted,
   }
 
   .log-bar,
+  .log-send,
   .diff-head {
     padding-left: 12px;
     padding-right: 12px;
