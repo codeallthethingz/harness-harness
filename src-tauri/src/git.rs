@@ -355,7 +355,8 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
     // 2. The branch on GitHub, only if its tip is the merged commit, so commits pushed after the merge
     // stay. A fork's branch is not on origin; GitHub may already have deleted it (404).
     if !from_fork {
-        let remote = run("gh", cwd, &["api", &format!("repos/{{owner}}/{{repo}}/git/ref/heads/{branch}"), "--jq", ".object.sha"]);
+        let encoded = url_path(branch);
+        let remote = run("gh", cwd, &["api", &format!("repos/{{owner}}/{{repo}}/git/ref/heads/{encoded}"), "--jq", ".object.sha"]);
         match remote {
             Err(e) if e.contains("Not Found") => {}
             Err(e) => notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}")),
@@ -363,7 +364,7 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
                 notes.push(format!("The branch `{branch}` was kept on GitHub: it has commits pushed after the merge."))
             }
             Ok(_) => {
-                let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{branch}");
+                let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{encoded}");
                 if let Err(e) = run("gh", cwd, &["api", "-X", "DELETE", &path]) {
                     if !e.contains("Reference does not exist") {
                         notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}"));
@@ -405,6 +406,17 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         }
     }
     notes
+}
+
+/// `text` for a URL path: `/` kept between segments, every other byte outside the unreserved set percent-encoded,
+/// since git allows `#`, `%` and `?` in a branch name.
+fn url_path(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// The pull request's GitHub page, asked of `gh` rather than taken from the window, so only that is opened.
