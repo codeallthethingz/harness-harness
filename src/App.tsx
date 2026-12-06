@@ -29,10 +29,11 @@ type Project = {
 // one Orchestrator per folder (it may have ended).
 type Folder = { path: string; tmux_session: string | null };
 
-// A Claude Code session on this computer with Remote Control on.
+// A Claude Code session on this computer with Remote Control on, or one of the app's cloud sessions.
 type Session = {
   pid: number;
-  bridgeSessionId: string;
+  // Null for a cloud session, which runs without Remote Control.
+  bridgeSessionId: string | null;
   name: string | null;
   cwd: string;
   working: boolean;
@@ -1796,7 +1797,7 @@ function ConnectDialog({
   onToggle,
   onClose,
 }: {
-  sessions: Session[];
+  sessions: (Session & { bridgeSessionId: string })[];
   linked: string[];
   onToggle: (sessionId: string, connected: boolean) => Promise<string | null>;
   onClose: () => void;
@@ -2731,6 +2732,18 @@ function ProjectRow({
             >
               Add Claude cloud session…
             </button>
+            {!rows.some((r) => r.orchestrator) && (
+              <button
+                role="menuitem"
+                tabIndex={-1}
+                onClick={async () => {
+                  setMenuOpen(false);
+                  setError(await onStart());
+                }}
+              >
+                Start Orchestrator
+              </button>
+            )}
             <button
               role="menuitem"
               tabIndex={-1}
@@ -3205,20 +3218,33 @@ export default function App() {
       if (!alive || projects.some((q) => q.tmux_session === alive)) return [];
       return [{ key: `old:${alive}`, old: f, session: claim((s) => s.tmuxSession === alive), tmux: alive, cwds: [f.path] }];
     });
+    // Before the Orchestrator, whose fallback match by folder could otherwise take a cloud session.
+    const cloud = p.cloud_sessions
+      .filter((c) => live(c.tmux_session))
+      .map((c): Row => {
+        const session = claim((s) => s.tmuxSession === c.tmux_session);
+        return { key: `cloud:${c.tmux_session}`, cloud: c, session, tmux: c.tmux_session, cwds: session ? [session.cwd] : [] };
+      });
     const alive = live(p.tmux_session);
     const session = claim((s) => (alive ? s.tmuxSession === alive : s.cwd === p.folders[0]?.path));
     const cwds = p.folders.length ? p.folders.map((f) => f.path) : session ? [session.cwd] : [];
     const own: Row = { key: "orchestrator", orchestrator: true, session, tmux: alive ?? session?.tmuxSession ?? null, cwds };
-    const cloud = p.cloud_sessions
-      .filter((c) => live(c.tmux_session))
-      .map((c): Row => ({ key: `cloud:${c.tmux_session}`, cloud: c, tmux: c.tmux_session, cwds: [] }));
     const linked = sessions
-      .filter((s) => !claimed.has(s) && p.session_ids.includes(s.bridgeSessionId))
-      .map((s): Row => ({ key: s.bridgeSessionId, session: s, tmux: s.tmuxSession, cwds: [s.cwd] }));
+      .flatMap((s): Row[] =>
+        !claimed.has(s) && s.bridgeSessionId && p.session_ids.includes(s.bridgeSessionId)
+          ? [{ key: s.bridgeSessionId, session: s, tmux: s.tmuxSession, cwds: [s.cwd] }]
+          : [],
+      );
     return [own, ...old, ...cloud, ...linked];
   }
   // Always the first row.
   const orchestrator = (p: Project) => projectRows(p)[0];
+  // The rows the sidebar lists: an Orchestrator that is not running is left out beside a running
+  // cloud session, and is started from the project's menu instead.
+  const shownRows = (p: Project) => {
+    const [own, ...rest] = projectRows(p);
+    return !own.tmux && !own.session && rest.some((r) => r.cloud) ? rest : [own, ...rest];
+  };
   // Every sidebar project's folders, checked one after another every 5 minutes, from when the
   // projects have loaded, for an open Dependabot pull request; only the answer is kept, in memory.
   // The orb also reads an open session panel's own list, which it refreshes every 5 s.
@@ -3361,11 +3387,11 @@ export default function App() {
               key={p.id}
               project={p}
               selected={p.id === selectedId}
-              rows={projectRows(p)}
+              rows={shownRows(p)}
               dependabot={projectRows(p).some((r) => r.cwds.some((c) => dependabotCwds.has(c) || !!prCache.get(c)?.some(isDependabot)))}
               onSelect={() => {
                 if (p.id === selectedId) return;
-                const first = projectRows(p)[0];
+                const first = shownRows(p)[0];
                 setSelectedId(p.id);
                 setView(first ? { session: first.key } : null);
               }}
@@ -3445,7 +3471,7 @@ export default function App() {
       <main className="main">
         {dialog?.kind === "connect" && dialogProject && (
           <ConnectDialog
-            sessions={sessions}
+            sessions={sessions.filter((s): s is Session & { bridgeSessionId: string } => !!s.bridgeSessionId)}
             linked={dialogProject.session_ids}
             onToggle={(sessionId, connected) =>
               mutate("set_project_session", { id: dialogProject.id, sessionId, connected }, () => {
