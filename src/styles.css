@@ -388,6 +388,11 @@ span.name {
   align-items: center; /* the words, spinner and group icon on one line, the icon at the right end */
 }
 
+/* Dimmer than --icon, so the group icons do not pull the eye from the project's menu button. */
+.panel h3 .icon {
+  color: color-mix(in srgb, var(--icon) 70%, var(--heading-bg));
+}
+
 .panel h3:has(button[aria-expanded="false"]) {
   background: none;
 }
@@ -470,9 +475,9 @@ span.name {
   color: var(--tree);
 }
 
-/* A folder row's remove button: at the row's right end, no taller than the row. */
+/* A folder row's remove button: right after the name, which truncates before it; no taller than the row. */
 .item .remove {
-  margin-left: auto;
+  flex: none;
   padding: 0 4px;
   color: var(--muted);
 }
