@@ -55,6 +55,9 @@ pub struct Agent {
     transcript: Option<String>,
     /// While working: the folder under a `worktrees` folder it last named, from `worktree_in`.
     worktree: Option<String>,
+    /// A teammate's own tmux pane (`%<number>`), only while tmux lists it; None for an in-process
+    /// sub-agent, a closed teammate, or when tmux could not be asked.
+    pane: Option<String>,
 }
 
 /// How long a closed agent is still listed.
@@ -555,6 +558,7 @@ fn teammates(
             closed: true,
             transcript: Some(transcripts[n].clone()),
             worktree: None,
+            pane: None,
         })
         .collect();
     Some(
@@ -571,7 +575,11 @@ fn teammates(
                 let worktree = transcript.as_ref().filter(|_| working).and_then(|t| {
                     dir.and_then(|d| worktree_in(&d.join(format!("{t}.jsonl"))))
                 });
-                Some(Agent { name: name.to_string(), working, closed, transcript, worktree })
+                let pane = m["tmuxPaneId"]
+                    .as_str()
+                    .filter(|id| m["backendType"] == "tmux" && panes.is_some_and(|p| p.contains(*id)))
+                    .map(String::from);
+                Some(Agent { name: name.to_string(), working, closed, transcript, worktree, pane })
             })
             .chain(gone)
             .collect(),
@@ -637,6 +645,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     closed,
                     transcript: Some(format!("{id}/subagents/{stem}")),
                     worktree: if closed { None } else { worktree_in(&log) },
+                    pane: None,
                 })
             })
             .collect(),

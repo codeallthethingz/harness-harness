@@ -86,6 +86,8 @@ type Agent = {
   transcript?: string | null;
   // While working: the working tree (or a folder in it) its transcript last named.
   worktree?: string | null;
+  // A teammate's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
+  pane?: string | null;
 };
 
 // A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
@@ -592,8 +594,15 @@ function Time({ iso }: { iso: string }) {
 }
 
 // A sub-agent's or teammate's transcript as a log, newest at the bottom, refreshed every second.
-function LogView({ sessionId, transcript }: { sessionId: string; transcript: string }) {
+// On a touch screen Return adds a line, as in the Bug and Feature boxes, and the Send button sends.
+const touch = matchMedia("(pointer: coarse)").matches;
+
+function LogView({ sessionId, transcript, agent }: { sessionId: string; transcript: string; agent: Agent }) {
   const el = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // shortcut: same localStorage store as showClosed.
@@ -624,6 +633,41 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
   useEffect(() => {
     if (atBottom.current && el.current) el.current.scrollTop = el.current.scrollHeight;
   }, [log]);
+  // The field growing, or a phone's keyboard opening, shortens the log: keep its last line in view.
+  useEffect(() => {
+    const p = el.current;
+    if (!p) return;
+    const o = new ResizeObserver(() => atBottom.current && (p.scrollTop = p.scrollHeight));
+    o.observe(p);
+    return () => o.disconnect();
+  }, []);
+  // One row that grows with its text, up to the max-height in styles.css.
+  useEffect(() => {
+    const t = box.current;
+    if (!t) return;
+    t.style.height = "auto";
+    t.style.height = `${t.scrollHeight + t.offsetHeight - t.clientHeight}px`;
+  }, [text, agent.pane]);
+
+  async function send() {
+    const pane = agent.pane;
+    if (!pane || !text.trim() || sending) return;
+    setSending(true);
+    setSendError(null);
+    try {
+      // Typed text and Enter would answer the prompt instead.
+      if (await invoke<boolean>("pane_prompting", { pane }))
+        setSendError("Not sent: the sub-agent is asking a question or for permission in its terminal. Answer it there, then send again. Your text is kept.");
+      else {
+        await invoke("send_to_pane", { pane, text });
+        setText("");
+      }
+    } catch (e) {
+      setSendError(`Not sent: ${String(e)} Your text is kept.`);
+    } finally {
+      setSending(false);
+    }
+  }
 
   return (
     <div className="pane">
@@ -662,6 +706,45 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
             ))
           : "No messages yet."}
       </div>
+      {agent.pane ? (
+        <div className="log-send">
+          {sendError && (
+            <p id="log-send-error" className="error" role="alert">
+              {sendError}
+            </p>
+          )}
+          <div className="log-send-row">
+            <textarea
+              ref={box}
+              rows={1}
+              aria-label={`Message to ${agent.name}`}
+              aria-describedby={sendError ? "log-send-error" : undefined}
+              placeholder={`Message ${agent.name}`}
+              value={text}
+              readOnly={sending}
+              spellCheck
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  send();
+                }
+              }}
+            />
+            <button className="close" disabled={!text.trim() || sending} onClick={send}>
+              {sending ? "Sending…" : "Send"}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <p className="log-send muted">
+          {agent.closed
+            ? "This sub-agent has closed, so messages cannot be sent to it."
+            : "This sub-agent has no terminal of its own, so messages cannot be typed to it."}
+        </p>
+      )}
     </div>
   );
 }
@@ -5083,7 +5166,7 @@ export default function App() {
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
     if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
-      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} />;
+      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} />;
     return (
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}
