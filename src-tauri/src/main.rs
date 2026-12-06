@@ -4,6 +4,7 @@ compile_error!("Harness does not support Windows.");
 mod db;
 mod files;
 mod git;
+mod remote;
 mod sessions;
 mod terminal;
 mod tmux;
@@ -18,9 +19,9 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, RunEvent, State};
 use terminal::Terminals;
 
-type Db = Mutex<Connection>;
+pub(crate) type Db = Mutex<Connection>;
 
-fn with_db<T>(db: &Db, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_db<T>(db: &Db, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
     f(&*db.lock().map_err(|e| e.to_string())?)
 }
 
@@ -115,6 +116,8 @@ async fn repo_suggestions(app: AppHandle) -> Result<Vec<String>, String> {
 /// there that is a git repository is used as it is. Adding and starting it is left to the caller.
 #[tauri::command]
 async fn clone_repo(app: AppHandle, id: String, repo: String) -> Result<String, String> {
+    // The id names the project's folder, so only a real id may.
+    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
     let home = home(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let repo = repo.trim();
@@ -191,6 +194,33 @@ struct ProjectSettings {
 fn get_project_settings(db: State<Db>, id: String) -> Result<ProjectSettings, String> {
     let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&id)))?.unwrap_or_default();
     Ok(ProjectSettings { instructions })
+}
+
+/// Phone access (see remote.rs), looked up again each time Settings asks.
+#[tauri::command]
+fn remote_access(app: AppHandle) -> Result<remote::Status, String> {
+    remote::refresh(&app)
+}
+
+/// Saved and applied at once, not with the rest of Settings. The first switch on makes the pairing token.
+#[tauri::command]
+fn set_remote_access(app: AppHandle, db: State<Db>, on: bool) -> Result<remote::Status, String> {
+    with_db(&db, |c| {
+        if on && db::get_setting(c, remote::TOKEN)?.is_none() {
+            db::set_setting(c, remote::TOKEN, &remote::new_token()?)?;
+        }
+        db::set_setting(c, remote::ON, &on.to_string())
+    })?;
+    remote::refresh(&app)
+}
+
+/// Replaces the pairing token and closes the terminals of devices paired with the old one; their other requests
+/// are refused from now on, as each is checked against the saved token.
+#[tauri::command]
+fn new_remote_token(app: AppHandle, db: State<Db>) -> Result<remote::Status, String> {
+    with_db(&db, |c| db::set_setting(c, remote::TOKEN, &remote::new_token()?))?;
+    app.state::<remote::Remote>().cut_off();
+    remote::refresh(&app)
 }
 
 /// Empty instructions are saved as "", which means none.
@@ -405,6 +435,12 @@ async fn add_reviewer_and_approve(cwd: String, number: u32) -> Result<(), String
     tauri::async_runtime::spawn_blocking(move || git::add_reviewer_and_approve(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
 }
 
+// For a phone, which opens the pull request itself rather than on the Mac's screen.
+#[tauri::command]
+async fn pull_request_url(cwd: String, number: u32) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git::pull_request_url(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
+}
+
 // Called from Rust only, like the dialog, so the webview needs no opener permission.
 #[tauri::command]
 async fn open_pull_request(app: AppHandle, cwd: String, number: u32) -> Result<(), String> {
@@ -537,6 +573,8 @@ fn main() {
             app.manage::<Db>(Mutex::new(conn));
             app.manage(Terminals::default());
             app.manage(sessions::ArtifactScans::default());
+            app.manage(remote::Remote::default());
+            remote::watch(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -564,6 +602,9 @@ fn main() {
             save_project_settings,
             get_collapsed_groups,
             save_collapsed_groups,
+            remote_access,
+            set_remote_access,
+            new_remote_token,
             tmux_sessions,
             list_remote_sessions,
             transcript_log,
@@ -573,6 +614,7 @@ fn main() {
             dependabot_open,
             commented_pull_requests,
             pull_request_diff,
+            pull_request_url,
             open_pull_request,
             open_url,
             open_artifact,
