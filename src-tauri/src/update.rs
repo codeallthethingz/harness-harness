@@ -20,6 +20,8 @@ use tauri::{AppHandle, Manager};
 
 const LATEST: &str = "https://api.github.com/repos/codeallthethingz/harness-harness/releases/latest";
 const RELEASES: &str = "https://api.github.com/repos/codeallthethingz/harness-harness/releases?per_page=30";
+/// shortcut: GitHub's largest page, so the About dialog lists only the 100 newest releases; page through once there are more.
+const ALL_RELEASES: &str = "https://api.github.com/repos/codeallthethingz/harness-harness/releases?per_page=100";
 /// The heading release.yml writes above each release's list of merged pull requests.
 const NOTES_HEADING: &str = "## What's new";
 const MAX_ITEMS: usize = 50;
@@ -50,6 +52,9 @@ pub enum State {
 pub struct Notes {
     version: String,
     items: Vec<String>,
+    /// When GitHub published it; only for the About dialog's list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    published: Option<String>,
 }
 
 #[derive(Default)]
@@ -224,7 +229,7 @@ fn notes(app: &AppHandle, new: &str) -> Vec<Notes> {
             let version = tag.strip_prefix('v').unwrap_or(tag);
             let v = parse(version).filter(|v| *v > running && *v <= new)?;
             let items = whats_new(r["body"].as_str()?);
-            (!items.is_empty()).then(|| (v, Notes { version: version.into(), items }))
+            (!items.is_empty()).then(|| (v, Notes { version: version.into(), items, published: None }))
         })
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0));
@@ -237,6 +242,26 @@ fn notes(app: &AppHandle, new: &str) -> Vec<Notes> {
             (!n.items.is_empty()).then_some(n)
         })
         .collect()
+}
+
+/// Every release, newest first, with its date and "What's new" items, for the About dialog. Releases before v0.4.0
+/// have no such section, so their list is empty.
+pub fn history() -> Result<Vec<Notes>, String> {
+    let answer = curl(&["--max-time", "30", "--header", "Accept: application/vnd.github+json", ALL_RELEASES])?;
+    let releases: Vec<serde_json::Value> = serde_json::from_slice(&answer).map_err(|e| format!("Could not read GitHub's answer: {e}"))?;
+    let mut found: Vec<([u64; 3], Notes)> = releases
+        .iter()
+        .filter(|r| r["draft"] != true && r["prerelease"] != true)
+        .filter_map(|r| {
+            let tag = r["tag_name"].as_str()?;
+            let version = tag.strip_prefix('v').unwrap_or(tag);
+            let items = r["body"].as_str().map(whats_new).unwrap_or_default();
+            let published = r["published_at"].as_str().map(String::from);
+            Some((parse(version)?, Notes { version: version.into(), items, published }))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(found.into_iter().map(|(_, n)| n).collect())
 }
 
 /// The "- " items under `NOTES_HEADING` in a release's text, as plain text: a Markdown link keeps only its text and
