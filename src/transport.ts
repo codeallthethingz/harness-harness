@@ -76,9 +76,14 @@ let calls = new AbortController();
 // When the page last became visible: a check started before that rode the connection the background may have killed,
 // so its result is ignored.
 let shownAt = 0;
-// Resolves while the page is visible, once the check made on becoming visible has answered.
-let show = () => {};
-let visible = document.hidden ? new Promise<void>((r) => (show = r)) : Promise.resolve();
+// Resolves while the page is visible, once the check made on becoming visible has answered; resolved only while
+// visible. Hidden again before that check answers, the page keeps the same promise, so the polls waiting on it wait on.
+let show: (() => void) | null = null;
+let visible = Promise.resolve();
+function hide() {
+  if (!show) visible = new Promise((r) => (show = r));
+}
+if (document.hidden) hide();
 export const shown = () => (isRemote ? visible : Promise.resolve());
 // trigger: what asked for the check, for the connection log.
 export function checkConnection(trigger = "other"): Promise<void> {
@@ -140,7 +145,7 @@ if (isRemote) {
   // Not while hidden, so a phone in a pocket does not wake its radio every 5 seconds; checked at once when shown.
   setInterval(() => document.hidden || checkConnection("interval"), 5000);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) return record("hidden", "polls paused"), void (visible = new Promise((r) => (show = r)));
+    if (document.hidden) return record("hidden", "polls paused"), hide();
     record("visible");
     // A phone's network can die in the background, and a terminal socket closing says it did: commands sent before
     // now may never be answered, and they hold the connections the check needs. The page reloads once the Mac answers,
@@ -153,7 +158,13 @@ if (isRemote) {
     // Only failures from now on count towards "Can't connect".
     shownAt = Date.now();
     checking = null;
-    checkConnection("became visible").finally(() => (record("polls resumed"), show()));
+    checkConnection("became visible").finally(() => {
+      // Hidden again before the check answered: the next "visible" lets the polls go.
+      if (document.hidden || !show) return;
+      record("polls resumed");
+      show();
+      show = null;
+    });
   });
   window.addEventListener("online", () => (record("online event"), checkConnection("online event")));
   window.addEventListener("offline", () => record("offline event"));
