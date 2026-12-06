@@ -80,6 +80,9 @@ const REMOTE: &[&str] = &[
     "restart_to_update",
     "get_project_settings",
     "save_project_settings",
+    // Not add_claude_account or remove_claude_account: tokens are added and removed at the Mac only.
+    "list_claude_accounts",
+    "set_project_account",
     "get_collapsed_groups",
     "save_collapsed_groups",
     "tmux_sessions",

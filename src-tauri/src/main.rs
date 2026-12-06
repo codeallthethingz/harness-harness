@@ -1,6 +1,7 @@
 #[cfg(windows)]
 compile_error!("Harness does not support Windows.");
 
+mod accounts;
 mod db;
 mod files;
 mod git;
@@ -256,6 +257,45 @@ fn save_project_settings(db: State<Db>, id: String, instructions: String) -> Res
     with_db(&db, |c| db::set_setting(c, &instructions_key(&id), instructions.trim()))
 }
 
+/// Names of the saved Claude accounts, oldest first; never their tokens.
+#[tauri::command]
+fn list_claude_accounts(db: State<Db>) -> Result<Vec<String>, String> {
+    with_db(&db, accounts::names)
+}
+
+/// Saves the token in the Keychain. Desktop window only: not in remote.rs's `REMOTE`.
+#[tauri::command]
+fn add_claude_account(db: State<Db>, name: String, token: String) -> Result<(), String> {
+    with_db(&db, |c| accounts::add(c, &name, &token))
+}
+
+/// Desktop window only: not in remote.rs's `REMOTE`.
+#[tauri::command]
+fn remove_claude_account(db: State<Db>, name: String) -> Result<(), String> {
+    with_db(&db, |c| accounts::remove(c, &name))
+}
+
+/// Puts the project on a saved account, or the main login when `account` is empty, and ends its Orchestrator if it
+/// runs. True when it did: the caller starts it again, under the new account.
+#[tauri::command]
+fn set_project_account(db: State<Db>, id: String, account: String) -> Result<bool, String> {
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let project = projects.iter().find(|p| p.id == id).ok_or_else(|| format!("No project with id {id}."))?;
+    if !account.is_empty() {
+        if !with_db(&db, accounts::names)?.contains(&account) {
+            return Err(format!("There is no saved account named {account}."));
+        }
+        // Checked before the Orchestrator is ended, so a missing token leaves it running.
+        accounts::token(&account)?;
+    }
+    with_db(&db, |c| db::set_setting(c, &db::account_key(&id), &account))?;
+    let running = running_orchestrator(&projects, project);
+    if let Some(t) = &running {
+        tmux::kill(t);
+    }
+    Ok(running.is_some())
+}
+
 /// Names of the session panel's collapsed groups; None when never saved.
 #[tauri::command]
 fn get_collapsed_groups(db: State<Db>) -> Result<Option<Vec<String>>, String> {
@@ -273,6 +313,15 @@ fn save_collapsed_groups(db: State<Db>, groups: Vec<String>) -> Result<(), Strin
     with_db(&db, |c| db::set_setting(c, "collapsed_groups", &value))
 }
 
+/// The tmux session of the project's Orchestrator if it runs: its own, or one an older version started in a folder,
+/// unless another project's Orchestrator has that name since.
+fn running_orchestrator(projects: &[Project], project: &Project) -> Option<String> {
+    let live = tmux::sessions();
+    let others = |t: &String| projects.iter().any(|q| q.id != project.id && q.tmux_session.as_ref() == Some(t));
+    let mut running = project.tmux_session.iter().chain(project.folders.iter().filter_map(|f| f.tmux_session.as_ref()));
+    running.find(|t| live.contains(t) && !others(t)).cloned()
+}
+
 /// Starts the project's Orchestrator in a new tmux session, remembers it, and returns its name. It
 /// runs in the project's first folder with the others as extra working directories, or in the
 /// project's own folder when it has none.
@@ -284,12 +333,11 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
     let project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
     // The sidebar shows a running one, its own or one an older version started in a folder (unless another
     // project's Orchestrator has its name since), as the Orchestrator, so a call now would start a second.
-    let live = tmux::sessions();
-    let others = |t: &String| projects.iter().any(|q| q.id != id && q.tmux_session.as_ref() == Some(t));
-    let mut running = project.tmux_session.iter().chain(project.folders.iter().filter_map(|f| f.tmux_session.as_ref()));
-    if let Some(t) = running.find(|t| live.contains(t) && !others(t)) {
+    if let Some(t) = running_orchestrator(&projects, &project) {
         return Err(format!("This project's Orchestrator is already running, in tmux session {t}."));
     }
+    // Before anything is written, so a missing token leaves the Orchestrator stopped with the error shown.
+    let token = project.account.as_deref().map(accounts::token).transpose()?;
     let settings = with_db(&db, read_settings)?;
     let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&id)))?.unwrap_or_default();
     let mut rules = settings.rules.trim_end().to_string();
@@ -311,7 +359,7 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
         Some((first, rest)) => (first.clone(), rest.to_vec()),
         None => (workspace::ensure(&home(&app)?, &id)?.to_string_lossy().into_owned(), Vec::new()),
     };
-    let name = tmux::start(&dir, &tmux::slug(&project.name), &add_dirs, model, rules_file.as_deref(), None)?;
+    let name = tmux::start(&dir, &tmux::slug(&project.name), &add_dirs, model, rules_file.as_deref(), None, token.as_deref())?;
     with_db(&db, |c| db::set_project_tmux(c, &id, &name))?;
     Ok(name)
 }
@@ -330,7 +378,9 @@ struct CloudStarted {
 #[tauri::command]
 fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: String) -> Result<CloudStarted, String> {
     let dir = if path.is_empty() { home(&app)?.to_string_lossy().into_owned() } else { path.clone() };
-    let name = tmux::start(&dir, "", &[], None, None, Some(&text))?;
+    let account = with_db(&db, |c| db::get_setting(c, &db::account_key(&id)))?.filter(|a| !a.is_empty());
+    let token = account.as_deref().map(accounts::token).transpose()?;
+    let name = tmux::start(&dir, "", &[], None, None, Some(&text), token.as_deref())?;
     with_db(&db, |c| db::add_cloud_session(c, &id, &path, &name))?;
     Ok(CloudStarted { name, teleport: tmux::cloud_session_id(text.trim()).is_some() })
 }
@@ -629,6 +679,10 @@ fn main() {
             save_settings,
             get_project_settings,
             save_project_settings,
+            list_claude_accounts,
+            add_claude_account,
+            remove_claude_account,
+            set_project_account,
             get_collapsed_groups,
             save_collapsed_groups,
             remote_access,

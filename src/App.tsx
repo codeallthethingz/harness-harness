@@ -24,6 +24,8 @@ type Project = {
   folders: Folder[];
   // Cloud sessions the app started, each with its folder and tmux session (they may have ended).
   cloud_sessions: Folder[];
+  // The saved Claude account its sessions start under; null for the main login.
+  account: string | null;
 };
 
 // A folder added to a project, with the tmux session an older version of the app last started in it,
@@ -2371,9 +2373,109 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
             whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
           </p>
+          <ClaudeAccounts />
         </>
       )}
     </SettingsForm>
+  );
+}
+
+// Saved at once, not with Settings' Save. The token goes from the password box to the Keychain and is never kept
+// in React state; only names come back.
+function ClaudeAccounts() {
+  const [names, setNames] = useState<string[]>([]);
+  const [name, setName] = useState("");
+  const token = useRef<HTMLInputElement>(null);
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const reload = () => invoke<string[]>("list_claude_accounts").then(setNames, (e) => setError(String(e)));
+  useEffect(() => void reload(), []);
+
+  async function run(call: () => Promise<unknown>) {
+    setBusy(true);
+    setError(null);
+    try {
+      await call();
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    }
+    setBusy(false);
+  }
+
+  function add(e: FormEvent) {
+    e.preventDefault();
+    run(async () => {
+      await invoke("add_claude_account", { name, token: token.current?.value ?? "" });
+      if (token.current) token.current.value = "";
+      setName("");
+    });
+  }
+
+  return (
+    <div className="accounts">
+      <h3>Claude accounts</h3>
+      <p className="muted">
+        Each project's sessions run on the account chosen in its settings. To add another Claude account (Pro, Max, Team
+        or Enterprise):
+      </p>
+      <ol className="muted">
+        <li>In your web browser, sign in to claude.ai with that account.</li>
+        <li>
+          In Terminal, run <code>claude setup-token</code>. It opens the browser: approve access there with that account.
+        </li>
+        <li>Copy the token it prints and paste it below with a short name.</li>
+      </ol>
+      <p className="muted">
+        The token lasts one year and is stored only in this Mac's Keychain. The account signed in on this Mac stays as it
+        is. Sessions on an added account cannot use Remote Control or the claude.ai connectors.
+      </p>
+      <ul className="list accounts-list">
+        <li className="settings-row">
+          <span>Main login (the account signed in on this Mac)</span>
+        </li>
+        {names.map((n) => (
+          <li key={n} className="settings-row">
+            {confirming === n ? (
+              <>
+                <span>Remove {n} and delete its token from the Keychain?</span>
+                <span className="accounts-confirm">
+                  <button className="close" disabled={busy} onClick={() => run(() => invoke("remove_claude_account", { name: n }))}>
+                    Remove
+                  </button>
+                  <button className="close" autoFocus disabled={busy} onClick={() => setConfirming(null)}>
+                    Cancel
+                  </button>
+                </span>
+              </>
+            ) : (
+              <>
+                <span>{n}</span>
+                {!isRemote && (
+                  <button className="close" aria-label={`Remove ${n}`} onClick={() => setConfirming(n)}>
+                    Remove
+                  </button>
+                )}
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+      {isRemote ? (
+        <p className="muted">Add and remove accounts in Harness on your Mac.</p>
+      ) : (
+        <form className="settings-row accounts-form" onSubmit={add}>
+          <input aria-label="Account name" placeholder="Name" maxLength={32} value={name} onChange={(e) => setName(e.target.value)} />
+          <input ref={token} type="password" aria-label="Token" placeholder="Token" autoComplete="off" spellCheck={false} />
+          <button className="close" type="submit" disabled={busy || !name.trim()}>
+            Add account
+          </button>
+        </form>
+      )}
+      {error && <p className="error">{error}</p>}
+    </div>
   );
 }
 
@@ -2640,7 +2742,8 @@ function PairingCode({ link }: { link: string }) {
   );
 }
 
-type ProjectSettings = { instructions: string };
+// `account` is "" for the main login; `accounts` are the saved names to choose from.
+type ProjectSettings = { instructions: string; account: string; accounts: string[] };
 
 // The prompt that asks an Orchestrator to move a project's instructions into its repository's CLAUDE.md.
 const moveToClaudeMdPrompt = (path: string, text: string) => `Please add the standing instructions below to the CLAUDE.md at the root of the repository in ${path}. Create CLAUDE.md if it does not exist.
@@ -2658,13 +2761,16 @@ ${text}
 ----- END INSTRUCTIONS -----`;
 
 // `orchestrators`: each of the project's folders with the pane of its Orchestrator, while that runs in tmux.
+// `onAccount` stores a changed account and restarts the Orchestrator under it if it runs.
 function ProjectSettingsDialog({
   project,
   orchestrators,
+  onAccount,
   onClose,
 }: {
   project: Project;
   orchestrators: { path: string; pane: string }[];
+  onAccount: (account: string) => Promise<void>;
   onClose: () => void;
 }) {
   const [choice, setChoice] = useState<string | null>(null);
@@ -2698,8 +2804,16 @@ function ProjectSettingsDialog({
   return (
     <SettingsForm
       title={`${project.name} settings`}
-      load={() => invoke<ProjectSettings>("get_project_settings", { id: project.id })}
-      save={(s) => invoke("save_project_settings", { id: project.id, instructions: s.instructions })}
+      load={() =>
+        Promise.all([
+          invoke<{ instructions: string }>("get_project_settings", { id: project.id }),
+          invoke<string[]>("list_claude_accounts"),
+        ]).then(([s, accounts]) => ({ ...s, account: project.account ?? "", accounts }))
+      }
+      save={async (s) => {
+        await invoke("save_project_settings", { id: project.id, instructions: s.instructions });
+        if (s.account !== (project.account ?? "")) await onAccount(s.account);
+      }}
       onClose={onClose}
       actions={(settings, setSettings) => (
         <span className="settings-move">
@@ -2746,6 +2860,29 @@ function ProjectSettingsDialog({
             {moved && "Sent to the Orchestrator. It will open a pull request that adds this to CLAUDE.md."}
           </p>
           {moveError && <p className="error">{moveError}</p>}
+          <div className="settings-row">
+            <label>
+              Claude account{" "}
+              <select
+                aria-describedby="account-help"
+                disabled={!settings}
+                value={settings?.account ?? ""}
+                onChange={(e) => settings && setSettings({ ...settings, account: e.target.value })}
+              >
+                <option value="">Main login</option>
+                {settings?.accounts.map((a) => (
+                  <option key={a} value={a}>
+                    {a}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <p id="account-help" className="muted">
+            Saving a change restarts this project's Orchestrator under that account, in a new conversation; type /resume
+            in it to continue the previous one. The project's other sessions use the account the next time they start.
+            Sessions on an added account cannot use Remote Control or the claude.ai connectors. Add accounts in Settings.
+          </p>
         </>
       )}
     </SettingsForm>
@@ -3150,6 +3287,7 @@ function ProjectRow({
               rows.some((r) => r.session) && <Orb state={rows.some((r) => r.session?.asking) ? "asking" : "connected"} />
             )}
             {project.name}
+            {project.account && <span className="account-tag">{project.account}</span>}
             {productionQuality && (
               <span className="fable" role="img" aria-label="Production quality">
                 💪
@@ -4102,6 +4240,12 @@ export default function App() {
               const pane = orchestrator(dialogProject).session?.tmuxPane;
               return pane ? [{ path: f.path, pane }] : [];
             })}
+            onAccount={async (account) => {
+              if (await invoke<boolean>("set_project_account", { id: dialogProject.id, account })) {
+                const err = await startOrchestrator(dialogProject);
+                if (err) throw err;
+              } else await load();
+            }}
             onClose={closeDialog}
           />
         )}

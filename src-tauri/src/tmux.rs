@@ -1,6 +1,6 @@
 //! Starting a project's Orchestrator, or a cloud session, inside a new tmux session, and listing tmux sessions. No Tauri.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -22,6 +22,24 @@ fn tmux(args: &[&str]) -> Result<Output, String> {
             ErrorKind::NotFound => "`tmux` is not installed or not on the app's PATH.".to_string(),
             _ => e.to_string(),
         })
+}
+
+/// Runs tmux commands written to its stdin (`source-file -`), for a value that must not be on a command line.
+fn tmux_stdin(commands: &str) -> Result<(), String> {
+    let mut child = Command::new("tmux")
+        .args(["source-file", "-"])
+        .env_remove("TMUX")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        // Dropped: an error could quote the command, which holds the value.
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let written = child.stdin.take().map(|mut s| s.write_all(commands.as_bytes()));
+    match (written, child.wait()) {
+        (Some(Ok(())), Ok(status)) if status.success() => Ok(()),
+        _ => Err("tmux refused the command.".into()),
+    }
 }
 
 fn tmux_ok(args: &[&str]) -> Result<(), String> {
@@ -235,6 +253,9 @@ pub fn slug(name: &str) -> String {
 /// `harness-cloud-<folder name>`, and types `claude --teleport <session ID>` when `cloud` is an existing
 /// cloud session's ID or claude.ai/code link (see `cloud_session_id`), else `claude --cloud <cloud>`,
 /// which starts a new cloud session on that task.
+/// With `token` (a saved account's, see accounts.rs), it is put in the tmux session's own environment as
+/// `CLAUDE_CODE_OAUTH_TOKEN`, so Claude Code and the teammates it opens in new panes of the session run on that
+/// account, and `--remote-control` is left out, which a token cannot use.
 pub fn start(
     folder: &str,
     slug: &str,
@@ -242,10 +263,14 @@ pub fn start(
     model: Option<&str>,
     rules_file: Option<&Path>,
     cloud: Option<&str>,
+    token: Option<&str>,
 ) -> Result<String, String> {
     let name = shell_quote(&format!("{slug}-orchestrator"));
-    // `--remote-control` takes an optional name, so it gets its value right after it, and nothing else can be read as one.
-    let mut command = format!("claude --name {name} --remote-control {name}");
+    let mut command = format!("claude --name {name}");
+    if token.is_none() {
+        // `--remote-control` takes an optional name, so it gets its value right after it, and nothing else can be read as one.
+        command += &format!(" --remote-control {name}");
+    }
     if let Some(m) = model.filter(|m| MODELS.contains(m)) {
         command += &format!(" --model {m}");
     }
@@ -292,6 +317,15 @@ pub fn start(
         // new-session refuses a taken name, so an existing session is never touched.
         let out = tmux(&["new-session", "-d", "-s", &name, "-c", folder])?;
         if out.status.success() {
+            if let Some(t) = token {
+                // Only in this session's environment, never the global one, so other sessions do not get it. The
+                // pane's shell started before it was set, so it is started again. accounts.rs allows no `'` in a token.
+                let set = format!("set-environment -t '={name}' CLAUDE_CODE_OAUTH_TOKEN '{t}'\n");
+                if let Err(e) = tmux_stdin(&set).and_then(|_| tmux_ok(&["respawn-pane", "-k", "-t", &format!("={name}:")])) {
+                    kill(&name);
+                    return Err(format!("Could not give the session the Claude account's token: {e}"));
+                }
+            }
             watch_width(&name);
             // The shell reads it once it is ready. If this fails the user is left at a shell prompt
             // in the folder, which they can see, so the session is still returned.

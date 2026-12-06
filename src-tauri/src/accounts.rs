@@ -1,0 +1,124 @@
+//! Extra Claude accounts. Their names live in the settings table; their tokens (from `claude setup-token`) live
+//! only in the macOS Keychain, written and read through `/usr/bin/security` with the token on its stdin or stdout,
+//! never on a command line, where other processes could read it. No Tauri.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use rusqlite::Connection;
+
+use crate::db;
+
+const SERVICE: &str = "dev.harness.desktop.claude-token";
+const SECURITY: &str = "/usr/bin/security";
+/// Settings key of the saved names, a JSON array in the order they were added.
+const NAMES: &str = "claude_accounts";
+
+pub fn names(c: &Connection) -> Result<Vec<String>, String> {
+    let saved = db::get_setting(c, NAMES)?;
+    Ok(saved.map(|v| serde_json::from_str(&v).map_err(|e| e.to_string())).transpose()?.unwrap_or_default())
+}
+
+fn save_names(c: &Connection, names: &[String]) -> Result<(), String> {
+    db::set_setting(c, NAMES, &serde_json::to_string(names).map_err(|e| e.to_string())?)
+}
+
+/// Trims `name` and checks it is 1 to 32 letters, digits, `-`, `_` or `.`, so it needs no quoting in the
+/// `security` command it is written into.
+fn validate_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 32 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+        return Err("Give the account a name of 1 to 32 letters, digits, \"-\", \"_\" or \".\", with no spaces.".into());
+    }
+    Ok(name)
+}
+
+/// Trims `token` and checks it looks like one: 20 to 500 of the characters tokens are made of. The error never
+/// contains the token.
+fn validate_token(token: &str) -> Result<&str, String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("Paste the token.".into());
+    }
+    if !(20..=500).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b)) {
+        return Err("That does not look like a token. Copy the whole token `claude setup-token` prints, and nothing else.".into());
+    }
+    Ok(token)
+}
+
+/// Saves the token in the Keychain under `name`, then adds `name` to the list.
+pub fn add(c: &Connection, name: &str, token: &str) -> Result<(), String> {
+    let name = validate_name(name)?;
+    let token = validate_token(token)?;
+    let mut list = names(c)?;
+    if list.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        return Err(format!("There is already an account named {name}."));
+    }
+    // `-i` reads commands from stdin. Output is dropped: an error from `security` could quote the line.
+    let mut child = Command::new(SECURITY)
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not run {SECURITY}: {e}"))?;
+    // -U replaces an item a removal left behind.
+    let line = format!("add-generic-password -U -s \"{SERVICE}\" -a \"{name}\" -w \"{token}\"\n");
+    let written = child.stdin.take().map(|mut s| s.write_all(line.as_bytes()));
+    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    if !ok || !matches!(written, Some(Ok(()))) {
+        return Err("The Keychain did not save the token.".into());
+    }
+    list.push(name.to_string());
+    save_names(c, &list)
+}
+
+/// Deletes the token from the Keychain and the name from the list. Refused while a project uses the account.
+pub fn remove(c: &Connection, name: &str) -> Result<(), String> {
+    let users: Vec<String> = db::list_projects(c, true)?
+        .into_iter()
+        .filter(|p| p.account.as_deref() == Some(name))
+        .map(|p| p.name)
+        .collect();
+    if !users.is_empty() {
+        return Err(format!(
+            "{} use{} this account. Switch {} to another account in the project's settings first.",
+            users.join(", "),
+            if users.len() == 1 { "s" } else { "" },
+            if users.len() == 1 { "it" } else { "them" },
+        ));
+    }
+    let out = Command::new(SECURITY)
+        .args(["delete-generic-password", "-s", SERVICE, "-a", name])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Could not run {SECURITY}: {e}"))?;
+    // 44: no such item, which is the state wanted.
+    if !out.status.success() && out.status.code() != Some(44) {
+        return Err("The Keychain did not delete the token.".into());
+    }
+    let list: Vec<String> = names(c)?.into_iter().filter(|n| n != name).collect();
+    save_names(c, &list)
+}
+
+/// The account's token, read from the Keychain; an error naming the account if it is not there.
+pub fn token(name: &str) -> Result<String, String> {
+    let missing = || {
+        format!(
+            "The token of the Claude account {name} is not in the Keychain, so the session was not started. \
+             Switch the project to another account in its settings, or remove the account in Settings and add it again."
+        )
+    };
+    let out = Command::new(SECURITY)
+        .args(["find-generic-password", "-s", SERVICE, "-a", name, "-w"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| missing())?;
+    let token = String::from_utf8(out.stdout).map_err(|_| missing())?;
+    // Checked again because it goes into a tmux command (see `tmux::start`) and the item may have been edited.
+    if !out.status.success() {
+        return Err(missing());
+    }
+    validate_token(&token).map(String::from).map_err(|_| missing())
+}
