@@ -178,6 +178,9 @@ enum Kind {
         arg: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         diff: Option<Value>,
+        /// What the call returned, cut short; shown only for a research agent's latest call.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
     },
     /// Records left out between the task and the tail.
     Gap,
@@ -209,11 +212,9 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Resu
         }));
         out.push(Entry { key: "gap".into(), time: None, kind: Kind::Gap });
     }
-    // Tool results by call id: Claude Code's record of what each call did.
-    let results: HashMap<&str, &Value> = lines
-        .iter()
-        .filter_map(|v| Some((v["message"]["content"][0]["tool_use_id"].as_str()?, &v["toolUseResult"])))
-        .collect();
+    // Tool result records by call id.
+    let results: HashMap<&str, &Value> =
+        lines.iter().filter_map(|v| Some((v["message"]["content"][0]["tool_use_id"].as_str()?, v))).collect();
     for v in lines.iter().filter(|v| ours(v)) {
         out.extend(log_lines(v, &results));
     }
@@ -398,19 +399,41 @@ fn log_lines(v: &Value, results: &HashMap<&str, &Value>) -> Vec<Entry> {
                         Some((i, _)) => format!("{}…", &arg[..i]),
                         None => arg.to_string(),
                     };
-                    let result = results.get(b["id"].as_str().unwrap_or_default()).copied();
+                    let record = results.get(b["id"].as_str().unwrap_or_default()).copied();
+                    // Claude Code's record of what the call did, beside the result the model was given.
+                    let result = record.map(|r| &r["toolUseResult"]);
                     let diff = diff(b, result);
                     // Entries are drawn once per key, so the result's patch replacing the fallback needs a new one.
                     if diff.is_some() && result.is_some() {
                         key.push_str(":done");
                     }
-                    Kind::Tool { name: b["name"].as_str()?.to_string(), arg, diff }
+                    let result = record.map(|r| tool_output(&r["message"]["content"][0]["content"]));
+                    Kind::Tool { name: b["name"].as_str()?.to_string(), arg, diff, result }
                 }
                 _ => return None,
             };
             Some(entry(key, kind))
         })
         .collect()
+}
+
+/// A tool result's text (a string, or text blocks), cut to its first 12 lines and 2,000 characters.
+fn tool_output(content: &Value) -> String {
+    let text = match content.as_str() {
+        Some(s) => s.to_string(),
+        None => content.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+    };
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let mut out = lines[..lines.len().min(12)].join("\n");
+    let mut cut = lines.len() > 12;
+    if let Some((i, _)) = out.char_indices().nth(2000) {
+        out.truncate(i);
+        cut = true;
+    }
+    if cut {
+        out.push('…');
+    }
+    out
 }
 
 /// The change an Edit or Write call makes: Claude Code's patch from the call's result, which has

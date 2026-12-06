@@ -2222,3 +2222,16 @@ li.muted,
   -webkit-user-select: text;
   user-select: text;
 }
+
+/* A research agent's latest tool call, beside the spinner that shows it is working. */
+.log-live {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.log-live .log-tool {
+  flex: 1;
+  min-width: 0;
+}
