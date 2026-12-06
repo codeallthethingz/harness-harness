@@ -2487,7 +2487,7 @@ function ClaudeAccounts() {
       )}
       <ul className="list accounts-list">
         <li className="settings-row">
-          <span>Main login (the account signed in on this Mac)</span>
+          <span>Main login (the account signed in on {isRemote ? "your" : "this"} Mac)</span>
         </li>
         {names.map((n) => (
           <li key={n} className="settings-row">
