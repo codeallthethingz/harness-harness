@@ -1,9 +1,9 @@
 name: Release
 
 # A tag v<major>.<minor>.<patch> builds the Apple Silicon .dmg and publishes it as that version's GitHub release.
-# A pull request that changes the Rust code or how the app is built or bundled runs the same build, without a release:
-# nothing else compiles the Rust code on a pull request.
-# A push to main that changes those files runs the build too, only to save the Rust build cache that tags and pull requests read.
+# A pull request that changes the Rust code or how the app is built or bundled only compiles the app, with the same release
+# compile as a tag but no .app, .dmg or upload: nothing else compiles the Rust code on a pull request.
+# A push to main that changes those files compiles the same way, only to save the Rust build cache that tags and pull requests read.
 on:
   push:
     tags: ['v*.*.*']
@@ -34,7 +34,8 @@ concurrency:
 
 jobs:
   build:
-    name: Build .dmg
+    # Only a tag bundles the .dmg; a pull request or main push only compiles.
+    name: ${{ github.ref_type == 'tag' && 'Build .dmg' || 'Compile' }}
     # macos-15 is an Apple Silicon (arm64) image; named instead of macos-latest so the image only changes when we change it.
     runs-on: macos-15
     timeout-minutes: 45
@@ -94,7 +95,13 @@ jobs:
       - run: rm -rf src-tauri/target/aarch64-apple-darwin/release/bundle
       - run: npm ci
 
+      - name: Compile the app
+        if: github.ref_type != 'tag'
+        # The same release compile as the tag build below, so it reads and writes the same cached objects.
+        run: npx tauri build --target aarch64-apple-darwin --no-bundle --ci
+
       - name: Build the app and .dmg
+        if: github.ref_type == 'tag'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           # "-" is an ad-hoc signature: no certificate, but Apple Silicon refuses to run unsigned code at all.
@@ -102,6 +109,7 @@ jobs:
         run: npx tauri build --target aarch64-apple-darwin --bundles dmg --ci --config "{\"version\":\"$VERSION\"}"
 
       - name: Check the app inside the .dmg
+        if: github.ref_type == 'tag'
         run: |
           dmg=$(ls src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)
           ls -lh "$dmg"
@@ -115,6 +123,7 @@ jobs:
           hdiutil detach /tmp/harness-dmg
 
       - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
         with:
           name: dmg
           path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
