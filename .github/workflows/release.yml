@@ -143,7 +143,17 @@ jobs:
             echo "::error::A release for $TAG already exists. Nothing was changed. Delete that release first to publish it again."
             exit 1
           fi
-          cat > notes.md <<'EOF'
+          # "What's new": one "- Title (#123)" line per pull request merged since the previous release, from GitHub's
+          # generated notes (which pick the previous release themselves). The app reads this heading and these lines
+          # (whats_new in update.rs), so keep both in step with it. Without labels the list is not split into kinds.
+          gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body \
+            | sed -nE 's|^\* (.+) by @[^ ]+ in https://github\.com/[^ ]+/pull/([0-9]+)$|- \1 (#\2)|p' > changes.md \
+            || echo "::warning::Could not list the pull requests since the previous release; this release has no What's new section."
+          : > notes.md
+          if [ -s changes.md ]; then
+            { echo "## What's new"; echo; cat changes.md; echo; } > notes.md
+          fi
+          cat >> notes.md <<'EOF'
           Harness for Macs with Apple Silicon (M1 or later).
 
           From this version on, Harness updates itself: it downloads each new release and offers to restart into it. An older Harness does not, so install this version by hand once, as below.
