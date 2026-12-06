@@ -1317,11 +1317,7 @@ li.muted,
   font-weight: 600;
 }
 
-/* One spacing scale: 4px from a heading or control to its help, 12px between controls, 24px between sections. */
-.settings h3 ~ h3 {
-  margin-top: 24px;
-}
-
+/* One spacing scale: 4px from a heading or control to its help, 12px between controls. */
 .settings p {
   margin: 4px 0 0;
 }
