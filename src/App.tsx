@@ -2348,10 +2348,107 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
             whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
           </p>
+          {!isRemote && <Updates />}
           {!isRemote && <PhoneAccess />}
         </>
       )}
     </SettingsForm>
+  );
+}
+
+type UpdateReport = {
+  // The running version.
+  version: string;
+  status:
+    | { state: "unchecked" | "checking" | "up_to_date" | "dev" }
+    | { state: "downloading" | "ready"; version: string }
+    | { state: "failed"; reason: string };
+};
+
+// Restarting is left to the user, who may be typing in a terminal.
+function RestartToUpdate({ version, className }: { version: string; className?: string }) {
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <>
+      <button className={className} onClick={() => invoke("restart_to_update").catch((e) => setError(String(e)))}>
+        Restart to update to {version}
+      </button>
+      {error && <p className="error">{error}</p>}
+    </>
+  );
+}
+
+// The sidebar's Restart button, once a new version is installed (see update.rs).
+function UpdateReady() {
+  const [report, setReport] = useState<UpdateReport | null>(null);
+  useEffect(() => {
+    const load = () => invoke<UpdateReport>("update_status").then(setReport, () => {});
+    load();
+    const timer = setInterval(load, 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  const s = report?.status;
+  return s?.state === "ready" ? <RestartToUpdate version={s.version} className="update-restart" /> : null;
+}
+
+function Updates() {
+  const [report, setReport] = useState<UpdateReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const run = (call: Promise<UpdateReport>) => call.then((r) => (setReport(r), setError(null)), (e) => setError(String(e)));
+  // Polled, to follow a check and download as they happen.
+  useEffect(() => {
+    const load = () => run(invoke<UpdateReport>("update_status"));
+    load();
+    const timer = setInterval(load, 2000);
+    return () => clearInterval(timer);
+  }, []);
+  const s = report?.status;
+  const message =
+    s?.state === "checking"
+      ? "Checking for a new version…"
+      : s?.state === "up_to_date"
+        ? "Harness is up to date."
+        : s?.state === "downloading"
+          ? `Downloading ${s.version}…`
+          : s?.state === "ready"
+            ? `Version ${s.version} is ready. Restart Harness to use it.`
+            : s?.state === "failed"
+              ? s.reason
+              : null;
+  return (
+    <>
+      <h3>Updates</h3>
+      {report && <p>This is Harness {report.version}.</p>}
+      {s?.state === "dev" ? (
+        <p className="muted">This is a development build; it does not update itself.</p>
+      ) : (
+        <>
+          <p className="muted">
+            Harness looks for a new version when it starts and every few hours, and installs it by itself. The new
+            version runs once you restart Harness.
+          </p>
+          <div className="settings-row">
+            {s?.state === "ready" ? (
+              <RestartToUpdate version={s.version} className="close" />
+            ) : (
+              <button
+                className="close"
+                disabled={!s || s.state === "checking" || s.state === "downloading"}
+                onClick={() => run(invoke<UpdateReport>("check_for_updates"))}
+              >
+                Check for updates
+              </button>
+            )}
+          </div>
+          {message && (
+            <p className={s?.state === "failed" ? "error" : undefined} role="status">
+              {message}
+            </p>
+          )}
+        </>
+      )}
+      {error && <p className="error">{error}</p>}
+    </>
   );
 }
 
@@ -3848,6 +3945,7 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
+        {!isRemote && <UpdateReady />}
         <button className="settings-open" onClick={() => setSettingsOpen(true)}>
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
         </button>

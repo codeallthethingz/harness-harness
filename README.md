@@ -40,8 +40,22 @@ git tag v0.2.0 && git push origin v0.2.0
 ```
 
 GitHub Actions builds `Harness_0.2.0_aarch64.dmg` (Apple Silicon only) and attaches it to a new
-release on this repository's Releases page, where only people with access to the repository can
-download it. The version comes from the tag; nothing needs editing first.
+release on this repository's Releases page. The version comes from the tag; nothing needs editing
+first.
+
+An installed Harness updates itself. A few seconds after it starts, and every six hours, it asks
+GitHub for this repository's latest release. When that is newer than itself, it downloads the
+release's `.dmg`, checks it, and puts the app inside in place of the installed one; a "Restart to
+update" button then appears in the sidebar, and the new version also runs from the next start.
+Settings shows the version and a "Check for updates" button. A development build never updates
+itself.
+
+Before the app inside replaces the installed one, Harness checks that the download matches the
+checksum GitHub lists for it, that it contains `Harness.app` with this app's bundle identifier and
+the release's version, and that its code signature is intact (`codesign --verify --deep --strict`).
+There is no signature of our own: the download is trusted because GitHub serves it over HTTPS from
+this repository's releases. Anyone who can publish a release here can put any app on every Mac
+running Harness.
 
 The app is not signed with an Apple developer certificate, so macOS blocks it after download. To
 install it:

@@ -1,7 +1,8 @@
 name: Release
 
 # A tag v<major>.<minor>.<patch> builds the Apple Silicon .dmg and publishes it as that version's GitHub release.
-# A pull request that changes how the app is built or bundled runs the same build, without a release, to prove it works.
+# A pull request that changes the Rust code or how the app is built or bundled runs the same build, without a release:
+# nothing else compiles the Rust code on a pull request.
 on:
   push:
     tags: ['v*.*.*']
@@ -10,6 +11,9 @@ on:
       - .github/workflows/release.yml
       - src-tauri/tauri.conf.json
       - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
+      - src-tauri/build.rs
+      - src-tauri/src/**
 
 permissions: {}
 
@@ -109,6 +113,8 @@ jobs:
           fi
           cat > notes.md <<'EOF'
           Harness for Macs with Apple Silicon (M1 or later).
+
+          From this version on, Harness updates itself: it downloads each new release and offers to restart into it. An older Harness does not, so install this version by hand once, as below.
 
           ## Install
 
