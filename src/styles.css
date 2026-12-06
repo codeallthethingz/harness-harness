@@ -2146,6 +2146,8 @@ li.muted,
 .connection-bar {
   position: fixed;
   inset: env(safe-area-inset-top) 0 auto;
+  /* Shown before the effect raises it, and where popovers are not supported. */
+  display: block;
   width: auto;
   height: 2px;
   margin: 0;
@@ -2154,6 +2156,7 @@ li.muted,
   overflow: hidden;
   background: var(--ok);
   pointer-events: none;
+  z-index: 2147483647;
 }
 
 .connection-bar.trouble {

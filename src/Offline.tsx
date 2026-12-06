@@ -55,11 +55,13 @@ export default function Offline() {
 
 // The phone's 2-pixel line at the top: green while the Mac answers, red from the first sign it may not (see
 // connection.trouble). A popover, so it sits in the top layer above the drawer and dialogs; raised again whenever a
-// dialog opens, as the last one shown is on top.
+// dialog opens, as the last one shown is on top. Without popovers (iOS 16 and older) it is a plain fixed element,
+// above the page and below modal dialogs.
 export function ConnectionBar() {
   const trouble = useSyncExternalStore(connection.subscribe, connection.trouble);
   const bar = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    if (!("showPopover" in HTMLElement.prototype)) return;
     const raise = () => {
       const b = bar.current!;
       if (b.matches(":popover-open")) b.hidePopover();
