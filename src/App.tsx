@@ -521,10 +521,18 @@ type PullRequestDiff = {
   autoMergeRequest: object | null;
   reviewRequested: boolean;
   mine: boolean;
+  createdAt: string;
+  author: Person | null;
+  // Null when GitHub could not be asked; `state` is null for someone asked who has not reviewed yet.
+  reviewers: (Person & { state: string | null })[] | null;
   checks: PullRequest["checks"];
   body: string;
   diff: string;
 };
+
+// A GitHub account (a team has a name and no login); `name` is the real name, empty or missing if it has none.
+type Person = { login?: string | null; name?: string | null };
+const who = (p: Person) => (p.login && p.name ? `${p.login} (${p.name})` : p.login || p.name || "");
 
 type DiffLine = { kind: "hunk" | "add" | "del" | "ctx"; text: string; old?: number; new?: number };
 type DiffFile = {
@@ -779,6 +787,20 @@ function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; n
               {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
               <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
             </div>
+            <div className="muted">
+              Opened <time dateTime={pr.createdAt}>{new Date(pr.createdAt).toLocaleDateString(undefined, { dateStyle: "medium" })}</time>
+              {pr.author && ` by ${who(pr.author)}`}
+            </div>
+            {pr.reviewers && (
+              <div className="muted">
+                {pr.reviewers.length === 0
+                  ? "No reviewers"
+                  : `Reviewers: ${pr.reviewers
+                      .filter(who)
+                      .map((r) => `${who(r)}: ${r.state ? r.state.toLowerCase().replace("_", " ") : "asked"}`)
+                      .join(", ")}`}
+              </div>
+            )}
           </div>
           <div className="actions">
             {pr.autoMergeRequest ? (

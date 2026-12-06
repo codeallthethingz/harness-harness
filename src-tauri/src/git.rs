@@ -148,19 +148,20 @@ fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
     })
 }
 
-/// One pull request's number, title, body, headRefName, headRefOid, baseRefName, url, state, isDraft, mergeable, autoMergeRequest and
-/// mergeStateStatus as `gh pr view` returns them, with `reviewRequested`: whether review is asked of the `gh` user, `mine`: whether
-/// the `gh` user wrote it, `checks` as `pull_requests` gives it and
+/// One pull request's number, title, body, headRefName, headRefOid, baseRefName, url, state, isDraft, mergeable, autoMergeRequest,
+/// mergeStateStatus, createdAt and author (`{login, name}`) as `gh pr view` returns them, with `reviewRequested`: whether review is
+/// asked of the `gh` user, `mine`: whether the `gh` user wrote it, `reviewers` as `reviewers` gives it (null if that call failed),
+/// `checks` as `pull_requests` gives it and
 /// `diff`: the unified diff `gh pr diff` prints. The diff is parsed by the front end, which draws it.
 pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     let n = number.to_string();
-    let fields = "number,title,body,headRefName,headRefOid,baseRefName,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author,autoMergeRequest";
+    let fields = "number,title,body,headRefName,headRefOid,baseRefName,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author,autoMergeRequest,createdAt";
     let out = run("gh", cwd, &["pr", "view", &n, "--json", fields])?;
     let mut pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let rollup = pr.as_object_mut().and_then(|o| o.remove("statusCheckRollup"));
-    let author = pr.as_object_mut().and_then(|o| o.remove("author"));
     // If the login can't be read, `mine` is false and GitHub's refusal shows instead.
-    pr["mine"] = viewer(cwd).is_ok_and(|me| author.is_some_and(|a| a["login"] == me.as_str())).into();
+    pr["mine"] = viewer(cwd).is_ok_and(|me| pr["author"]["login"] == me.as_str()).into();
+    pr["reviewers"] = reviewers(cwd, &n).unwrap_or(Value::Null);
     pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
     // Fetched after headRefOid, so the diff may be newer than it; then the merge is refused, which is safe.
     pr["diff"] = run("gh", cwd, &["pr", "diff", &n, "--color", "never"])?.into();
@@ -172,6 +173,29 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
         .is_some_and(|prs| prs.iter().any(|p| p["number"] == number))
         .into();
     Ok(pr)
+}
+
+/// Everyone who has reviewed the pull request, with their latest review's state (APPROVED, CHANGES_REQUESTED, COMMENTED or
+/// DISMISSED), then everyone asked to review who has not, with a null state: `[{login, name, state}]`; a team has only a name.
+/// One GraphQL call, about 0.5 s: `gh pr view` gives reviewers' logins but not their names.
+fn reviewers(cwd: &Path, n: &str) -> Result<Value, String> {
+    const QUERY: &str = "query=query($owner: String!, $repo: String!, $n: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $n) { \
+        latestReviews(first: 100) { nodes { state author { login ... on User { name } } } } \
+        reviewRequests(first: 100) { nodes { requestedReviewer { ... on User { login name } ... on Bot { login } ... on Mannequin { login } ... on Team { name } } } } } } }";
+    let out = run("gh", cwd, &["api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-F", &format!("n={n}"), "-f", QUERY])?;
+    let data: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    let pr = &data["data"]["repository"]["pullRequest"];
+    let nodes = |k: &str| pr[k]["nodes"].as_array().cloned().unwrap_or_default();
+    let person = |p: &Value, state: &Value| serde_json::json!({ "login": p["login"], "name": p["name"], "state": state });
+    let mut people: Vec<Value> = nodes("latestReviews").iter().map(|r| person(&r["author"], &r["state"])).collect();
+    for r in nodes("reviewRequests") {
+        let p = &r["requestedReviewer"];
+        // Asked again after reviewing: listed once, with the review. A team has no login, so it is never a duplicate.
+        if p["login"].is_null() || !people.iter().any(|q| q["login"] == p["login"]) {
+            people.push(person(p, &Value::Null));
+        }
+    }
+    Ok(people.into())
 }
 
 /// Merges the base branch into the pull request's branch on GitHub, for a base branch whose rules
