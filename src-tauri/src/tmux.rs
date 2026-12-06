@@ -7,6 +7,13 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// Below this many columns a window is too narrow for side-by-side panes. A macro, so `concat!` can put it in the rules.
+macro_rules! narrow_columns {
+    () => {
+        "120"
+    };
+}
+
 fn tmux(args: &[&str]) -> Result<Output, String> {
     Command::new("tmux")
         .args(args)
@@ -77,6 +84,21 @@ pub fn teleport_repo(name: &str) -> Result<Option<(String, String)>, String> {
     }))
 }
 
+/// Sets a hook on the tmux session `name`: whenever one of its windows becomes narrower than `narrow_columns!()`,
+/// every pane in it but the Orchestrator's moves to a detached window of its own and keeps running. Setting it
+/// again replaces it; a session already gone is not an error.
+pub fn watch_width(name: &str) {
+    // The Orchestrator's pane is the window's lowest pane id: tmux ids only grow, and the session started with it.
+    // `e|<` compares numbers; plain `<` compares strings. break-pane fires layout hooks only, so this cannot loop.
+    let hook = concat!(
+        "if-shell -F '#{&&:#{e|<:#{window_width},",
+        narrow_columns!(),
+        "},#{e|>:#{window_panes},1}}' { run-shell \"tmux -S '#{socket_path}' list-panes -t '#{window_id}' -F '##{pane_id}'",
+        " | sort -k1.2n | tail -n +2 | xargs -n1 tmux -S '#{socket_path}' break-pane -d -s\" }"
+    );
+    let _ = tmux(&["set-hook", "-t", &format!("={name}:"), "window-resized", hook]);
+}
+
 /// Ends the tmux session `name`; one already gone is not an error.
 pub fn kill(name: &str) {
     let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
@@ -103,7 +125,7 @@ This project is in Production mode. These rules apply to everything new you buil
 "#;
 
 /// The rules a fresh install gives every session it starts, until the user saves their own.
-pub const DEFAULT_RULES: &str = r#"# How to work in this project
+pub const DEFAULT_RULES: &str = concat!(r#"# How to work in this project
 
 You are the Orchestrator: the session the user talks to. You plan, decide, and hand work to sub-agents.
 You are the one Orchestrator for the whole project, and the project may hold several repositories; its folders are listed at the end of these rules.
@@ -115,12 +137,13 @@ You are the one Orchestrator for the whole project, and the project may hold sev
 
 ## Sub-agents
 - Give each task its own agent, named for the task. Do not reuse an agent for an unrelated task.
-- An agent that writes or changes files runs as a named teammate in its own tmux pane, so the user can watch it. Resize the pane to half the window after starting it.
+- An agent that writes or changes files runs as a named teammate in its own tmux pane, so the user can watch it, unless the screen is small. Before starting one, read your window's width: `tmux display-message -p -t "$TMUX_PANE" '#{window_width}'`. At "#, narrow_columns!(), r#" columns or more, start it in its own pane and resize the pane to half the window. Under "#, narrow_columns!(), r#", start it as a background agent with no pane, and skip the resize and the colour step below.
 - A sub-agent's tmux pane MUST show its text in a light pastel colour. Right after starting the pane, set one, a different one for each open pane: `tmux select-pane -t <pane> -P 'fg=<colour>'`, with a colour such as `#f5c2e7`, `#b4e4c1`, `#b8d8f8`, `#f9e2af`, `#d8c4f5` or `#f8c8b0`. Never use a saturated or dark colour.
 - An agent that only reads (looking something up, searching, fetching documentation) may run in the background without a pane.
 - Brief each agent in full: the goal, the files to read, the constraints, and what to report. It knows nothing you do not tell it.
 - Keep a sub-agent that opened a pull request open after it reports, until that pull request is merged or closed. Send follow-up work on that pull request (review comments, conflicts, merging the default branch in) to that same sub-agent, not a new one.
-- Before sending a kept sub-agent a follow-up, check its tmux pane still exists. Panes can close while idle, and a message to a closed one is accepted and lost. If the pane is gone, start a fresh sub-agent with a full brief for that pull request.
+- Before sending a follow-up to a kept sub-agent that has a tmux pane, check its pane still exists: `tmux list-panes -a -F '#{pane_id}'` lists every open pane. Panes can close while idle, and a message to a closed one is accepted and lost. If the pane is not listed, start a fresh sub-agent with a full brief for that pull request.
+- When your window becomes narrower than "#, narrow_columns!(), r#" columns, the Harness app moves every pane but yours to a hidden window of its own. The agent there keeps running and stays there, so do not look for its pane beside yours; it is closed only if that list leaves it out.
 - If a kept sub-agent has done many rounds and starts losing track of earlier decisions, replace it with a fresh one with a full brief.
 - Shut down a sub-agent that opened no pull request (it only looked something up, or resolved conflicts on someone else's branch) once it has reported. Do not leave those open.
 - Do not start sub-agents or teammates with Remote Control (`/rc` or the `--remote-control` flag). Only the Orchestrator uses Remote Control.
@@ -162,7 +185,7 @@ You are the one Orchestrator for the whole project, and the project may hold sev
 
 ## Reporting
 - Say what was changed, what was checked and how, and what was not checked.
-"#;
+"#);
 
 /// The end of the rules: the project's folders at start time, the first being where the Orchestrator starts.
 pub fn folders_rules(paths: &[String]) -> String {
@@ -272,6 +295,7 @@ pub fn start(
         // new-session refuses a taken name, so an existing session is never touched.
         let out = tmux(&["new-session", "-d", "-s", &name, "-c", folder])?;
         if out.status.success() {
+            watch_width(&name);
             // The shell reads it once it is ready. If this fails the user is left at a shell prompt
             // in the folder, which they can see, so the session is still returned.
             let _ = tmux(&["send-keys", "-t", &format!("={name}:"), &command, "Enter"]);

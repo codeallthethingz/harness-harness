@@ -33,6 +33,8 @@ impl Terminals {
         cols: u16,
         mut on_output: impl FnMut(Vec<u8>) + Send + 'static,
     ) -> Result<(), String> {
+        // Here as well as at start, so sessions an older version started get it too.
+        crate::tmux::watch_width(session);
         let pair = native_pty_system().openpty(size(rows, cols)).map_err(|e| e.to_string())?;
         let mut cmd = CommandBuilder::new("tmux");
         // `=` makes tmux match the name exactly rather than as a prefix or pattern. `-T hyperlinks` has tmux pass
