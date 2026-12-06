@@ -212,12 +212,14 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
     if production {
         rules = format!("{rules}\n\n{}", tmux::PRODUCTION_RULES.trim_end());
     }
+    let paths: Vec<String> = project.folders.into_iter().map(|f| f.path).collect();
+    // Listed per start, which is why every project has its own rules file.
+    rules = format!("{rules}\n\n{}", tmux::folders_rules(&paths));
     // Each project gets its own file, so two projects starting at once never share one.
     let file = format!("rules-{id}.md");
     let rules = format!("{}\n", rules.trim_start());
     let rules_file = tmux::write_rules(&data_dir(&app)?, &file, &rules)?;
     let model = Some(settings.model.as_str()).filter(|m| !m.is_empty());
-    let paths: Vec<String> = project.folders.into_iter().map(|f| f.path).collect();
     let (dir, add_dirs) = match paths.split_first() {
         Some((first, rest)) => (first.clone(), rest.to_vec()),
         None => (workspace::ensure(&home(&app)?, &id)?.to_string_lossy().into_owned(), Vec::new()),
