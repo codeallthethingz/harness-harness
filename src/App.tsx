@@ -2355,13 +2355,21 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
   );
 }
 
-type RemoteStatus = { on: boolean; url: string | null; token: string; error: string | null };
+type RemoteStatus = {
+  on: boolean;
+  url: string | null;
+  https_url: string | null;
+  https_error: string | null;
+  token: string;
+  error: string | null;
+};
 
 // Phone access (see remote.rs). Applied at once rather than on Save, since the address and token it shows come
 // from the server that switching it on starts. Checked again every few seconds, so Tailscale starting shows up.
 function PhoneAccess() {
   const [status, setStatus] = useState<RemoteStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const url = status?.https_url ?? status?.url;
   const run = (call: Promise<RemoteStatus>) => call.then((s) => (setStatus(s), setError(null)), (e) => setError(String(e)));
   useEffect(() => {
     const check = () => run(invoke<RemoteStatus>("remote_access"));
@@ -2389,13 +2397,23 @@ function PhoneAccess() {
         on your Tailscale network can reach it, and only after entering the pairing token. This applies at once.
       </p>
       {status?.on &&
-        (status.url ? (
+        (url ? (
           <>
             <p>
               Point your phone's camera at this code and open the link it shows. Or, on your phone, open{" "}
-              <strong>{status.url}</strong> and enter the pairing token <code>{status.token}</code>
+              <strong>{url}</strong> and enter the pairing token <code>{status.token}</code>
             </p>
-            <PairingCode link={`${status.url}#${status.token}`} />
+            <PairingCode link={`${url}#${status.token}`} />
+            {status.https_url ? (
+              <p className="muted">
+                To keep Harness on an Android phone's home screen, open this address in Chrome on the phone, then choose
+                Install app from Chrome's menu.
+              </p>
+            ) : (
+              <p className="muted" role="status">
+                This address cannot be installed as an app on the phone, because it is not HTTPS. {status.https_error}
+              </p>
+            )}
             {import.meta.env.DEV && (
               <p className="muted">
                 This is a development build, so the phone gets the page in <code>dist/</code>, which{" "}

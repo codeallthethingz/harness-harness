@@ -2,7 +2,12 @@
 //! address serves the built UI, runs the window's own commands by name, and streams terminals over WebSockets.
 //!
 //! Anyone holding the pairing token can type into terminals here, so every request is checked in `guard`.
-// shortcut: plain HTTP, since Tailscale encrypts the tunnel; add TLS if traffic ever goes through a relay of ours.
+//!
+//! The same server also answers on 127.0.0.1, behind `tailscale serve`, which gives it an HTTPS address on this Mac's
+//! tailnet name: a phone's browser installs a web app only from HTTPS. Tailscale holds and renews the certificate.
+//! The Tailscale app on macOS proxies only to loopback, not to the Tailscale address or a Unix socket, hence the
+//! loopback listener. Any process on this Mac can reach it and can send any Host and Origin, so for it those checks
+//! only stop web pages (DNS rebinding, other sites); the token is what keeps other processes out.
 
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -29,6 +34,14 @@ use crate::terminal::Terminals;
 use crate::{db, with_db, Db};
 
 pub const PORT: u16 = 47615;
+/// The port of the HTTPS address on the tailnet name: not 443, which the user may serve something else on.
+const HTTPS_PORT: u16 = 47616;
+/// What `tailscale serve` proxies the HTTPS address to.
+const BACKEND: &str = "http://127.0.0.1:47615";
+/// Where the Tailscale app keeps its command-line tool, for when `tailscale` is not on the PATH.
+const TAILSCALE_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+/// Served without the token: Chrome fetches the web app manifest, and the icons it names, without cookies.
+const PUBLIC: &[&str] = &["/manifest.json", "/icon-192.png", "/icon-512.png", "/icon-maskable.png"];
 /// How often the Tailscale address is looked up again, so the server follows Tailscale starting, stopping or
 /// changing address. Settings also looks it up each time it shows the phone section.
 const RECHECK: Duration = Duration::from_secs(10);
@@ -106,6 +119,10 @@ struct Running {
     ip: Option<Ipv4Addr>,
     task: Option<JoinHandle<()>>,
     error: Option<String>,
+    /// This Mac's tailnet name while the HTTPS address is set up, and the loopback server behind it.
+    https: Option<(String, JoinHandle<()>)>,
+    /// Why there is no HTTPS address.
+    https_error: Option<String>,
 }
 
 impl Remote {
@@ -120,6 +137,9 @@ pub struct Status {
     on: bool,
     /// The address to open on the phone; None while the server is not running.
     url: Option<String>,
+    /// The HTTPS address, from which the phone can install the app; None when it could not be set up.
+    https_url: Option<String>,
+    https_error: Option<String>,
     token: String,
     error: Option<String>,
 }
@@ -145,26 +165,119 @@ pub fn refresh(app: &AppHandle) -> Result<Status, String> {
         if let Some(task) = server.task.take() {
             task.abort();
         }
+        stop_https(&mut server);
         remote.cut_off();
         server.ip = None;
         server.error = None;
+        server.https_error = None;
         if let Some(ip) = ip {
-            match std::net::TcpListener::bind((ip, PORT)).and_then(|l| l.set_nonblocking(true).map(|()| l)) {
+            let host = format!("{ip}:{PORT}");
+            match listen((ip, PORT)) {
                 Ok(listener) => {
-                    server.task = Some(tauri::async_runtime::spawn(serve(app.clone(), ip, listener)));
+                    server.task = Some(tauri::async_runtime::spawn(serve(app.clone(), host.clone(), format!("http://{host}"), listener)));
                     server.ip = Some(ip);
+                    // shortcut: tried only when the server starts; a fix made in Tailscale needs phone access
+                    // switched off and on, as the message says. Retry on each refresh if that proves a nuisance.
+                    match start_https(app) {
+                        Ok(https) => server.https = Some(https),
+                        Err(e) => server.https_error = Some(e),
+                    }
                 }
                 // `ip` stays None, so the next refresh tries again.
-                Err(e) => server.error = Some(format!("Could not listen on {ip}:{PORT}: {e}")),
+                Err(e) => server.error = Some(format!("Could not listen on {host}: {e}")),
             }
         }
     }
     Ok(Status {
         on,
         url: server.ip.map(|ip| format!("http://{ip}:{PORT}/")),
+        https_url: server.https.as_ref().map(|(name, _)| format!("https://{name}:{HTTPS_PORT}/")),
+        https_error: server.https_error.clone(),
         token: if on { token } else { String::new() },
         error: server.error.clone(),
     })
+}
+
+/// Takes the HTTPS address down as the app quits. After a crash it stays in Tailscale, pointing at nothing (a phone
+/// gets an error page from Tailscale), until Harness next runs with phone access on and takes it back.
+pub fn stop(app: &AppHandle) {
+    if let Ok(mut server) = app.state::<Remote>().server.lock() {
+        stop_https(&mut server);
+    }
+}
+
+fn listen(addr: (Ipv4Addr, u16)) -> std::io::Result<std::net::TcpListener> {
+    std::net::TcpListener::bind(addr).and_then(|l| l.set_nonblocking(true).map(|()| l))
+}
+
+/// Runs the Tailscale command-line tool: from the PATH, else from the Tailscale app.
+fn tailscale(args: &[&str]) -> Result<String, String> {
+    let run = |program| std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output();
+    let out = match run("tailscale") {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => run(TAILSCALE_APP),
+        r => r,
+    }
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            "Harness cannot find Tailscale's command-line tool: `tailscale` is not on the PATH and Tailscale is not in \
+             the Applications folder."
+                .to_string()
+        }
+        _ => format!("Could not run Tailscale's command-line tool: {e}"),
+    })?;
+    if !out.status.success() {
+        return Err(format!("Tailscale answered: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether the HTTPS port of `name` is set up in `tailscale serve`: None when free, Some(true) when as Harness sets
+/// it up, Some(false) when the user has put something else there.
+fn serve_entry(name: &str) -> Result<Option<bool>, String> {
+    let status: serde_json::Value = serde_json::from_str(&tailscale(&["serve", "status", "--json"])?).map_err(|e| e.to_string())?;
+    if status["TCP"][HTTPS_PORT.to_string()].is_null() {
+        return Ok(None);
+    }
+    let handlers = &status["Web"][format!("{name}:{HTTPS_PORT}")]["Handlers"];
+    Ok(Some(handlers.as_object().is_some_and(|h| h.len() == 1) && handlers["/"]["Proxy"] == BACKEND))
+}
+
+/// Gives the server an HTTPS address on this Mac's tailnet name, through `tailscale serve` (tailnet only, never
+/// funnel). `--bg` keeps it in Tailscale's settings until `stop_https` removes it; only Harness's own entry is
+/// added or removed. Returns the name and the loopback server.
+fn start_https(app: &AppHandle) -> Result<(String, JoinHandle<()>), String> {
+    let status: serde_json::Value = serde_json::from_str(&tailscale(&["status", "--json"])?).map_err(|e| e.to_string())?;
+    let name = status["Self"]["DNSName"].as_str().unwrap_or_default().trim_end_matches('.').to_string();
+    let certs = status["CertDomains"].as_array().is_some_and(|d| d.iter().any(|d| d == name.as_str()));
+    if name.is_empty() || !certs {
+        return Err("Turn on MagicDNS and HTTPS certificates in the DNS page of the Tailscale admin console, then \
+                    switch phone access off and on here."
+            .to_string());
+    }
+    // Before `serve`, so a failure here leaves nothing behind in Tailscale.
+    let listener = listen((Ipv4Addr::LOCALHOST, PORT)).map_err(|e| format!("Could not listen on 127.0.0.1:{PORT}: {e}"))?;
+    let port = HTTPS_PORT.to_string();
+    match serve_entry(&name)? {
+        Some(false) => {
+            return Err(format!(
+                "Port {port} of {name} is already used by another `tailscale serve` setting. Remove it, then switch \
+                 phone access off and on here."
+            ))
+        }
+        Some(true) => {}
+        None => drop(tailscale(&["serve", "--bg", "--yes", &format!("--https={port}"), BACKEND])?),
+    }
+    let host = format!("{name}:{port}");
+    let task = tauri::async_runtime::spawn(serve(app.clone(), host.clone(), format!("https://{host}"), listener));
+    Ok((name, task))
+}
+
+fn stop_https(server: &mut Running) {
+    let Some((name, task)) = server.https.take() else { return };
+    task.abort();
+    if serve_entry(&name) == Ok(Some(true)) {
+        let _ = tailscale(&["serve", &format!("--https={HTTPS_PORT}"), "off"]);
+    }
 }
 
 /// Calls `refresh` every `RECHECK` for as long as the app runs. While phone access is off that is one database read.
@@ -208,13 +321,15 @@ fn tailscale_ip() -> Option<Ipv4Addr> {
 #[derive(Clone)]
 struct Server {
     app: AppHandle,
-    /// `ip:port`, the only Host a request may name.
+    /// `ip:port` or `name:port`, the only Host a request may name.
     host: String,
+    /// The only Origin a request may name: the scheme and `host`.
+    origin: String,
 }
 
-async fn serve(app: AppHandle, ip: Ipv4Addr, listener: std::net::TcpListener) {
+async fn serve(app: AppHandle, host: String, origin: String, listener: std::net::TcpListener) {
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
-    let state = Server { app, host: format!("{ip}:{PORT}") };
+    let state = Server { app, host, origin };
     let router = Router::new()
         .route("/pair", post(pair))
         .route("/call/{cmd}", post(call))
@@ -245,7 +360,7 @@ fn sent_token(req: &Request) -> Option<&str> {
 
 /// Runs before every request. A page on another name that resolves to this address (DNS rebinding) sends that name
 /// as Host, and a page on another site sends its own Origin, so both are refused. Then only a request carrying the
-/// token gets through, apart from `/pair`, which checks the token itself, and the pairing page at `/`.
+/// token gets through, apart from `/pair`, which checks the token itself, the pairing page at `/`, and `PUBLIC`.
 async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
     // A block, so no borrow of `req` is held across `next.run`, which would make the future not Send.
     {
@@ -253,7 +368,7 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
         if header(HOST) != Some(Some(s.host.as_str())) {
             return reply(StatusCode::FORBIDDEN, "Open the address shown in the Mac's Settings.");
         }
-        if header(ORIGIN).is_some_and(|o| o != Some(format!("http://{}", s.host).as_str())) {
+        if header(ORIGIN).is_some_and(|o| o != Some(s.origin.as_str())) {
             return reply(StatusCode::FORBIDDEN, "Requests from other sites are refused.");
         }
     }
@@ -267,7 +382,7 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
     }
     let sent = sent_token(&req).map(|t| same(t.as_bytes(), token.as_bytes()) && !token.is_empty());
     let path = req.uri().path().to_string();
-    if sent == Some(true) || path == "/pair" {
+    if sent == Some(true) || path == "/pair" || (req.method() == Method::GET && PUBLIC.contains(&path.as_str())) {
         return next.run(req).await;
     }
     if req.method() == Method::GET && path == "/" {
@@ -279,7 +394,7 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
 
 /// Checks the token typed on the pairing page and keeps it in a cookie, which the browser then sends with every
 /// request, the WebSocket included, so the token never goes in an address. HttpOnly keeps it from page scripts,
-/// SameSite=Strict from other sites. Max-Age is the most browsers allow.
+/// SameSite=Strict from other sites, Secure on the HTTPS address from plain HTTP. Max-Age is the most browsers allow.
 async fn pair(State(s): State<Server>, body: String) -> Response {
     let token = match with_db(&s.app.state::<Db>(), read) {
         Ok((_, t)) => t,
@@ -289,7 +404,8 @@ async fn pair(State(s): State<Server>, body: String) -> Response {
     if token.is_empty() || !same(typed.as_bytes(), token.as_bytes()) {
         return reply(StatusCode::UNAUTHORIZED, "The Mac refused this token.");
     }
-    let cookie = format!("{COOKIE_NAME}={typed}; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000");
+    let secure = if s.origin.starts_with("https:") { "; Secure" } else { "" };
+    let cookie = format!("{COOKIE_NAME}={typed}; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000{secure}");
     (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response()
 }
 
@@ -430,12 +546,14 @@ const REFUSED_NOTE: &str =
     "<p class=error>The token this phone had was refused. A new token may have been made on the Mac.</p>";
 
 /// The one page served without the token: it asks for it.
-const PAIR_PAGE: &str = r#"<!doctype html>
+const PAIR_PAGE: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#1c1c1e">
+<link rel="manifest" href="/manifest.json">
 <title>Pair with Harness</title>
 <style>
 body { font: 16px system-ui, sans-serif; background: #1e1e1e; color: #ddd; margin: 2rem 1.25rem; max-width: 30rem; }
@@ -482,4 +600,4 @@ if (fromLink) {
 </script>
 </body>
 </html>
-"#;
+"##;
