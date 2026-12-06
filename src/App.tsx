@@ -186,12 +186,22 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
     ta.setAttribute("spellcheck", "true");
     let line = ""; // the textarea's text as the terminal has it
     let keyDown = false;
+    let composing = false;
     let sending = false;
     const own = { capture: true, signal: touch.signal };
-    const stop = (e: Event) => e.stopPropagation();
-    for (const type of ["compositionstart", "compositionupdate", "compositionend"]) el.addEventListener(type, stop, own);
-    el.addEventListener("keydown", (e) => (e.keyCode === 229 || e.key === "Unidentified" ? e.stopPropagation() : (keyDown = true)), own);
+    const compose = (e: Event) => (e.stopPropagation(), (composing = e.type !== "compositionend"));
+    for (const type of ["compositionstart", "compositionupdate", "compositionend"]) el.addEventListener(type, compose, own);
+    el.addEventListener(
+      "keydown",
+      (e) => {
+        const soft = e.keyCode === 229 || e.key === "Unidentified";
+        if (soft) e.stopPropagation();
+        keyDown = !soft; // assigned, not only set, so a keyup lost to the keyboard closing cannot leave it stuck
+      },
+      own,
+    );
     el.addEventListener("keyup", () => (keyDown = false), own);
+    ta.addEventListener("blur", () => (keyDown = composing = false), { signal: touch.signal });
     const send = (data: string) => ((sending = true), term.input(data), (sending = false));
     // Backspace on an empty textarea changes nothing, so no input event follows.
     el.addEventListener("beforeinput", (e) => !ta.value && (e as InputEvent).inputType === "deleteContentBackward" && send("\x7f"), own);
@@ -210,8 +220,10 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
       },
       own,
     );
-    // Enter, Backspace, a key bar key or a line break leaves the terminal's line out of step with the textarea, so both start afresh.
-    term.onData((d) => /[\0-\x1f\x7f]/.test(d) && (!sending || d.includes("\r")) && (ta.value = line = ""));
+    // Enter, Backspace, a key bar key or a line break leaves the terminal's line out of step with the textarea, so both start
+    // afresh. Not while a word is being composed: xterm's replies to the program (cursor position, focus and mouse reports)
+    // come through here too, and emptying the textarea under a composition can make the keyboard resend the whole word.
+    term.onData((d) => /[\0-\x1f\x7f]/.test(d) && (d.includes("\r") || (!sending && !composing)) && (ta.value = line = ""));
   }
   const refit = () => {
     const d = el.offsetWidth > 0 && fit.proposeDimensions();
