@@ -3,6 +3,7 @@ import { Channel, checkConnection, connection, invoke, isRemote } from "./transp
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { createPortal } from "react-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
@@ -3549,20 +3550,20 @@ function RequestDialog({
   );
 }
 
-// The Bug and Feature buttons for a project's running Orchestrator (`phone`: the drawer's entries instead),
+// The Bug and Feature buttons for a project's running Orchestrator (the phone layout hides them for AskMenu),
 // and any message of the project waiting to be sent, or back in its draft as the Orchestrator closed.
-function AskControls({ project, buttons, phone, onOpen }: { project: string; buttons: boolean; phone?: boolean; onOpen: (kind: Ask) => void }) {
+function AskControls({ project, buttons, onOpen }: { project: string; buttons: boolean; onOpen: (kind: Ask) => void }) {
   const held = useSyncExternalStore(subscribeHeld, () => heldMessages).filter((h) => h.project === project);
   const waiting = held.filter((h) => !h.gone);
   if (!buttons && !held.length) return null;
   return (
-    <div className={phone ? "ask-menu" : "ask-bar"} role="group" aria-label="Send to the Orchestrator">
+    <div className="ask-bar" role="group" aria-label="Send to the Orchestrator">
       {buttons && (["bug", "feature"] as const).map((kind) => {
         const draft = !!readDraft(project, kind);
         return (
           <button key={kind} className="ask-open" aria-label={`${ASKS[kind].title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
-            {phone ? ASKS[kind].menu : ASKS[kind].button}
-            {draft && <span className="muted" aria-hidden="true">{phone ? " (draft)" : " •"}</span>}
+            {ASKS[kind].button}
+            {draft && <span className="muted" aria-hidden="true"> •</span>}
           </button>
         );
       })}
@@ -3588,6 +3589,63 @@ function AskControls({ project, buttons, phone, onOpen }: { project: string; but
           </div>
         ))}
     </div>
+  );
+}
+
+// The phone layout's Bug and Feature entries: a "⋯" button at the right of the top bar, its dot for a saved draft.
+// The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
+function AskMenu({ project, onOpen }: { project: string; onOpen: (kind: Ask) => void }) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const kinds = ["bug", "feature"] as const;
+  const drafts = kinds.filter((k) => readDraft(project, k));
+  useLayoutEffect(() => {
+    if (!open) return;
+    const r = trigger.current!.getBoundingClientRect();
+    menu.current!.style.top = `${r.bottom}px`;
+    menu.current!.style.right = `${window.innerWidth - r.right}px`;
+    menu.current!.querySelector("button")?.focus();
+  }, [open]);
+  const close = () => {
+    setOpen(false);
+    trigger.current?.focus();
+  };
+  return (
+    <>
+      <button
+        ref={trigger}
+        className="ask-menu-button"
+        aria-label={`Report a bug or request a feature${drafts.length ? ", draft saved" : ""}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(true)}
+      >
+        ⋯{drafts.length > 0 && <span className="ask-dot" aria-hidden="true" />}
+      </button>
+      {open &&
+        createPortal(
+          <>
+            <div className="menu-backdrop" onClick={close} />
+            <div ref={menu} role="menu" aria-label="Send to the Orchestrator" className="menu" onKeyDown={(e) => e.key === "Escape" && close()}>
+              {kinds.map((k) => (
+                <button
+                  key={k}
+                  role="menuitem"
+                  onClick={() => {
+                    setOpen(false);
+                    onOpen(k);
+                  }}
+                >
+                  {ASKS[k].menu}
+                  {drafts.includes(k) && <span className="muted"> (draft)</span>}
+                </button>
+              ))}
+            </div>
+          </>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -4658,6 +4716,8 @@ export default function App() {
   }
   const askProject = active.find((p) => p.id === ask?.project);
   const orchestratorPane = (p: Project) => orchestrator(p).session?.tmuxPane ?? null;
+  // Bug and Feature show on the selected project's running Orchestrator only.
+  const askHere = !!selected && !!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected);
   // Typed at once while the Orchestrator is idle or working (Claude Code queues it); held while it shows a prompt.
   async function sendAsk(p: Project, kind: Ask, text: string) {
     const pane = orchestratorPane(p);
@@ -4791,7 +4851,6 @@ export default function App() {
             </button>
           )}
         </div>
-        {selected && orchestratorPane(selected) && <AskControls project={selected.id} buttons phone onOpen={(k) => openAsk(selected.id, k)} />}
         {loadError && <p className="error">{loadError}</p>}
         <ul className="list" aria-label="Projects">
           {active.map((p) => (
@@ -4913,6 +4972,7 @@ export default function App() {
               </span>
             )}
           </h1>
+          {selected && askHere && <AskMenu project={selected.id} onOpen={(k) => openAsk(selected.id, k)} />}
         </div>
         {dialog?.kind === "connect" && dialogProject && (
           <ConnectDialog
@@ -4987,7 +5047,7 @@ export default function App() {
         {selected && (
           <AskControls
             project={selected.id}
-            buttons={!!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected)}
+            buttons={askHere}
             onOpen={(k) => openAsk(selected.id, k)}
           />
         )}
