@@ -1490,8 +1490,17 @@ li.muted,
   color: inherit;
 }
 
-.about-link input {
+.about-tagline {
+  margin: -8px 0 12px;
+}
+
+/* Shown, not edited or selected: Copy link is the way to take it. Wraps on a phone rather than running off. */
+.about-url {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .about-link button {
