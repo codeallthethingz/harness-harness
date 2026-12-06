@@ -1199,18 +1199,21 @@ const WAVE_STEP = 25;
 // A panel group: a heading that collapses its contents when clicked. Each fetch start bumps `fetches`,
 // which remounts the letters so they play one whole wave, lightening in turn; if the fetch is still
 // `busy` 2 s after the wave ends, a spinner shows until it finishes. Collapsed, neither plays, and
-// expanding plays one pass. Screen readers get the words from the label.
+// expanding plays one pass. Screen readers get the words from the label. Collapsed, the heading
+// shows `count`, the rows it hides; undefined while the list is not loaded yet.
 function Group({
   text,
   icon,
   fetches,
   busy,
+  count,
   children,
 }: {
   text: string;
   icon: ReactNode;
   fetches: number;
   busy: boolean;
+  count: number | undefined;
   children: ReactNode;
 }) {
   const shut = useSyncExternalStore(subscribeCollapsed, () => collapsed.includes(text));
@@ -1224,7 +1227,11 @@ function Group({
   return (
     <>
       <h3>
-        <button aria-label={text} aria-expanded={!shut} onClick={() => toggleCollapsed(text)}>
+        <button
+          aria-label={shut && count !== undefined ? `${text}, ${count} hidden` : text}
+          aria-expanded={!shut}
+          onClick={() => toggleCollapsed(text)}
+        >
           <span key={fetches} className={shut ? undefined : "wave"} aria-hidden="true">
             {[...text].map((c, i) => (
               <span key={i} style={{ animationDelay: `${i * WAVE_STEP}ms` }}>
@@ -1232,6 +1239,9 @@ function Group({
               </span>
             ))}
           </span>
+          {shut && count !== undefined && (
+            <span className="count" aria-hidden="true">{` (${count})`}</span>
+          )}
         </button>
         {slow && <span className="spinner" role="status" aria-label={`Loading ${text.toLowerCase()}`} />}
         {icon}
@@ -1635,11 +1645,22 @@ function SessionPanel({
   const selectedHidden = !!orderedPrs && orderedPrs.findIndex(isOpen) >= PR_ROWS;
   const showAllPrs = prsExpanded || selectedHidden;
   const visiblePrs = orderedPrs && (showAllPrs ? orderedPrs : orderedPrs.slice(0, PR_ROWS));
+  // A count shows once every folder has answered (an error lists no rows), not from the first one alone.
+  const reposKnown = cwds.every((cwd) => cwd in repos);
+  const filesKnown = cwds.every((cwd) => cwd in filesBy);
+  const branchRows = repoList.flatMap((r) =>
+    r.branches
+      // The pull request row stands for its branch; while pull requests load or fail, all branches show.
+      // shortcut: a pull request from a fork with the same branch name also hides the local branch.
+      .filter((b) => !prCache.get(r.cwd)?.some((p) => p.headRefName === b.name))
+      .map((b) => row(at(r.cwd, b.name), `${pre(r.cwd)}${b.name}`, b.name, "item branch")),
+  );
+  const treeRows = repoList.flatMap((r) => r.worktrees.map((w) => row(w.path, `${pre(r.cwd)}${baseName(w.path)}`, w.path, "item tree")));
 
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
-        <Group text="Sub-agents" icon={<AgentIcon />} fetches={sessionsFetches} busy={sessionsBusy}>
+        <Group text="Sub-agents" icon={<AgentIcon />} fetches={sessionsFetches} busy={sessionsBusy} count={agents.length}>
           <ul>
             {agents.map((a, i) => (
               <li key={i}>
@@ -1653,7 +1674,7 @@ function SessionPanel({
           </ul>
         </Group>
         {!!folders?.length && (
-          <Group text="Folders" icon={<TreeIcon />} fetches={0} busy={false}>
+          <Group text="Folders" icon={<TreeIcon />} fetches={0} busy={false} count={folders.length}>
             <ul>
               {folders.map((f) => {
                 const label = `Remove ${baseName(f)} from this project (the folder stays on disk)`;
@@ -1672,7 +1693,7 @@ function SessionPanel({
         {repoList.length === 0 ? (
           <p className="muted">{repoErrors.length ? repoErrors.join(" ") : "Loading…"}</p>
         ) : (
-          <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsInFlight > 0}>
+          <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsInFlight > 0} count={shownPrs?.length}>
             {repoErrors.map((e) => (
               <p key={e} className="muted">{e}</p>
             ))}
@@ -1749,7 +1770,7 @@ function SessionPanel({
           </Group>
         )}
         {files.length > 0 && (
-          <Group text="Important files" icon={<FileIcon />} fetches={filesFetches} busy={filesBusy}>
+          <Group text="Important files" icon={<FileIcon />} fetches={filesFetches} busy={filesBusy} count={filesKnown ? files.length : undefined}>
             <ul>
               {files.map((f) => (
                 <li key={f.path} title={f.path}>
@@ -1766,7 +1787,7 @@ function SessionPanel({
           </Group>
         )}
         {artifacts.length > 0 && (
-          <Group text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy}>
+          <Group text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy} count={artifacts.length}>
             <ul>
               {artifacts.map((a) => (
                 <li key={a.url} className="artifact-row" title={a.url}>
@@ -1790,21 +1811,11 @@ function SessionPanel({
         )}
         {repoList.length > 0 && (
           <>
-            <Group text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy}>
-              <ul>
-                {repoList.flatMap((r) =>
-                  r.branches
-                    // The pull request row stands for its branch; while pull requests load or fail, all branches show.
-                    // shortcut: a pull request from a fork with the same branch name also hides the local branch.
-                    .filter((b) => !prCache.get(r.cwd)?.some((p) => p.headRefName === b.name))
-                    .map((b) => row(at(r.cwd, b.name), `${pre(r.cwd)}${b.name}`, b.name, "item branch")),
-                )}
-              </ul>
+            <Group text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? branchRows.length : undefined}>
+              <ul>{branchRows}</ul>
             </Group>
-            <Group text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy}>
-              <ul>
-                {repoList.flatMap((r) => r.worktrees.map((w) => row(w.path, `${pre(r.cwd)}${baseName(w.path)}`, w.path, "item tree")))}
-              </ul>
+            <Group text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? treeRows.length : undefined}>
+              <ul>{treeRows}</ul>
             </Group>
           </>
         )}

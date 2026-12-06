@@ -405,6 +405,14 @@ span.name {
   font-weight: inherit;
   letter-spacing: inherit;
   text-transform: inherit;
+  white-space: nowrap;
+}
+
+/* What a collapsed group hides, quieter than its name. */
+.panel h3 .count {
+  font-weight: 400;
+  color: rgb(168 162 158 / 0.6); /* --muted at 60% */
+  white-space: pre;
 }
 
 .panel h3 button:hover {
