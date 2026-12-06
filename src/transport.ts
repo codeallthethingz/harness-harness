@@ -38,9 +38,11 @@ async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
 }
 
 // Opens on the phone, as the desktop app opens links in the Mac's browser; anything but http(s) is refused there too.
+// A blank tab first, so its opener is cleared before the other site loads in it.
 function openHere(url: string, tab?: Window | null) {
   if (!/^https?:\/\//.test(url)) throw `not an http(s) link: ${url}`;
-  if (tab === undefined) return void window.open(url, "_blank", "noopener");
+  if (tab === undefined) tab = window.open("", "_blank");
+  // Blocked as a pop-up, as when the tap was followed by a wait (a pull request link in a terminal): go there in this tab.
   if (!tab) return void (location.href = url);
   tab.opener = null;
   tab.location.href = url;
