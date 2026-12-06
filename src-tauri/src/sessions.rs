@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -175,11 +176,8 @@ enum Kind {
 /// What an agent was asked, what it said and the tools it called, from the transcript at
 /// `<session's projects/ child>/<transcript>.jsonl`: its task, then the end of the transcript.
 pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Result<Vec<Entry>, String> {
-    let safe = |s: &str| {
-        !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    };
     // Both come from the front end; keep them to plain names so the path stays inside projects/.
-    if !safe(session_id) || !transcript.split('/').all(safe) {
+    if !safe_name(session_id) || !transcript.split('/').all(safe_name) {
         return Err("Not a transcript name.".into());
     }
     let dir = project_dir(claude, session_id).ok_or("The session's transcripts were not found.")?;
@@ -210,6 +208,145 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Resu
         out.extend(log_lines(v, &results));
     }
     Ok(out)
+}
+
+fn safe_name(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// An artifact a session published on claude.ai.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Artifact {
+    title: String,
+    url: String,
+    /// The publish result's ISO 8601 time.
+    published_at: Option<String>,
+    /// The artifact's slug, or its address when the result has none: republishes share it.
+    #[serde(skip)]
+    key: String,
+}
+
+/// How far one transcript has been read for artifacts, and every publish found so far.
+#[derive(Default)]
+pub struct ArtifactScan {
+    offset: u64,
+    /// Publish calls whose result was not yet read: call id to tool name.
+    pending: HashMap<String, String>,
+    found: Vec<Artifact>,
+}
+
+/// Scans by transcript path, so a poll reads only what was written since the last one.
+pub type ArtifactScans = Mutex<HashMap<PathBuf, ArtifactScan>>;
+
+/// Claude Code's artifact tools that publish; the built-in `Artifact` tool publishes when called with no `action`.
+const PUBLISH_TOOLS: [&str; 4] = [
+    "mcp__claude-artifacts__publish_files",
+    "mcp__claude-artifacts__publish_version",
+    "mcp__claude-artifacts__edit_version",
+    "mcp__claude-artifacts__create_from_type",
+];
+
+/// The artifacts session `session_id` and its in-process sub-agents published, newest first, one per artifact
+/// with its latest title. Addresses come only from publish results, never from text that mentions one.
+// shortcut: teammates' transcripts are left out, as finding them needs the team config and goes stale an hour
+// after they close; add them if teammates publish.
+pub fn session_artifacts(claude: &Path, scans: &ArtifactScans, session_id: &str) -> Result<Vec<Artifact>, String> {
+    if !safe_name(session_id) {
+        return Err("Not a session id.".into());
+    }
+    let Some(dir) = project_dir(claude, session_id) else {
+        return Ok(Vec::new());
+    };
+    let mut paths = vec![dir.join(format!("{session_id}.jsonl"))];
+    if let Ok(entries) = std::fs::read_dir(dir.join(session_id).join("subagents")) {
+        paths.extend(entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")));
+    }
+    let mut scans = scans.lock().map_err(|e| e.to_string())?;
+    let mut all: Vec<Artifact> = Vec::new();
+    for path in paths {
+        let scan = scans.entry(path.clone()).or_default();
+        scan_artifacts(&path, scan);
+        all.extend(scan.found.iter().cloned());
+    }
+    all.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    let mut out: Vec<Artifact> = Vec::new();
+    for a in all {
+        if !out.iter().any(|o| o.key == a.key) {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// Reads the transcript at `path` on from `scan.offset`, adding the publishes it finds to `scan`.
+/// Starts over if the file is shorter than the offset.
+fn scan_artifacts(path: &Path, scan: &mut ArtifactScan) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return;
+    };
+    if file.metadata().map_or(0, |m| m.len()) < scan.offset {
+        *scan = ArtifactScan::default();
+    }
+    if file.seek(SeekFrom::Start(scan.offset)).is_err() {
+        return;
+    }
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // A last line without its newline is still being written: leave it for the next poll.
+        if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) || !line.ends_with(b"\n") {
+            break;
+        }
+        scan.offset += line.len() as u64;
+        let Ok(text) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        // Transcripts run to tens of megabytes, so only lines that can matter are parsed.
+        let call = text.contains("\"name\":\"mcp__claude-artifacts__") || text.contains("\"name\":\"Artifact\"");
+        let result = !scan.pending.is_empty() && text.contains("claude.ai/artifact/");
+        if !call && !result {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            continue;
+        };
+        for b in v["message"]["content"].as_array().into_iter().flatten() {
+            if b["type"] == "tool_use" {
+                let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) else {
+                    continue;
+                };
+                if PUBLISH_TOOLS.contains(&name) || (name == "Artifact" && b["input"]["action"].is_null()) {
+                    scan.pending.insert(id.to_string(), name.to_string());
+                }
+                continue;
+            }
+            let Some(name) = b["tool_use_id"].as_str().and_then(|id| scan.pending.remove(id)) else {
+                continue;
+            };
+            if b["is_error"] == true {
+                continue;
+            }
+            // The built-in tool's result is an object on the record; an MCP tool's is JSON in its first text block.
+            let r = if name == "Artifact" {
+                v["toolUseResult"].clone()
+            } else {
+                let text = b["content"][0]["text"].as_str().or(b["content"].as_str()).unwrap_or_default();
+                serde_json::from_str(text).unwrap_or_default()
+            };
+            // The address is handed to open_url, so only claude.ai's own are kept.
+            let Some(url) = r["url"].as_str().filter(|u| u.starts_with("https://claude.ai/")) else {
+                continue;
+            };
+            scan.found.push(Artifact {
+                title: r["title"].as_str().unwrap_or(url).to_string(),
+                url: url.to_string(),
+                published_at: v["timestamp"].as_str().map(String::from),
+                key: r["slug"].as_str().or(r["artifact_id"].as_str()).unwrap_or(url).to_string(),
+            });
+        }
+    }
 }
 
 /// A transcript record as log entries: messages to the agent, its own text and its tool calls.

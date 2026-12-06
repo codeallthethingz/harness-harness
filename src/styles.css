@@ -23,6 +23,7 @@
   --pr: #c9b8f5;
   --branch: #e2dfdb;
   --file: #f2ec9b;
+  --artifact: #9ddcf0;
   /* Agent log: message blocks, code, and tool names by family (files, shell, search; agents reuse --pr). */
   --log-message-bg: #1f2937;
   --code-bg: rgba(255, 255, 255, 0.07);
@@ -492,6 +493,10 @@ span.name {
 
 .item.file {
   color: var(--file);
+}
+
+.item.artifact {
+  color: var(--artifact);
 }
 
 .item.branch {

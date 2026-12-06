@@ -312,6 +312,17 @@ fn transcript_log(app: AppHandle, session_id: String, transcript: String) -> Res
     sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript)
 }
 
+// usePoll names its one argument `cwd`; here it is the session id. On a blocking thread, as a first scan reads megabytes.
+#[tauri::command]
+async fn session_artifacts(app: AppHandle, cwd: String) -> Result<Vec<sessions::Artifact>, String> {
+    let claude = home(&app)?.join(".claude");
+    tauri::async_runtime::spawn_blocking(move || {
+        sessions::session_artifacts(&claude, &app.state::<sessions::ArtifactScans>(), &cwd)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // Async and on a blocking thread, so a slow `git` or `gh` never holds up the window or other commands.
 #[tauri::command]
 async fn git_repo(cwd: String) -> Result<git::Repo, String> {
@@ -462,6 +473,7 @@ fn main() {
             }
             app.manage::<Db>(Mutex::new(conn));
             app.manage(Terminals::default());
+            app.manage(sessions::ArtifactScans::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -491,6 +503,7 @@ fn main() {
             tmux_sessions,
             list_remote_sessions,
             transcript_log,
+            session_artifacts,
             git_repo,
             pull_requests,
             dependabot_open,
