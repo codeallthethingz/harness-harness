@@ -10,6 +10,7 @@ import rehypeSanitize from "rehype-sanitize";
 import { createLowlight, common } from "lowlight";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
+import qrcode from "qrcode-generator";
 
 type Project = {
   id: string;
@@ -2364,8 +2365,10 @@ function PhoneAccess() {
         (status.url ? (
           <>
             <p>
-              On your phone, open <strong>{status.url}</strong> and enter the pairing token <code>{status.token}</code>
+              Point your phone's camera at this code and open the link it shows. Or, on your phone, open{" "}
+              <strong>{status.url}</strong> and enter the pairing token <code>{status.token}</code>
             </p>
+            <PairingCode link={`${status.url}#${status.token}`} />
             {import.meta.env.DEV && (
               <p className="muted">
                 This is a development build, so the phone gets the page that <code>npm run build</code> last made. Run it
@@ -2376,7 +2379,10 @@ function PhoneAccess() {
               <button className="close" onClick={() => run(invoke<RemoteStatus>("new_remote_token"))}>
                 Make a new token
               </button>
-              <span className="muted">Phones paired with the old token are cut off.</span>
+              <span className="muted">
+                Anyone who sees or photographs this code or token can pair a phone. A new token cuts off phones paired
+                with the old one.
+              </span>
             </div>
           </>
         ) : (
@@ -2387,6 +2393,28 @@ function PhoneAccess() {
         ))}
       {error && <p className="error">{error}</p>}
     </>
+  );
+}
+
+// The pairing link as a QR code. The token rides in the fragment (after #), which the browser never sends to the
+// server; the pairing page reads it from there (PAIR_PAGE in remote.rs). Encoded here, so the token goes nowhere else.
+function PairingCode({ link }: { link: string }) {
+  const { size, path } = useMemo(() => {
+    const qr = qrcode(0, "M");
+    qr.addData(link);
+    qr.make();
+    const n = qr.getModuleCount();
+    let path = "";
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) path += `M${c + 4} ${r + 4}h1v1h-1z`;
+    return { size: n + 8, path }; // 4 modules of quiet zone on each side
+  }, [link]);
+  // A whole number of CSS pixels per module keeps the edges sharp: about 180 to 220 px for this link's length.
+  const px = size * Math.ceil(180 / size);
+  return (
+    <svg className="pairing-code" role="img" aria-label="QR code for pairing your phone" width={px} height={px} viewBox={`0 0 ${size} ${size}`} shapeRendering="crispEdges">
+      <rect width={size} height={size} fill="#fff" />
+      <path d={path} fill="#000" />
+    </svg>
   );
 }
 

@@ -1348,6 +1348,12 @@ li.muted {
   justify-content: flex-end;
 }
 
+/* Settings → Phone. The SVG sets its own colours, dark on white whatever the theme, so a phone camera reads it. */
+.pairing-code {
+  display: block;
+  margin-top: 12px;
+}
+
 .settings-move {
   display: flex;
   gap: 8px;
