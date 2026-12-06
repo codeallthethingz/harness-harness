@@ -2142,6 +2142,27 @@ li.muted,
   color: var(--accent);
 }
 
+/* The phone's connection bar (Offline.tsx): over the top 2px of the app, under the status bar of the installed app. */
+.connection-bar {
+  position: fixed;
+  inset: env(safe-area-inset-top) 0 auto;
+  /* Shown before the effect raises it, and where popovers are not supported. */
+  display: block;
+  width: auto;
+  height: 2px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  background: var(--ok);
+  pointer-events: none;
+  z-index: 2147483647;
+}
+
+.connection-bar.trouble {
+  background: var(--error);
+}
+
 /* The phone's connection log (Offline.tsx): under "Why?" on the "Can't connect" screen, and in its own dialog. */
 .connection-details {
   margin-top: 24px;
