@@ -189,6 +189,16 @@ pub fn add_folder(conn: &Connection, id: &str, path: &str) -> Result<bool, Strin
     .map_err(err)
 }
 
+/// Takes a folder off a project, never touching it on disk; returns false if it was not there.
+pub fn remove_folder(conn: &Connection, id: &str, path: &str) -> Result<bool, String> {
+    conn.execute(
+        "DELETE FROM project_folders WHERE project_id = ?1 AND path = ?2",
+        params![id, path],
+    )
+    .map(|n| n == 1)
+    .map_err(err)
+}
+
 /// Remembers the project's Orchestrator. Leaves `updated_at` alone.
 pub fn set_project_tmux(conn: &Connection, id: &str, tmux_session: &str) -> Result<(), String> {
     conn.execute(
@@ -285,4 +295,23 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
 
 fn err(e: rusqlite::Error) -> String {
     format!("Database error: {e}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_folder_only_touches_its_project() {
+        let conn = open(":memory:").unwrap();
+        let a = create_project(&conn, "A").unwrap().id;
+        let b = create_project(&conn, "B").unwrap().id;
+        add_folder(&conn, &a, "/x").unwrap();
+        add_folder(&conn, &b, "/x").unwrap();
+        assert_eq!(remove_folder(&conn, &a, "/x"), Ok(true));
+        assert_eq!(remove_folder(&conn, &a, "/x"), Ok(false));
+        let projects = list_projects(&conn, true).unwrap();
+        let folders = |id: &str| projects.iter().find(|p| p.id == id).unwrap().folders.len();
+        assert_eq!((folders(&a), folders(&b)), (0, 1));
+    }
 }

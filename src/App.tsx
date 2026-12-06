@@ -918,6 +918,12 @@ const TreeIcon = () => (
   </Icon>
 );
 
+const TrashIcon = () => (
+  <Icon>
+    <path d="M2 3h8M5 3V2h2v1M3 3l.5 7h5L9 3M5 5v3M7 5v3" />
+  </Icon>
+);
+
 const PullIcon = () => (
   <Icon>
     <circle cx="3" cy="2.5" r="1.2" />
@@ -1322,6 +1328,7 @@ function SessionPanel({
   session,
   rowKey,
   folders,
+  onRemoveFolder,
   cwds,
   open,
   showClosed,
@@ -1335,6 +1342,7 @@ function SessionPanel({
   rowKey: string;
   // The project's folders, listed for its Orchestrator.
   folders?: string[];
+  onRemoveFolder?: (path: string) => void;
   cwds: string[];
   open: boolean;
   showClosed: boolean;
@@ -1508,7 +1516,19 @@ function SessionPanel({
         </Group>
         {!!folders?.length && (
           <Group text="Folders" icon={<TreeIcon />} fetches={0} busy={false}>
-            <ul>{folders.map((f) => row(f, baseName(f), f, "item tree"))}</ul>
+            <ul>
+              {folders.map((f) => {
+                const label = `Remove ${baseName(f)} from this project (the folder stays on disk)`;
+                return (
+                  <li key={f} className="item tree" title={f}>
+                    <span className="label">{baseName(f)}</span>
+                    <button className="remove" aria-label={label} title={label} onClick={() => onRemoveFolder?.(f)}>
+                      <TrashIcon />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           </Group>
         )}
         {repoList.length === 0 ? (
@@ -2315,6 +2335,7 @@ function ProjectRow({
   onRename,
   onArchive,
   onAddFolder,
+  onRemoveFolder,
   onAddRepo,
   onConnect,
   onAddCloud,
@@ -2342,6 +2363,7 @@ function ProjectRow({
   onRename: Submit;
   onArchive: () => Promise<string | null>;
   onAddFolder: () => Promise<string | null>;
+  onRemoveFolder: (path: string) => Promise<string | null>;
   onAddRepo: () => void;
   onConnect: () => void;
   onAddCloud: () => void;
@@ -2428,6 +2450,10 @@ function ProjectRow({
   async function addFolder() {
     setMenuOpen(false);
     setError(await onAddFolder());
+  }
+
+  async function removeFolder(path: string) {
+    setError(await onRemoveFolder(path));
   }
 
   async function start() {
@@ -2677,6 +2703,7 @@ function ProjectRow({
                     session={s}
                     rowKey={r.key}
                     folders={r.orchestrator ? project.folders.map((f) => f.path) : undefined}
+                    onRemoveFolder={removeFolder}
                     cwds={r.cwds}
                     open={open}
                     showClosed={showClosed}
@@ -2916,6 +2943,27 @@ export default function App() {
     return null;
   }
 
+  // Takes the folder off the project only; nothing on disk changes. A running Orchestrator keeps it as a
+  // working directory until restarted, so it is told; an Orchestrator started in it by an older version keeps running.
+  async function removePath(p: Project, path: string): Promise<string | null> {
+    try {
+      const removed = await invoke<boolean>("remove_folder", { id: p.id, path });
+      await load();
+      if (!removed) return null;
+      // A pull request or file of the folder open from the Orchestrator's panel would stay on screen.
+      setView((v) => (v?.session === "orchestrator" && v.cwd === path ? { session: v.session } : v));
+      const o = orchestrator(p);
+      if (o.tmux)
+        queueTextNotice(
+          o.session,
+          `The user removed the folder ${path} from this project. It stays on disk, and stays one of your working directories until the Orchestrator is restarted; do not start new work in it.`,
+        );
+      return null;
+    } catch (e) {
+      return String(e);
+    }
+  }
+
   function closeDialog() {
     setDialog(null);
     // The menu item that opened the dialog is gone, so focus goes back to the menu's button.
@@ -3124,6 +3172,7 @@ export default function App() {
                 )
               }
               {...adds(p)}
+              onRemoveFolder={(path) => removePath(p, path)}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
               onStart={() => startOrchestrator(p)}
               showClosed={showClosed.includes(p.id)}

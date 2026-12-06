@@ -85,6 +85,12 @@ fn add_folder(db: State<Db>, id: String, path: String) -> Result<bool, String> {
     with_db(&db, |c| db::add_folder(c, &id, &path))
 }
 
+/// False if the folder was not in the project. Only the database row goes; the folder stays on disk.
+#[tauri::command]
+fn remove_folder(db: State<Db>, id: String, path: String) -> Result<bool, String> {
+    with_db(&db, |c| db::remove_folder(c, &id, &path))
+}
+
 #[tauri::command]
 async fn repo_suggestions(app: AppHandle) -> Result<Vec<String>, String> {
     let home = home(&app)?;
@@ -416,6 +422,7 @@ fn main() {
             set_project_session,
             pick_folder,
             add_folder,
+            remove_folder,
             repo_suggestions,
             clone_repo,
             start_orchestrator,
