@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, invoke, isRemote } from "./transport";
 import { Terminal, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -1676,7 +1676,10 @@ function SessionPanel({
                   <button
                     className="item artifact"
                     aria-current={view?.session === rowKey && view.artifact === a.url ? "true" : undefined}
-                    onClick={() => onView({ session: rowKey, artifact: a.url, label: a.title })}
+                    // A phone has no artifact webview (see open_artifact in main.rs), so it opens the page in its browser.
+                    onClick={() =>
+                      isRemote ? invoke("open_url", { url: a.url }) : onView({ session: rowKey, artifact: a.url, label: a.title })
+                    }
                   >
                     <span className="label">{a.title}</span>
                   </button>
@@ -2285,9 +2288,67 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
             whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
           </p>
+          {!isRemote && <PhoneAccess />}
         </>
       )}
     </SettingsForm>
+  );
+}
+
+type RemoteStatus = { on: boolean; url: string | null; token: string; error: string | null };
+
+// Phone access (see remote.rs). Applied at once rather than on Save, since the address and token it shows come
+// from the server that switching it on starts. Checked again every few seconds, so Tailscale starting shows up.
+function PhoneAccess() {
+  const [status, setStatus] = useState<RemoteStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const run = (call: Promise<RemoteStatus>) => call.then((s) => (setStatus(s), setError(null)), (e) => setError(String(e)));
+  useEffect(() => {
+    const check = () => run(invoke<RemoteStatus>("remote_access"));
+    check();
+    const timer = setInterval(check, 5000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <>
+      <h3>Phone</h3>
+      <div className="settings-row">
+        <label>
+          <input
+            type="checkbox"
+            aria-describedby="phone-help"
+            disabled={!status}
+            checked={status?.on ?? false}
+            onChange={(e) => run(invoke<RemoteStatus>("set_remote_access", { on: e.target.checked }))}
+          />{" "}
+          Allow access from my phone over Tailscale
+        </label>
+      </div>
+      <p id="phone-help" className="muted">
+        Your phone's browser can then do everything this window does, including typing into terminals. Only devices
+        on your Tailscale network can reach it, and only after entering the pairing token. This applies at once.
+      </p>
+      {status?.on &&
+        (status.url ? (
+          <>
+            <p>
+              On your phone, open <strong>{status.url}</strong> and enter the pairing token <code>{status.token}</code>
+            </p>
+            <div className="settings-row">
+              <button className="close" onClick={() => run(invoke<RemoteStatus>("new_remote_token"))}>
+                Make a new token
+              </button>
+              <span className="muted">Phones paired with the old token are cut off.</span>
+            </div>
+          </>
+        ) : (
+          <p className="error" role="status">
+            {status.error ??
+              "Tailscale is not running on this Mac, so your phone cannot connect. Start Tailscale; this updates within a few seconds."}
+          </p>
+        ))}
+      {error && <p className="error">{error}</p>}
+    </>
   );
 }
 
@@ -2852,9 +2913,11 @@ function ProjectRow({
               if (!menu.current?.contains(e.relatedTarget as Node | null)) setMenuOpen(false);
             }}
           >
-            <button role="menuitem" tabIndex={-1} onClick={addFolder}>
-              Add folder…
-            </button>
+            {!isRemote && (
+              <button role="menuitem" tabIndex={-1} onClick={addFolder}>
+                Add folder…
+              </button>
+            )}
             <button
               role="menuitem"
               tabIndex={-1}
@@ -3454,14 +3517,17 @@ export default function App() {
         <div className="start">
           <p className="muted">This project is empty. Add something to start:</p>
           <div>
-            <button
-              onClick={async () => {
-                const message = await a.onAddFolder();
-                setAddError(message ? { id, message } : null);
-              }}
-            >
-              Add folder…
-            </button>
+            {/* The folder picker opens on the Mac's screen, so a phone does not offer it. */}
+            {!isRemote && (
+              <button
+                onClick={async () => {
+                  const message = await a.onAddFolder();
+                  setAddError(message ? { id, message } : null);
+                }}
+              >
+                Add folder…
+              </button>
+            )}
             <button onClick={a.onAddRepo}>Add repository…</button>
             <button onClick={a.onConnect}>Add Remote Control session…</button>
             <button onClick={a.onAddCloud}>Add Claude cloud session…</button>
