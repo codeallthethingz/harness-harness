@@ -1649,3 +1649,36 @@ li.muted {
     font-family: ui-monospace, Menlo, monospace;
   }
 }
+
+/* The phone's "Can't connect" screen (Offline.tsx): the whole viewport, inside the safe areas. */
+.offline {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  padding: calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom))
+    calc(20px + env(safe-area-inset-left));
+  color: var(--fg);
+  background: var(--bg);
+  font-size: 16px;
+}
+
+.offline h1 {
+  margin: 0 0 16px;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.offline ul {
+  padding-left: 20px;
+  line-height: 1.6;
+}
+
+.offline button {
+  min-height: 44px;
+  padding: 0 20px;
+  border-color: var(--accent);
+  color: var(--accent);
+}
