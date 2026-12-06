@@ -962,6 +962,12 @@ const ArtifactIcon = () => (
   </Icon>
 );
 
+const ExternalIcon = () => (
+  <Icon>
+    <path d="M5 2H2v8h8V7M7 2h3v3M10 2 5.5 6.5" />
+  </Icon>
+);
+
 const BranchIcon = () => (
   <Icon>
     <circle cx="3" cy="2.5" r="1.2" />
@@ -1666,9 +1672,12 @@ function SessionPanel({
           <Group text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy}>
             <ul>
               {artifacts.map((a) => (
-                <li key={a.url} title={a.url}>
-                  <button className="item artifact" onClick={() => invoke("open_url", { url: a.url })}>
+                <li key={a.url} className="artifact-row" title={a.url}>
+                  <button className="item artifact" onClick={() => invoke("open_artifact", { url: a.url, title: a.title })}>
                     <span className="label">{a.title}</span>
+                  </button>
+                  <button className="remove" aria-label="Open in browser" title="Open in browser" onClick={() => invoke("open_url", { url: a.url })}>
+                    <ExternalIcon />
                   </button>
                 </li>
               ))}
