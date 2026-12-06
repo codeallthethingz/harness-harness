@@ -359,8 +359,8 @@ const TOOL_FAMILY: Record<string, string> = {
 };
 
 // Files and transcripts keep raw HTML as text (react-markdown's default without rehype-raw). A pull
-// request description renders its HTML through rehype-sanitize's GitHub allow-list. Either way an
-// image shows as its alt text so nothing remote loads, and only http(s) links do anything, opening
+// request description renders its HTML through rehype-sanitize's GitHub allow-list. An image shows
+// as its alt text so nothing remote loads (a description's images: see PrImage), and only http(s) links do anything, opening
 // in the default browser instead of the app window.
 const MD_PLUGINS = [remarkGfm];
 const MD_HTML_PLUGINS = [rehypeRaw, rehypeSanitize];
@@ -388,10 +388,46 @@ const MD_COMPONENTS: Components = {
     ),
 };
 
-function Markdown({ text, html }: { text: string; html?: boolean }) {
+// A description's images, by folder and link, kept for the life of the page so a refresh or a return to the
+// pull request shows them at once; a failure is forgotten, so the next view asks again.
+const prImages = new Map<string, { image: Promise<string>; url?: string }>();
+
+// An image in a pull request description. The Mac fetches it with `gh` (src-tauri/src/git.rs `pull_request_image`)
+// and refuses anything but an image file in this repository, so the page never loads a remote address itself.
+function PrImage({ cwd, src, alt }: { cwd: string; src?: string; alt?: string }) {
+  const key = `${cwd}\n${src}`;
+  const [shown, setShown] = useState<{ url?: string; error?: string }>(() => ({ url: prImages.get(key)?.url }));
+  useEffect(() => {
+    if (!src) return;
+    let entry = prImages.get(key);
+    if (!entry) {
+      const e: { image: Promise<string>; url?: string } = { image: invoke<string>("pull_request_image", { cwd, url: src }) };
+      e.image.then((url) => (e.url = url), () => prImages.delete(key));
+      prImages.set(key, (entry = e));
+    }
+    let live = true;
+    entry.image.then((url) => live && setShown({ url }), (e) => live && setShown({ error: String(e) }));
+    return () => void (live = false);
+  }, [cwd, src, key]);
+  if (shown.url) return <img src={shown.url} alt={alt} loading="lazy" />;
+  if (!shown.error) return <>{alt}</>;
+  return (
+    <>
+      {/^https:\/\//.test(src ?? "") ? <a href={src} onClick={(e) => (e.preventDefault(), invoke("open_url", { url: src }))}>{alt || src}</a> : alt}
+      <span className="muted"> (image not shown: {shown.error})</span>
+    </>
+  );
+}
+
+// `cwd`: the repository of a pull request whose description this is; only then are images shown.
+function Markdown({ text, html, cwd }: { text: string; html?: boolean; cwd?: string }) {
+  const components = useMemo<Components>(
+    () => (cwd ? { ...MD_COMPONENTS, img: ({ src, alt }) => <PrImage cwd={cwd} src={typeof src === "string" ? src : undefined} alt={alt} /> } : MD_COMPONENTS),
+    [cwd],
+  );
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={MD_PLUGINS} rehypePlugins={html ? MD_HTML_PLUGINS : undefined} components={MD_COMPONENTS}>{text}</ReactMarkdown>
+      <ReactMarkdown remarkPlugins={MD_PLUGINS} rehypePlugins={html ? MD_HTML_PLUGINS : undefined} components={components}>{text}</ReactMarkdown>
     </div>
   );
 }
@@ -662,7 +698,7 @@ function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; n
   const files = useMemo(() => parseDiff(diff), [diff]);
   // HTML comments come from description templates; the renderer would show them as text.
   const body = pr !== null && typeof pr === "object" ? pr.body.replace(/<!--[\s\S]*?-->/g, "").trim() : "";
-  const description = useMemo(() => body && <Markdown text={body} html />, [body]);
+  const description = useMemo(() => body && <Markdown text={body} html cwd={cwd} />, [body, cwd]);
   const [asking, setAsking] = useState(false);
   const requestButton = useRef<HTMLButtonElement>(null);
   const [shut, setShut] = useState<Set<string>>(() => new Set());
