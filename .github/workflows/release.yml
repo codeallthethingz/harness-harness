@@ -1,0 +1,134 @@
+name: Release
+
+# A tag v<major>.<minor>.<patch> builds the Apple Silicon .dmg and publishes it as that version's GitHub release.
+# A pull request that changes how the app is built or bundled runs the same build, without a release, to prove it works.
+on:
+  push:
+    tags: ['v*.*.*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - src-tauri/tauri.conf.json
+      - src-tauri/Cargo.toml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A pull request's newer push replaces its older run; a release run is never cut off halfway.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build .dmg
+    # macos-15 is an Apple Silicon (arm64) image; named instead of macos-latest so the image only changes when we change it.
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Version from the tag
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT" != push ]; then
+            echo "version=0.0.0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Tag '$TAG' is not v<major>.<minor>.<patch>, for example v0.2.0. Delete it and push a tag in that form."
+            exit 1
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Rust stable for Apple Silicon
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          rustup default stable
+      - run: npm ci
+
+      - name: Build the app and .dmg
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          # "-" is an ad-hoc signature: no certificate, but Apple Silicon refuses to run unsigned code at all.
+          APPLE_SIGNING_IDENTITY: '-'
+        run: npx tauri build --target aarch64-apple-darwin --bundles dmg --ci --config "{\"version\":\"$VERSION\"}"
+
+      - name: Check the app inside the .dmg
+        run: |
+          dmg=$(ls src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)
+          ls -lh "$dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/harness-dmg "$dmg"
+          app=/tmp/harness-dmg/Harness.app
+          ls "$app/Contents/MacOS"
+          lipo -archs "$app/Contents/MacOS/"*
+          codesign -dv "$app"
+          codesign --verify --deep --strict "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          hdiutil detach /tmp/harness-dmg
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dmg
+          path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dmg
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::A release for $TAG already exists. Nothing was changed. Delete that release first to publish it again."
+            exit 1
+          fi
+          cat > notes.md <<'EOF'
+          Harness for Macs with Apple Silicon (M1 or later).
+
+          ## Install
+
+          This app is not signed with an Apple developer certificate, so macOS blocks it after download until you clear the download flag.
+
+          1. Open the `.dmg` below.
+          2. Drag **Harness** to **Applications**.
+          3. In Terminal, run:
+             ```sh
+             xattr -cr /Applications/Harness.app
+             ```
+          4. Open Harness from Applications.
+
+          ## What Harness needs on this Mac
+
+          - `tmux`, `git`, `gh` (signed in with `gh auth login`) and `claude` (Claude Code).
+          - Tailscale, only for phone access.
+
+          Harness looks for these on the `PATH` your login shell sets up, as a Terminal window would.
+
+          Harness keeps its data in `~/Library/Application Support/dev.harness.desktop/`, the same place as a development build of Harness on this Mac, so both show the same projects.
+          EOF
+          gh release create "$TAG" ./*.dmg --verify-tag --title "Harness ${TAG#v}" --notes-file notes.md

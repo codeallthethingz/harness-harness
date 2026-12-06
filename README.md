@@ -31,6 +31,29 @@ npm install
 the window stops it. The first build takes several minutes. For a release bundle run
 `cargo tauri build` (output in `src-tauri/target/release/bundle/`).
 
+## Releasing
+
+To publish version 0.2.0, from an up-to-date `main`:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+GitHub Actions builds `Harness_0.2.0_aarch64.dmg` (Apple Silicon only) and attaches it to a new
+release on this repository's Releases page, where only people with access to the repository can
+download it. The version comes from the tag; nothing needs editing first.
+
+The app is not signed with an Apple developer certificate, so macOS blocks it after download. To
+install it:
+
+1. Open the `.dmg` and drag Harness to Applications.
+2. In Terminal, run `xattr -cr /Applications/Harness.app`.
+3. Open Harness.
+
+It needs `tmux`, `claude`, `git` and `gh` (signed in) installed, and Tailscale for phone access.
+It looks for them on the `PATH` your login shell sets up, as a Terminal window would. It uses the
+same data as a development build on the same Mac.
+
 ## Where the data lives
 
 | What | Path |
@@ -108,7 +131,6 @@ with "Add repository…" are cloned into the project folder.
 - A session not started inside tmux cannot be shown.
 - Each open terminal is an extra tmux client; with tmux's default `window-size latest`, typing in
   the app can resize the window in your other terminal.
-- A bundled macOS app started from Finder may not see tools installed with Homebrew.
 - Rules and project instructions are read when a session starts; changes do not reach running
   sessions. Sessions linked with "Add Remote Control session…" never get them.
 - Folders cannot be removed from a project, and the app never stops or renames a tmux session.
@@ -133,6 +155,7 @@ src-tauri/src/workspace.rs Project folders
 src-tauri/src/sessions.rs  Running Claude Code sessions, sub-agents and transcripts
 src-tauri/src/terminal.rs  Terminals attached to tmux
 src-tauri/src/tmux.rs      Starting Claude Code in tmux, typing into a pane
+src-tauri/src/shell_path.rs The login shell's PATH for an app opened from Finder
 src-tauri/src/files.rs     A session's Markdown and CLAUDE.md files
 src-tauri/src/git.rs       Branches, working trees and pull requests
 src-tauri/tauri.conf.json  App name, identifier, window size
