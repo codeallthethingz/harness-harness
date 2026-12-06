@@ -1,7 +1,8 @@
 //! The first-start check of what Harness needs on the Mac, the temporary Claude Code session that installs what is
 //! missing, and the GitHub sign-in after it. No Tauri.
 //!
-//! Nothing here installs anything or signs in: the user, or that session with the user's approval, does.
+//! Nothing here installs a program or signs in: the user, or that session with the user's approval, does. The one
+//! thing written without asking is the `/deklonk` skill the Production rules name (install_skill).
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,23 @@ fn search_path() -> String {
         }
     }
     path
+}
+
+/// The `/deklonk` skill, from skills/deklonk in this repository.
+const DEKLONK: &str = include_str!("../../skills/deklonk/SKILL.md");
+
+/// Writes the `/deklonk` skill to ~/.claude/skills when it is not there, at every start.
+// shortcut: a Mac keeps the copy it first got, upgrade when the skill changes and installed copies must follow.
+pub fn install_skill() -> std::io::Result<()> {
+    // No HOME is an error rather than a path relative to the app's folder.
+    let home = std::env::var("HOME").map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
+    let dir = Path::new(&home).join(".claude/skills/deklonk");
+    std::fs::create_dir_all(&dir)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join("SKILL.md")) {
+        Ok(mut f) => std::io::Write::write_all(&mut f, DEKLONK.as_bytes()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The first executable file named `name` in the folders of `path`.

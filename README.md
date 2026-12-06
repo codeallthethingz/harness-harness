@@ -104,6 +104,8 @@ with "Add repository…" are cloned into the project folder.
   Prototype / Production.
 - Production (💪 on the project) adds rules to the project's sessions: run `/deklonk` on new code,
   terse pull request descriptions, and screenshots of interface changes.
+  Harness installs the `/deklonk` skill into `~/.claude/skills` when it starts, unless a copy is already
+  there. The skill needs two command-line tools, `crapper` and `mutator`, and asks before installing them.
 - Each project has one Orchestrator line, with a "start" button when its tmux session is not
   running. An Orchestrator an older version of the app started in a single folder shows as
   "<folder> (old Orchestrator)" until it ends, so you can open and stop it.

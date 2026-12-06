@@ -946,6 +946,7 @@ fn main() {
                     let _ = workspace::ensure(&home, &p.id);
                 }
             }
+            let _ = setup::install_skill();
             app.manage::<Db>(Mutex::new(conn));
             app.manage(Terminals::default());
             app.manage(sessions::ArtifactScans::default());
