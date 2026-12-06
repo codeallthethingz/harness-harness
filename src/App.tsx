@@ -1433,6 +1433,104 @@ const mergeNoticeText = (ns: MergeNotice[]) => {
   return `${one ? "Pull request" : "Pull requests"} ${ns.map(pr).join("; ")} ${one ? "was" : "were"} merged. ${done} Do the rest of your clean-up after a merge now: shut down the ${one ? "sub-agent kept for that pull request" : "sub-agents kept for those pull requests"}, then bring your other open pull requests up to date with the default branch.`;
 };
 
+// Bug and Feature messages for a project's Orchestrator. Their drafts are saved on every keystroke on
+// this device, as a reload or a lost connection must lose nothing, and cleared only once the Mac has them.
+type Ask = "bug" | "feature";
+const ASKS = {
+  bug: { title: "Report a bug", button: "Bug", menu: "Report a bug…", noun: "bug report", prefix: "Bug", placeholder: "What happened, and what did you expect to happen?" },
+  feature: { title: "Request a feature", button: "Feature", menu: "Request a feature…", noun: "feature request", prefix: "Feature", placeholder: "What should it do, and why?" },
+};
+const isAsk = (k: unknown): k is Ask => k === "bug" || k === "feature";
+const draftKey = (project: string, kind: Ask) => `draft:${project}:${kind}`;
+const readDraft = (project: string, kind: Ask) => {
+  try {
+    return localStorage.getItem(draftKey(project, kind)) ?? "";
+  } catch {
+    return "";
+  }
+};
+const saveDraft = (project: string, kind: Ask, text: string) => {
+  try {
+    if (text) localStorage.setItem(draftKey(project, kind), text);
+    else localStorage.removeItem(draftKey(project, kind));
+  } catch {}
+};
+const addToDraft = (project: string, kind: Ask, text: string) => {
+  const draft = readDraft(project, kind);
+  saveDraft(project, kind, draft.trim() ? `${draft}\n\n${text}` : text);
+};
+const askText = (kind: Ask, text: string) => `${ASKS[kind].prefix}: ${text}`;
+
+// The open Bug or Feature dialog, with its caret, scroll and focus, so a reload opens it again as it was.
+type AskOpen = { project: string; kind: Ask; start?: number; end?: number; scroll?: number; focused?: boolean };
+const ASK_OPEN_KEY = "askOpen";
+const readAskOpen = (): AskOpen | null => {
+  try {
+    const v = JSON.parse(localStorage.getItem(ASK_OPEN_KEY) ?? "null");
+    const n = (x: unknown) => (typeof x === "number" ? x : undefined);
+    return typeof v?.project === "string" && isAsk(v.kind)
+      ? { project: v.project, kind: v.kind, start: n(v.start), end: n(v.end), scroll: n(v.scroll), focused: v.focused === true }
+      : null;
+  } catch {
+    return null;
+  }
+};
+const saveAskOpen = (a: AskOpen | null) => {
+  try {
+    if (a) localStorage.setItem(ASK_OPEN_KEY, JSON.stringify(a));
+    else localStorage.removeItem(ASK_OPEN_KEY);
+  } catch {}
+};
+
+// Messages held while the Orchestrator showed a question or permission prompt, where typed text and Enter
+// would answer it. Kept in this device's storage and sent only from here, so a Mac window and a phone that
+// are both open never send one twice. `gone`: its pane closed first, and the text went back to the draft.
+type Held = { project: string; kind: Ask; pane: string; text: string; at: number; gone?: true };
+const HELD_KEY = "heldMessages";
+let heldMessages: Held[] = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(HELD_KEY) ?? "[]");
+    const ok = (h: any) => typeof h?.project === "string" && isAsk(h.kind) && typeof h.pane === "string" && typeof h.text === "string" && typeof h.at === "number";
+    return Array.isArray(v) ? v.filter(ok) : [];
+  } catch {
+    return [];
+  }
+})();
+const heldListeners = new Set<() => void>();
+const subscribeHeld = (l: () => void) => (heldListeners.add(l), () => void heldListeners.delete(l));
+const saveHeld = (q: Held[]) => {
+  heldMessages = q;
+  try {
+    localStorage.setItem(HELD_KEY, JSON.stringify(q));
+  } catch {}
+  heldListeners.forEach((l) => l());
+};
+const cancelHeld = (h: Held) => {
+  if (h.text) addToDraft(h.project, h.kind, h.text);
+  saveHeld(heldMessages.filter((m) => m.at !== h.at));
+};
+// The held messages being sent now, so a poll that comes while a send is answering does not send it again.
+const delivering = new Set<number>();
+// Run with each sessions poll that answered: per pane, the oldest held message is sent once the prompt is gone.
+function deliverHeld(sessions: Session[]) {
+  const panes = new Set<string>();
+  for (const h of heldMessages) {
+    if (h.gone || panes.has(h.pane)) continue;
+    panes.add(h.pane);
+    if (delivering.has(h.at)) continue;
+    if (!sessions.some((s) => s.tmuxPane === h.pane)) {
+      addToDraft(h.project, h.kind, h.text);
+      saveHeld(heldMessages.map((m) => (m.at === h.at ? { ...m, text: "", gone: true as const } : m)));
+      continue;
+    }
+    delivering.add(h.at);
+    invoke<boolean>("pane_prompting", { pane: h.pane })
+      .then((prompting) => prompting ? undefined : invoke("send_to_pane", { pane: h.pane, text: askText(h.kind, h.text) }).then(() => saveHeld(heldMessages.filter((m) => m.at !== h.at))))
+      .catch(() => {})
+      .finally(() => delivering.delete(h.at));
+  }
+}
+
 // The bullets of the Production rules, read from the backend so the text lives only there; asked
 // again after a failure.
 let productionBullets: Promise<string> | null = null;
@@ -3417,6 +3515,178 @@ function RequestDialog({
   );
 }
 
+// The Bug and Feature buttons for a project's running Orchestrator (`phone`: the drawer's entries instead),
+// and any message of the project waiting to be sent, or back in its draft as the Orchestrator closed.
+function AskControls({ project, buttons, phone, onOpen }: { project: string; buttons: boolean; phone?: boolean; onOpen: (kind: Ask) => void }) {
+  const held = useSyncExternalStore(subscribeHeld, () => heldMessages).filter((h) => h.project === project);
+  const waiting = held.filter((h) => !h.gone);
+  if (!buttons && !held.length) return null;
+  return (
+    <div className={phone ? "ask-menu" : "ask-bar"} role="group" aria-label="Send to the Orchestrator">
+      {buttons && (["bug", "feature"] as const).map((kind) => {
+        const draft = !!readDraft(project, kind);
+        return (
+          <button key={kind} className="ask-open" aria-label={`${ASKS[kind].title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
+            {phone ? ASKS[kind].menu : ASKS[kind].button}
+            {draft && <span className="muted" aria-hidden="true">{phone ? " (draft)" : " •"}</span>}
+          </button>
+        );
+      })}
+      {waiting.length > 0 && (
+        <div className="ask-status" role="status">
+          <p>
+            {waiting.length === 1 ? "1 message is" : `${waiting.length} messages are`} waiting to be sent: the Orchestrator is
+            showing a question or a permission prompt. {waiting.length === 1 ? "It goes" : "They go"} as soon as that is answered.
+          </p>
+          {waiting.map((h) => (
+            <button key={h.at} onClick={() => cancelHeld(h)}>
+              Cancel {ASKS[h.kind].noun}
+            </button>
+          ))}
+        </div>
+      )}
+      {held
+        .filter((h) => h.gone)
+        .map((h) => (
+          <div key={h.at} className="ask-status" role="alert">
+            <p className="error">The Orchestrator closed before your {ASKS[h.kind].noun} was sent. Its text is back in the draft.</p>
+            <button onClick={() => cancelHeld(h)}>Dismiss</button>
+          </div>
+        ))}
+    </div>
+  );
+}
+
+// Writes a bug report or feature request for a project's Orchestrator. Every change is saved as the
+// draft; Cancel keeps it, and only a send the Mac accepted (or handed to the waiting queue) clears it.
+function AskDialog({
+  project,
+  name,
+  kind,
+  onSend,
+  onClose,
+}: {
+  project: string;
+  name: string;
+  kind: Ask;
+  onSend: (text: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const [text, setText] = useState(() => readDraft(project, kind));
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // Set at once, so a second click before the first re-render does not send again.
+  const busy = useRef(false);
+  const a = ASKS[kind];
+  const message = text.trim();
+
+  // While the phone's "Can't connect" screen covers the app it takes the focus; the box had it before.
+  const remember = (focused = document.activeElement === box.current || !connection.reachable() && !!readAskOpen()?.focused) => {
+    const t = box.current;
+    if (t) saveAskOpen({ project, kind, start: t.selectionStart, end: t.selectionEnd, scroll: t.scrollTop, focused });
+  };
+
+  useEffect(() => {
+    const d = dialog.current!;
+    const t = box.current!;
+    const was = readAskOpen();
+    const restore = was?.project === project && was.kind === kind && was.start !== undefined ? was : null;
+    // After a reload the box gets the focus back only if it had it, so a phone's keyboard does not pop up uninvited.
+    d.autofocus = !!restore && !restore.focused;
+    d.showModal();
+    t.setSelectionRange(restore?.start ?? t.value.length, restore?.end ?? t.value.length);
+    t.scrollTop = restore?.scroll ?? t.scrollHeight;
+    remember(restore ? restore.focused : true);
+    document.addEventListener("selectionchange", onSelection);
+    return () => document.removeEventListener("selectionchange", onSelection);
+  }, []);
+  const onSelection = () => document.activeElement === box.current && remember();
+
+  async function send() {
+    if (!message || busy.current) return;
+    busy.current = true;
+    setSending(true);
+    setError(null);
+    try {
+      await onSend(message);
+      dialog.current?.close();
+    } catch (e) {
+      setError(`Not sent: ${String(e)} Your text is kept.`);
+      busy.current = false;
+      setSending(false);
+    }
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      className="connect settings request ask"
+      tabIndex={-1}
+      aria-labelledby="ask-title"
+      aria-describedby="ask-note"
+      onClose={onClose}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          send();
+        }
+      }}
+    >
+      <h2 id="ask-title">{a.title}</h2>
+      <p id="ask-note" className="muted">
+        Sent to the Orchestrator of {name}. What you type is saved on this device as you go.
+      </p>
+      <textarea
+        ref={box}
+        aria-labelledby="ask-title"
+        aria-describedby={error ? "ask-error" : undefined}
+        placeholder={a.placeholder}
+        value={text}
+        readOnly={sending}
+        spellCheck
+        autoCorrect="on"
+        autoCapitalize="sentences"
+        onChange={(e) => {
+          setText(e.target.value);
+          saveDraft(project, kind, e.target.value);
+          remember();
+        }}
+        onScroll={() => remember()}
+        onFocus={() => remember()}
+        onBlur={() => remember()}
+      />
+      {error && (
+        <p id="ask-error" className="error" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="settings-row settings-actions">
+        {text && (
+          <button
+            className="close clear"
+            disabled={sending}
+            onClick={() => {
+              setText("");
+              saveDraft(project, kind, "");
+              box.current?.focus();
+            }}
+          >
+            Clear
+          </button>
+        )}
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button className="close" disabled={!message || sending} onClick={send}>
+          {sending ? "Sending…" : "Send"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // Confirms deleting a project. Cancel comes first, so it has the focus and Enter on opening does not delete.
 function DeleteDialog({ project, onDelete, onClose }: { project: Project; onDelete: () => Promise<string | null>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -3959,6 +4229,17 @@ export default function App() {
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "connect" | "cloud" | "settings" | "delete"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // The project whose Bug or Feature dialog is open, saved so a reload opens it again.
+  const [ask, setAsk] = useState(() => {
+    const a = readAskOpen();
+    return a && { project: a.project, kind: a.kind };
+  });
+  const openAsk = (project: string, kind: Ask) => {
+    saveAskOpen({ project, kind });
+    // Opening the draft is where a text that came back from a closed Orchestrator is seen.
+    saveHeld(heldMessages.filter((h) => !(h.gone && h.project === project && h.kind === kind)));
+    setAsk({ project, kind });
+  };
   const [pairOpen, setPairOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
@@ -4031,6 +4312,7 @@ export default function App() {
         .then((s) => {
           setSessions(s);
           sendMergeNotices(s, asked);
+          deliverHeld(s);
         }, () => setSessions([]))
         .finally(() => setSessionsDone((n) => n + 1));
     },
@@ -4339,6 +4621,18 @@ export default function App() {
     }
     invoke("open_url", { url }).catch(() => {});
   }
+  const askProject = active.find((p) => p.id === ask?.project);
+  const orchestratorPane = (p: Project) => orchestrator(p).session?.tmuxPane ?? null;
+  // Typed at once while the Orchestrator is idle or working (Claude Code queues it); held while it shows a prompt.
+  async function sendAsk(p: Project, kind: Ask, text: string) {
+    const pane = orchestratorPane(p);
+    if (!pane) throw "The Orchestrator of this project is not running in tmux.";
+    // Behind a message already waiting for the same Orchestrator, so the two arrive in order.
+    if (heldMessages.some((h) => h.pane === pane && !h.gone) || (await invoke<boolean>("pane_prompting", { pane })))
+      saveHeld([...heldMessages, { project: p.id, kind, pane, text, at: Date.now() }]);
+    else await invoke("send_to_pane", { pane, text: askText(kind, text) });
+    saveDraft(p.id, kind, "");
+  }
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
 
   // The project menu's Add items, shared with the buttons shown for an empty project.
@@ -4461,6 +4755,7 @@ export default function App() {
             </button>
           )}
         </div>
+        {selected && orchestratorPane(selected) && <AskControls project={selected.id} buttons phone onOpen={(k) => openAsk(selected.id, k)} />}
         {loadError && <p className="error">{loadError}</p>}
         <ul className="list" aria-label="Projects">
           {active.map((p) => (
@@ -4600,6 +4895,19 @@ export default function App() {
             onClose={closeDialog}
           />
         )}
+        {ask && askProject && (
+          <AskDialog
+            key={`${ask.project}:${ask.kind}`}
+            project={ask.project}
+            name={askProject.name}
+            kind={ask.kind}
+            onSend={(text) => sendAsk(askProject, ask.kind, text)}
+            onClose={() => {
+              saveAskOpen(null);
+              setAsk(null);
+            }}
+          />
+        )}
         {dialog?.kind === "repo" && dialogProject && (
           <RepoDialog onAdd={(repo) => addRepo(dialogProject, repo)} onClose={closeDialog} />
         )}
@@ -4638,6 +4946,13 @@ export default function App() {
               await Promise.all([load(), loadTmux()]);
             }}
             onClose={closeDialog}
+          />
+        )}
+        {selected && (
+          <AskControls
+            project={selected.id}
+            buttons={!!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected)}
+            onOpen={(k) => openAsk(selected.id, k)}
           />
         )}
         {selected ? (
