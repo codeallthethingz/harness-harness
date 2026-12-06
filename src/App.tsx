@@ -2337,6 +2337,8 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             >
               Reset to default
             </button>
+          </div>
+          <div className="settings-row">
             <label>
               Starting model{" "}
               <select
