@@ -6,6 +6,7 @@ mod files;
 mod git;
 mod remote;
 mod sessions;
+mod shell_path;
 mod terminal;
 mod tmux;
 mod workspace;
@@ -557,6 +558,8 @@ fn close_terminal(terms: State<Terminals>, id: String) -> Result<(), String> {
 }
 
 fn main() {
+    // First, while this is the only thread: it sets PATH, which other threads may be reading.
+    shell_path::fix();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())

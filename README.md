@@ -51,9 +51,8 @@ install it:
 3. Open Harness.
 
 It needs `tmux`, `claude`, `git` and `gh` (signed in) installed, and Tailscale for phone access.
-If, opened from Finder, it says `tmux` or `gh` is not installed, start it from Terminal:
-`nohup /Applications/Harness.app/Contents/MacOS/harness >/dev/null 2>&1 &`. It uses the same data
-as a development build on the same Mac.
+It looks for them on the `PATH` your login shell sets up, as a Terminal window would. It uses the
+same data as a development build on the same Mac.
 
 ## Where the data lives
 
@@ -132,7 +131,6 @@ with "Add repository…" are cloned into the project folder.
 - A session not started inside tmux cannot be shown.
 - Each open terminal is an extra tmux client; with tmux's default `window-size latest`, typing in
   the app can resize the window in your other terminal.
-- A bundled macOS app started from Finder may not see tools installed with Homebrew.
 - Rules and project instructions are read when a session starts; changes do not reach running
   sessions. Sessions linked with "Add Remote Control session…" never get them.
 - Folders cannot be removed from a project, and the app never stops or renames a tmux session.
@@ -157,6 +155,7 @@ src-tauri/src/workspace.rs Project folders
 src-tauri/src/sessions.rs  Running Claude Code sessions, sub-agents and transcripts
 src-tauri/src/terminal.rs  Terminals attached to tmux
 src-tauri/src/tmux.rs      Starting Claude Code in tmux, typing into a pane
+src-tauri/src/shell_path.rs The login shell's PATH for an app opened from Finder
 src-tauri/src/files.rs     A session's Markdown and CLAUDE.md files
 src-tauri/src/git.rs       Branches, working trees and pull requests
 src-tauri/tauri.conf.json  App name, identifier, window size

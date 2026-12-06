@@ -127,10 +127,7 @@ jobs:
           - `tmux`, `git`, `gh` (signed in with `gh auth login`) and `claude` (Claude Code).
           - Tailscale, only for phone access.
 
-          Opened from Finder or the Dock, Harness may not find tools installed with Homebrew. If it says `tmux` or `gh` is not installed when it is, quit Harness and start it from Terminal instead:
-          ```sh
-          nohup /Applications/Harness.app/Contents/MacOS/harness >/dev/null 2>&1 &
-          ```
+          Harness looks for these on the `PATH` your login shell sets up, as a Terminal window would.
 
           Harness keeps its data in `~/Library/Application Support/dev.harness.desktop/`, the same place as a development build of Harness on this Mac, so both show the same projects.
           EOF
