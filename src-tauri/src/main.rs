@@ -316,9 +316,10 @@ async fn release_history() -> Result<Vec<update::Notes>, String> {
     tauri::async_runtime::spawn_blocking(update::history).await.map_err(|e| e.to_string())?
 }
 
+/// Downloads and installs the version the upgrade button names, then restarts; off the main thread while it downloads.
 #[tauri::command]
-fn restart_to_update(app: AppHandle) -> Result<(), String> {
-    update::restart(&app)
+async fn restart_to_update(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || update::install(&app)).await.map_err(|e| e.to_string())?
 }
 
 /// Empty instructions are saved as "", which means none.
@@ -958,6 +959,7 @@ fn main() {
         .run(|app, event| {
             // Detach every tmux client; the tmux sessions themselves keep running. Also on Restart to update.
             if let RunEvent::Exit = event {
+                update::hold();
                 app.state::<Terminals>().close_all();
                 remote::stop(app);
             }
