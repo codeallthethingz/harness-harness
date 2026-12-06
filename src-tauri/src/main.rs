@@ -121,6 +121,7 @@ struct Settings {
     /// One of `tmux::MODELS`, or empty for Claude Code's default.
     model: String,
     default_rules: &'static str,
+    production_rules: &'static str,
 }
 
 fn read_settings(c: &Connection) -> Result<Settings, String> {
@@ -129,6 +130,7 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         // Never saved: fable. Saved empty ("Claude Code's default"): no --model.
         model: db::get_setting(c, "model")?.unwrap_or_else(|| "fable".into()),
         default_rules: tmux::DEFAULT_RULES,
+        production_rules: tmux::PRODUCTION_RULES,
     })
 }
 
@@ -192,16 +194,25 @@ fn save_collapsed_groups(db: State<Db>, groups: Vec<String>) -> Result<(), Strin
 
 /// Starts Claude Code in the folder in a new tmux session, remembers it, and returns its name.
 #[tauri::command]
-fn start_folder(app: AppHandle, db: State<Db>, id: String, path: String) -> Result<String, String> {
+fn start_folder(app: AppHandle, db: State<Db>, id: String, path: String, production: bool) -> Result<String, String> {
     let settings = with_db(&db, read_settings)?;
     let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&id)))?.unwrap_or_default();
-    // A project with instructions gets its own file, so two projects starting at once never share one.
-    let (file, rules) = if instructions.is_empty() {
-        ("rules.md".to_string(), settings.rules)
+    let mut rules = settings.rules.trim_end().to_string();
+    if !instructions.is_empty() {
+        rules = format!("{rules}\n\n## Instructions for this project\n\n{instructions}");
+    }
+    if production {
+        rules = format!("{rules}\n\n{}", tmux::PRODUCTION_RULES.trim_end());
+    }
+    // A project with instructions or Production rules gets its own file, so two projects starting at once never share one.
+    let file = if instructions.is_empty() && !production {
+        "rules.md".to_string()
     } else {
-        let rules = format!("{}\n\n## Instructions for this project\n\n{instructions}\n", settings.rules.trim_end());
-        (format!("rules-{id}.md"), rules.trim_start().to_string())
+        // The id names the file, so only a real id may.
+        uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
+        format!("rules-{id}.md")
     };
+    let rules = format!("{}\n", rules.trim_start());
     // Written on every start too, so the file exists on a fresh install that never saved settings.
     let rules_file = tmux::write_rules(&data_dir(&app)?, &file, &rules)?;
     let model = Some(settings.model.as_str()).filter(|m| !m.is_empty());
