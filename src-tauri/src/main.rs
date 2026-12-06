@@ -7,6 +7,7 @@ mod files;
 mod git;
 mod remote;
 mod sessions;
+mod setup;
 mod shell_path;
 mod terminal;
 mod tmux;
@@ -863,6 +864,65 @@ fn close_terminal(terms: State<Terminals>, id: String) -> Result<(), String> {
     terms.close(&id)
 }
 
+/// What Harness needs on this Mac and whether each is found, for the first-start setup page. Mac window only:
+/// not in remote::REMOTE.
+#[tauri::command]
+async fn setup_check(db: State<'_, Db>) -> Result<setup::Check, String> {
+    let saved_accounts = !with_db(&db, accounts::names)?.is_empty();
+    tauri::async_runtime::spawn_blocking(move || setup::check(saved_accounts)).await.map_err(|e| e.to_string())
+}
+
+/// The setup page's terminal id, fixed so a second open replaces the first instead of leaving a Claude Code running.
+const SETUP_TERMINAL: &str = "setup";
+
+/// The temporary folder the setup session runs in, under the app's data folder.
+fn setup_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("setup"))
+}
+
+/// Starts the temporary Claude Code session that installs what is missing, in a terminal of its own (not tmux).
+/// `missing` names checklist items; only those the app knows reach the first prompt.
+#[tauri::command]
+fn open_setup_terminal(
+    app: AppHandle,
+    terms: State<Terminals>,
+    missing: Vec<String>,
+    rows: u16,
+    cols: u16,
+    on_output: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    let dir = setup_dir(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    terms.spawn(SETUP_TERMINAL, setup::command(&dir, &missing)?, rows, cols, move |bytes| {
+        let _ = on_output.send(InvokeResponseBody::Raw(bytes));
+    })
+}
+
+/// Runs `gh auth login` in the setup terminal, in place of the Claude Code session, for the user to answer.
+#[tauri::command]
+fn open_gh_login(
+    app: AppHandle,
+    terms: State<Terminals>,
+    rows: u16,
+    cols: u16,
+    on_output: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    let dir = setup_dir(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    terms.spawn(SETUP_TERMINAL, setup::gh_login(&dir)?, rows, cols, move |bytes| {
+        let _ = on_output.send(InvokeResponseBody::Raw(bytes));
+    })
+}
+
+/// Ends the setup session and removes its folder if it is empty.
+#[tauri::command]
+fn end_setup(app: AppHandle, terms: State<Terminals>) -> Result<(), String> {
+    terms.close(SETUP_TERMINAL)?;
+    // remove_dir refuses a folder with anything in it, which is then left for the user.
+    let _ = std::fs::remove_dir(setup_dir(&app)?);
+    Ok(())
+}
+
 fn main() {
     // Claude Code runs this binary as an Orchestrator's status line and hook (see usage.rs): no window then.
     let args: Vec<String> = std::env::args().collect();
@@ -965,7 +1025,11 @@ fn main() {
             open_terminal,
             write_terminal,
             resize_terminal,
-            close_terminal
+            close_terminal,
+            setup_check,
+            open_setup_terminal,
+            open_gh_login,
+            end_setup
         ])
         .build(tauri::generate_context!())
         .expect("error while running Harness")

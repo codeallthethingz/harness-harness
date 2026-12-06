@@ -13,7 +13,7 @@
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -53,8 +53,9 @@ const COOKIE_NAME: &str = "harness_token";
 
 /// Commands a phone may run, through the same handler the window uses. Left out: the terminal commands (the
 /// WebSocket in `terminal` does their work), `open_url` and `open_pull_request` (the phone opens the address
-/// itself, see src/transport.ts), and what only works at the Mac: the folder picker, the artifact webview and phone
-/// access itself.
+/// itself, see src/transport.ts), and what only works at the Mac: the folder picker, the artifact webview, phone
+/// access itself and the first-start setup (setup_check, open_setup_terminal, open_gh_login, end_setup). Until that
+/// setup is finished, `guard` refuses all of these with `SETTING_UP`.
 const REMOTE: &[&str] = &[
     "list_projects",
     "create_project",
@@ -377,6 +378,32 @@ async fn serve(app: AppHandle, host: String, origin: String, listener: std::net:
     let _ = axum::serve(listener, router).await;
 }
 
+/// The one answer to a phone while the Mac's first-start setup is not finished; src/transport.ts knows it by its status.
+const SETTING_UP: &str = "Harness on the Mac is still being set up. Try again once that is done.";
+
+/// Whether the Mac's setup is finished. Until it is, this runs the Mac window's own check, one at a time and at most
+/// every 2 seconds, so the answer does not depend on the window polling (it stops when hidden to the tray or before
+/// it first loads). A request that arrives during a check waits for it, so only a check that found something missing
+/// refuses the phone; the phone page sends several requests at once as it loads.
+async fn setup_done(app: &AppHandle) -> bool {
+    // When the last check finished.
+    static LAST: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
+    if crate::setup::done() {
+        return true;
+    }
+    let mut last = LAST.lock().await;
+    // Found by the check this request waited for, or by the Mac window's.
+    if crate::setup::done() {
+        return true;
+    }
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        return false;
+    }
+    let _ = crate::setup_check(app.state::<Db>()).await;
+    *last = Some(Instant::now());
+    crate::setup::done()
+}
+
 fn reply(status: StatusCode, message: &str) -> Response {
     (status, [(CONTENT_TYPE, "application/json")], serde_json::Value::from(message).to_string()).into_response()
 }
@@ -420,6 +447,10 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
     let sent = sent_token(req.headers()).map(|t| same(t.as_bytes(), token.as_bytes()) && !token.is_empty());
     let path = req.uri().path().to_string();
     if sent == Some(true) || path == "/pair" || (req.method() == Method::GET && PUBLIC.contains(&path.as_str())) {
+        // The page itself and /sw.js still load, so the phone can say so instead of "Can't connect".
+        if sent == Some(true) && (path.starts_with("/call/") || path == "/terminal") && !setup_done(&s.app).await {
+            return reply(StatusCode::LOCKED, SETTING_UP);
+        }
         return next.run(req).await;
     }
     if req.method() == Method::GET && path == "/" {
@@ -452,6 +483,9 @@ async fn pair(State(s): State<Server>, headers: HeaderMap, body: String) -> Resp
     };
     if token.is_empty() || !same(typed.as_bytes(), token.as_bytes()) {
         return reply(StatusCode::UNAUTHORIZED, "The Mac refused this token.");
+    }
+    if !setup_done(&s.app).await {
+        return reply(StatusCode::LOCKED, SETTING_UP);
     }
     let secure = if s.origin.starts_with("https:") { "; Secure" } else { "" };
     let cookie = format!("{COOKIE_NAME}={typed}; Path=/; HttpOnly; SameSite=Lax; Max-Age=34560000{secure}");
