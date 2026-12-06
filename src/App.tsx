@@ -1469,13 +1469,17 @@ function SessionPanel({
       : prs;
   const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
   const shownPrs = prsAll && involvedPrs ? [...involvedPrs, ...otherPrs] : involvedPrs;
-  // Pull requests of different repositories on the same branch sit together under that branch's name.
+  // Pull requests of different repositories on the same branch sit together under that branch's name;
+  // the groups come first, and the rest follow under "Not grouped".
   const shared = (p: FolderPr) => multi && !!shownPrs?.some((q) => q.cwd !== p.cwd && q.headRefName === p.headRefName);
-  const orderedPrs = shownPrs?.flatMap((p, _, all) => {
-    if (!shared(p)) return [p];
-    const group = all.filter((q) => q.headRefName === p.headRefName);
-    return group[0] === p ? group : [];
-  });
+  const orderedPrs = shownPrs && [
+    ...shownPrs.flatMap((p, _, all) => {
+      if (!shared(p)) return [];
+      const group = all.filter((q) => q.headRefName === p.headRefName);
+      return group[0] === p ? group : [];
+    }),
+    ...shownPrs.filter((p) => !shared(p)),
+  ];
   // Branches of linked working trees (never a repository's own folder) that a working sub-agent last named.
   const agentBranches = repoList.flatMap((r) =>
     r.worktrees
@@ -1548,6 +1552,13 @@ function SessionPanel({
                     ? [
                         <li key={`branch:${p.headRefName}`} className="item pr-branch" title={p.headRefName}>
                           <span className="label">{p.headRefName}</span>
+                        </li>,
+                      ]
+                    : []),
+                  ...(!shared(p) && i > 0 && shared(visiblePrs[i - 1])
+                    ? [
+                        <li key="not-grouped" className="item pr-branch">
+                          <span className="label">Not grouped</span>
                         </li>,
                       ]
                     : []),
