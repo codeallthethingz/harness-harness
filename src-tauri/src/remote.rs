@@ -97,6 +97,7 @@ const REMOTE: &[&str] = &[
     "dependabot_open",
     "commented_pull_requests",
     "pull_request_diff",
+    "pull_request_image",
     "pull_request_url",
     "merge_pull_request",
     "ready_pull_request",
