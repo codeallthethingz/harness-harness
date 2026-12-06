@@ -467,6 +467,17 @@ span.name {
   color: var(--tree);
 }
 
+/* A folder row's remove button: at the row's right end, no taller than the row. */
+.item .remove {
+  margin-left: auto;
+  padding: 0 4px;
+  color: var(--muted);
+}
+
+.item .remove .icon {
+  padding: 0;
+}
+
 .item.pr {
   color: var(--pr);
 }
