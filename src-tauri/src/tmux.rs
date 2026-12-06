@@ -156,7 +156,7 @@ pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>, cloud
     }
     if let Some(text) = cloud.map(str::trim) {
         if text.is_empty() {
-            return Err("Enter a task description, or a cloud session's ID or link.".into());
+            return Err("Paste a cloud session's address, or type a task to start a new one.".into());
         }
         // `--cloud` takes an optional value, so text starting with `-` would be read as an option.
         if text.starts_with('-') {

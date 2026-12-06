@@ -221,11 +221,13 @@ fn start_folder(app: AppHandle, db: State<Db>, id: String, path: String, product
     Ok(name)
 }
 
-/// Runs `claude --cloud <text>` in the folder in a new tmux session, remembers it as one of the
-/// project's cloud sessions (the folder's own session is left as it is), and returns its name.
+/// Runs `claude --cloud <text>` in the folder (the home folder when `path` is empty) in a new tmux
+/// session, remembers it as one of the project's cloud sessions with `path` as given (the folder's
+/// own session is left as it is), and returns its name.
 #[tauri::command]
-fn start_cloud(db: State<Db>, id: String, path: String, text: String) -> Result<String, String> {
-    let name = tmux::start(&path, None, None, Some(&text))?;
+fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: String) -> Result<String, String> {
+    let dir = if path.is_empty() { home(&app)?.to_string_lossy().into_owned() } else { path.clone() };
+    let name = tmux::start(&dir, None, None, Some(&text))?;
     with_db(&db, |c| db::add_cloud_session(c, &id, &path, &name))?;
     Ok(name)
 }
