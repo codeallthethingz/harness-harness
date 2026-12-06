@@ -618,7 +618,8 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
             setError(null);
           }
         },
-        (e) => !stopped && setError(String(e)),
+        // As usePoll: the phone keeps the last log while the Mac cannot be reached.
+        (e) => !stopped && e !== UNREACHABLE && setError(String(e)),
       );
     load();
     const timer = setInterval(load, 1000);
