@@ -41,8 +41,10 @@ export const connection = {
 
 // /sw.js, because only Harness itself serves it, and only with the pairing cookie: 200 means the Mac's app answered,
 // 401 that this phone is no longer paired. Tailscale's error page (5xx), a network error or no answer within 4 seconds
-// mean it cannot be reached. The offline page in public/sw.js makes the same request.
+// is a failure; two in a row mean it cannot be reached. The offline page in public/sw.js makes the same request.
 let checking: Promise<void> | null = null;
+// Failed checks in a row. One is not enough: a phone's network can stop for a few seconds, as when it wakes.
+let failures = 0;
 // Commands still waiting for an answer. The browser opens only 6 connections to the Mac, and the app polls every
 // second; when the Mac stops answering, unanswered commands hold all 6, so the check that would see it back waits
 // behind them and times out. Losing the Mac cancels them; the page reloads when it is back, so none is retried.
@@ -59,8 +61,9 @@ export function checkConnection(): Promise<void> {
     checking = null;
     // Back after a failure: a reload reopens every terminal and refetches everything; the selection is saved.
     if (up && (!reachable || stale)) return location.reload();
-    if (up !== reachable) {
-      reachable = up;
+    failures = up ? 0 : failures + 1;
+    if (reachable && failures > 1) {
+      reachable = false;
       calls.abort();
       listeners.forEach((l) => l());
     }
