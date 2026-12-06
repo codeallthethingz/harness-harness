@@ -69,9 +69,13 @@ with "Add repository…" are cloned into the project folder.
 **Session panel** (opens under the selected session)
 - The session's live terminal in the main area; you can type into it.
 - Sub-agents and teammates, each showing its transcript read-only.
+- Folders: the project's folders, under the Orchestrator.
 - Open pull requests with their CI state and marks for your reviews and comments.
-- Important files: the Markdown files in the folder and the `CLAUDE.md` files, shown rendered.
+- Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered.
 - Local branches and linked git working trees.
+- With several folders, each of these lists covers all of them, and each row starts with its
+  repository's folder name. Pull requests of different repositories on the same branch are shown
+  together under the branch name.
 - Click a heading to hide that group under every session.
 
 **Pull request view**

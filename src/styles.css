@@ -450,6 +450,11 @@ span.name {
   white-space: nowrap;
 }
 
+/* The branch name over pull requests of several repositories that share it. */
+.item.pr-branch {
+  font-size: 10px;
+}
+
 .panel .line {
   color: var(--agent);
 }
