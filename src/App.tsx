@@ -254,11 +254,13 @@ function SessionTerminal({
   setup,
   shown,
   onLink,
+  onExit,
 }: {
   tmuxSession?: string;
   setup?: string[];
   shown: boolean;
   onLink: (url: string) => void;
+  onExit?: () => void;
 }) {
   const el = useRef<HTMLDivElement>(null);
   // Read at click time, so the terminal is not remounted when the handler changes.
@@ -275,7 +277,11 @@ function SessionTerminal({
     const id = setup ? "setup" : crypto.randomUUID();
     const output = new Channel<ArrayBuffer>();
     let live = true;
-    output.onmessage = (bytes) => live && t.write(new Uint8Array(bytes));
+    // An empty chunk is the end of output: the program in the terminal exited.
+    output.onmessage = (bytes) => {
+      const b = new Uint8Array(bytes);
+      if (live) b.length ? t.write(b) : onExit?.();
+    };
     const fail = (e: unknown) => setError(String(e));
     const size = { rows: t.rows, cols: t.cols, onOutput: output };
     (setup ? invoke("open_setup_terminal", { missing: setup, ...size }) : invoke("open_terminal", { id, session: tmuxSession, ...size })).then(
@@ -331,6 +337,22 @@ type SetupCheck = { items: { name: string; found: boolean }[]; restart: boolean 
 const CLAUDE_INSTALL = "curl -fsSL https://claude.ai/install.sh | bash";
 const CLAUDE_INSTALL_DOCS = "https://code.claude.com/docs/en/setup";
 
+// The missing items, sorted and comma-joined, when the user pressed Skip for now (Mac window only).
+const SETUP_SKIP_KEY = "setupSkipped";
+function readSetupSkip(): string | null {
+  try {
+    return localStorage.getItem(SETUP_SKIP_KEY);
+  } catch {
+    return null;
+  }
+}
+function saveSetupSkip(missing: string | null) {
+  try {
+    if (missing === null) localStorage.removeItem(SETUP_SKIP_KEY);
+    else localStorage.setItem(SETUP_SKIP_KEY, missing);
+  } catch {}
+}
+
 const SETUP_LABELS: Record<string, string> = {
   claude: "Claude Code",
   tmux: "tmux, which keeps sessions running",
@@ -343,6 +365,9 @@ const SETUP_LABELS: Record<string, string> = {
 // temporary Claude Code session that installs the rest, with a checklist the app's own check keeps up to date.
 function Setup({ check, onSkip }: { check: SetupCheck; onSkip: () => void }) {
   const [copied, setCopied] = useState(false);
+  // The session's Claude Code exited (/exit, or a crash); a new run number remounts the terminal, which starts a new one.
+  const [ended, setEnded] = useState(false);
+  const [run, setRun] = useState(0);
   const missing = check.items.filter((i) => !i.found).map((i) => i.name);
   const skip = (
     <button className="setup-skip" onClick={onSkip}>
@@ -390,8 +415,20 @@ function Setup({ check, onSkip }: { check: SetupCheck; onSkip: () => void }) {
           ))}
         </ul>
         {skip}
+        {ended && (
+          <p className="setup-ended">
+            The setup session ended.{" "}
+            <button onClick={() => (setEnded(false), setRun((r) => r + 1))}>Start it again</button>
+          </p>
+        )}
       </div>
-      <SessionTerminal setup={missing} shown onLink={(url) => void invoke("open_url", { url }).catch(() => {})} />
+      <SessionTerminal
+        key={run}
+        setup={missing}
+        shown
+        onLink={(url) => void invoke("open_url", { url }).catch(() => {})}
+        onExit={() => setEnded(true)}
+      />
     </div>
   );
 }
@@ -4446,7 +4483,8 @@ export default function App() {
   // First-start setup, Mac window only: the last check while something Harness needs is missing, and `done` once all
   // of it is found. Null when nothing was missing at start, or after Skip for now; the next start checks again.
   const [setup, setSetup] = useState<{ check: SetupCheck; done: boolean } | null>(null);
-  const [setupSkipped, setSetupSkipped] = useState(false);
+  // What was missing when the user pressed Skip for now; null while setup is not skipped.
+  const [setupSkipped, setSetupSkipped] = useState<string[] | null>(null);
   useEffect(() => {
     if (isRemote || setupSkipped) return;
     let stopped = false;
@@ -4457,7 +4495,13 @@ export default function App() {
       invoke<SetupCheck>("setup_check").then(
         (check) => {
           if (stopped) return;
-          const done = check.items.every((i) => i.found);
+          const missing = check.items.filter((i) => !i.found).map((i) => i.name).sort();
+          const done = !missing.length;
+          if (!shown) {
+            // A skip holds while exactly the same things are missing; anything else and setup shows again.
+            if (missing.join() === readSetupSkip()) return setSetupSkipped(missing);
+            saveSetupSkip(null);
+          }
           if (done && !shown) return; // all found at start: no setup page, as before setup existed
           shown = true;
           setSetup({ check, done });
@@ -4474,7 +4518,9 @@ export default function App() {
   }, [setupSkipped]);
   const skipSetup = () => {
     invoke("end_setup").catch(() => {});
-    setSetupSkipped(true);
+    const missing = setup ? setup.check.items.filter((i) => !i.found).map((i) => i.name).sort() : [];
+    saveSetupSkip(missing.join());
+    setSetupSkipped(missing);
     setSetup(null);
   };
   // The project whose Bug or Feature dialog is open, saved so a reload opens it again.
@@ -5092,6 +5138,11 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
+        {setupSkipped && (
+          <button className="settings-open" onClick={() => (saveSetupSkip(null), setSetupSkipped(null))}>
+            Set up this Mac ({setupSkipped.length} missing)
+          </button>
+        )}
         {!isRemote && (
           <button className="settings-open" onClick={() => setPairOpen(true)}>
             Pair phone

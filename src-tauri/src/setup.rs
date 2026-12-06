@@ -52,7 +52,7 @@ fn succeeds(cmd: &mut Command) -> bool {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// What is found now. Runs `gh auth status`, which asks GitHub, so call it off the main thread.
+/// What is found now. Reads only this Mac (no network), but runs programs, so call it off the main thread.
 pub fn check() -> Check {
     let app_path = std::env::var("PATH").unwrap_or_default();
     let path = search_path();
@@ -71,7 +71,9 @@ pub fn check() -> Check {
             gh = at;
         }
     }
-    let signed_in = gh.is_some_and(|gh| succeeds(Command::new(gh).args(["auth", "status"]).env("GH_PROMPT_DISABLED", "1")));
+    // `gh auth token` fails when no token is stored, and asks GitHub nothing, unlike `gh auth status`. Its output, the
+    // token, goes to Stdio::null.
+    let signed_in = gh.is_some_and(|gh| succeeds(Command::new(gh).args(["auth", "token"]).env("GH_PROMPT_DISABLED", "1")));
     items.push(Item { name: GH_SIGN_IN, found: signed_in });
     Check { items, restart }
 }

@@ -1380,6 +1380,15 @@ li.muted,
   color: var(--ok);
 }
 
+.setup-ended {
+  margin: 12px 0 0;
+  color: var(--muted);
+}
+
+.setup-ended button {
+  border-color: var(--border);
+}
+
 .setup-skip {
   font-size: 12px;
   border-color: var(--border);

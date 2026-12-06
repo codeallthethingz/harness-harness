@@ -45,7 +45,7 @@ impl Terminals {
         self.spawn(id, cmd, rows, cols, on_output)
     }
 
-    /// Runs `cmd` in a new pseudo-terminal and passes everything it prints to `on_output` until it exits.
+    /// Runs `cmd` in a new pseudo-terminal and passes everything it prints to `on_output`, then an empty chunk when it exits.
     /// The first-start setup's Claude Code runs this way, without tmux, which may be what is missing.
     /// An open terminal with the same id is closed first.
     pub fn spawn(
@@ -67,6 +67,8 @@ impl Terminals {
             while let Ok(n @ 1..) = reader.read(&mut buf) {
                 on_output(buf[..n].to_vec());
             }
+            // The end of output: the program exited (or was closed). The setup page offers to start it again.
+            on_output(Vec::new());
         });
         let old = self.lock()?.insert(id.to_string(), Term { master: pair.master, writer, child });
         if let Some(t) = old {
