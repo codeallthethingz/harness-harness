@@ -1039,6 +1039,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
               {ref} {pr.title}
             </h2>
             <div className="muted">
+              {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.[1].concat(" · ")}
               {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
               <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
             </div>
