@@ -1370,6 +1370,46 @@ li.muted {
   margin-bottom: 4px;
 }
 
+/* A modal dialog scrolls its overflow by default, which would clip the suggestions under the field. */
+.repo-dialog {
+  overflow: visible;
+}
+
+.repo-field {
+  position: relative;
+}
+
+/* Over the buttons below the field, drawn like .menu. */
+.repo-options {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 1;
+  margin: 2px 0 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--menu-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
+}
+
+.repo-options li {
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.repo-options li:hover {
+  background: var(--hover);
+}
+
+.repo-options li[aria-selected="true"] {
+  background: var(--selected);
+}
+
 .repo-note {
   margin: 4px 0 0;
 }
