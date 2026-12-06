@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { Channel, invoke, isRemote } from "./transport";
+import { Channel, checkConnection, connection, invoke, isRemote } from "./transport";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -2348,7 +2348,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
             whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
           </p>
-          {!isRemote && <Updates />}
+          <Updates />
         </>
       )}
     </SettingsForm>
@@ -2369,7 +2369,16 @@ function RestartToUpdate({ version, className }: { version: string; className?: 
   const [error, setError] = useState<string | null>(null);
   return (
     <>
-      <button className={className} onClick={() => invoke("restart_to_update").catch((e) => setError(String(e)))}>
+      <button
+        className={className}
+        onClick={() =>
+          invoke("restart_to_update").catch(async (e) => {
+            // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
+            if (isRemote && (await checkConnection(), !connection.reachable())) return;
+            setError(String(e));
+          })
+        }
+      >
         Restart to update to {version}
       </button>
       {error && <p className="error">{error}</p>}
@@ -2384,7 +2393,8 @@ function UpdateReady() {
   const [asked, setAsked] = useState<string | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    const load = () => invoke<UpdateReport>("update_status").then(setReport, () => {});
+    // Not while hidden, so a phone in a pocket does not wake its radio.
+    const load = () => document.hidden || invoke<UpdateReport>("update_status").then(setReport, () => {});
     load();
     // Often enough that the prompt follows a check started in Settings; update_status only reads a lock.
     const timer = setInterval(load, 2000);
@@ -2402,8 +2412,8 @@ function UpdateReady() {
       <RestartToUpdate version={s.version} className="update-restart" />
       {ask && (
         <dialog ref={dialog} className="connect" aria-labelledby="update-title" onClose={() => setAsked(s.version)}>
-          <h2 id="update-title">Harness {s.version} is ready</h2>
-          <p>Restart Harness now to use it? Your sessions keep running.</p>
+          <h2 id="update-title">Harness {s.version} is ready{isRemote && " on your Mac"}</h2>
+          <p>{isRemote ? "Restart it now?" : "Restart Harness now to use it?"} Your sessions keep running.</p>
           <div className="settings-row settings-actions">
             <button className="close" onClick={() => dialog.current?.close()}>
               Later
@@ -2443,7 +2453,7 @@ function Updates() {
   return (
     <>
       <h3>Updates</h3>
-      {report && <p>This is Harness {report.version}.</p>}
+      {report && <p>{isRemote ? "Your Mac runs" : "This is"} Harness {report.version}.</p>}
       {s?.state === "dev" ? (
         <p className="muted">This is a development build; it does not update itself.</p>
       ) : (
@@ -4003,7 +4013,7 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
-        {!isRemote && <UpdateReady />}
+        <UpdateReady />
         {!isRemote && (
           <button className="settings-open" onClick={() => setPairOpen(true)}>
             Pair phone
