@@ -2559,29 +2559,56 @@ function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
   );
 }
 
-function WhatsNewDialog({ version, notes, onClose }: { version: string; notes: ReleaseNotes[]; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  // Focus goes back to the info button on close, as in SettingsForm.
-  const [before] = useState(() => document.activeElement as HTMLElement | null);
+// The "?" next to the upgrade button: shows the notes while hovered or focused from the keyboard, and toggles on a
+// click or tap, since a phone has no hover. Escape, a tap outside or focus leaving closes it.
+function WhatsNew({ version, notes }: { version: string; notes: ReleaseNotes[] }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLSpanElement>(null);
   useEffect(() => {
-    dialog.current?.showModal();
-    return () => before?.focus();
-  }, [before]);
+    if (!open) return;
+    const outside = (e: PointerEvent) => box.current?.contains(e.target as Node) || setOpen(false);
+    // Also while only hovered, when focus is elsewhere.
+    const escape = (e: globalThis.KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => (document.removeEventListener("pointerdown", outside), document.removeEventListener("keydown", escape));
+  }, [open]);
+  const label = `What's new in ${version}`;
   return (
-    <dialog ref={dialog} className="connect" aria-labelledby="whats-new-title" onClose={onClose}>
-      <h2 id="whats-new-title">What's new in {version}</h2>
-      <WhatsNewList notes={notes} />
-      <div className="settings-row settings-actions">
-        <button className="close" onClick={() => dialog.current?.close()}>
-          Close
-        </button>
-      </div>
-    </dialog>
+    <span
+      ref={box}
+      className="whats-new-box"
+      onPointerEnter={(e) => e.pointerType === "mouse" && setOpen(true)}
+      onPointerLeave={(e) => e.pointerType === "mouse" && setOpen(false)}
+      onKeyDown={(e) => {
+        // Prevented, so the phone's sidebar drawer stays open (see closeNav).
+        if (open && e.key === "Escape") (e.preventDefault(), setOpen(false));
+      }}
+      onBlur={(e) => box.current?.contains(e.relatedTarget as Node) || setOpen(false)}
+    >
+      <button
+        className="update-notes"
+        aria-label={label}
+        aria-expanded={open}
+        aria-controls="whats-new"
+        onFocus={(e) => e.currentTarget.matches(":focus-visible") && setOpen(true)}
+        onClick={() => setOpen((o) => !o)}
+      >
+        ?
+      </button>
+      {open && (
+        // Focusable so a click or a scroll inside does not count as focus leaving.
+        <div id="whats-new" className="whats-new-popover" role="region" aria-label={label} tabIndex={-1}>
+          <WhatsNewList notes={notes} />
+        </div>
+      )}
+    </span>
   );
 }
 
 // Restarting is left to the user, who may be typing in a terminal.
-function RestartToUpdate({ className }: { className?: string }) {
+// With `version`, the sidebar's upgrade button, labelled with the new version number.
+function RestartToUpdate({ className, version }: { className?: string; version?: string }) {
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
@@ -2589,6 +2616,7 @@ function RestartToUpdate({ className }: { className?: string }) {
       <button
         className={className}
         disabled={restarting}
+        aria-label={version && !restarting ? `Restart${isRemote ? " Harness on your Mac" : ""} to update to ${version}` : undefined}
         onClick={() => {
           setRestarting(true);
           setError(null);
@@ -2600,7 +2628,13 @@ function RestartToUpdate({ className }: { className?: string }) {
           });
         }}
       >
-        {restarting ? `Restarting Harness${isRemote ? " on your Mac" : ""}…` : "Restart to update"}
+        {restarting
+          ? version
+            ? "Restarting…"
+            : `Restarting Harness${isRemote ? " on your Mac" : ""}…`
+          : version
+            ? `↑ ${version}`
+            : "Restart to update"}
       </button>
       {error && <p className="error">{error}</p>}
     </>
@@ -2613,7 +2647,6 @@ function Updates() {
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [asked, setAsked] = useState<string | null>(null);
-  const [showNotes, setShowNotes] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     // Not while hidden, so a phone in a pocket does not wake its radio.
@@ -2630,20 +2663,9 @@ function Updates() {
     if (ask) dialog.current?.showModal();
   }, [ask]);
   if (!report || !s) return null;
-  const check = (label: string) => (
-    <button
-      className="update-check"
-      onClick={() =>
-        invoke<UpdateReport>("check_for_updates").then(
-          (r) => (setReport(r), setError(null)),
-          (e) => setError(String(e)),
-        )
-      }
-    >
-      {label}
-    </button>
-  );
+  const busy = s.state === "checking" || s.state === "downloading";
   const failure = error ?? (s.state === "failed" ? `Could not update: ${s.reason}` : null);
+  // Shown only when it is a failure; otherwise read out by screen readers alone.
   const text =
     failure ??
     (s.state === "checking"
@@ -2652,48 +2674,40 @@ function Updates() {
         ? "Up to date"
         : s.state === "downloading"
           ? `Downloading ${s.version}…`
-          : null);
-  const action =
-    s.state === "ready" ? (
-      <RestartToUpdate className="update-restart" />
-    ) : failure ? (
-      check("Try again")
-    ) : s.state === "unchecked" || s.state === "up_to_date" ? (
-      check("Check for updates")
-    ) : null;
-  const dot = <span aria-hidden="true"> · </span>;
-  const notes = s.state === "ready" ? s.notes : [];
-  const whatsNew = `What's new in ${s.state === "ready" ? s.version : ""}`;
+          : s.state === "ready"
+            ? `Version ${s.version} is ready${isRemote ? " on your Mac" : ""}`
+            : "");
   return (
     <>
       <div className="muted version">
         Harness {report.version}
-        <span role="status">
-          {failure === null && s.state === "ready" ? (
-            <>
-              {dot}
-              <span className="update-ready">Version {s.version}</span>
-              {notes.length > 0 && (
-                <button className="update-notes" aria-label={whatsNew} title={whatsNew} onClick={() => setShowNotes(true)}>
-                  <Icon>
-                    <circle cx="6" cy="6" r="5" />
-                    <path d="M6 5.5v3M6 3.5v0" />
-                  </Icon>
-                </button>
-              )}
-              <span className="update-ready"> is ready{isRemote && " on your Mac"}</span>
-            </>
-          ) : (
-            text && (
-              <>
-                {dot}
-                <span className={failure ? "update-failed" : undefined}>{text}</span>
-              </>
-            )
-          )}
+        {s.state === "ready" ? (
+          <>
+            <RestartToUpdate className="update-restart" version={s.version} />
+            {s.notes.length > 0 && <WhatsNew version={s.version} notes={s.notes} />}
+          </>
+        ) : (
+          <button
+            className={`update-check${busy ? " busy" : ""}`}
+            aria-label="Check for updates"
+            title="Check for updates"
+            disabled={busy}
+            onClick={() =>
+              invoke<UpdateReport>("check_for_updates").then(
+                (r) => (setReport(r), setError(null)),
+                (e) => setError(String(e)),
+              )
+            }
+          >
+            <Icon>
+              <path d="M10 6a4 4 0 0 1-6.8 2.8M2 6a4 4 0 0 1 6.8-2.8" />
+              <path d="M3.2 11V8.8h2.2M8.8 1v2.2H6.6" />
+            </Icon>
+          </button>
+        )}
+        <span role="status" className={failure ? "update-failed" : "sr-only"}>
+          {text}
         </span>
-        {/* No dot before it: the underline marks it, and it may wrap to the next line. */}
-        {action && <> {action}</>}
       </div>
       {ask && s.state === "ready" && (
         <dialog ref={dialog} className="connect" aria-labelledby="update-title" onClose={() => setAsked(s.version)}>
@@ -2707,9 +2721,6 @@ function Updates() {
             <RestartToUpdate className="close" />
           </div>
         </dialog>
-      )}
-      {showNotes && s.state === "ready" && (
-        <WhatsNewDialog version={s.version} notes={s.notes} onClose={() => setShowNotes(false)} />
       )}
     </>
   );
