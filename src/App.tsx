@@ -836,6 +836,8 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const [approve, setApprove] = useState<"idle" | "approving" | "approved">("idle");
   const [approveError, setApproveError] = useState<string | null>(null);
   const [readying, setReadying] = useState(false);
+  // The head commit the Orchestrator was last asked to resolve conflicts on, so one press sends one message per commit.
+  const [resolveAsked, setResolveAsked] = useState("");
   const worktrees = useSyncExternalStore(subscribeWorktrees, () => worktreesOf)[cwd];
 
   // Three seconds on the merged screen, then back to the session's terminal.
@@ -898,6 +900,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
       : pr.mergeStateStatus === "BLOCKED"
         ? "Blocked by branch rules"
         : null;
+  const context = `In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`;
   const running = pr.checks.running ?? [];
   const busy = [
     running.length > 0 &&
@@ -1039,6 +1042,28 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
                   </button>
                 )}
                 {blocked && <span className="muted">{blocked}</span>}
+                {blocked === "Has conflicts" && (
+                  <button
+                    className="open"
+                    disabled={!pane || resolveAsked === pr.headRefOid}
+                    onClick={() => {
+                      const head = pr.headRefOid;
+                      setResolveAsked(head);
+                      setMergeError(null);
+                      invoke("send_to_pane", { pane, text: `${context}: Resolve conflicts.` }).catch((e) => {
+                        setMergeError(String(e));
+                        setResolveAsked("");
+                      });
+                    }}
+                  >
+                    Resolve conflicts
+                  </button>
+                )}
+                {blocked === "Has conflicts" && resolveAsked === pr.headRefOid && (
+                  <span className="muted" role="status">
+                    Asked the Orchestrator to resolve the conflicts.
+                  </span>
+                )}
               </>
             ) : merge === "updating" || merge === "waiting" ? (
               <span className="muted" role="status">
@@ -1149,7 +1174,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
       {asking && pane && (
         <RequestDialog
           label={`What should change in pull request ${ref}?`}
-          context={`In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`}
+          context={context}
           pane={pane}
           onSent={onSent}
           onClose={() => {
