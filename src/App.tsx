@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { Channel, checkConnection, connection, invoke, isRemote } from "./transport";
+import { Channel, checkConnection, connection, invoke, isRemote, poll, shown } from "./transport";
 import { copyText } from "./clipboard";
 import { ConnectionLogDialog } from "./Offline";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
@@ -602,7 +602,7 @@ function LogView({ sessionId, transcript }: { sessionId: string; transcript: str
   useEffect(() => {
     let stopped = false;
     const load = () =>
-      invoke<Entry[]>("transcript_log", { sessionId, transcript }).then(
+      poll<Entry[]>("transcript_log", { sessionId, transcript }).then(
         (l) => {
           if (!stopped) {
             setLog(l);
@@ -1420,7 +1420,8 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
     const load = () => {
       setFetches((n) => n + 1);
       setBusy(true);
-      invoke<T>(cmd, { cwd, number, path })
+      shown()
+        .then(() => invoke<T>(cmd, { cwd, number, path }))
         .then((r) => !stopped && setResult(r), (e) => !stopped && setResult(String(e)))
         .then(() => {
           if (stopped) return;
@@ -1821,7 +1822,8 @@ function usePolls<T>(cmd: string, cwds: string[], open: boolean, ms: number) {
       const load = () => {
         setFetches((n) => n + 1);
         setInFlight((n) => n + 1);
-        invoke<T>(cmd, { cwd })
+        shown()
+          .then(() => invoke<T>(cmd, { cwd }))
           .then(
             (r) => !stopped && setResults((m) => ({ ...m, [cwd]: r })),
             (e) => !stopped && setResults((m) => ({ ...m, [cwd]: String(e) })),
@@ -1915,7 +1917,8 @@ function SessionPanel({
       const load = () => {
         setPrsFetch((n) => n + 1);
         setPrsInFlight((n) => n + 1);
-        invoke<PullRequest[]>("pull_requests", { cwd })
+        shown()
+          .then(() => invoke<PullRequest[]>("pull_requests", { cwd }))
           // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
           .then(
             (r) => {
@@ -3216,7 +3219,7 @@ function Updates() {
   const [about, setAbout] = useState(false);
   useEffect(() => {
     // Not while hidden, so a phone in a pocket does not wake its radio.
-    const load = () => document.hidden || invoke<UpdateReport>("update_status").then(setReport, () => {});
+    const load = () => document.hidden || poll<UpdateReport>("update_status").then(setReport, () => {});
     load();
     // Often enough to follow a check and an update as they happen; update_status only reads a lock.
     const timer = setInterval(load, 2000);
@@ -4669,10 +4672,20 @@ export default function App() {
 
   // Poll so the orb goes out when a linked session ends, and the Orchestrator's start button returns when its tmux session does.
   useEffect(() => {
+    let busy = false;
+    // Skipped while the last one still waits: for the page to be shown again, or for a slow answer.
     const refresh = () => {
-      loadSessions();
-      loadTmux();
-      invoke<AccountState[]>("account_states").then(setAccountStates, () => setAccountStates([]));
+      if (busy) return;
+      busy = true;
+      shown()
+        .then(() =>
+          Promise.all([
+            loadSessions(),
+            loadTmux(),
+            invoke<AccountState[]>("account_states").then(setAccountStates, () => setAccountStates([])),
+          ]),
+        )
+        .finally(() => (busy = false));
     };
     refresh();
     const timer = setInterval(refresh, 5000);
@@ -4940,7 +4953,7 @@ export default function App() {
       for (const cwd of sweepCwds.current) {
         if (stopped) return;
         // A folder that is not a GitHub repository, or a failed call, counts as none.
-        const open = await invoke<boolean>("dependabot_open", { cwd }).catch(() => false);
+        const open = await shown().then(() => invoke<boolean>("dependabot_open", { cwd })).catch(() => false);
         setDependabotCwds((s) => (s.has(cwd) === open ? s : open ? new Set(s).add(cwd) : new Set([...s].filter((c) => c !== cwd))));
       }
       if (!stopped) timer = setTimeout(sweep, 5 * 60_000);

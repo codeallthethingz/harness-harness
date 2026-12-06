@@ -71,7 +71,15 @@ function reload(reason: string) {
 // Commands still waiting for an answer. The browser opens only 6 connections to the Mac, and the app polls every
 // second; when the Mac stops answering, unanswered commands hold all 6, so the check that would see it back waits
 // behind them and times out. Losing the Mac cancels them; the page reloads when it is back, so none is retried.
-const calls = new AbortController();
+// Becoming visible cancels them too, and a new controller takes over.
+let calls = new AbortController();
+// When the page last became visible: a check started before that rode the connection the background may have killed,
+// so its result is ignored.
+let shownAt = 0;
+// Resolves while the page is visible, once the check made on becoming visible has answered.
+let show = () => {};
+let visible = document.hidden ? new Promise<void>((r) => (show = r)) : Promise.resolve();
+export const shown = () => (isRemote ? visible : Promise.resolve());
 // trigger: what asked for the check, for the connection log.
 export function checkConnection(trigger = "other"): Promise<void> {
   return (checking ??= (async () => {
@@ -87,6 +95,7 @@ export function checkConnection(trigger = "other"): Promise<void> {
     } catch (e) {
       fail = e instanceof DOMException && e.name === "TimeoutError" ? "timeout after 4 s" : `network error (${errorText(e)})`;
     }
+    if (start < shownAt) return;
     checking = null;
     const now = Date.now();
     if (up) {
@@ -97,8 +106,9 @@ export function checkConnection(trigger = "other"): Promise<void> {
     // Back after a failure: a reload reopens every terminal and refetches everything; the selection is saved.
     if (up && (!reachable || stale)) return reload(!reachable ? "the Mac answered again" : "a terminal socket had closed and the Mac answers");
     if (up) return void (lastFailure = 0);
-    // Longer than a retry and a check: the phone slept or the page was hidden, so this run starts again.
-    if (now - lastFailure > 10_000) (failingSince = now), (failed = 0);
+    // Longer than a retry and a check, or the page was shown since: the phone slept or the page was hidden, so this
+    // run starts again.
+    if (now - lastFailure > 10_000 || lastFailure < shownAt) (failingSince = now), (failed = 0);
     lastFailure = now;
     failed++;
     // While the screen shows, checks fail every 5 seconds: after the first 10, one in 12 (a minute apart) is enough.
@@ -128,7 +138,21 @@ if (isRemote) {
   startLog();
   // Not while hidden, so a phone in a pocket does not wake its radio every 5 seconds; checked at once when shown.
   setInterval(() => document.hidden || checkConnection("interval"), 5000);
-  document.addEventListener("visibilitychange", () => (record(document.hidden ? "hidden" : "visible"), document.hidden || checkConnection("became visible")));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return record("hidden", "polls paused"), void (visible = new Promise((r) => (show = r)));
+    record("visible");
+    // A phone's network can die in the background (the terminal sockets close a few seconds after it is hidden):
+    // commands sent before now may never be answered, and they hold the connections the check needs.
+    if (reachable && waiting.size) {
+      record("commands cancelled", `${waiting.size} still waiting when the page became visible`, { ctx: state() });
+      calls.abort();
+      calls = new AbortController();
+    }
+    // Only failures from now on count towards "Can't connect".
+    shownAt = Date.now();
+    checking = null;
+    checkConnection("became visible").finally(() => (record("polls resumed"), show()));
+  });
   window.addEventListener("online", () => (record("online event"), checkConnection("online event")));
   window.addEventListener("offline", () => record("offline event"));
   window.addEventListener("pageshow", (e) => e.persisted && record("pageshow", "restored from the back-forward cache"));
@@ -139,13 +163,14 @@ if (isRemote) {
 async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   let res: Response;
   const sent = { at: Date.now() };
+  const { signal } = calls;
   waiting.add(sent);
   try {
-    res = await fetch(`/call/${cmd}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args), signal: calls.signal });
+    res = await fetch(`/call/${cmd}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args), signal });
   } catch (e) {
     waiting.delete(sent);
-    // Once the Mac is lost every command is cancelled at once; the "unreachable" entry counts them.
-    if (!calls.signal.aborted) record("command failed", `${cmd}: ${errorText(e)} after ${Date.now() - sent.at} ms`);
+    // Cancelled all at once, when the Mac is lost or the page becomes visible; their own entry counts them.
+    if (!signal.aborted) record("command failed", `${cmd}: ${errorText(e)} after ${Date.now() - sent.at} ms`);
     checkConnection("failed command");
     throw UNREACHABLE;
   }
@@ -169,7 +194,7 @@ function waitForSetup() {
   settingUp = true;
   record("Mac still being set up", "HTTP 423 from a command");
   listeners.forEach((l) => l());
-  setInterval(() => document.hidden || call("update_status", {}).then(() => reload("setup on the Mac finished"), () => {}), 3000);
+  setInterval(() => document.hidden || poll("update_status").then(() => reload("setup on the Mac finished"), () => {}), 3000);
 }
 
 // Opens on the phone, as the desktop app opens links in the Mac's browser; anything but http(s) is refused there too.
@@ -218,6 +243,24 @@ function openTerminal(args: Record<string, unknown>): Promise<void> {
       checkConnection("socket closed");
     };
   });
+}
+
+// For commands the app repeats on a timer, never for what the user does: none is sent while the page is hidden, the
+// first goes once it is visible again, and one already waiting for the same command and arguments is shared, so
+// unanswered polls do not pile up behind a stalled connection.
+const polls = new Map<string, Promise<unknown>>();
+export function poll<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (!isRemote) return tauriInvoke<T>(cmd, args);
+  const key = cmd + JSON.stringify(args);
+  if (!polls.has(key))
+    polls.set(
+      key,
+      (async () => {
+        while (document.hidden) await visible;
+        return call<T>(cmd, args);
+      })().finally(() => polls.delete(key)),
+    );
+  return polls.get(key) as Promise<T>;
 }
 
 async function remoteInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
