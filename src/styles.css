@@ -1555,14 +1555,10 @@ li.muted,
   outline: none;
 }
 
-/* Long lists scroll, so the restart dialog's buttons stay in reach. */
+/* Long lists scroll. */
 .whats-new {
   max-height: 50vh;
   overflow-y: auto;
-}
-
-.connect .whats-new {
-  margin-bottom: 12px;
 }
 
 .whats-new h3 {
