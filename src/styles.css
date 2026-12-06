@@ -1494,6 +1494,19 @@ li.muted,
   background: none;
 }
 
+/* No left padding, so the box's centre is the drawing's centre and the spin does not wobble; block, so it centres in the wider phone button. */
+.update-check .icon {
+  display: block;
+  margin: 0 auto;
+  padding: 0;
+}
+
+/* The svg lost its 4px left padding: same button width, same distance from the version text. */
+.update-check {
+  margin-left: 2px;
+  padding: 2px 6px;
+}
+
 .update-check.busy .icon {
   animation: spin 1s linear infinite;
 }
