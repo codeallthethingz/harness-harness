@@ -2977,7 +2977,7 @@ function ProjectRow({
             const name = r.orchestrator
               ? "Orchestrator"
               : r.old
-                ? `${baseName(r.old.path)} (old Orchestrator)`
+                ? s?.name ?? baseName(r.old.path)
                 : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
             const errorFor = r.orchestrator ? startError : null;
             const open = !!s && view?.session === r.key && hidden !== view;
