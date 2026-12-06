@@ -225,6 +225,12 @@ fn new_remote_token(app: AppHandle, db: State<Db>) -> Result<remote::Status, Str
     remote::refresh(&app)
 }
 
+/// The running version, for the sidebar; on the phone too, unlike `update_status`.
+#[tauri::command]
+fn app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
 #[tauri::command]
 fn update_status(app: AppHandle) -> update::Report {
     update::report(&app)
@@ -628,6 +634,7 @@ fn main() {
             remote_access,
             set_remote_access,
             new_remote_token,
+            app_version,
             update_status,
             check_for_updates,
             restart_to_update,
