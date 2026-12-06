@@ -9,6 +9,7 @@ mod sessions;
 mod shell_path;
 mod terminal;
 mod tmux;
+mod update;
 mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -222,6 +223,23 @@ fn new_remote_token(app: AppHandle, db: State<Db>) -> Result<remote::Status, Str
     with_db(&db, |c| db::set_setting(c, remote::TOKEN, &remote::new_token()?))?;
     app.state::<remote::Remote>().cut_off();
     remote::refresh(&app)
+}
+
+#[tauri::command]
+fn update_status(app: AppHandle) -> update::Report {
+    update::report(&app)
+}
+
+/// Starts a check unless one is running; Settings follows it with `update_status`.
+#[tauri::command]
+fn check_for_updates(app: AppHandle) -> update::Report {
+    update::check(&app);
+    update::report(&app)
+}
+
+#[tauri::command]
+fn restart_to_update(app: AppHandle) -> Result<(), String> {
+    update::restart(&app)
 }
 
 /// Empty instructions are saved as "", which means none.
@@ -578,6 +596,8 @@ fn main() {
             app.manage(sessions::ArtifactScans::default());
             app.manage(remote::Remote::default());
             remote::watch(app.handle().clone());
+            app.manage(update::Updates::default());
+            update::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -608,6 +628,9 @@ fn main() {
             remote_access,
             set_remote_access,
             new_remote_token,
+            update_status,
+            check_for_updates,
+            restart_to_update,
             tmux_sessions,
             list_remote_sessions,
             transcript_log,
@@ -641,7 +664,7 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while running Harness")
         .run(|app, event| {
-            // Detach every tmux client; the tmux sessions themselves keep running.
+            // Detach every tmux client; the tmux sessions themselves keep running. Also on Restart to update.
             if let RunEvent::Exit = event {
                 app.state::<Terminals>().close_all();
                 remote::stop(app);

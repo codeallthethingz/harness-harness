@@ -1367,6 +1367,11 @@ li.muted {
   justify-content: space-between;
 }
 
+.update-restart {
+  margin: 0 8px 4px;
+  color: var(--accent);
+}
+
 .settings-open kbd {
   font: inherit;
 }

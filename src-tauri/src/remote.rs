@@ -52,8 +52,8 @@ const COOKIE_NAME: &str = "harness_token";
 
 /// Commands a phone may run, through the same handler the window uses. Left out: the terminal commands (the
 /// WebSocket in `terminal` does their work), `open_url` and `open_pull_request` (the phone opens the address
-/// itself, see src/transport.ts), and what only works at the Mac: the folder picker, the artifact webview and
-/// phone access itself.
+/// itself, see src/transport.ts), and what only works at the Mac: the folder picker, the artifact webview, phone
+/// access itself and updating the app.
 const REMOTE: &[&str] = &[
     "list_projects",
     "create_project",
