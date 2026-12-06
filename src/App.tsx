@@ -2775,7 +2775,8 @@ ${text}
 ----- END INSTRUCTIONS -----`;
 
 // `orchestrators`: each of the project's folders with the pane of its Orchestrator, while that runs in tmux.
-// `onAccount` stores a changed account; Harness restarts a running Orchestrator on it, in the same conversation.
+// `onAccount` stores a changed account; Harness restarts a running Orchestrator on it, in the same conversation, if
+// that changes the account it runs on.
 function ProjectSettingsDialog({
   project,
   orchestrators,
@@ -2896,8 +2897,8 @@ function ProjectSettingsDialog({
           <p id="account-help" className="muted">
             Automatic uses Main login, then the accounts added in Settings in the order listed there: when the account in
             use reaches its usage limit, the Orchestrator moves to the next one and carries on, and it moves back once the
-            earlier account has usage again. Saving a change restarts the Orchestrator on the new account in the same
-            conversation; other sessions of the project pick it up when they next start. Sessions on an added account
+            earlier account has usage again. When saving changes the account a running Orchestrator is on, it restarts on
+            the new one in the same conversation; other sessions of the project pick it up when they next start. Sessions on an added account
             cannot use Remote Control or the claude.ai connectors.
           </p>
         </>

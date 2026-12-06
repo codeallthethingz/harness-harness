@@ -277,8 +277,8 @@ fn remove_claude_account(db: State<Db>, name: String) -> Result<(), String> {
 }
 
 /// Puts the project on the main login (`account` empty), Automatic (`accounts::AUTO`) or a saved account, and if its
-/// Orchestrator runs, starts it again in place on the account that now applies, continuing its conversation.
-/// True when it did.
+/// Orchestrator runs on another account than the one that now applies, starts it again in place on that one,
+/// continuing its conversation. True when it did.
 #[tauri::command]
 fn set_project_account(app: AppHandle, db: State<Db>, id: String, account: String) -> Result<bool, String> {
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
@@ -293,6 +293,10 @@ fn set_project_account(app: AppHandle, db: State<Db>, id: String, account: Strin
     with_db(&db, |c| db::set_setting(c, &db::account_key(&id), &account))?;
     project.account = Some(account).filter(|a| !a.is_empty());
     let Some(session) = running_orchestrator(&projects, &project) else { return Ok(false) };
+    // Already on it (Main login → Automatic while Main login has usage): a restart would only cut a turn short.
+    if tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into()) == now_on {
+        return Ok(false);
+    }
     restart_orchestrator(&app, &project, &session, &now_on, token.as_deref(), None)?;
     Ok(true)
 }
