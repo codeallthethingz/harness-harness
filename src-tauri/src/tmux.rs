@@ -55,14 +55,40 @@ fn tmux_ok(args: &[&str]) -> Result<(), String> {
 /// arrive as one prompt, then presses Enter. Changes no other tmux state: no pane is selected,
 /// resized or zoomed.
 pub fn send(pane: &str, text: &str) -> Result<(), String> {
-    if !pane.strip_prefix('%').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
-        return Err("This session is not running in tmux.".into());
-    }
+    check_pane(pane)?;
     let buffer = "harness-send";
     tmux_ok(&["set-buffer", "-b", buffer, "--", text])?;
     // -d deletes the buffer once pasted; -p pastes it bracketed.
     tmux_ok(&["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane])?;
     tmux_ok(&["send-keys", "-t", pane, "Enter"])
+}
+
+fn check_pane(pane: &str) -> Result<(), String> {
+    if !pane.strip_prefix('%').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("This session is not running in tmux.".into());
+    }
+    Ok(())
+}
+
+/// Whether the tmux pane `pane` (`%<number>`) shows one of Claude Code's choice prompts, a question or a
+/// permission prompt, where typed text and Enter would answer it. An error when the pane is gone.
+/// shortcut: read from the screen: a selected numbered choice (`❯ 1.`) with "Esc to cancel" in the last
+/// 4 lines or a "Do you want to" line; a prompt Claude Code rewords is missed and the message is sent at once.
+pub fn prompting(pane: &str) -> Result<bool, String> {
+    check_pane(pane)?;
+    let out = tmux(&["capture-pane", "-p", "-t", pane])?;
+    if !out.status.success() {
+        return Err("The Orchestrator's terminal has closed.".into());
+    }
+    let screen = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = screen.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let choice = lines.iter().any(|l| {
+        l.strip_prefix('❯')
+            .and_then(|r| r.trim_start().split_once('.'))
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let footer = lines[lines.len().saturating_sub(4)..].iter().any(|l| l.contains("Esc to cancel"));
+    Ok(choice && (footer || lines.iter().any(|l| l.starts_with("Do you want to"))))
 }
 
 /// The `session_…` ID if `text` is `session_<letters and digits>` or `https://claude.ai/code/` and that,
