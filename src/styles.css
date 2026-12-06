@@ -1484,6 +1484,33 @@ li.muted,
   font-weight: 600;
 }
 
+.update-notes {
+  padding: 0 4px;
+  text-align: center;
+  color: var(--fg);
+  vertical-align: middle;
+  line-height: 1;
+}
+
+/* Long lists scroll inside the dialog, so its buttons stay in reach. */
+.whats-new {
+  max-height: 50vh;
+  overflow-y: auto;
+  margin-bottom: 12px;
+}
+
+.whats-new h3 {
+  margin: 8px 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.whats-new ul {
+  margin: 0;
+  padding-left: 20px;
+  line-height: 1.5;
+}
+
 .update-failed {
   color: var(--error);
 }
@@ -1643,6 +1670,7 @@ li.muted,
 
   .more,
   .remove,
+  .update-notes,
   .nav-open-button {
     min-width: 44px;
   }

@@ -2533,9 +2533,52 @@ type UpdateReport = {
   version: string;
   status:
     | { state: "unchecked" | "checking" | "up_to_date" | "dev" }
-    | { state: "downloading" | "ready"; version: string }
+    | { state: "downloading"; version: string }
+    // notes: what is new in each version after the running one, newest first; empty when the releases say nothing.
+    | { state: "ready"; version: string; notes: ReleaseNotes[] }
     | { state: "failed"; reason: string };
 };
+
+type ReleaseNotes = { version: string; items: string[] };
+
+// Plain text from the release pages (see whats_new in update.rs), never rendered as HTML or Markdown.
+function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
+  return (
+    <div className="whats-new">
+      {notes.map((n) => (
+        <section key={n.version}>
+          <h3>Version {n.version}</h3>
+          <ul>
+            {n.items.map((item, i) => (
+              <li key={i}>{item}</li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+function WhatsNewDialog({ version, notes, onClose }: { version: string; notes: ReleaseNotes[]; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  // Focus goes back to the info button on close, as in SettingsForm.
+  const [before] = useState(() => document.activeElement as HTMLElement | null);
+  useEffect(() => {
+    dialog.current?.showModal();
+    return () => before?.focus();
+  }, [before]);
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="whats-new-title" onClose={onClose}>
+      <h2 id="whats-new-title">What's new in {version}</h2>
+      <WhatsNewList notes={notes} />
+      <div className="settings-row settings-actions">
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Close
+        </button>
+      </div>
+    </dialog>
+  );
+}
 
 // Restarting is left to the user, who may be typing in a terminal.
 function RestartToUpdate({ className }: { className?: string }) {
@@ -2570,6 +2613,7 @@ function Updates() {
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [asked, setAsked] = useState<string | null>(null);
+  const [showNotes, setShowNotes] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     // Not while hidden, so a phone in a pocket does not wake its radio.
@@ -2608,9 +2652,7 @@ function Updates() {
         ? "Up to date"
         : s.state === "downloading"
           ? `Downloading ${s.version}…`
-          : s.state === "ready"
-            ? `Version ${s.version} is ready${isRemote ? " on your Mac" : ""}`
-            : null);
+          : null);
   const action =
     s.state === "ready" ? (
       <RestartToUpdate className="update-restart" />
@@ -2620,16 +2662,34 @@ function Updates() {
       check("Check for updates")
     ) : null;
   const dot = <span aria-hidden="true"> · </span>;
+  const notes = s.state === "ready" ? s.notes : [];
+  const whatsNew = `What's new in ${s.state === "ready" ? s.version : ""}`;
   return (
     <>
       <div className="muted version">
         Harness {report.version}
         <span role="status">
-          {text && (
+          {failure === null && s.state === "ready" ? (
             <>
               {dot}
-              <span className={failure ? "update-failed" : s.state === "ready" ? "update-ready" : undefined}>{text}</span>
+              <span className="update-ready">Version {s.version}</span>
+              {notes.length > 0 && (
+                <button className="update-notes" aria-label={whatsNew} title={whatsNew} onClick={() => setShowNotes(true)}>
+                  <Icon>
+                    <circle cx="6" cy="6" r="5" />
+                    <path d="M6 5.5v3M6 3.5v0" />
+                  </Icon>
+                </button>
+              )}
+              <span className="update-ready"> is ready{isRemote && " on your Mac"}</span>
             </>
+          ) : (
+            text && (
+              <>
+                {dot}
+                <span className={failure ? "update-failed" : undefined}>{text}</span>
+              </>
+            )
           )}
         </span>
         {/* No dot before it: the underline marks it, and it may wrap to the next line. */}
@@ -2639,6 +2699,7 @@ function Updates() {
         <dialog ref={dialog} className="connect" aria-labelledby="update-title" onClose={() => setAsked(s.version)}>
           <h2 id="update-title">Harness {s.version} is ready{isRemote && " on your Mac"}</h2>
           <p>{isRemote ? "Restart it now?" : "Restart Harness now to use it?"} Your sessions keep running.</p>
+          {s.notes.length > 0 && <WhatsNewList notes={s.notes} />}
           <div className="settings-row settings-actions">
             <button className="close" onClick={() => dialog.current?.close()}>
               Later
@@ -2646,6 +2707,9 @@ function Updates() {
             <RestartToUpdate className="close" />
           </div>
         </dialog>
+      )}
+      {showNotes && s.state === "ready" && (
+        <WhatsNewDialog version={s.version} notes={s.notes} onClose={() => setShowNotes(false)} />
       )}
     </>
   );
