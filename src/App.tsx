@@ -3227,7 +3227,7 @@ function readSelection(): { project: string | null; view: View | null } {
   }
 }
 
-// The phone layout (see styles.css) shows one of two levels: the sidebar, or the main area full-screen.
+// The phone layout (see styles.css) shows the main area full-screen, with the sidebar as a drawer over it.
 const phoneLayout = matchMedia("(max-width: 700px)");
 
 export default function App() {
@@ -3261,17 +3261,31 @@ export default function App() {
   const viewNow = useRef(view);
   viewNow.current = view;
   const newFocus = useRefocus();
-  // The phone layout's second level. Opening it pushes a history entry, so Back, on screen or the phone's own, pops it.
-  const [mainShown, setMainShown] = useState(false);
+  // The phone layout's drawer. Opening it pushes a history entry, so the phone's Back pops it and closing pops it too.
+  // It starts open when there is no session to show, so the phone does not open on an empty screen.
+  const [navOpen, setNavOpen] = useState(() => phoneLayout.matches && !saved.view);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const navButtonRef = useRef<HTMLButtonElement>(null);
+  const navWasOpen = useRef(false);
   useEffect(() => {
-    const back = () => setMainShown(false);
+    // Not again when the entry is already there: after a reload, or React's second development mount.
+    if (navOpen && !history.state?.nav) history.pushState({ nav: true }, "");
+    const back = () => setNavOpen(false);
     window.addEventListener("popstate", back);
     return () => window.removeEventListener("popstate", back);
   }, []);
-  const showMain = () => {
-    if (!phoneLayout.matches || mainShown) return;
-    history.pushState(null, "");
-    setMainShown(true);
+  useEffect(() => {
+    if (navOpen) sidebarRef.current?.focus();
+    else if (navWasOpen.current) navButtonRef.current?.focus();
+    navWasOpen.current = navOpen;
+  }, [navOpen]);
+  const openNav = () => {
+    if (!phoneLayout.matches || navOpen) return;
+    history.pushState({ nav: true }, "");
+    setNavOpen(true);
+  };
+  const closeNav = () => {
+    if (navOpen) history.back();
   };
 
   // Capture phase on the window, so the shortcut works inside a terminal and never reaches xterm.
@@ -3703,8 +3717,18 @@ export default function App() {
   }
 
   return (
-    <div className={mainShown ? "app main-shown" : "app"}>
-      <aside className="sidebar">
+    <div className={navOpen ? "app nav-open" : "app"}>
+      <aside
+        id="nav"
+        className="sidebar"
+        ref={sidebarRef}
+        tabIndex={-1}
+        aria-label="Projects and sessions"
+        onKeyDown={(e) => {
+          // Fields, lists and menus in the drawer take Escape first (they preventDefault); a dialog closes itself.
+          if (e.key === "Escape" && !e.defaultPrevented && !(e.target as Element).closest("dialog")) closeNav();
+        }}
+      >
         <div className="sidebar-top">
           {creating ? (
             <NameField
@@ -3744,7 +3768,7 @@ export default function App() {
               onView={(v) => {
                 setSelectedId(p.id);
                 setView(v);
-                showMain();
+                closeNav();
               }}
               onRename={(name) => mutate("rename_project", { id: p.id, name })}
               onArchive={() =>
@@ -3813,10 +3837,18 @@ export default function App() {
           <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={(s) => setRelevantPrsOnly(s.relevant_prs_only)} />
         )}
       </aside>
+      {navOpen && <div className="nav-backdrop" onClick={closeNav} />}
       <main className="main">
         <div className="main-bar">
-          <button className="back" onClick={() => history.back()}>
-            ‹ Back
+          <button
+            ref={navButtonRef}
+            className="nav-open-button"
+            aria-label="Projects and sessions"
+            aria-controls="nav"
+            aria-expanded={navOpen}
+            onClick={openNav}
+          >
+            ☰
           </button>
           <span className="main-title">
             {!view || !viewRow

@@ -1424,16 +1424,17 @@ li.muted {
   height: 8em;
 }
 
-/* The terminal key bar and the main area's Back bar exist on the phone layout only. */
+/* The terminal key bar, the main area's top bar and the drawer's backdrop exist on the phone layout only. */
 .keybar,
-.main-bar {
+.main-bar,
+.nav-backdrop {
   display: none;
 }
 
-/* Phone layout: one column at two levels, the sidebar or (.main-shown) the main area full-screen,
-   both in one grid cell. visibility, not display, hides the other level, so the sidebar keeps its
-   scroll position and a hidden terminal keeps its size. Touch targets at least 44px, text at least
-   14px, and inputs 16px so the browser does not zoom on focus. */
+/* Phone layout: the main area full-screen, and the sidebar (.nav-open) a drawer over it from the left,
+   all in one grid cell. visibility, not display, hides the closed drawer, so it keeps its scroll
+   position and is out of the tab order and the accessibility tree. Touch targets at least 44px, text
+   at least 14px, and inputs 16px so the browser does not zoom on focus. */
 @media (max-width: 700px) {
   .app {
     display: grid;
@@ -1443,19 +1444,37 @@ li.muted {
   }
 
   .sidebar,
-  .main {
+  .main,
+  .nav-backdrop {
     grid-area: 1 / 1;
     min-height: 0;
   }
 
+  /* Above the terminal's layers (z-index 11). transform: none when open, as a transform would make the
+     drawer the containing block of its position: fixed menus. visibility waits for the slide out only on
+     close; on open it turns visible at once, so focus can move in. */
   .sidebar {
-    width: auto;
-    border-right: 0;
+    z-index: 13;
+    justify-self: start;
+    width: min(320px, 85vw);
+    box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
+    transition: transform 200ms ease;
   }
 
-  .app.main-shown .sidebar,
-  .app:not(.main-shown) .main {
+  .app:not(.nav-open) .sidebar {
     visibility: hidden;
+    transform: translateX(-100%);
+    transition: transform 200ms ease, visibility 0s 200ms;
+  }
+
+  .sidebar:focus {
+    outline: none;
+  }
+
+  .nav-backdrop {
+    z-index: 12;
+    display: block;
+    background: rgb(0 0 0 / 0.3);
   }
 
   /* The project dialogs live in <main> but open from the sidebar. */
@@ -1492,7 +1511,7 @@ li.muted {
 
   .more,
   .remove,
-  .back {
+  .nav-open-button {
     min-width: 44px;
   }
 
@@ -1547,6 +1566,13 @@ li.muted {
 
   .help:focus + .tip {
     display: block;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sidebar,
+    .app:not(.nav-open) .sidebar {
+      transition: none;
+    }
   }
 
   /* App.tsx puts the menu to the right of the sidebar, which here is off the screen. */
