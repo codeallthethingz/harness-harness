@@ -5,6 +5,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import rehypeRaw from "rehype-raw";
+import rehypeSanitize from "rehype-sanitize";
 import { createLowlight, common } from "lowlight";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
@@ -196,10 +198,12 @@ const TOOL_FAMILY: Record<string, string> = {
   Agent: "agent", Task: "agent", SendMessage: "agent", Skill: "agent", TaskCreate: "agent", TaskUpdate: "agent",
 };
 
-// Files and transcripts are untrusted: raw HTML stays text (react-markdown's default without
-// rehype-raw), an image shows as its alt text so nothing remote loads, and only http(s) links do
-// anything, opening in the default browser instead of the app window.
+// Files and transcripts keep raw HTML as text (react-markdown's default without rehype-raw). A pull
+// request description renders its HTML through rehype-sanitize's GitHub allow-list. Either way an
+// image shows as its alt text so nothing remote loads, and only http(s) links do anything, opening
+// in the default browser instead of the app window.
 const MD_PLUGINS = [remarkGfm];
+const MD_HTML_PLUGINS = [rehypeRaw, rehypeSanitize];
 
 // Syntax colouring as a tree turned into React elements, so no HTML string is ever injected.
 const lowlight = createLowlight(common);
@@ -224,10 +228,10 @@ const MD_COMPONENTS: Components = {
     ),
 };
 
-function Markdown({ text }: { text: string }) {
+function Markdown({ text, html }: { text: string; html?: boolean }) {
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={MD_PLUGINS} components={MD_COMPONENTS}>{text}</ReactMarkdown>
+      <ReactMarkdown remarkPlugins={MD_PLUGINS} rehypePlugins={html ? MD_HTML_PLUGINS : undefined} components={MD_COMPONENTS}>{text}</ReactMarkdown>
     </div>
   );
 }
@@ -486,7 +490,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
   const files = useMemo(() => parseDiff(diff), [diff]);
   // HTML comments come from description templates; the renderer would show them as text.
   const body = pr !== null && typeof pr === "object" ? pr.body.replace(/<!--[\s\S]*?-->/g, "").trim() : "";
-  const description = useMemo(() => body && <Markdown text={body} />, [body]);
+  const description = useMemo(() => body && <Markdown text={body} html />, [body]);
   const [asking, setAsking] = useState(false);
   const [sent, setSent] = useState(false);
   const requestButton = useRef<HTMLButtonElement>(null);
