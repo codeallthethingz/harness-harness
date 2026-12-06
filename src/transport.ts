@@ -119,7 +119,8 @@ export function checkConnection(trigger = "other"): Promise<void> {
       });
     goodSinceFailure = 0;
     if (!reachable) return;
-    if (now - failingSince < 6000) {
+    // A check while hidden can fail because the phone cut a background app's network; the page says so only once shown.
+    if (now - failingSince < 6000 || document.hidden) {
       clearTimeout(retry);
       retry = setTimeout(() => document.hidden || checkConnection("retry timer"), 2000);
       return;
@@ -141,9 +142,10 @@ if (isRemote) {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return record("hidden", "polls paused"), void (visible = new Promise((r) => (show = r)));
     record("visible");
-    // A phone's network can die in the background (the terminal sockets close a few seconds after it is hidden):
-    // commands sent before now may never be answered, and they hold the connections the check needs.
-    if (reachable && waiting.size) {
+    // A phone's network can die in the background, and a terminal socket closing says it did: commands sent before
+    // now may never be answered, and they hold the connections the check needs. The page reloads once the Mac answers,
+    // so cancelling them loses nothing; otherwise they may still be answered, a user's action among them.
+    if (reachable && stale && waiting.size) {
       record("commands cancelled", `${waiting.size} still waiting when the page became visible`, { ctx: state() });
       calls.abort();
       calls = new AbortController();
