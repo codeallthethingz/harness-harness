@@ -8,9 +8,40 @@ terminal, its sub-agents, and the repositories' pull requests, branches and file
 It is built with [Tauri 2](https://v2.tauri.app/): a React + TypeScript front end in `src/` and a
 Rust back end in `src-tauri/`.
 
-## Prerequisites
+## Install
 
-Harness runs on macOS and Linux, not Windows.
+Releases are built for Macs with Apple Silicon. On an Intel Mac or on Linux, build from source
+(below). Harness does not run on Windows.
+
+1. Download `Harness_<version>_aarch64.dmg` from the
+   [latest release](https://github.com/codeallthethingz/harness-harness/releases/latest).
+2. Open the `.dmg` and drag Harness to Applications.
+3. In Terminal, run `xattr -cr /Applications/Harness.app`. The app is not signed with an Apple
+   developer certificate, so macOS blocks it after download until you do this.
+4. Open Harness.
+
+It needs `tmux`, `claude`, `git` and `gh` (signed in) installed, and Tailscale for phone access.
+It looks for them on the `PATH` your login shell sets up, as a Terminal window would.
+
+### Updates
+
+An installed Harness updates itself. A few seconds after it starts, and every six hours, it asks
+GitHub for this repository's latest release. When that is newer than itself, it downloads the
+release's `.dmg`, checks it, and puts the app inside in place of the installed one. The version
+line at the bottom of the sidebar then says the new version is ready and shows a "Restart to
+update" button; the new version also runs from the next start. "Check for updates" on the same
+line asks GitHub straight away.
+
+Before the app inside replaces the installed one, Harness checks that the download matches the
+checksum GitHub lists for it, that it contains `Harness.app` with this app's bundle identifier and
+the release's version, and that its code signature is intact (`codesign --verify --deep --strict`).
+There is no signature of our own: the download is trusted because GitHub serves it over HTTPS from
+this repository's releases. Anyone who can publish a release here can put any app on every Mac
+running Harness.
+
+## Build from source
+
+Harness builds on macOS and Linux.
 
 - **Rust** (stable) with `cargo`, from [rustup.rs](https://rustup.rs/). Add `~/.cargo/bin` to your
   `PATH` if `cargo` is not found.
@@ -20,53 +51,26 @@ Harness runs on macOS and Linux, not Windows.
   [Tauri's prerequisites](https://v2.tauri.app/start/prerequisites/).
 - `tmux`, `claude`, `git` and `gh` (signed in) on the app's `PATH`.
 
-## Run
-
 ```sh
 npm install
-./start.sh
+cargo tauri dev
 ```
 
-`start.sh` runs `cargo tauri dev` in the background and logs to `$TMPDIR/harness-dev.log`. Closing
-the window stops it. The first build takes several minutes. For a release bundle run
-`cargo tauri build` (output in `src-tauri/target/release/bundle/`).
+The first build takes several minutes. For a release bundle run `cargo tauri build` (output in
+`src-tauri/target/release/bundle/`). A development build never updates itself, and it uses the
+same data as an installed Harness on the same computer.
 
 ## Releasing
 
-To publish version 0.2.0, from an up-to-date `main`:
+To publish version 0.4.0, from an up-to-date `main`:
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
-GitHub Actions builds `Harness_0.2.0_aarch64.dmg` (Apple Silicon only) and attaches it to a new
-release on this repository's Releases page. The version comes from the tag; nothing needs editing
-first.
-
-An installed Harness updates itself. A few seconds after it starts, and every six hours, it asks
-GitHub for this repository's latest release. When that is newer than itself, it downloads the
-release's `.dmg`, checks it, and puts the app inside in place of the installed one; a "Restart to
-update" button then appears in the sidebar, and the new version also runs from the next start.
-Settings shows the version and a "Check for updates" button. A development build never updates
-itself.
-
-Before the app inside replaces the installed one, Harness checks that the download matches the
-checksum GitHub lists for it, that it contains `Harness.app` with this app's bundle identifier and
-the release's version, and that its code signature is intact (`codesign --verify --deep --strict`).
-There is no signature of our own: the download is trusted because GitHub serves it over HTTPS from
-this repository's releases. Anyone who can publish a release here can put any app on every Mac
-running Harness.
-
-The app is not signed with an Apple developer certificate, so macOS blocks it after download. To
-install it:
-
-1. Open the `.dmg` and drag Harness to Applications.
-2. In Terminal, run `xattr -cr /Applications/Harness.app`.
-3. Open Harness.
-
-It needs `tmux`, `claude`, `git` and `gh` (signed in) installed, and Tailscale for phone access.
-It looks for them on the `PATH` your login shell sets up, as a Terminal window would. It uses the
-same data as a development build on the same Mac.
+GitHub Actions builds `Harness_0.4.0_aarch64.dmg` (Apple Silicon only) and attaches it to a new
+release on this repository's [Releases page](https://github.com/codeallthethingz/harness-harness/releases).
+The version comes from the tag; nothing needs editing first.
 
 ## Where the data lives
 
