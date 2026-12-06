@@ -17,7 +17,8 @@ jobs:
     name: Type-check
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # No Rust build or cargo check: on Linux Tauri needs the WebKitGTK system packages and takes several minutes.
+    # No Rust compile here: on Linux Tauri needs the WebKitGTK system packages and takes several minutes. release.yml compiles
+    # the Rust code on macOS for pull requests that change it.
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
