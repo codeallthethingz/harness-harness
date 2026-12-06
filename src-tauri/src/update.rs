@@ -1,6 +1,6 @@
 //! Keeps an installed Harness up to date: a few seconds after start and every 10 seconds, asks GitHub for this
-//! repository's latest release and, when it is newer, downloads its .dmg and puts the app inside in place of the
-//! installed one. The new version runs from the next start, or at once when the user clicks Restart.
+//! repository's latest release and, when it is newer, says so. Only when the user clicks the upgrade button does it
+//! download that release's .dmg, put the app inside in place of the installed one, and restart into it.
 //!
 //! There is no signature of our own on a release: the download is trusted because GitHub serves it over HTTPS from
 //! this repository's releases, and its checksum matches the one GitHub lists for it. Anyone who can publish a release
@@ -14,7 +14,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
 
@@ -33,7 +33,6 @@ const DOWNLOADS: &str = "https://github.com/codeallthethingz/harness-harness/rel
 const IDENTIFIER: &str = "dev.harness.desktop";
 const FIRST_CHECK: Duration = Duration::from_secs(5);
 const RECHECK: Duration = Duration::from_secs(10);
-const RETRY: Duration = Duration::from_secs(10 * 60);
 /// Bytes; the .dmg is about 5 MB.
 const MAX_DMG: &str = "200000000";
 
@@ -44,16 +43,13 @@ pub enum State {
     Unchecked,
     Checking,
     UpToDate,
-    Downloading { version: String },
-    /// Installed; it runs from the next start. `notes` lists what is new since the running version, newest first.
-    /// `busy` while a newer one is looked for or installed over it; `failed` is when that last failed.
-    Ready {
-        version: String,
-        notes: Vec<Notes>,
-        busy: bool,
-        #[serde(skip_serializing)]
-        failed: Option<Instant>,
-    },
+    /// Newer than the running version, not downloaded. `notes` lists what is new since the running version, newest
+    /// first; `failed` is why the last click or check could not finish.
+    Available { version: String, notes: Vec<Notes>, failed: Option<String> },
+    /// Downloading and installing, after a click on the upgrade button.
+    Updating { version: String },
+    /// Installed; quitting to open it.
+    Restarting { version: String },
     Failed { reason: String },
     Dev,
 }
@@ -71,8 +67,10 @@ pub struct Notes {
 #[derive(Default)]
 pub struct Updates(Mutex<State>);
 
-/// Held for the whole of each update, and by `restart` from then on, so Harness never quits in the middle of one.
-static WORK: Mutex<()> = Mutex::new(());
+/// Held while the new version is copied and swapped in, and by the Exit hook from then on, so quitting never leaves half of it.
+static SWAP: Mutex<()> = Mutex::new(());
+/// One look at GitHub at a time, so the notes of a newly found version are fetched once.
+static LOOKING: Mutex<()> = Mutex::new(());
 
 /// What Settings and the sidebar show.
 #[derive(serde::Serialize)]
@@ -90,7 +88,7 @@ pub fn report(app: &AppHandle) -> Report {
     Report { version: app.package_info().version.to_string(), status: lock(app).clone() }
 }
 
-/// Every `RECHECK`, for as long as the app runs, looks for a newer version without showing it, and updates when there is one.
+/// Every `RECHECK`, for as long as the app runs, looks for a newer version without showing the check itself.
 pub fn start(app: AppHandle) {
     if cfg!(debug_assertions) {
         *lock(&app) = State::Dev;
@@ -98,97 +96,115 @@ pub fn start(app: AppHandle) {
     }
     std::thread::spawn(move || {
         std::thread::sleep(FIRST_CHECK);
-        let mut tried: Option<Instant> = None;
         loop {
-            // After a failed update, retried at most once per RETRY, timed from this loop's own last attempt.
-            let wait = match *lock(&app) {
-                State::Unchecked | State::UpToDate => false,
-                State::Failed { .. } => tried.is_some_and(|t| t.elapsed() < RETRY),
-                State::Ready { busy, failed, .. } => busy || failed.is_some_and(|t| t.elapsed() < RETRY),
-                _ => true,
-            };
-            if !wait && newer(&app) {
-                tried = Some(Instant::now());
-                check(&app);
+            if matches!(*lock(&app), State::Unchecked | State::UpToDate | State::Failed { .. } | State::Available { .. }) {
+                look(&app, true);
             }
             std::thread::sleep(RECHECK);
         }
     });
 }
 
-/// Starts a check on its own thread, unless one is running, and returns at once. With an update already installed,
-/// that one stays ready, and its button shown, whatever the check finds.
+/// Starts a check on its own thread, unless one is running or an update is under way, and returns at once. A version
+/// already found keeps its button shown while the check runs.
 pub fn check(app: &AppHandle) {
     {
         let mut state = lock(app);
         match &mut *state {
-            State::Dev | State::Checking | State::Downloading { .. } | State::Ready { busy: true, .. } => return,
-            State::Ready { busy, .. } => *busy = true,
+            State::Dev | State::Checking | State::Updating { .. } | State::Restarting { .. } => return,
+            State::Available { .. } => {}
             other => *other = State::Checking,
         }
     }
     let app = app.clone();
-    std::thread::spawn(move || {
-        let _work = WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let result = update(&app);
-        if let Err(reason) = &result {
-            eprintln!("Harness could not update itself: {reason}");
+    std::thread::spawn(move || look(&app, false));
+}
+
+/// Asks GitHub whether a newer version exists and shows the answer. `quiet`, for the background check, leaves the
+/// state as it is when GitHub cannot be reached.
+fn look(app: &AppHandle, quiet: bool) {
+    let _one = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
+    let found = latest(app);
+    let shown = match &*lock(app) {
+        State::Available { version, .. } => Some(version.clone()),
+        _ => None,
+    };
+    // Only for a version not shown yet, and before taking the lock: GitHub's API allows 60 requests an hour.
+    let new_notes = match &found {
+        Ok(Some(version)) if shown.as_ref() != Some(version) => notes(app, version),
+        _ => Vec::new(),
+    };
+    let mut state = lock(app);
+    *state = match (found, std::mem::take(&mut *state)) {
+        // A click started an update while GitHub was asked.
+        (_, s @ (State::Updating { .. } | State::Restarting { .. } | State::Dev)) => s,
+        (Ok(Some(found)), State::Available { version, notes, failed }) if found == version => {
+            State::Available { version, notes, failed: failed.filter(|_| quiet) }
         }
-        // Fetched before taking the lock: it asks GitHub.
-        let new_notes = match &result {
-            Ok(Some(version)) => notes(&app, version),
-            _ => Vec::new(),
-        };
-        let mut state = lock(&app);
-        *state = match (result, std::mem::take(&mut *state)) {
-            (Ok(Some(version)), _) => State::Ready { version, notes: new_notes, busy: false, failed: None },
-            (result, State::Ready { version, notes, .. }) => {
-                State::Ready { version, notes, busy: false, failed: result.err().map(|_| Instant::now()) }
-            }
-            (Ok(None), _) => State::UpToDate,
-            (Err(reason), _) => State::Failed { reason },
-        };
-    });
+        (Ok(Some(version)), _) => State::Available { version, notes: new_notes, failed: None },
+        (Ok(None), _) => State::UpToDate,
+        (Err(_), s) if quiet => s,
+        (Err(reason), State::Available { version, notes, .. }) => State::Available { version, notes, failed: Some(reason) },
+        (Err(reason), _) => State::Failed { reason },
+    };
 }
 
-/// Quits and opens the installed app, which is now the new version. Through the normal exit, so the Exit hook in
+/// Downloads and installs the newest version, then quits and opens it. Through the normal exit, so the Exit hook in
 /// main.rs runs first; Tauri then relaunches the bundle at the path this process started from with `open -n`.
-/// Waits first for an update under way, up to its download's time limit, and restarts into whichever version is then installed.
-pub fn restart(app: &AppHandle) -> Result<(), String> {
-    // Never released, so no update starts before the relaunch.
-    let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
-    if !matches!(*lock(app), State::Ready { .. }) {
-        return Err("No new version is installed yet.".into());
+/// A click while an update is under way, from the Mac or the phone, leaves that one to finish.
+pub fn install(app: &AppHandle) -> Result<(), String> {
+    let before = {
+        let mut state = lock(app);
+        let State::Available { version, .. } = &*state else {
+            return match *state {
+                State::Updating { .. } | State::Restarting { .. } => Ok(()),
+                _ => Err("No newer version was found.".into()),
+            };
+        };
+        let updating = State::Updating { version: version.clone() };
+        std::mem::replace(&mut *state, updating)
+    };
+    match update(app) {
+        Ok(version) => {
+            *lock(app) = State::Restarting { version };
+            app.request_restart();
+            Ok(())
+        }
+        Err(reason) => {
+            eprintln!("Harness could not update itself: {reason}");
+            if let State::Available { version, notes, .. } = before {
+                *lock(app) = State::Available { version, notes, failed: Some(reason.clone()) };
+            }
+            Err(reason)
+        }
     }
-    std::mem::forget(work);
-    app.request_restart();
-    Ok(())
 }
 
-/// Whether the release page redirects to a newer version than the installed one; no on any failure or unexpected answer.
-fn newer(app: &AppHandle) -> bool {
+/// Called by the Exit hook: waits for a swap under way and keeps any other from starting.
+pub fn hold() {
+    std::mem::forget(SWAP.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// The latest release's version, when it is newer than the running one. The release web page, which redirects to it.
+fn latest(app: &AppHandle) -> Result<Option<String>, String> {
     let args = ["--no-location", "--max-time", "5", "--output", "/dev/null", "--write-out", "%{redirect_url}", LATEST_PAGE];
-    let Ok(target) = curl(&args) else { return false };
-    let installed = installed_version(app);
-    std::str::from_utf8(&target)
+    let target = curl(&args)?;
+    let tag = std::str::from_utf8(&target)
         .ok()
         .and_then(|t| t.strip_prefix(TAGS))
-        .and_then(|tag| parse(tag.strip_prefix('v').unwrap_or(tag)))
-        .is_some_and(|latest| latest > installed)
+        .ok_or("GitHub's release page did not name the latest version.")?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    let latest = parse(version).ok_or_else(|| format!("The latest release, \"{tag}\", is not named as a version."))?;
+    Ok((latest > running(app)).then(|| version.to_string()))
 }
 
-/// The version waiting for a restart, if there is one, else the running version.
-fn installed_version(app: &AppHandle) -> [u64; 3] {
-    let running = &app.package_info().version;
-    let running = [running.major, running.minor, running.patch];
-    match &*lock(app) {
-        State::Ready { version, .. } => parse(version).unwrap_or(running),
-        _ => running,
-    }
+fn running(app: &AppHandle) -> [u64; 3] {
+    let v = &app.package_info().version;
+    [v.major, v.minor, v.patch]
 }
 
-/// The installed version, if a newer one was installed; None when this one is the latest.
-fn update(app: &AppHandle) -> Result<Option<String>, String> {
+/// Installs the latest release in place of the running app, whose files stay open until it quits; returns its version.
+fn update(app: &AppHandle) -> Result<String, String> {
     let installed = bundle()?;
     let answer = curl(&["--max-time", "30", "--header", "Accept: application/vnd.github+json", LATEST])?;
     let release: serde_json::Value =
@@ -196,8 +212,8 @@ fn update(app: &AppHandle) -> Result<Option<String>, String> {
     let tag = release["tag_name"].as_str().unwrap_or_default();
     let version = tag.strip_prefix('v').unwrap_or(tag);
     let latest = parse(version).ok_or_else(|| format!("The latest release, \"{tag}\", is not named as a version."))?;
-    if latest <= installed_version(app) {
-        return Ok(None);
+    if latest <= running(app) {
+        return Err("No newer version was found.".into());
     }
     let parent = installed.parent().ok_or("Harness is not in a folder.")?;
     if !writable(parent) || !writable(&installed) {
@@ -217,12 +233,6 @@ fn update(app: &AppHandle) -> Result<Option<String>, String> {
         .filter(|u| u.starts_with(DOWNLOADS))
         .ok_or_else(|| format!("Version {version}'s download is not on this project's release page."))?;
 
-    {
-        let mut state = lock(app);
-        if !matches!(*state, State::Ready { .. }) {
-            *state = State::Downloading { version: version.into() };
-        }
-    }
     let mut scratch = Scratch::new()?;
     let dmg = scratch.dir.join("Harness.dmg");
     let dmg_arg = dmg.to_str().ok_or("The temporary folder's name is not text.")?;
@@ -262,11 +272,10 @@ fn update(app: &AppHandle) -> Result<Option<String>, String> {
     let pid = std::process::id();
     let staged = parent.join(format!("{name}.new-{pid}"));
     let old = parent.join(format!("{name}.old-{pid}"));
+    let _swap = SWAP.lock().unwrap_or_else(|e| e.into_inner());
     let _ = std::fs::remove_dir_all(&staged);
     scratch.staged = Some(staged.clone());
     run(Command::new("/usr/bin/ditto").arg(&new).arg(&staged)).map_err(|e| format!("Could not copy version {version}: {e}"))?;
-    // A copy an earlier update in this process could not remove would make the first rename fail.
-    let _ = std::fs::remove_dir_all(&old);
     std::fs::rename(&installed, &old).map_err(|e| format!("Could not move the installed Harness aside: {e}"))?;
     if let Err(e) = std::fs::rename(&staged, &installed) {
         let _ = std::fs::rename(&old, &installed);
@@ -278,14 +287,13 @@ fn update(app: &AppHandle) -> Result<Option<String>, String> {
     if let Err(e) = std::fs::remove_dir_all(&old) {
         eprintln!("Harness could not remove the previous version at {}: {e}", old.display());
     }
-    Ok(Some(version.into()))
+    Ok(version.into())
 }
 
 /// The "What's new" items of each release after the running version up to `new`, newest first. Empty when GitHub
 /// cannot be reached or no release has the section: the notes are never a reason for an update to fail.
 fn notes(app: &AppHandle, new: &str) -> Vec<Notes> {
-    let running = &app.package_info().version;
-    let (running, Some(new)) = ([running.major, running.minor, running.patch], parse(new)) else { return Vec::new() };
+    let (running, Some(new)) = (running(app), parse(new)) else { return Vec::new() };
     let Ok(answer) = curl(&["--max-time", "30", "--header", "Accept: application/vnd.github+json", RELEASES]) else {
         return Vec::new();
     };

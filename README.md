@@ -25,13 +25,17 @@ It looks for them on the `PATH` your login shell sets up, as a Terminal window w
 
 ### Updates
 
-An installed Harness updates itself. A few seconds after it starts, and every 10 seconds, it asks
-GitHub for this repository's latest release. When that is newer than itself, it downloads the
-release's `.dmg`, checks it, and puts the app inside in place of the installed one. The version
-line at the bottom of the sidebar then shows a button with the new version number, which
-restarts Harness into it; the new version also runs from the next start. It keeps asking while that
-button shows: when an even newer release comes out, it replaces the one waiting, and the button shows
-the newer number. "Check for updates" on the same line asks GitHub straight away.
+An installed Harness keeps itself up to date. A few seconds after it starts, and every 10 seconds,
+it asks GitHub for this repository's latest release. When that is newer than itself, the version
+line at the bottom of the sidebar shows a button with the new version number, and a "?" that lists
+what is new. Nothing is downloaded yet. It keeps asking while that button shows: when an even newer
+release comes out, the button shows the newer number. "Check for updates" on the same line asks
+GitHub straight away.
+
+Clicking the button, on the Mac or on your phone, downloads the newest release's `.dmg`, checks it,
+puts the app inside in place of the installed one, and restarts Harness into it. If any step
+fails, Harness keeps running the version it has, the reason shows on the version line, and the
+button stays so a click tries again.
 
 Before the app inside replaces the installed one, Harness checks that the download matches the
 checksum GitHub lists for it, that it contains `Harness.app` with this app's bundle identifier and
