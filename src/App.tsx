@@ -848,10 +848,11 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const mergeAt = (head: string) => {
     setMerge("merging");
     setMergeError(null);
-    invoke<string>("merge_pull_request", { cwd, number, head }).then(
-      (note) => {
+    invoke<{ reviewer: string; note: string }>("merge_pull_request", { cwd, number, head }).then(
+      ({ reviewer, note }) => {
+        // The session is told only about the clean-up; the reviewer step is the user's.
         if (pr !== null && typeof pr === "object") queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, note);
-        setMergeNote(note);
+        setMergeNote([reviewer, note].filter(Boolean).join(" "));
         setMerge("merged");
       },
       (e) => {
