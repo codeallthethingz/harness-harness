@@ -225,7 +225,7 @@ fn new_remote_token(app: AppHandle, db: State<Db>) -> Result<remote::Status, Str
     remote::refresh(&app)
 }
 
-/// The running version, for the sidebar; on the phone too, unlike `update_status`.
+/// The running version. The page no longer calls it: `update_status` carries the version too, on the phone as well.
 #[tauri::command]
 fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
@@ -236,7 +236,7 @@ fn update_status(app: AppHandle) -> update::Report {
     update::report(&app)
 }
 
-/// Starts a check unless one is running; Settings follows it with `update_status`.
+/// Starts a check unless one is running; the sidebar's version line follows it with `update_status`.
 #[tauri::command]
 fn check_for_updates(app: AppHandle) -> update::Report {
     update::check(&app);
