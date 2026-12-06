@@ -644,6 +644,7 @@ fn main() {
             // Detach every tmux client; the tmux sessions themselves keep running.
             if let RunEvent::Exit = event {
                 app.state::<Terminals>().close_all();
+                remote::stop(app);
             }
         });
 }
