@@ -653,8 +653,13 @@ button.item {
   color: var(--muted);
 }
 
-li.muted {
+li.muted,
+.version {
   padding: 4px 16px;
+}
+
+.version {
+  font-size: 11px;
 }
 
 .main {

@@ -100,6 +100,7 @@ const REMOTE: &[&str] = &[
     "markdown_files",
     "read_markdown",
     "send_to_pane",
+    "app_version",
 ];
 
 pub struct Remote {

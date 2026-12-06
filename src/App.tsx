@@ -3410,6 +3410,7 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(saved.project);
   const [creating, setCreating] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [version, setVersion] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
   const [addError, setAddError] = useState<{ id: string; message: string } | null>(null);
@@ -3440,6 +3441,9 @@ export default function App() {
   const sidebarRef = useRef<HTMLElement>(null);
   const navButtonRef = useRef<HTMLButtonElement>(null);
   const navWasOpen = useRef(false);
+  useEffect(() => {
+    invoke<string>("app_version").then(setVersion, () => {});
+  }, []);
   useEffect(() => {
     // Not again when the entry is already there: after a reload, or React's second development mount.
     if (navOpen && !history.state?.nav) history.pushState({ nav: true }, "");
@@ -3970,6 +3974,7 @@ export default function App() {
             />
           ))}
         </ul>
+        {version && <p className="muted version">Harness {version}</p>}
         <section className="archived">
           <button
             className="disclosure"
