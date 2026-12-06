@@ -50,6 +50,8 @@ pub struct Agent {
     pub name: String,
     pub working: bool,
     closed: bool,
+    /// Whether its last assistant turn ran on Fable.
+    fable: bool,
     /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
     /// without `.jsonl`. None for a teammate whose transcript was not found.
     transcript: Option<String>,
@@ -122,6 +124,11 @@ fn is_recent(path: &Path, within: Duration) -> bool {
 
 fn is_fable(model: Option<&str>) -> bool {
     model.is_some_and(|m| m.to_lowercase().contains("fable"))
+}
+
+/// Whether the last assistant turn in `dir`'s transcript `t` (its path without `.jsonl`) ran on Fable.
+fn runs_fable(dir: &Path, t: &str) -> bool {
+    read_transcript(dir, t).is_some_and(|(model, ..)| is_fable(model.as_deref()))
 }
 
 /// The `projects/` child holding this session's transcript.
@@ -556,6 +563,7 @@ fn teammates(
             name: n.clone(),
             working: false,
             closed: true,
+            fable: dir.is_some_and(|d| runs_fable(d, &transcripts[n])),
             transcript: Some(transcripts[n].clone()),
             worktree: None,
             pane: None,
@@ -579,7 +587,8 @@ fn teammates(
                     .as_str()
                     .filter(|id| m["backendType"] == "tmux" && panes.is_some_and(|p| p.contains(*id)))
                     .map(String::from);
-                Some(Agent { name: name.to_string(), working, closed, transcript, worktree, pane })
+                let fable = transcript.as_deref().zip(dir).is_some_and(|(t, d)| runs_fable(d, t));
+                Some(Agent { name: name.to_string(), working, closed, fable, transcript, worktree, pane })
             })
             .chain(gone)
             .collect(),
@@ -639,11 +648,13 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     return None;
                 }
                 let name = m["description"].as_str().or(m["agentType"].as_str())?;
+                let transcript = format!("{id}/subagents/{stem}");
                 Some(Agent {
                     name: name.to_string(),
                     working: !closed,
                     closed,
-                    transcript: Some(format!("{id}/subagents/{stem}")),
+                    fable: runs_fable(dir, &transcript),
+                    transcript: Some(transcript),
                     worktree: if closed { None } else { worktree_in(&log) },
                     pane: None,
                 })
