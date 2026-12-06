@@ -147,6 +147,30 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
     },
     { passive: false, signal: touch.signal },
   );
+  // xterm finds what a phone keyboard typed (keyCode 229) by cutting the old textarea text out of the new, so when
+  // iOS rewrites earlier text (double-space to ". ", autocorrect) it resends the whole line. Send the edit instead:
+  // a backspace for each character from the first change on, then the new text. xterm keeps composition, paste and
+  // text from a key it handled itself (a space, say), which it has already sent when the browser fills the textarea.
+  let before = "";
+  let keyDown = false;
+  const own = { capture: true, signal: touch.signal };
+  el.addEventListener("keydown", (e) => (e.keyCode === 229 && !e.isComposing ? e.stopPropagation() : (keyDown = true)), own);
+  el.addEventListener("keyup", () => (keyDown = false), own);
+  el.addEventListener("beforeinput", () => (before = term.textarea!.value), own);
+  el.addEventListener(
+    "input",
+    (e) => {
+      const { isComposing, inputType } = e as InputEvent;
+      if (keyDown || isComposing || !/^(insert|delete)/.test(inputType) || /Composition|Paste|Drop|Drag|Cut/.test(inputType)) return;
+      e.stopPropagation();
+      const after = term.textarea!.value;
+      let same = 0;
+      while (same < before.length && before[same] === after[same]) same++;
+      const edit = "\x7f".repeat(before.length - same) + after.slice(same);
+      if (edit) term.input(edit);
+    },
+    own,
+  );
   const refit = () => {
     const d = el.offsetWidth > 0 && fit.proposeDimensions();
     if (d) term.resize(d.cols, d.rows);
