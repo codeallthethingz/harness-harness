@@ -1534,12 +1534,21 @@ li.muted,
     background: var(--bg);
   }
 
+  /* The project name gives way to the view's label, which stays whole. */
   .main-title {
+    display: flex;
+    gap: 6px;
+    min-width: 0;
+    margin: 0;
+    font-size: inherit;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+
+  .main-project {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
-    font-weight: 600;
   }
 
   button,
