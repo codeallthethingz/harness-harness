@@ -954,6 +954,13 @@ const FileIcon = () => (
   </Icon>
 );
 
+const ArtifactIcon = () => (
+  <Icon>
+    <rect x="1.5" y="2" width="9" height="8" rx="1" />
+    <path d="M1.5 4.5h9M6 6v2.6M4.7 7.3h2.6" />
+  </Icon>
+);
+
 const BranchIcon = () => (
   <Icon>
     <circle cx="3" cy="2.5" r="1.2" />
@@ -1456,6 +1463,14 @@ function SessionPanel({
       return Array.isArray(f) ? f.map((e) => ({ ...e, cwd, label: e.path.startsWith(cwd + "/") ? `${pre(cwd)}${e.label}` : e.label })) : [];
     })
     .filter((f, i, all) => all.findIndex((g) => g.path === f.path) === i);
+  // Relaxed: a first scan reads the whole transcript, and artifacts are published rarely.
+  const [artifactsResult, artifactsFetches, artifactsBusy] = usePoll<{ title: string; url: string }[]>(
+    "session_artifacts",
+    session.sessionId ?? "",
+    open && !!session.sessionId,
+    15000,
+  );
+  const artifacts = Array.isArray(artifactsResult) ? artifactsResult : [];
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
   const row = (key: string | number, label: ReactNode, title?: string, className = "item", mark?: ReactNode) => (
     <li key={key} className={className} title={title}>
@@ -1640,6 +1655,19 @@ function SessionPanel({
                     onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd })}
                   >
                     <span className="label">{f.label}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </Group>
+        )}
+        {artifacts.length > 0 && (
+          <Group text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy}>
+            <ul>
+              {artifacts.map((a) => (
+                <li key={a.url} title={a.url}>
+                  <button className="item artifact" onClick={() => invoke("open_url", { url: a.url })}>
+                    <span className="label">{a.title}</span>
                   </button>
                 </li>
               ))}
