@@ -229,23 +229,29 @@ span.name {
   gap: 16px;
 }
 
-/* Prototype, switch, Production, then "?"; the word for the state that is not chosen is muted. */
+/* The Production switch: Prototype, switch, Production; the word for the state that is not chosen is muted. */
+.quality-switch,
+.menu .quality-switch {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.quality-switch .off {
+  color: var(--muted);
+}
+
+/* At the right end of the Orchestrator's bar, then its "?". */
 .quality-row {
   position: relative;
   display: flex;
   align-items: center;
+  gap: 4px;
+  margin-left: auto;
 }
 
-.quality-row [role="menuitemcheckbox"] {
-  flex: 1;
-  gap: 8px;
-}
-
-.quality-row .off {
-  color: var(--muted);
-}
-
-.menu .help {
+.help {
   flex: none;
   width: 20px;
   height: 20px;
@@ -256,11 +262,12 @@ span.name {
   line-height: 1;
 }
 
-/* Above the row (the menu can sit on the window's bottom edge), right edge on the "?"'s; absolute, so the menu keeps its size. */
+/* Below the bar, right edge on the "?"'s; over the terminal's layers (they reach z-index 11). */
 .quality-row .tip {
   display: none;
   position: absolute;
-  bottom: calc(100% + 4px);
+  z-index: 100;
+  top: calc(100% + 4px);
   right: 0;
   width: 240px;
   padding: 6px 8px;
@@ -1865,7 +1872,7 @@ li.muted,
   .start,
   .error,
   .field .error,
-  .quality-row .tip,
+  .quality-note,
   .log,
   .log code,
   .log pre,
@@ -1896,16 +1903,6 @@ li.muted,
   .item .label {
     white-space: normal;
     overflow-wrap: anywhere;
-  }
-
-  /* The quality "?" tip shows on hover or keyboard focus; a tap focuses without focus-visible. */
-  .menu .help {
-    width: 44px;
-    height: 44px;
-  }
-
-  .help:focus + .tip {
-    display: block;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -1980,7 +1977,8 @@ li.muted,
     padding: 0 8px;
   }
 
-  .ask-bar > .ask-open {
+  .ask-bar > .ask-open,
+  .ask-bar > .quality-row {
     display: none;
   }
 
@@ -2010,6 +2008,11 @@ li.muted,
 
   .menu [role="menuitem"] {
     text-align: left;
+  }
+
+  .quality-note {
+    margin: 0;
+    padding: 0 8px 8px;
   }
 
   .keybar {

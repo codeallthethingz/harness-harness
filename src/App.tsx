@@ -3586,9 +3586,25 @@ function RequestDialog({
   );
 }
 
-// The Bug and Feature buttons for a project's running Orchestrator (the phone layout hides them for AskMenu),
-// and any message of the project waiting to be sent, or back in its draft as the Orchestrator closed.
-function AskControls({ project, buttons, onOpen }: { project: string; buttons: boolean; onOpen: (kind: Ask) => void }) {
+const QUALITY_HELP =
+  "Production adds three rules for new work: run the code clean-up skill (deklonk) on it, keep pull request descriptions short and factual, and attach before and after screenshots of screen changes. Orchestrators already running are told when the switch flips, once they are idle.";
+
+// Prototype, the drawn switch, Production; the word for the state that is not chosen is muted.
+function QualityLabel({ production }: { production: boolean }) {
+  return (
+    <>
+      <span className={production ? "off" : undefined}>Prototype</span>
+      <span className="switch" aria-hidden="true" />
+      <span className={production ? undefined : "off"}>Production</span>
+    </>
+  );
+}
+
+type AskProps = { project: string; onOpen: (kind: Ask) => void; production: boolean; onToggleProduction: () => void };
+
+// The Bug and Feature buttons and the Production switch for a project's running Orchestrator (the phone layout
+// hides them for AskMenu), and any message of the project waiting to be sent, or back in its draft as the Orchestrator closed.
+function AskControls({ project, buttons, onOpen, production, onToggleProduction }: AskProps & { buttons: boolean }) {
   const held = useSyncExternalStore(subscribeHeld, () => heldMessages).filter((h) => h.project === project);
   const waiting = held.filter((h) => !h.gone);
   if (!buttons && !held.length) return null;
@@ -3603,6 +3619,19 @@ function AskControls({ project, buttons, onOpen }: { project: string; buttons: b
           </button>
         );
       })}
+      {buttons && (
+        <div className="quality-row">
+          <button role="switch" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-bar" onClick={onToggleProduction}>
+            <QualityLabel production={production} />
+          </button>
+          <button className="help" aria-label="What does this switch do?" aria-describedby="quality-help-bar">
+            ?
+          </button>
+          <span id="quality-help-bar" role="tooltip" className="tip">
+            {QUALITY_HELP}
+          </span>
+        </div>
+      )}
       {waiting.length > 0 && (
         <div className="ask-status" role="status">
           <p>
@@ -3628,9 +3657,9 @@ function AskControls({ project, buttons, onOpen }: { project: string; buttons: b
   );
 }
 
-// The phone layout's Bug and Feature entries: a "⋯" button at the right of the top bar, its dot for a saved draft.
-// The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
-function AskMenu({ project, onOpen }: { project: string; onOpen: (kind: Ask) => void }) {
+// The phone layout's Bug and Feature entries and Production switch: a "⋯" button at the right of the top bar, its
+// dot for a saved draft. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
+function AskMenu({ project, onOpen, production, onToggleProduction }: AskProps) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -3677,6 +3706,14 @@ function AskMenu({ project, onOpen }: { project: string; onOpen: (kind: Ask) => 
                   {drafts.includes(k) && <span className="muted"> (draft)</span>}
                 </button>
               ))}
+              <hr />
+              {/* Stays open on a flip, so the new state shows. */}
+              <button role="menuitemcheckbox" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-menu" onClick={onToggleProduction}>
+                <QualityLabel production={production} />
+              </button>
+              <p id="quality-help-menu" role="none" className="quality-note muted">
+                {QUALITY_HELP}
+              </p>
             </div>
           </>,
           document.body,
@@ -3895,7 +3932,6 @@ function ProjectRow({
   onToggleClosed,
   productionQuality,
   accountTag,
-  onToggleProductionQuality,
   view,
   onView,
   note,
@@ -3927,7 +3963,6 @@ function ProjectRow({
   productionQuality: boolean;
   // Short text and tooltip; see accountTag.
   accountTag: [string, string] | null;
-  onToggleProductionQuality: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -4196,38 +4231,6 @@ function ProjectRow({
               Show recently closed agents
               <span className="switch" aria-hidden="true" />
             </button>
-            {/* A row holding two menu items, since the "?" cannot be a button inside the switch's button. */}
-            <div role="none" className="quality-row">
-              <button
-                role="menuitemcheckbox"
-                aria-checked={productionQuality}
-                aria-label="Production quality"
-                aria-describedby={`quality-help-${project.id}`}
-                tabIndex={-1}
-                onClick={(e) => {
-                  onToggleProductionQuality();
-                  e.currentTarget.focus();
-                }}
-              >
-                <span className={productionQuality ? "off" : undefined}>Prototype</span>
-                <span className="switch" aria-hidden="true" />
-                <span className={productionQuality ? undefined : "off"}>Production</span>
-              </button>
-              <button
-                role="menuitem"
-                className="help"
-                aria-label="What does this switch do?"
-                aria-describedby={`quality-help-${project.id}`}
-                tabIndex={-1}
-              >
-                ?
-              </button>
-              <span id={`quality-help-${project.id}`} role="tooltip" className="tip">
-                Production adds three rules for new work: run the code clean-up skill (deklonk) on it, keep pull
-                request descriptions short and factual, and attach before and after screenshots of screen changes.
-                Orchestrators already running are told when the switch flips, once they are idle.
-              </span>
-            </div>
           </div>
         )}
       </div>
@@ -4754,6 +4757,13 @@ export default function App() {
   const orchestratorPane = (p: Project) => orchestrator(p).session?.tmuxPane ?? null;
   // Bug and Feature show on the selected project's running Orchestrator only.
   const askHere = !!selected && !!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected);
+  function toggleQuality(p: Project) {
+    flipQualityNotices(
+      projectRows(p).flatMap((r) => (r.session?.tmuxPane ? [{ cwd: r.session.cwd, pane: r.session.tmuxPane }] : [])),
+      !productionQuality.includes(p.id),
+    );
+    toggleId(PRODUCTION_QUALITY_KEY, productionQuality, setProductionQuality, p.id);
+  }
   // Typed at once while the Orchestrator is idle or working (Claude Code queues it); held while it shows a prompt.
   async function sendAsk(p: Project, kind: Ask, text: string) {
     const pane = orchestratorPane(p);
@@ -4927,13 +4937,6 @@ export default function App() {
               onToggleClosed={() => toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, p.id)}
               productionQuality={productionQuality.includes(p.id)}
               accountTag={accountTag(p, accountStates.find((a) => a.id === p.id))}
-              onToggleProductionQuality={() => {
-                flipQualityNotices(
-                  projectRows(p).flatMap((r) => (r.session?.tmuxPane ? [{ cwd: r.session.cwd, pane: r.session.tmuxPane }] : [])),
-                  !productionQuality.includes(p.id),
-                );
-                toggleId(PRODUCTION_QUALITY_KEY, productionQuality, setProductionQuality, p.id);
-              }}
             />
           ))}
         </ul>
@@ -5008,7 +5011,14 @@ export default function App() {
               </span>
             )}
           </h1>
-          {selected && askHere && <AskMenu project={selected.id} onOpen={(k) => openAsk(selected.id, k)} />}
+          {selected && askHere && (
+            <AskMenu
+              project={selected.id}
+              onOpen={(k) => openAsk(selected.id, k)}
+              production={productionQuality.includes(selected.id)}
+              onToggleProduction={() => toggleQuality(selected)}
+            />
+          )}
         </div>
         {dialog?.kind === "connect" && dialogProject && (
           <ConnectDialog
@@ -5085,6 +5095,8 @@ export default function App() {
             project={selected.id}
             buttons={askHere}
             onOpen={(k) => openAsk(selected.id, k)}
+            production={productionQuality.includes(selected.id)}
+            onToggleProduction={() => toggleQuality(selected)}
           />
         )}
         {selected ? (
