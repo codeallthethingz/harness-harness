@@ -2195,6 +2195,136 @@ function RepoDialog({ onAdd, onClose }: { onAdd: (repo: string) => Promise<strin
   );
 }
 
+type FolderOptions = { location: string; folders: { name: string; path: string }[] };
+
+// "Add folder" on the phone, where the Mac's folder picker cannot open: every folder inside the folders location set
+// in Settings is listed at once, and typing filters them. Folders already in the project are left out.
+function FolderDialog({
+  folders,
+  onAdd,
+  onClose,
+}: {
+  folders: Folder[];
+  onAdd: (path: string) => Promise<string | null>;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [options, setOptions] = useState<FolderOptions | null>(null);
+  const [filter, setFilter] = useState("");
+  const [active, setActive] = useState(-1);
+  const [adding, setAdding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    dialog.current?.showModal();
+    // On a phone, focus in the field would bring the keyboard up over the list.
+    if (matchMedia("(max-width: 700px)").matches) dialog.current?.focus();
+    invoke<FolderOptions>("folder_options").then(setOptions, (e) => setError(String(e)));
+  }, []);
+
+  const typed = filter.trim().toLowerCase();
+  const matches = (options?.folders ?? []).filter(
+    (o) => !folders.some((f) => f.path === o.path) && o.name.toLowerCase().includes(typed),
+  );
+  const highlighted = matches[active] ?? (matches.length === 1 ? matches[0] : undefined);
+
+  async function add(path: string) {
+    if (adding) return;
+    setAdding(true);
+    setError(null);
+    const err = await onAdd(path);
+    if (!err) return dialog.current?.close();
+    setError(err);
+    setAdding(false);
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      setActive((a) => (e.key === "ArrowDown" ? Math.min(a + 1, matches.length - 1) : Math.max(a - 1, -1)));
+    } else if (e.key === "Enter" && highlighted) {
+      e.preventDefault();
+      add(highlighted.path);
+    }
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      // Focusable, so the phone can put focus on the dialog instead of the field.
+      tabIndex={-1}
+      className="connect"
+      aria-labelledby="folder-title"
+      aria-describedby="folder-location"
+      onClose={onClose}
+      // Escape waits for the folder to be added, so its result is not lost.
+      onCancel={(e) => adding && e.preventDefault()}
+    >
+      <h2 id="folder-title">Add folder</h2>
+      {options ? (
+        <p id="folder-location" className="muted repo-note">
+          Folders in {options.location}
+        </p>
+      ) : (
+        !error && (
+          <p id="folder-location" className="muted repo-note">
+            Loading folders…
+          </p>
+        )
+      )}
+      {options && options.folders.length > 0 && (
+        <>
+          <input
+            aria-label="Filter folders"
+            role="combobox"
+            aria-expanded={matches.length > 0}
+            aria-controls="folder-options"
+            aria-autocomplete="list"
+            aria-activedescendant={matches[active] ? `folder-option-${active}` : undefined}
+            placeholder="Filter"
+            autoComplete="off"
+            spellCheck={false}
+            readOnly={adding}
+            value={filter}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              setActive(-1);
+            }}
+            onKeyDown={onKeyDown}
+          />
+          <ul id="folder-options" role="listbox" aria-label="Folders" className="repo-options folder-options">
+            {matches.map((o, i) => (
+              <li
+                key={o.path}
+                id={`folder-option-${i}`}
+                role="option"
+                aria-selected={i === active}
+                // Keeps focus in the field.
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => add(o.path)}
+              >
+                {o.name}
+              </li>
+            ))}
+          </ul>
+          {!matches.length && (
+            <p className="muted repo-note">
+              {typed ? "No folders match." : `Every folder in ${options.location} is already in this project.`}
+            </p>
+          )}
+        </>
+      )}
+      {options && !options.folders.length && <p className="muted">No folders in {options.location}.</p>}
+      {error && <p className="error">{error}</p>}
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" disabled={adding} onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // Starts a cloud session in one of the project's folders, or the home folder if it has none: mainly to resume an existing cloud session
 // here with `claude --teleport` from its claude.ai/code link (a bare session ID also works), or `claude --cloud` for a new one from a task description.
 function CloudDialog({
@@ -2297,6 +2427,7 @@ type Settings = {
   rules: string;
   model: string;
   relevant_prs_only: boolean;
+  folders_location: string;
   default_rules: string;
   production_rules: string;
 };
@@ -2385,9 +2516,12 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
       title="Settings"
       load={() => invoke<Settings>("get_settings")}
       save={(s) =>
-        invoke("save_settings", { rules: s.rules, model: s.model, relevantPrsOnly: s.relevant_prs_only }).then(() =>
-          onSaved(s),
-        )
+        invoke("save_settings", {
+          rules: s.rules,
+          model: s.model,
+          relevantPrsOnly: s.relevant_prs_only,
+          foldersLocation: s.folders_location,
+        }).then(() => onSaved(s))
       }
       onClose={onClose}
     >
@@ -2448,6 +2582,22 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           <p id="relevant-prs-help" className="muted">
             Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
             whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
+          </p>
+          <div className="settings-row">
+            <label className="folders-location">
+              Folders location{" "}
+              <input
+                aria-describedby="folders-location-help"
+                autoComplete="off"
+                spellCheck={false}
+                disabled={!settings}
+                value={settings?.folders_location ?? ""}
+                onChange={(e) => settings && setSettings({ ...settings, folders_location: e.target.value })}
+              />
+            </label>
+          </div>
+          <p id="folders-location-help" className="muted">
+            Add folder on your phone lists the folders inside this one.
           </p>
           <ClaudeAccounts />
         </>
@@ -3547,11 +3697,9 @@ function ProjectRow({
               if (!menu.current?.contains(e.relatedTarget as Node | null)) setMenuOpen(false);
             }}
           >
-            {!isRemote && (
-              <button role="menuitem" tabIndex={-1} onClick={addFolder}>
-                Add folder…
-              </button>
-            )}
+            <button role="menuitem" tabIndex={-1} onClick={addFolder}>
+              Add folder…
+            </button>
             <button
               role="menuitem"
               tabIndex={-1}
@@ -3790,7 +3938,7 @@ export default function App() {
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
   const [accountStates, setAccountStates] = useState<AccountState[]>([]);
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
-  const [dialog, setDialog] = useState<{ kind: "repo" | "connect" | "cloud" | "settings" | "delete"; id: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "connect" | "cloud" | "settings" | "delete"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
@@ -4000,6 +4148,8 @@ export default function App() {
   }
 
   async function addFolder(p: Project): Promise<string | null> {
+    // The folder picker would open on the Mac's screen, so the phone lists the folders location instead.
+    if (isRemote) return setDialog({ kind: "folder", id: p.id }), null;
     try {
       const path = await invoke<string | null>("pick_folder");
       return path ? await addPath(p, path) : null;
@@ -4194,17 +4344,14 @@ export default function App() {
         <div className="start">
           <p className="muted">This project is empty. Add something to start:</p>
           <div>
-            {/* The folder picker opens on the Mac's screen, so a phone does not offer it. */}
-            {!isRemote && (
-              <button
-                onClick={async () => {
-                  const message = await a.onAddFolder();
-                  setAddError(message ? { id, message } : null);
-                }}
-              >
-                Add folder…
-              </button>
-            )}
+            <button
+              onClick={async () => {
+                const message = await a.onAddFolder();
+                setAddError(message ? { id, message } : null);
+              }}
+            >
+              Add folder…
+            </button>
             <button onClick={a.onAddRepo}>Add repository…</button>
             <button onClick={a.onConnect}>Add Remote Control session…</button>
             <button onClick={a.onAddCloud}>Add Claude cloud session…</button>
@@ -4436,6 +4583,19 @@ export default function App() {
         )}
         {dialog?.kind === "repo" && dialogProject && (
           <RepoDialog onAdd={(repo) => addRepo(dialogProject, repo)} onClose={closeDialog} />
+        )}
+        {dialog?.kind === "folder" && dialogProject && (
+          <FolderDialog
+            folders={dialogProject.folders}
+            onAdd={async (path) => {
+              try {
+                return await addPath(dialogProject, path);
+              } catch (e) {
+                return String(e);
+              }
+            }}
+            onClose={closeDialog}
+          />
         )}
         {dialog?.kind === "cloud" && dialogProject && (
           <CloudDialog

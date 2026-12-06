@@ -1679,6 +1679,17 @@ li.muted,
   margin: 4px 0 0;
 }
 
+/* Add folder's list is always shown, so it sits under the field and scrolls instead of floating. */
+.folder-options {
+  position: static;
+  max-height: 50dvh;
+  overflow-y: auto;
+}
+
+.folders-location {
+  flex: 1;
+}
+
 .request textarea {
   height: 8em;
 }
