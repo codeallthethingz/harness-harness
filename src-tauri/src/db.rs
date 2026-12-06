@@ -21,6 +21,8 @@ pub struct Project {
     pub folders: Vec<Folder>,
     /// Cloud sessions the app started for this project, oldest first; they may have ended since.
     pub cloud_sessions: Vec<Folder>,
+    /// The saved Claude account (see accounts.rs) its sessions start under; None for the main login.
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -159,6 +161,11 @@ pub fn instructions_key(id: &str) -> String {
     format!("project_instructions:{id}")
 }
 
+/// The settings key of a project's Claude account; absent or empty for the main login.
+pub fn account_key(id: &str) -> String {
+    format!("project_account:{id}")
+}
+
 /// Removes the project's rows and its instructions in one transaction; nothing on disk changes.
 pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
     // Unchecked because the shared connection is only ever borrowed immutably.
@@ -166,7 +173,9 @@ pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
     for table in ["project_sessions", "project_folders", "project_cloud_sessions"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id]).map_err(err)?;
     }
-    tx.execute("DELETE FROM settings WHERE key = ?1", [instructions_key(id)]).map_err(err)?;
+    for key in [instructions_key(id), account_key(id)] {
+        tx.execute("DELETE FROM settings WHERE key = ?1", [key]).map_err(err)?;
+    }
     if tx.execute("DELETE FROM projects WHERE id = ?1", [id]).map_err(err)? == 0 {
         return Err(format!("No project with id {id}."));
     }
@@ -304,6 +313,7 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
         .map_err(err)?
         .collect::<Result<_, _>>()
         .map_err(err)?;
+    project.account = get_setting(conn, &account_key(&project.id))?.filter(|a| !a.is_empty());
     Ok(project)
 }
 
@@ -318,6 +328,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         session_ids: Vec::new(),
         folders: Vec::new(),
         cloud_sessions: Vec::new(),
+        account: None,
     })
 }
 

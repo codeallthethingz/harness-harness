@@ -1352,6 +1352,42 @@ li.muted,
   margin-top: 12px;
 }
 
+.accounts {
+  margin-top: 24px;
+}
+
+.accounts ol {
+  margin: 4px 0 0;
+  padding-left: 20px;
+}
+
+.accounts-list .settings-row {
+  margin-top: 4px;
+  min-height: 28px;
+}
+
+.accounts-confirm {
+  display: flex;
+  gap: 8px;
+}
+
+.accounts-form input {
+  flex: 1;
+}
+
+.accounts-form button {
+  flex: none;
+}
+
+/* A project's Claude account when not the main login: a faded line under its name. */
+.account-tag {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .settings-actions {
   justify-content: flex-end;
 }

@@ -1,6 +1,6 @@
 //! Starting a project's Orchestrator, or a cloud session, inside a new tmux session, and listing tmux sessions. No Tauri.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -22,6 +22,24 @@ fn tmux(args: &[&str]) -> Result<Output, String> {
             ErrorKind::NotFound => "`tmux` is not installed or not on the app's PATH.".to_string(),
             _ => e.to_string(),
         })
+}
+
+/// Runs tmux commands written to its stdin (`source-file -`), for a value that must not be on a command line.
+fn tmux_stdin(commands: &str) -> Result<(), String> {
+    let mut child = Command::new("tmux")
+        .args(["source-file", "-"])
+        .env_remove("TMUX")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        // Dropped: an error could quote the command, which holds the value.
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let written = child.stdin.take().map(|mut s| s.write_all(commands.as_bytes()));
+    match (written, child.wait()) {
+        (Some(Ok(())), Ok(status)) if status.success() => Ok(()),
+        _ => Err("tmux refused the command.".into()),
+    }
 }
 
 fn tmux_ok(args: &[&str]) -> Result<(), String> {
@@ -205,7 +223,7 @@ pub fn write_rules(dir: &Path, file: &str, rules: &str) -> Result<Option<PathBuf
 }
 
 /// Quotes `s` as one word for a POSIX shell: inside single quotes, each `'` becomes `'\''`.
-fn shell_quote(s: &str) -> String {
+pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -227,39 +245,28 @@ pub fn slug(name: &str) -> String {
     }
 }
 
-/// Creates a detached tmux session in `folder` running the user's shell, types
-/// `claude --name <slug>-orchestrator --remote-control <slug>-orchestrator` into it (with
-/// `--model <model>`, `--append-system-prompt-file <rules_file>` and `--add-dir <add_dirs...>` when
-/// given), and returns the session's name: `harness-<slug>`, with a number added if that name is taken.
-/// With `cloud`, ignores `slug`, `add_dirs`, `model` and `rules_file`, names the session
-/// `harness-cloud-<folder name>`, and types `claude --teleport <session ID>` when `cloud` is an existing
-/// cloud session's ID or claude.ai/code link (see `cloud_session_id`), else `claude --cloud <cloud>`,
-/// which starts a new cloud session on that task.
-pub fn start(
-    folder: &str,
-    slug: &str,
-    add_dirs: &[String],
-    model: Option<&str>,
-    rules_file: Option<&Path>,
-    cloud: Option<&str>,
-) -> Result<String, String> {
-    let name = shell_quote(&format!("{slug}-orchestrator"));
-    // `--remote-control` takes an optional name, so it gets its value right after it, and nothing else can be read as one.
-    let mut command = format!("claude --name {name} --remote-control {name}");
-    if let Some(m) = model.filter(|m| MODELS.contains(m)) {
-        command += &format!(" --model {m}");
-    }
-    if let Some(f) = rules_file {
-        command += &format!(" --append-system-prompt-file {}", shell_quote(&f.to_string_lossy()));
-    }
-    // `--add-dir` takes every word after it, so it comes last.
-    if !add_dirs.is_empty() {
-        command += " --add-dir";
-        for d in add_dirs {
-            command += &format!(" {}", shell_quote(d));
-        }
-    }
-    if let Some(text) = cloud.map(str::trim) {
+/// What `start` and `restart` type into a session's shell, and the account it runs on.
+pub struct Launch<'a> {
+    pub slug: &'a str,
+    pub add_dirs: &'a [String],
+    pub model: Option<&'a str>,
+    pub rules_file: Option<&'a Path>,
+    /// See `start`.
+    pub cloud: Option<&'a str>,
+    /// The account's name (`accounts::MAIN` for the main login), kept in the session's environment as
+    /// `HARNESS_ACCOUNT`, where `account` and the status line (usage.rs) read it.
+    pub account: &'a str,
+    /// The account's token, None for the main login.
+    pub token: Option<&'a str>,
+    /// JSON for `--settings`: the status line and hook of usage.rs.
+    pub settings: Option<&'a str>,
+    /// Resume this conversation (`--resume <id>`, or `--continue` when the id is unknown), then send the prompt.
+    pub resume: Option<(Option<&'a str>, Option<&'a str>)>,
+}
+
+/// The `claude` command line for `l`.
+fn command(l: &Launch) -> Result<String, String> {
+    if let Some(text) = l.cloud.map(str::trim) {
         if text.is_empty() {
             return Err("Paste a cloud session's address, or type a task to start a new one.".into());
         }
@@ -267,20 +274,105 @@ pub fn start(
         if text.starts_with('-') {
             return Err("The text cannot start with \"-\".".into());
         }
-        command = match cloud_session_id(text) {
+        return Ok(match cloud_session_id(text) {
             // `claude --cloud <id>` needs an account switch to attach; teleport resumes it here instead.
             Some(id) => format!("claude --teleport {}", shell_quote(id)),
             None => format!("claude --cloud {}", shell_quote(text)),
-        };
+        });
     }
+    let name = shell_quote(&format!("{}-orchestrator", l.slug));
+    let mut command = format!("claude --name {name}");
+    if l.token.is_none() {
+        // `--remote-control` takes an optional name, so it gets its value right after it, and nothing else can be read as one.
+        command += &format!(" --remote-control {name}");
+    }
+    if let Some(m) = l.model.filter(|m| MODELS.contains(m)) {
+        command += &format!(" --model {m}");
+    }
+    if let Some(f) = l.rules_file {
+        command += &format!(" --append-system-prompt-file {}", shell_quote(&f.to_string_lossy()));
+    }
+    if let Some(s) = l.settings {
+        command += &format!(" --settings {}", shell_quote(s));
+    }
+    if let Some((id, prompt)) = l.resume {
+        command += &match id {
+            Some(id) => format!(" --resume {}", shell_quote(id)),
+            None => " --continue".into(),
+        };
+        // The first prompt, a plain argument; before `--add-dir`, which would take it as a folder.
+        if let Some(p) = prompt {
+            command += &format!(" {}", shell_quote(p));
+        }
+    }
+    // `--add-dir` takes every word after it, so it comes last.
+    if !l.add_dirs.is_empty() {
+        command += " --add-dir";
+        for d in l.add_dirs {
+            command += &format!(" {}", shell_quote(d));
+        }
+    }
+    Ok(command)
+}
+
+/// Sets the session's own environment (never the global one, so other sessions do not get it): `HARNESS_ACCOUNT`,
+/// and `CLAUDE_CODE_OAUTH_TOKEN` for a saved account or none for the main login. Sent on tmux's stdin, so the token
+/// is never on a command line. accounts.rs allows no `'` in a name or token.
+fn set_account(session: &str, account: &str, token: Option<&str>) -> Result<(), String> {
+    let mut commands = format!("set-environment -t '={session}' HARNESS_ACCOUNT '{account}'\n");
+    commands += &match token {
+        Some(t) => format!("set-environment -t '={session}' CLAUDE_CODE_OAUTH_TOKEN '{t}'\n"),
+        None => format!("set-environment -u -t '={session}' CLAUDE_CODE_OAUTH_TOKEN\n"),
+    };
+    tmux_stdin(&commands).map_err(|e| format!("Could not give the session the Claude account: {e}"))
+}
+
+/// The account the session's next pane starts on, as `set_account` left it; None for a session started without one.
+pub fn account(session: &str) -> Option<String> {
+    let out = tmux(&["show-environment", "-t", &format!("={session}"), "HARNESS_ACCOUNT"]).ok()?;
+    let line = String::from_utf8_lossy(&out.stdout);
+    Some(line.trim().strip_prefix("HARNESS_ACCOUNT=")?.to_string()).filter(|_| out.status.success())
+}
+
+/// The Orchestrator's pane: the session's lowest pane id, as in `watch_width`.
+fn orchestrator_pane(session: &str) -> Result<String, String> {
+    let out = tmux(&["list-panes", "-s", "-t", &format!("={session}"), "-F", "#{pane_id}"])?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|p| Some((p.strip_prefix('%')?.parse::<u64>().ok()?, p.to_string())))
+        .min()
+        .map(|(_, p)| p)
+        .ok_or_else(|| "The Orchestrator's tmux session has ended.".into())
+}
+
+/// Ends the Orchestrator in the running session `session` and starts it again as `l` says, in the same pane. The
+/// session's other panes (teammates) keep running, on the account they started with; panes opened later get the new one.
+pub fn restart(session: &str, l: &Launch) -> Result<(), String> {
+    let command = command(l)?;
+    let pane = orchestrator_pane(session)?;
+    set_account(session, l.account, l.token)?;
+    // -k ends what runs there; the new shell gets the session's environment as just set.
+    tmux_ok(&["respawn-pane", "-k", "-t", &pane])?;
+    tmux_ok(&["send-keys", "-t", &pane, &command, "Enter"])
+}
+
+/// Creates a detached tmux session in `folder` running the user's shell, types the command for `l` into it
+/// (`claude --name <slug>-orchestrator`, with `--remote-control` on the main login), and returns the session's name:
+/// `harness-<slug>`, with a number added if that name is taken. With `l.cloud`, names the session
+/// `harness-cloud-<folder name>`, and types `claude --teleport <session ID>` when `cloud` is an existing
+/// cloud session's ID or claude.ai/code link (see `cloud_session_id`), else `claude --cloud <cloud>`,
+/// which starts a new cloud session on that task. The account goes into the session's environment (see
+/// `set_account`), so Claude Code and the teammates it opens in new panes of the session run on it.
+pub fn start(folder: &str, l: &Launch) -> Result<String, String> {
+    let command = command(l)?;
     let path = Path::new(folder);
     if !path.is_dir() {
         return Err("This folder no longer exists.".into());
     }
     // A cloud session gets its own prefix, so its name is never reused for an Orchestrator.
-    let base = match cloud {
+    let base = match l.cloud {
         Some(_) => format!("harness-cloud-{}", path.file_name().unwrap_or_default().to_string_lossy()),
-        None => format!("harness-{slug}"),
+        None => format!("harness-{}", l.slug),
     };
     // tmux reads `.` and `:` in a target as window and pane separators.
     let base: String = base
@@ -292,6 +384,11 @@ pub fn start(
         // new-session refuses a taken name, so an existing session is never touched.
         let out = tmux(&["new-session", "-d", "-s", &name, "-c", folder])?;
         if out.status.success() {
+            // The pane's shell started before the environment was set, so it is started again.
+            if let Err(e) = set_account(&name, l.account, l.token).and_then(|_| tmux_ok(&["respawn-pane", "-k", "-t", &format!("={name}:")])) {
+                kill(&name);
+                return Err(e);
+            }
             watch_width(&name);
             // The shell reads it once it is ready. If this fails the user is left at a shell prompt
             // in the folder, which they can see, so the session is still returned.

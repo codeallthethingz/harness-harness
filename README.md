@@ -79,6 +79,8 @@ The version comes from the tag; nothing needs editing first.
 | Database (macOS) | `~/Library/Application Support/dev.harness.desktop/harness.db` |
 | Database (Linux) | `~/.local/share/dev.harness.desktop/harness.db` |
 | Rules files | `rules.md` and `rules-<project id>.md`, next to `harness.db` |
+| Usage of each Claude account | `usage/<account>.json` and `usage/<account>.hit`, next to `harness.db` |
+| Tokens of added Claude accounts | the macOS Keychain, service `dev.harness.desktop.claude-token` |
 | Project folders | `~/harness-harness/projects/<project id>` |
 
 To start over with no projects, quit the app and delete `harness.db`. The app never deletes a
@@ -104,8 +106,13 @@ with "Add repository…" are cloned into the project folder.
 **Settings** (Cmd+, or Ctrl+, from anywhere, or the button at the bottom of the sidebar)
 - Rules for agents: instructions added to every Claude Code session the app starts.
 - Starting model for those sessions.
+- Claude accounts: add another Claude account by pasting a token from `claude setup-token`, or remove
+  one. Adding and removing work only in the window on the Mac.
 - Project settings…: instructions for one project's sessions, and "Move to CLAUDE.md", which asks
-  the Orchestrator to move them into the repository's `CLAUDE.md` through a pull request.
+  the Orchestrator to move them into the repository's `CLAUDE.md` through a pull request. Also the
+  project's Claude account: Main login, an added account, or Automatic, which moves the Orchestrator
+  to the next account (Main login first, then the order in Settings) when one reaches its usage
+  limit, continuing the same conversation, and back once the earlier account has usage again.
 
 **Session panel** (opens under the selected session)
 - The session's live terminal in the main area; you can type into it.
@@ -127,6 +134,9 @@ with "Add repository…" are cloned into the project folder.
 
 - **Starting the Orchestrator** creates a tmux session named `harness-<project name>` and types the
   `claude` command into it, naming the session `<project name>-orchestrator`.
+- **Each Orchestrator it starts** gets a status line and a `StopFailure` hook (through `--settings`)
+  that run the Harness binary, which writes the account's usage percentages and reset times to the
+  `usage` folder in the app's data folder; the status line you set up yourself still runs and shows.
 - **Adding a folder or linking a session** while the Orchestrator runs types a line about it into its
   terminal once it is idle. A new folder becomes one of its working directories at its next start.
 - **Request changes** (on a file or a pull request) types your text into the Orchestrator's
@@ -154,6 +164,8 @@ with "Add repository…" are cloned into the project folder.
 - Folders cannot be removed from a project, and the app never stops or renames a tmux session.
 - Folder paths are compared as text, so a path reached through a symlink does not match.
 - Cloud sessions show only their terminal: no working mark, sub-agents or panel.
+- An Orchestrator started by an older Harness reports no usage, so Automatic may not notice when its
+  account reaches a limit; start it again once from this version.
 - Session and transcript details come from Claude Code's undocumented files under `~/.claude`, so a
   Claude Code update can break them.
 

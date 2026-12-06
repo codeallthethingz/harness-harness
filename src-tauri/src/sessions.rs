@@ -1,4 +1,4 @@
-//! Claude Code sessions on this computer that have Remote Control turned on. No Tauri.
+//! Claude Code sessions on this computer that have Remote Control turned on, or that the app started. No Tauri.
 //!
 //! shortcut: reads Claude Code's own `~/.claude/sessions/<pid>.json` records, an
 //! undocumented format; replace when Claude Code offers a supported way to list them.
@@ -20,24 +20,24 @@ use serde_json::Value;
 pub struct Session {
     pid: u32,
     /// Present only while Remote Control is on for the session; a cloud session has none.
-    bridge_session_id: Option<String>,
-    name: Option<String>,
+    pub bridge_session_id: Option<String>,
+    pub name: Option<String>,
     cwd: String,
-    session_id: Option<String>,
+    pub session_id: Option<String>,
     /// `<tmux session name>:@<window>.%<pane>`, present when Claude Code runs inside tmux.
     #[serde(skip_serializing)]
     tmux: Option<String>,
     /// The tmux session name from `tmux`, which the terminal pane attaches to.
     #[serde(skip_deserializing)]
-    tmux_session: Option<String>,
+    pub tmux_session: Option<String>,
     /// The `%<pane>` id from `tmux`: Claude Code's own pane, where text for it is typed.
     #[serde(skip_deserializing)]
     tmux_pane: Option<String>,
     #[serde(skip_deserializing)]
-    working: bool,
+    pub working: bool,
     /// Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
     #[serde(skip_deserializing)]
-    asking: bool,
+    pub asking: bool,
     #[serde(skip_deserializing)]
     fable: bool,
     /// Live teammates, then unfinished in-process sub-agents, then those closed within the hour.
@@ -47,8 +47,8 @@ pub struct Session {
 
 #[derive(Debug, Serialize)]
 pub struct Agent {
-    name: String,
-    working: bool,
+    pub name: String,
+    pub working: bool,
     closed: bool,
     /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
     /// without `.jsonl`. None for a teammate whose transcript was not found.
@@ -67,7 +67,7 @@ const RECENT: Duration = Duration::from_secs(60 * 60);
 const STALE: Duration = Duration::from_secs(15 * 60);
 
 /// Running sessions with Remote Control on, and the app's cloud sessions (`claude --teleport` runs
-/// without Remote Control), read from `claude` (the `~/.claude` directory).
+/// without Remote Control) and Orchestrators on a saved account, read from `claude` (the `~/.claude` directory).
 /// A missing or unreadable directory gives none.
 pub fn list(claude: &Path) -> Vec<Session> {
     let Ok(entries) = std::fs::read_dir(claude.join("sessions")) else {
@@ -79,7 +79,12 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
         // `harness-cloud-` is the prefix `tmux::start` gives a cloud session's tmux session.
-        .filter(|s| (s.bridge_session_id.is_some() || s.tmux.as_deref().is_some_and(|t| t.starts_with("harness-cloud-"))) && is_running(s.pid))
+        // An Orchestrator on a saved account runs without Remote Control; `tmux::start` names it `<slug>-orchestrator`.
+        .filter(|s| {
+            let harness = |prefix: &str| s.tmux.as_deref().is_some_and(|t| t.starts_with(prefix));
+            let orchestrator = harness("harness-") && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator"));
+            (s.bridge_session_id.is_some() || harness("harness-cloud-") || orchestrator) && is_running(s.pid)
+        })
         .map(|mut s| {
             s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);

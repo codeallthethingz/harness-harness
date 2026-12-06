@@ -1,6 +1,7 @@
 #[cfg(windows)]
 compile_error!("Harness does not support Windows.");
 
+mod accounts;
 mod db;
 mod files;
 mod git;
@@ -10,6 +11,7 @@ mod shell_path;
 mod terminal;
 mod tmux;
 mod update;
+mod usage;
 mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -256,6 +258,167 @@ fn save_project_settings(db: State<Db>, id: String, instructions: String) -> Res
     with_db(&db, |c| db::set_setting(c, &instructions_key(&id), instructions.trim()))
 }
 
+/// Names of the saved Claude accounts, oldest first; never their tokens.
+#[tauri::command]
+fn list_claude_accounts(db: State<Db>) -> Result<Vec<String>, String> {
+    with_db(&db, accounts::names)
+}
+
+/// Saves the token in the Keychain. Desktop window only: not in remote.rs's `REMOTE`.
+#[tauri::command]
+fn add_claude_account(db: State<Db>, name: String, token: String) -> Result<(), String> {
+    with_db(&db, |c| accounts::add(c, &name, &token))
+}
+
+/// Desktop window only: not in remote.rs's `REMOTE`.
+#[tauri::command]
+fn remove_claude_account(db: State<Db>, name: String) -> Result<(), String> {
+    with_db(&db, |c| accounts::remove(c, &name))
+}
+
+/// Puts the project on the main login (`account` empty), Automatic (`accounts::AUTO`) or a saved account, and if its
+/// Orchestrator runs on another account than the one that now applies, starts it again in place on that one,
+/// continuing its conversation. True when it did.
+#[tauri::command]
+fn set_project_account(app: AppHandle, db: State<Db>, id: String, account: String) -> Result<bool, String> {
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let mut project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
+    if !account.is_empty() && account != accounts::AUTO && !with_db(&db, accounts::names)?.contains(&account) {
+        return Err(format!("There is no saved account named {account}."));
+    }
+    let usage = usage_dir(&app)?;
+    let now_on = with_db(&db, |c| accounts::pick(c, Some(account.as_str()), &usage))?;
+    // Read before anything changes, so a missing token leaves the project and its Orchestrator as they were.
+    let token = accounts::token_for(&now_on)?;
+    with_db(&db, |c| db::set_setting(c, &db::account_key(&id), &account))?;
+    project.account = Some(account).filter(|a| !a.is_empty());
+    let Some(session) = running_orchestrator(&projects, &project) else { return Ok(false) };
+    // Already on it (Main login → Automatic while Main login has usage): a restart would only cut a turn short.
+    if tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into()) == now_on {
+        return Ok(false);
+    }
+    restart_orchestrator(&app, &project, &session, &now_on, token.as_deref(), None)?;
+    Ok(true)
+}
+
+/// Where usage.rs keeps each account's limits.
+fn usage_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("usage"))
+}
+
+/// Typed into an Orchestrator restarted because its account reached a usage limit.
+const SWITCHED_PROMPT: &str = "Harness restarted you on another Claude account because the previous one reached its usage limit. Carry on with what you were doing.";
+
+/// Starts the project's Orchestrator, running in tmux session `session`, again in the same pane on `account`, resuming
+/// its conversation (found by the session's record, else the folder's latest), then sends `prompt` if given. Its rules
+/// file is reused as the last start wrote it.
+fn restart_orchestrator(app: &AppHandle, project: &Project, session: &str, account: &str, token: Option<&str>, prompt: Option<&str>) -> Result<(), String> {
+    let id = sessions::list(&home(app)?.join(".claude"))
+        .into_iter()
+        .find(|s| s.tmux_session.as_deref() == Some(session) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
+        .and_then(|s| s.session_id);
+    let rules_file = data_dir(app)?.join(format!("rules-{}.md", project.id));
+    let model = with_db(&app.state::<Db>(), read_settings)?.model;
+    let add_dirs: Vec<String> = project.folders.iter().skip(1).map(|f| f.path.clone()).collect();
+    let settings = usage::settings(&usage_dir(app)?)?;
+    tmux::restart(
+        session,
+        &tmux::Launch {
+            slug: &tmux::slug(&project.name),
+            add_dirs: &add_dirs,
+            model: Some(model.as_str()).filter(|m| !m.is_empty()),
+            rules_file: rules_file.exists().then_some(rules_file.as_path()),
+            cloud: None,
+            account,
+            token,
+            settings: Some(&settings),
+            resume: Some((id.as_deref(), prompt)),
+        },
+    )
+}
+
+/// Every 20 seconds, for each project on Automatic whose Orchestrator runs: moves it to the first account in the
+/// order with usage left, at once when its own account is at a limit, else (moving back to an earlier one) only
+/// while it is neither working nor waiting on an answer. When every account is at a limit it is left alone.
+fn watch_accounts(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        let _ = check_accounts(&app);
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    });
+}
+
+fn check_accounts(app: &AppHandle) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let order = with_db(&db, accounts::order)?;
+    let usage = usage_dir(app)?;
+    let now = usage::now();
+    let free = |a: &String| usage::limited_until(&usage, a, now).is_none();
+    let mut records = None;
+    for p in projects.iter().filter(|p| p.account.as_deref() == Some(accounts::AUTO)) {
+        let Some(session) = running_orchestrator(&projects, p) else { continue };
+        let current = tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into());
+        let Some(want) = order.iter().find(|a| free(*a)) else { continue };
+        if *want == current {
+            continue;
+        }
+        // An account no longer in the order (removed) counts as one to move back from.
+        let limited = order.contains(&current) && !free(&current);
+        if !limited {
+            let records = records.get_or_insert_with(|| home(app).map(|h| sessions::list(&h.join(".claude"))).unwrap_or_default());
+            let busy = records
+                .iter()
+                .find(|s| s.tmux_session.as_deref() == Some(session.as_str()) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
+                .map_or(true, |s| s.working || s.asking);
+            if busy {
+                continue;
+            }
+        }
+        let Ok(token) = accounts::token_for(want) else { continue };
+        let _ = restart_orchestrator(app, p, &session, want, token.as_deref(), limited.then_some(SWITCHED_PROMPT));
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct AccountState {
+    id: String,
+    /// The account its Orchestrator runs on (`accounts::MAIN` for the main login).
+    current: String,
+    /// When `current` is at a limit, the time its usage comes back (Unix seconds).
+    limited_until: Option<u64>,
+    /// An account earlier in the order it will move back to, and when its usage comes back; None for "now", when the
+    /// move waits for the Orchestrator to be idle.
+    back_to: Option<String>,
+    back_at: Option<u64>,
+}
+
+/// For the sidebar: each project on Automatic whose Orchestrator runs, with its account and when it moves back.
+#[tauri::command]
+fn account_states(app: AppHandle, db: State<Db>) -> Result<Vec<AccountState>, String> {
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let order = with_db(&db, accounts::order)?;
+    let usage = usage_dir(&app)?;
+    let now = usage::now();
+    let until = |a: &String| usage::limited_until(&usage, a, now);
+    Ok(projects
+        .iter()
+        .filter(|p| p.account.as_deref() == Some(accounts::AUTO))
+        .filter_map(|p| {
+            let current = tmux::account(&running_orchestrator(&projects, p)?).unwrap_or_else(|| accounts::MAIN.into());
+            let earlier = &order[..order.iter().position(|a| *a == current).unwrap_or(order.len())];
+            let back = earlier.iter().find(|a| until(*a).is_none()).map(|a| (a, None)).or_else(|| earlier.iter().map(|a| (a, until(a))).min_by_key(|x| x.1));
+            Some(AccountState {
+                id: p.id.clone(),
+                limited_until: until(&current),
+                back_to: back.map(|b| b.0.clone()),
+                back_at: back.and_then(|b| b.1),
+                current,
+            })
+        })
+        .collect())
+}
+
 /// Names of the session panel's collapsed groups; None when never saved.
 #[tauri::command]
 fn get_collapsed_groups(db: State<Db>) -> Result<Option<Vec<String>>, String> {
@@ -273,6 +436,15 @@ fn save_collapsed_groups(db: State<Db>, groups: Vec<String>) -> Result<(), Strin
     with_db(&db, |c| db::set_setting(c, "collapsed_groups", &value))
 }
 
+/// The tmux session of the project's Orchestrator if it runs: its own, or one an older version started in a folder,
+/// unless another project's Orchestrator has that name since.
+fn running_orchestrator(projects: &[Project], project: &Project) -> Option<String> {
+    let live = tmux::sessions();
+    let others = |t: &String| projects.iter().any(|q| q.id != project.id && q.tmux_session.as_ref() == Some(t));
+    let mut running = project.tmux_session.iter().chain(project.folders.iter().filter_map(|f| f.tmux_session.as_ref()));
+    running.find(|t| live.contains(t) && !others(t)).cloned()
+}
+
 /// Starts the project's Orchestrator in a new tmux session, remembers it, and returns its name. It
 /// runs in the project's first folder with the others as extra working directories, or in the
 /// project's own folder when it has none.
@@ -284,12 +456,13 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
     let project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
     // The sidebar shows a running one, its own or one an older version started in a folder (unless another
     // project's Orchestrator has its name since), as the Orchestrator, so a call now would start a second.
-    let live = tmux::sessions();
-    let others = |t: &String| projects.iter().any(|q| q.id != id && q.tmux_session.as_ref() == Some(t));
-    let mut running = project.tmux_session.iter().chain(project.folders.iter().filter_map(|f| f.tmux_session.as_ref()));
-    if let Some(t) = running.find(|t| live.contains(t) && !others(t)) {
+    if let Some(t) = running_orchestrator(&projects, &project) {
         return Err(format!("This project's Orchestrator is already running, in tmux session {t}."));
     }
+    // Before anything is written, so a missing token leaves the Orchestrator stopped with the error shown.
+    let usage = usage_dir(&app)?;
+    let account = with_db(&db, |c| accounts::pick(c, project.account.as_deref(), &usage))?;
+    let token = accounts::token_for(&account)?;
     let settings = with_db(&db, read_settings)?;
     let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&id)))?.unwrap_or_default();
     let mut rules = settings.rules.trim_end().to_string();
@@ -311,7 +484,19 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
         Some((first, rest)) => (first.clone(), rest.to_vec()),
         None => (workspace::ensure(&home(&app)?, &id)?.to_string_lossy().into_owned(), Vec::new()),
     };
-    let name = tmux::start(&dir, &tmux::slug(&project.name), &add_dirs, model, rules_file.as_deref(), None)?;
+    let settings = usage::settings(&usage)?;
+    let launch = tmux::Launch {
+        slug: &tmux::slug(&project.name),
+        add_dirs: &add_dirs,
+        model,
+        rules_file: rules_file.as_deref(),
+        cloud: None,
+        account: &account,
+        token: token.as_deref(),
+        settings: Some(&settings),
+        resume: None,
+    };
+    let name = tmux::start(&dir, &launch)?;
     with_db(&db, |c| db::set_project_tmux(c, &id, &name))?;
     Ok(name)
 }
@@ -330,7 +515,21 @@ struct CloudStarted {
 #[tauri::command]
 fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: String) -> Result<CloudStarted, String> {
     let dir = if path.is_empty() { home(&app)?.to_string_lossy().into_owned() } else { path.clone() };
-    let name = tmux::start(&dir, "", &[], None, None, Some(&text))?;
+    let choice = with_db(&db, |c| db::get_setting(c, &db::account_key(&id)))?;
+    let account = with_db(&db, |c| accounts::pick(c, choice.as_deref(), &usage_dir(&app)?))?;
+    let token = accounts::token_for(&account)?;
+    let launch = tmux::Launch {
+        slug: "",
+        add_dirs: &[],
+        model: None,
+        rules_file: None,
+        cloud: Some(&text),
+        account: &account,
+        token: token.as_deref(),
+        settings: None,
+        resume: None,
+    };
+    let name = tmux::start(&dir, &launch)?;
     with_db(&db, |c| db::add_cloud_session(c, &id, &path, &name))?;
     Ok(CloudStarted { name, teleport: tmux::cloud_session_id(text.trim()).is_some() })
 }
@@ -582,6 +781,13 @@ fn close_terminal(terms: State<Terminals>, id: String) -> Result<(), String> {
 }
 
 fn main() {
+    // Claude Code runs this binary as an Orchestrator's status line and hook (see usage.rs): no window then.
+    let args: Vec<String> = std::env::args().collect();
+    if let [_, what, dir] = args.as_slice() {
+        if what == "statusline" || what == "limit-hit" {
+            std::process::exit(usage::run(what, Path::new(dir)));
+        }
+    }
     // First, while this is the only thread: it sets PATH, which other threads may be reading.
     shell_path::fix();
     tauri::Builder::default()
@@ -604,6 +810,7 @@ fn main() {
             remote::watch(app.handle().clone());
             app.manage(update::Updates::default());
             update::start(app.handle().clone());
+            watch_accounts(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -629,6 +836,11 @@ fn main() {
             save_settings,
             get_project_settings,
             save_project_settings,
+            list_claude_accounts,
+            add_claude_account,
+            remove_claude_account,
+            set_project_account,
+            account_states,
             get_collapsed_groups,
             save_collapsed_groups,
             remote_access,
