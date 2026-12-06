@@ -823,6 +823,12 @@ async fn send_to_pane(pane: String, text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || tmux::send(&pane, &text)).await.map_err(|e| e.to_string())?
 }
 
+/// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
+#[tauri::command]
+async fn pane_prompting(pane: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || tmux::prompting(&pane)).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn open_terminal(
     terms: State<Terminals>,
@@ -949,6 +955,7 @@ fn main() {
             markdown_files,
             read_markdown,
             send_to_pane,
+            pane_prompting,
             open_terminal,
             write_terminal,
             resize_terminal,
