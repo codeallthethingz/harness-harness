@@ -519,6 +519,12 @@ span.name {
   color: var(--pr);
 }
 
+/* A pull request I am involved in shows its whole title, as on the phone; the others stay on one line. */
+.item.pr.relevant .label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .item.file {
   color: var(--file);
 }

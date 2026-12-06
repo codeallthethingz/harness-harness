@@ -1630,11 +1630,10 @@ function SessionPanel({
   // out in a linked working tree), plus the open one, until "Show all" appends the others;
   // unfiltered until a repository loads. The Branches group still uses the full list.
   const [prsAll, setPrsAll] = useState(false);
-  const trees = worktreePrsOnly && repoList.length ? repoList.flatMap((r) => r.worktrees.map((w) => at(r.cwd, w.branch))) : null;
-  const involvedPrs =
-    prs && trees
-      ? prs.filter((p) => p.involved !== false || commentedOn(p) || trees.includes(at(p.cwd, p.headRefName)) || isOpen(p))
-      : prs;
+  const trees = repoList.flatMap((r) => r.worktrees.map((w) => at(r.cwd, w.branch)));
+  // Also with the option off, a relevant pull request's title wraps instead of being cut off.
+  const relevant = (p: FolderPr) => p.involved !== false || commentedOn(p) || trees.includes(at(p.cwd, p.headRefName));
+  const involvedPrs = prs && worktreePrsOnly && repoList.length ? prs.filter((p) => relevant(p) || isOpen(p)) : prs;
   const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
   const shownPrs = prsAll && involvedPrs ? [...involvedPrs, ...otherPrs] : involvedPrs;
   // Pull requests of different repositories on the same branch sit together under that branch's name;
@@ -1743,7 +1742,7 @@ function SessionPanel({
                     : []),
                   <li key={prKey(p)} title={p.title}>
                     <button
-                      className="item pr"
+                      className={relevant(p) ? "item pr relevant" : "item pr"}
                       aria-current={isOpen(p) ? "true" : undefined}
                       onClick={() => onView({ session: rowKey, pr: p.number, cwd: p.cwd })}
                     >
