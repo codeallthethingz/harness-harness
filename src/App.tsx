@@ -1,5 +1,7 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote } from "./transport";
+import { copyText } from "./clipboard";
+import { ConnectionLogDialog } from "./Offline";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -2996,25 +2998,8 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
     invoke<ReleaseNotes[]>("release_history").then(setNotes, (e) => setError(String(e)));
     return () => before?.focus();
   }, [before]);
-  async function copy(e: MouseEvent<HTMLButtonElement>) {
-    const button = e.currentTarget;
-    try {
-      await navigator.clipboard.writeText(SHARE_LINK);
-    } catch {
-      // A phone on the plain-HTTP address has no navigator.clipboard; the older copy command works on a selection, here
-      // of a hidden text box. It goes inside the modal dialog, since nothing outside it can take focus.
-      const area = document.createElement("textarea");
-      area.value = SHARE_LINK;
-      area.readOnly = true; // no keyboard on a phone
-      area.style.cssText = "position: fixed; left: -9999px";
-      dialog.current?.append(area);
-      area.select();
-      area.setSelectionRange(0, SHARE_LINK.length); // iOS ignores select() on a read-only box
-      const ok = document.execCommand("copy");
-      area.remove();
-      button.focus();
-      if (!ok) return setCopied("Could not copy the link.");
-    }
+  async function copy() {
+    if (!(await copyText(SHARE_LINK, dialog.current!))) return setCopied("Could not copy the link.");
     setCopied("Copied");
     setTimeout(() => setCopied(null), 2000);
   }
@@ -3066,7 +3051,7 @@ function RestartToUpdate({ className, version, state }: { className: string; ver
         setClicked(true);
         invoke("restart_to_update").catch(async () => {
           // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
-          if (isRemote && (await checkConnection(), !connection.reachable())) return;
+          if (isRemote && (await checkConnection("update button"), !connection.reachable())) return;
           setClicked(false);
         });
       }}
@@ -4373,6 +4358,7 @@ export default function App() {
     setAsk({ project, kind });
   };
   const [pairOpen, setPairOpen] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
@@ -4974,12 +4960,17 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
-        {!isRemote && (
+        {isRemote ? (
+          <button className="settings-open" onClick={() => setLogOpen(true)}>
+            Connection log
+          </button>
+        ) : (
           <button className="settings-open" onClick={() => setPairOpen(true)}>
             Pair phone
           </button>
         )}
         {pairOpen && <PairPhoneDialog onClose={() => setPairOpen(false)} />}
+        {logOpen && <ConnectionLogDialog onClose={() => setLogOpen(false)} />}
         <button className="settings-open" onClick={() => setSettingsOpen(true)}>
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
         </button>
