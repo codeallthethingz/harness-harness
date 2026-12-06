@@ -1423,3 +1423,198 @@ li.muted {
 .request textarea {
   height: 8em;
 }
+
+/* The terminal key bar and the main area's Back bar exist on the phone layout only. */
+.keybar,
+.main-bar {
+  display: none;
+}
+
+/* Phone layout: one column at two levels, the sidebar or (.main-shown) the main area full-screen,
+   both in one grid cell. visibility, not display, hides the other level, so the sidebar keeps its
+   scroll position and a hidden terminal keeps its size. Touch targets at least 44px, text at least
+   14px, and inputs 16px so the browser does not zoom on focus. */
+@media (max-width: 700px) {
+  .app {
+    display: grid;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+    height: 100dvh;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+
+  .sidebar,
+  .main {
+    grid-area: 1 / 1;
+    min-height: 0;
+  }
+
+  .sidebar {
+    width: auto;
+    border-right: 0;
+  }
+
+  .app.main-shown .sidebar,
+  .app:not(.main-shown) .main {
+    visibility: hidden;
+  }
+
+  /* The project dialogs live in <main> but open from the sidebar. */
+  dialog {
+    visibility: visible;
+  }
+
+  .main-bar {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-right: 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+
+  .main-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+
+  button,
+  .session,
+  .repo-options li {
+    min-height: 44px;
+  }
+
+  .more,
+  .remove,
+  .back {
+    min-width: 44px;
+  }
+
+  .repo-options li,
+  .session {
+    display: flex;
+    align-items: center;
+  }
+
+  .sessions,
+  .panel,
+  .panel h3,
+  .start,
+  .error,
+  .field .error,
+  .quality-row .tip,
+  .log,
+  .log code,
+  .log pre,
+  .log-tool,
+  .log-time,
+  .log-bar,
+  .diff-files,
+  .diff-file h3,
+  .diff-note,
+  .diff-body table,
+  .counts,
+  .item.pr-branch {
+    font-size: 14px;
+  }
+
+  input,
+  select,
+  textarea,
+  .settings textarea {
+    font-size: 16px;
+  }
+
+  /* Touch has no hover, so names that truncate wrap instead of hiding the rest in a tooltip. */
+  .row .name,
+  .line .label,
+  .item .label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* The quality "?" tip shows on hover or keyboard focus; a tap focuses without focus-visible. */
+  .menu .help {
+    width: 44px;
+    height: 44px;
+  }
+
+  .help:focus + .tip {
+    display: block;
+  }
+
+  /* App.tsx puts the menu to the right of the sidebar, which here is off the screen. */
+  .menu {
+    left: auto !important;
+    right: calc(8px + env(safe-area-inset-right));
+    max-width: calc(100vw - 16px);
+  }
+
+  /* Dialogs fit the width and scroll; dvh follows the on-screen keyboard (interactive-widget in index.html). */
+  .connect {
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    overflow-y: auto;
+  }
+
+  .settings textarea {
+    height: 40dvh;
+  }
+
+  /* The suggestions push the buttons down instead of floating over them, so the dialog's scroll reaches them. */
+  .repo-options {
+    position: static;
+  }
+
+  .main > .muted,
+  .empty,
+  .start {
+    padding: 0 16px;
+  }
+
+  .log {
+    padding: 12px;
+  }
+
+  .log-bar,
+  .diff-head {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  .pr-description,
+  .diff-note {
+    margin-left: 12px;
+    margin-right: 12px;
+  }
+
+  .diff-files {
+    padding: 0 4px;
+  }
+
+  .diff-file h3 {
+    padding: 0 8px;
+  }
+
+  .keybar {
+    flex: none;
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    overflow-x: auto;
+    border-top: 1px solid var(--border);
+  }
+
+  .keybar button {
+    flex: 1 0 44px;
+    text-align: center;
+    border-color: var(--border);
+    font-family: ui-monospace, Menlo, monospace;
+  }
+}

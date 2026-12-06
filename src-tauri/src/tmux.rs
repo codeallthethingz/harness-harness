@@ -1,7 +1,4 @@
 //! Starting a project's Orchestrator, or a cloud session, inside a new tmux session, and listing tmux sessions. No Tauri.
-//!
-//! shortcut: runs `tmux` and `claude` by name, so a bundled app started from Finder may not find a
-//! Homebrew install on its PATH; look them up in known locations if that bites.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
