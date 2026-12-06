@@ -2377,17 +2377,43 @@ function RestartToUpdate({ version, className }: { version: string; className?: 
   );
 }
 
-// The sidebar's Restart button, once a new version is installed (see update.rs).
+// The sidebar's Restart button, once a new version is installed (see update.rs), and a prompt to restart,
+// shown once per version for as long as this window runs.
 function UpdateReady() {
   const [report, setReport] = useState<UpdateReport | null>(null);
+  const [asked, setAsked] = useState<string | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const load = () => invoke<UpdateReport>("update_status").then(setReport, () => {});
     load();
-    const timer = setInterval(load, 60_000);
+    // Often enough that the prompt follows a check started in Settings; update_status only reads a lock.
+    const timer = setInterval(load, 2000);
     return () => clearInterval(timer);
   }, []);
   const s = report?.status;
-  return s?.state === "ready" ? <RestartToUpdate version={s.version} className="update-restart" /> : null;
+  const ask = s?.state === "ready" && asked !== s.version;
+  // A modal opened after Settings sits above it.
+  useEffect(() => {
+    if (ask) dialog.current?.showModal();
+  }, [ask]);
+  if (s?.state !== "ready") return null;
+  return (
+    <>
+      <RestartToUpdate version={s.version} className="update-restart" />
+      {ask && (
+        <dialog ref={dialog} className="connect" aria-labelledby="update-title" onClose={() => setAsked(s.version)}>
+          <h2 id="update-title">Harness {s.version} is ready</h2>
+          <p>Restart Harness now to use it? Your sessions keep running.</p>
+          <div className="settings-row settings-actions">
+            <button className="close" onClick={() => dialog.current?.close()}>
+              Later
+            </button>
+            <RestartToUpdate version={s.version} className="close" />
+          </div>
+        </dialog>
+      )}
+    </>
+  );
 }
 
 function Updates() {
