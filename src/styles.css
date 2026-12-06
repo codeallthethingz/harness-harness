@@ -778,6 +778,11 @@ li.muted,
   white-space: pre-wrap;
 }
 
+.md img {
+  max-width: 100%;
+  height: auto;
+}
+
 .md > :first-child { margin-top: 0; }
 .md > :last-child { margin-bottom: 0; }
 
