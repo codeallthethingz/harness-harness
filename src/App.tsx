@@ -2398,8 +2398,8 @@ function PhoneAccess() {
             <PairingCode link={`${status.url}#${status.token}`} />
             {import.meta.env.DEV && (
               <p className="muted">
-                This is a development build, so the phone gets the page that <code>npm run build</code> last made. Run it
-                once, and again after changing the UI.
+                This is a development build, so the phone gets the page in <code>dist/</code>, which{" "}
+                <code>npm run dev</code> rebuilds whenever the UI changes. Reload the phone's page after a change.
               </p>
             )}
             <div className="settings-row">
