@@ -109,6 +109,7 @@ const REMOTE: &[&str] = &[
     "markdown_files",
     "read_markdown",
     "send_to_pane",
+    "pane_prompting",
     "app_version",
 ];
 
