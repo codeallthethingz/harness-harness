@@ -3,9 +3,19 @@ name: Release
 # A tag v<major>.<minor>.<patch> builds the Apple Silicon .dmg and publishes it as that version's GitHub release.
 # A pull request that changes the Rust code or how the app is built or bundled runs the same build, without a release:
 # nothing else compiles the Rust code on a pull request.
+# A push to main that changes those files runs the build too, only to save the Rust build cache that tags and pull requests read.
 on:
   push:
     tags: ['v*.*.*']
+    branches: [main]
+    # GitHub ignores path filters for tag pushes, so every release tag still builds.
+    paths:
+      - .github/workflows/release.yml
+      - src-tauri/tauri.conf.json
+      - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
+      - src-tauri/build.rs
+      - src-tauri/src/**
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -34,10 +44,10 @@ jobs:
       - name: Version from the tag
         id: version
         env:
-          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           TAG: ${{ github.ref_name }}
         run: |
-          if [ "$EVENT" != push ]; then
+          if [ "$REF_TYPE" != tag ]; then
             echo "version=0.0.0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -56,10 +66,32 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Rust stable for Apple Silicon
+        id: rust
         run: |
           test "$(uname -m)" = arm64
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
           rustup default stable
+          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      # Without this cache every run compiles all Rust dependencies from scratch (about 3 minutes).
+      # The key holds the toolchain version, so a new stable never reuses objects built by the old one. A Cargo.lock change
+      # restores the closest older cache and saves a new one; an unchanged key is never overwritten.
+      # GitHub deletes caches unused for 7 days or past 10 GB per repository; the next run then builds from scratch.
+      # Safety: a tag or main run reads only caches saved on main or on that tag. A pull request's run saves under the pull
+      # request's own ref, which no tag or main run can read, so no release is built from objects a pull request wrote.
+      # shortcut: objects of dependencies dropped from Cargo.lock carry over into each new cache; if the cache nears a few GB,
+      # add a cargo-sweep step or bump the key prefix to start over.
+      - name: Rust build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
+      # A restored bundle folder holds the .dmg of the run that saved the cache, under that run's version; the check and upload
+      # steps below expect exactly one .dmg.
+      - run: rm -rf src-tauri/target/aarch64-apple-darwin/release/bundle
       - run: npm ci
 
       - name: Build the app and .dmg
@@ -92,7 +124,7 @@ jobs:
   release:
     name: Publish release
     needs: build
-    if: github.event_name == 'push'
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
