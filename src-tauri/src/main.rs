@@ -12,7 +12,7 @@ mod workspace;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use db::Project;
+use db::{instructions_key, Project};
 use rusqlite::Connection;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, RunEvent, State};
@@ -56,6 +56,20 @@ fn archive_project(db: State<Db>, id: String) -> Result<Project, String> {
 #[tauri::command]
 fn unarchive_project(db: State<Db>, id: String) -> Result<Project, String> {
     with_db(&db, |c| db::unarchive_project(c, &id))
+}
+
+/// Forgets the project. Its folders, its folder under ~/harness-harness/projects and its tmux
+/// sessions are left as they are; only its rules file goes, since nothing else reads it.
+#[tauri::command]
+fn delete_project(app: AppHandle, db: State<Db>, id: String) -> Result<(), String> {
+    // The id names the rules file, so only a real id may.
+    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
+    with_db(&db, |c| db::delete_project(c, &id))?;
+    // Best effort: the project is gone either way, and a leftover file is never read again.
+    if let Ok(dir) = data_dir(&app) {
+        let _ = std::fs::remove_file(dir.join(format!("rules-{id}.md")));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -165,10 +179,6 @@ fn save_settings(
         db::set_setting(c, "model", &model)?;
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())
     })
-}
-
-fn instructions_key(id: &str) -> String {
-    format!("project_instructions:{id}")
 }
 
 #[derive(serde::Serialize)]
@@ -429,6 +439,7 @@ fn main() {
             rename_project,
             archive_project,
             unarchive_project,
+            delete_project,
             set_project_session,
             pick_folder,
             add_folder,

@@ -154,6 +154,25 @@ pub fn unarchive_project(conn: &Connection, id: &str) -> Result<Project, String>
     update(conn, id, "archived = 0", params![id])
 }
 
+/// The settings key of a project's instructions.
+pub fn instructions_key(id: &str) -> String {
+    format!("project_instructions:{id}")
+}
+
+/// Removes the project's rows and its instructions in one transaction; nothing on disk changes.
+pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
+    // Unchecked because the shared connection is only ever borrowed immutably.
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    for table in ["project_sessions", "project_folders", "project_cloud_sessions"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id]).map_err(err)?;
+    }
+    tx.execute("DELETE FROM settings WHERE key = ?1", [instructions_key(id)]).map_err(err)?;
+    if tx.execute("DELETE FROM projects WHERE id = ?1", [id]).map_err(err)? == 0 {
+        return Err(format!("No project with id {id}."));
+    }
+    tx.commit().map_err(err)
+}
+
 /// Links or unlinks one session. Leaves `updated_at` alone so the sidebar order does not change.
 pub fn set_project_session(
     conn: &Connection,
