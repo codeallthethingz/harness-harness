@@ -386,6 +386,10 @@ span.name {
   align-items: center; /* the words, spinner and group icon on one line, the icon at the right end */
 }
 
+.panel h3:has(button[aria-expanded="false"]) {
+  background: none;
+}
+
 /* The words collapse the group; they keep the heading's look. */
 .panel h3 button {
   padding: 0;
