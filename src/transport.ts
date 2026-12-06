@@ -41,10 +41,14 @@ export const connection = {
 
 // /sw.js, because only Harness itself serves it, and only with the pairing cookie: 200 means the Mac's app answered,
 // 401 that this phone is no longer paired. Tailscale's error page (5xx), a network error or no answer within 4 seconds
-// is a failure; two in a row mean it cannot be reached. The offline page in public/sw.js makes the same request.
+// is a failure. The Mac cannot be reached once checks have failed without a break for 6 seconds; until then they are
+// retried every 2 seconds, as a phone's network can stop for a few seconds when it wakes. The offline page in
+// public/sw.js makes the same request.
 let checking: Promise<void> | null = null;
-// Failed checks in a row. One is not enough: a phone's network can stop for a few seconds, as when it wakes.
-let failures = 0;
+// When the current run of failed checks began, and when the last one failed; 0 after a success.
+let failingSince = 0;
+let lastFailure = 0;
+let retry: ReturnType<typeof setTimeout> | undefined;
 // Commands still waiting for an answer. The browser opens only 6 connections to the Mac, and the app polls every
 // second; when the Mac stops answering, unanswered commands hold all 6, so the check that would see it back waits
 // behind them and times out. Losing the Mac cancels them; the page reloads when it is back, so none is retried.
@@ -61,12 +65,20 @@ export function checkConnection(): Promise<void> {
     checking = null;
     // Back after a failure: a reload reopens every terminal and refetches everything; the selection is saved.
     if (up && (!reachable || stale)) return location.reload();
-    failures = up ? 0 : failures + 1;
-    if (reachable && failures > 1) {
-      reachable = false;
-      calls.abort();
-      listeners.forEach((l) => l());
+    if (up) return void (lastFailure = 0);
+    const now = Date.now();
+    // Longer than a retry and a check: the phone slept or the page was hidden, so this run starts again.
+    if (now - lastFailure > 10_000) failingSince = now;
+    lastFailure = now;
+    if (!reachable) return;
+    if (now - failingSince < 6000) {
+      clearTimeout(retry);
+      retry = setTimeout(() => document.hidden || checkConnection(), 2000);
+      return;
     }
+    reachable = false;
+    calls.abort();
+    listeners.forEach((l) => l());
   })());
 }
 
