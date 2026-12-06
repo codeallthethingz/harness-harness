@@ -5,6 +5,10 @@ import { Channel as TauriChannel, invoke as tauriInvoke } from "@tauri-apps/api/
 
 export const isRemote = !("__TAURI_INTERNALS__" in window);
 
+// A phone already paired that opens the pairing link (Settings' QR code) gets the app, not the pairing page, so the
+// token is still in the address; take it out, so it is not left in the address bar, history or a bookmark.
+if (isRemote && /^#[0-9a-f]{32}$/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search);
+
 const UNREACHABLE = "Cannot reach the Mac. Check that Tailscale is on, on this phone and on the Mac, and that Harness is open there.";
 
 // Holds what the terminal socket receives; same shape as Tauri's Channel for the code that uses it.
