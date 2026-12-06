@@ -692,6 +692,11 @@ async fn pull_request_diff(cwd: String, number: u32) -> Result<serde_json::Value
 }
 
 #[tauri::command]
+async fn pull_request_image(cwd: String, url: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git::pull_request_image(Path::new(&cwd), &url)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn merge_pull_request(cwd: String, number: u32, head: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || git::merge_pull_request(Path::new(&cwd), number, &head)).await.map_err(|e| e.to_string())?
 }
@@ -939,6 +944,7 @@ fn main() {
             dependabot_open,
             commented_pull_requests,
             pull_request_diff,
+            pull_request_image,
             pull_request_url,
             open_pull_request,
             open_url,

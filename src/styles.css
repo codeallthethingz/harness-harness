@@ -778,6 +778,11 @@ li.muted,
   white-space: pre-wrap;
 }
 
+.md img {
+  max-width: 100%;
+  height: auto;
+}
+
 .md > :first-child { margin-top: 0; }
 .md > :last-child { margin-bottom: 0; }
 
@@ -1760,6 +1765,25 @@ li.muted,
     width: min(320px, 85vw);
     box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
     transition: transform 200ms ease;
+  }
+
+  /* The whole drawer scrolls, so its footer (version, Archived, Settings) comes after the project list
+     instead of staying pinned below it. The list keeps flex: 1, so a short list still leaves the footer
+     at the bottom. */
+  .sidebar {
+    overflow-y: auto;
+  }
+
+  .sidebar > .list,
+  .archived {
+    max-height: none;
+    overflow: visible;
+  }
+
+  /* Inside the drawer, which now clips what spills past its edge. */
+  .whats-new-popover {
+    right: 8px;
+    width: auto;
   }
 
   .app:not(.nav-open) .sidebar {
