@@ -89,6 +89,13 @@ function mountTerminal(el: HTMLElement) {
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(el);
+  // xterm sends Shift+Enter as a bare CR, same as Enter; ESC CR is what Claude Code takes as a new line.
+  // shortcut: programs other than Claude Code see Alt+Enter, until xterm supports the kitty keyboard protocol.
+  term.attachCustomKeyEventHandler((e) => {
+    if (e.key !== "Enter" || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return true;
+    if (e.type === "keydown") term.input("\x1b\r");
+    return false;
+  });
   const refit = () => {
     const d = el.offsetWidth > 0 && fit.proposeDimensions();
     if (d) term.resize(d.cols, d.rows);
