@@ -87,7 +87,7 @@ pub fn list(claude: &Path) -> Vec<Session> {
                 s.working = working;
                 s.asking = asking;
                 s.fable = is_fable(model.as_deref());
-                s.agents = teammates(claude, dir.as_deref(), id, panes.as_ref()).unwrap_or_default();
+                s.agents = teammates(claude, dir.as_deref(), id, s.pid, panes.as_ref()).unwrap_or_default();
                 let subagents = dir.and_then(|d| subagents(&d, id));
                 s.agents.extend(subagents.unwrap_or_default());
                 s.agents.sort_by_key(|a| a.closed);
@@ -355,13 +355,27 @@ fn teammates(
     claude: &Path,
     dir: Option<&Path>,
     id: &str,
+    pid: u32,
     panes: Option<&HashSet<String>>,
 ) -> Option<Vec<Agent>> {
-    let team = format!("session-{}", id.get(..8)?);
-    let config = read_json(&claude.join("teams").join(&team).join("config.json"))?;
-    if config["leadSessionId"] != id {
-        return None;
-    }
+    let teams = claude.join("teams");
+    let by_id = format!("session-{}", id.get(..8)?);
+    let (dir_name, config) = read_json(&teams.join(&by_id).join("config.json"))
+        .filter(|c| c["leadSessionId"] == id)
+        .map(|c| (by_id, c))
+        // `/clear` gives the session a new id but keeps its team, so fall back to the lead's pid.
+        .or_else(|| {
+            std::fs::read_dir(&teams)
+                .ok()?
+                .flatten()
+                .filter_map(|e| {
+                    let c = read_json(&e.path().join("config.json"))?;
+                    Some((e.file_name().to_string_lossy().into_owned(), c))
+                })
+                .filter(|(_, c)| c["leadProcess"]["pid"] == pid)
+                .max_by_key(|(_, c)| c["createdAt"].as_u64().unwrap_or(0))
+        })?;
+    let team = config["name"].as_str().map_or(dir_name, String::from);
     let members: Vec<&Value> =
         config["members"].as_array()?.iter().filter(|m| m["agentType"] != "team-lead").collect();
     // A tmux member can stay in the file after its pane closes; one that approved a shutdown
