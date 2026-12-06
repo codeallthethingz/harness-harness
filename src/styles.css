@@ -456,7 +456,8 @@ span.name {
 
 /* The branch name over pull requests of several repositories that share it. */
 .item.pr-branch {
-  font-size: 10px;
+  font-size: 11px;
+  color: var(--branch);
 }
 
 .panel .line {
