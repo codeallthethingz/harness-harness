@@ -1,17 +1,20 @@
-//! The first-start check of what Harness needs on the Mac, and the temporary Claude Code session that
-//! installs what is missing. No Tauri.
+//! The first-start check of what Harness needs on the Mac, the temporary Claude Code session that installs what is
+//! missing, and the GitHub sign-in after it. No Tauri.
 //!
-//! Nothing here installs anything: the user, or that session with the user's approval, does.
+//! Nothing here installs anything or signs in: the user, or that session with the user's approval, does.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use portable_pty::CommandBuilder;
 
 /// The programs the app runs that macOS does not ship, in the order the setup page lists them. gh is
 /// required as well: the pull request views run it, and every Orchestrator is told to open pull requests with it.
 const PROGRAMS: &[&str] = &["claude", "tmux", "git", "gh"];
+/// The checklist's item for Claude Code being signed in (the main login, which a new project starts on).
+const CLAUDE_SIGN_IN: &str = "claude auth login";
 /// The checklist's item for gh being signed in to GitHub.
 const GH_SIGN_IN: &str = "gh auth login";
 
@@ -29,10 +32,12 @@ pub struct Check {
     restart: bool,
 }
 
-/// The app's PATH plus the folders installers put programs in, which may not have existed when the app started.
+/// The app's PATH plus the folders installers put programs in, which may not have existed when the app started,
+/// and the folder of Claude Code's older local install, which the shell reaches through an alias.
 fn search_path() -> String {
     let mut path = std::env::var("PATH").unwrap_or_default();
-    for dir in crate::shell_path::install_dirs() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    for dir in crate::shell_path::install_dirs().into_iter().chain([format!("{home}/.claude/local")]) {
         if !path.split(':').any(|d| d == dir) {
             path = if path.is_empty() { dir } else { format!("{path}:{dir}") };
         }
@@ -48,78 +53,106 @@ fn find(name: &str, path: &str) -> Option<PathBuf> {
     })
 }
 
+/// Whether `cmd` exits 0 within 10 seconds; its output goes nowhere. A hang counts as failure, so one stuck
+/// program cannot stop the page's checks.
 fn succeeds(cmd: &mut Command) -> bool {
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// What is found now. Reads only this Mac (no network), but runs programs, so call it off the main thread.
-pub fn check() -> Check {
+/// `saved_accounts`: Harness has Claude accounts of its own (accounts.rs), which count as signed in.
+pub fn check(saved_accounts: bool) -> Check {
     let app_path = std::env::var("PATH").unwrap_or_default();
     let path = search_path();
     let mut items = Vec::new();
     let mut restart = false;
-    let mut gh = None;
-    for &name in PROGRAMS {
-        // macOS ships /usr/bin/git as a stub that asks to install the Command Line Tools; `xcode-select -p`
-        // fails while they are missing, and unlike the stub it opens no dialog.
-        let at = find(name, &path).filter(|p| {
-            name != "git" || p != Path::new("/usr/bin/git") || succeeds(Command::new("/usr/bin/xcode-select").arg("-p"))
-        });
+    let mut found = |name: &'static str, at: Option<PathBuf>| {
         restart |= at.is_some() && find(name, &app_path).is_none();
         items.push(Item { name, found: at.is_some() });
-        if name == "gh" {
-            gh = at;
-        }
-    }
+        at
+    };
+    let claude = found("claude", find("claude", &path));
+    // `claude auth status` exits 1 when signed out and reads only this Mac; its output (the account) goes nowhere.
+    let signed_in = saved_accounts || claude.is_some_and(|c| succeeds(Command::new(c).args(["auth", "status"])));
+    // macOS ships /usr/bin/git as a stub that asks to install the Command Line Tools; `xcode-select -p`
+    // fails while they are missing (and finds Xcode.app when that is selected), and unlike the stub it opens no dialog.
+    let tmux = find("tmux", &path);
+    let git = find("git", &path)
+        .filter(|p| p != Path::new("/usr/bin/git") || succeeds(Command::new("/usr/bin/xcode-select").arg("-p")));
+    let gh = find("gh", &path);
+    found("tmux", tmux);
+    found("git", git);
+    let gh = found("gh", gh);
     // `gh auth token` fails when no token is stored, and asks GitHub nothing, unlike `gh auth status`. Its output, the
-    // token, goes to Stdio::null.
-    let signed_in = gh.is_some_and(|gh| succeeds(Command::new(gh).args(["auth", "token"]).env("GH_PROMPT_DISABLED", "1")));
-    items.push(Item { name: GH_SIGN_IN, found: signed_in });
+    // token, goes nowhere.
+    let gh_signed_in = gh.is_some_and(|gh| succeeds(Command::new(gh).args(["auth", "token"]).env("GH_PROMPT_DISABLED", "1")));
+    items.insert(1, Item { name: CLAUDE_SIGN_IN, found: signed_in });
+    items.push(Item { name: GH_SIGN_IN, found: gh_signed_in });
     Check { items, restart }
 }
 
-/// `claude` on the highest model, in `folder`, with the first prompt for the items of `missing` that are on the
+/// `claude` on the highest model, in `folder`, with the first prompt for the programs of `missing` that are on the
 /// checklist; any other text in `missing` is dropped, so only the app's own words reach the prompt.
 pub fn command(folder: &Path, missing: &[String]) -> Result<CommandBuilder, String> {
     let path = search_path();
     let claude = find("claude", &path).ok_or("Claude Code is not installed yet.")?;
-    let missing: Vec<&str> =
-        PROGRAMS.iter().chain([&GH_SIGN_IN]).copied().filter(|p| missing.iter().any(|m| m == p)).collect();
+    let programs: Vec<&str> = PROGRAMS.iter().copied().filter(|p| missing.iter().any(|m| m == p)).collect();
     let mut cmd = CommandBuilder::new(claude);
     // MODELS lists the highest model first.
     cmd.args(["--model", crate::tmux::MODELS[0]]);
-    cmd.arg(prompt(&missing));
+    cmd.arg(prompt(&programs));
     cmd.cwd(folder);
     // So what Homebrew installs now is found by Claude Code's commands, though the app's PATH predates it.
     cmd.env("PATH", path);
     Ok(cmd)
 }
 
-fn prompt(missing: &[&str]) -> String {
-    let programs: Vec<&str> = missing.iter().copied().filter(|m| *m != GH_SIGN_IN).collect();
+/// `gh auth login` as it is, interactive: the user answers its questions and finishes in the browser.
+pub fn gh_login(folder: &Path) -> Result<CommandBuilder, String> {
+    let path = search_path();
+    let gh = find("gh", &path).ok_or("The GitHub CLI is not installed yet.")?;
+    let mut cmd = CommandBuilder::new(gh);
+    cmd.args(["auth", "login"]);
+    cmd.cwd(folder);
+    cmd.env("PATH", path);
+    Ok(cmd)
+}
+
+fn prompt(programs: &[&str]) -> String {
     let mut text = String::from(
         "You are running inside Harness, a Mac app that runs Claude Code sessions. This is a temporary session to set up this Mac. \
          Do only what is listed here, nothing else.\n",
     );
-    if !programs.is_empty() {
-        let list = programs.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ");
-        text += &format!(
-            "\nHarness cannot find these programs: {list}. Install them the standard way for macOS, with Homebrew: \
-             `brew install <name>` for each, after asking the user.\n\
-             If `brew` is not installed, do not try to install it yourself: its installer needs the user's password. Tell the user \
-             to open the Terminal app, run the official command from https://brew.sh:\n\
-             /bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"\n\
-             enter their Mac password when it asks, and tell you when it has finished. Brew is then at /opt/homebrew/bin/brew.\n",
-        );
+    if programs.is_empty() {
+        text += "\nThere is nothing to install: Harness only needed Claude Code signed in, which the user has just done. \
+                 Tell the user so, and that Harness moves on by itself.\n";
+        return text;
     }
-    if missing.contains(&GH_SIGN_IN) {
-        text += "\n`gh` must be signed in to GitHub. Signing in is interactive, so the user does it, not you: tell them to run \
-                 `gh auth login` in the Terminal app, answer its questions and finish in the browser it opens, then tell you.\n";
+    let list = programs.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ");
+    text += &format!(
+        "\nHarness cannot find these programs: {list}. Install them the standard way for macOS, with Homebrew: \
+         `brew install <name>` for each, after asking the user.\n\
+         If `brew` is not installed, do not try to install it yourself: its installer needs the user's password. Tell the user \
+         to open the Terminal app, run the official command from https://brew.sh:\n\
+         /bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"\n\
+         enter their Mac password when it asks, and tell you when it has finished. Brew is then at /opt/homebrew/bin/brew.\n",
+    );
+    if programs.contains(&"gh") {
+        text += "\nDo not sign in to GitHub: Harness runs `gh auth login` for the user itself after this session.\n";
     }
-    text += "\nWhen done, check each program with `<name> --version`";
-    if missing.contains(&GH_SIGN_IN) {
-        text += " and the sign-in with `gh auth status`";
-    }
-    text += ", and tell the user the result. Harness checks by itself and closes this session once everything is found.";
+    text += "\nWhen done, check each program with `<name> --version` and tell the user the result. \
+             Harness checks by itself and closes this session once everything is found.";
     text
 }

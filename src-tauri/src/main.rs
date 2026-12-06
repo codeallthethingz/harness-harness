@@ -867,8 +867,9 @@ fn close_terminal(terms: State<Terminals>, id: String) -> Result<(), String> {
 /// What Harness needs on this Mac and whether each is found, for the first-start setup page. Mac window only:
 /// not in remote::REMOTE.
 #[tauri::command]
-async fn setup_check() -> Result<setup::Check, String> {
-    tauri::async_runtime::spawn_blocking(setup::check).await.map_err(|e| e.to_string())
+async fn setup_check(db: State<'_, Db>) -> Result<setup::Check, String> {
+    let saved_accounts = !with_db(&db, accounts::names)?.is_empty();
+    tauri::async_runtime::spawn_blocking(move || setup::check(saved_accounts)).await.map_err(|e| e.to_string())
 }
 
 /// The setup page's terminal id, fixed so a second open replaces the first instead of leaving a Claude Code running.
@@ -893,6 +894,22 @@ fn open_setup_terminal(
     let dir = setup_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     terms.spawn(SETUP_TERMINAL, setup::command(&dir, &missing)?, rows, cols, move |bytes| {
+        let _ = on_output.send(InvokeResponseBody::Raw(bytes));
+    })
+}
+
+/// Runs `gh auth login` in the setup terminal, in place of the Claude Code session, for the user to answer.
+#[tauri::command]
+fn open_gh_login(
+    app: AppHandle,
+    terms: State<Terminals>,
+    rows: u16,
+    cols: u16,
+    on_output: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    let dir = setup_dir(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    terms.spawn(SETUP_TERMINAL, setup::gh_login(&dir)?, rows, cols, move |bytes| {
         let _ = on_output.send(InvokeResponseBody::Raw(bytes));
     })
 }
@@ -1011,6 +1028,7 @@ fn main() {
             close_terminal,
             setup_check,
             open_setup_terminal,
+            open_gh_login,
             end_setup
         ])
         .build(tauri::generate_context!())

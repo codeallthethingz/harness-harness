@@ -248,7 +248,8 @@ const KEY_BAR: [label: string, name: string, bytes: string, kind?: "arrow" | "da
 ];
 
 // A live, typeable terminal attached to a tmux session. Stays mounted while hidden so switching is instant. With `setup`
-// instead, the first-start setup's Claude Code, told to install those missing items (read once, when it opens).
+// instead, the first-start setup's Claude Code, told to install those missing items (read once, when it opens), or with
+// "gh", the setup's `gh auth login`.
 function SessionTerminal({
   tmuxSession,
   setup,
@@ -257,7 +258,7 @@ function SessionTerminal({
   onExit,
 }: {
   tmuxSession?: string;
-  setup?: string[];
+  setup?: string[] | "gh";
   shown: boolean;
   onLink: (url: string) => void;
   onExit?: () => void;
@@ -284,7 +285,12 @@ function SessionTerminal({
     };
     const fail = (e: unknown) => setError(String(e));
     const size = { rows: t.rows, cols: t.cols, onOutput: output };
-    (setup ? invoke("open_setup_terminal", { missing: setup, ...size }) : invoke("open_terminal", { id, session: tmuxSession, ...size })).then(
+    (setup === "gh"
+      ? invoke("open_gh_login", size)
+      : setup
+        ? invoke("open_setup_terminal", { missing: setup, ...size })
+        : invoke("open_terminal", { id, session: tmuxSession, ...size })
+    ).then(
       () => {
         // Catch up on any refit that happened while it was opening.
         invoke("resize_terminal", { id, rows: t.rows, cols: t.cols }).catch(fail);
@@ -337,43 +343,27 @@ type SetupCheck = { items: { name: string; found: boolean }[]; restart: boolean 
 const CLAUDE_INSTALL = "curl -fsSL https://claude.ai/install.sh | bash";
 const CLAUDE_INSTALL_DOCS = "https://code.claude.com/docs/en/setup";
 
-// The missing items, sorted and comma-joined, when the user pressed Skip for now (Mac window only).
-const SETUP_SKIP_KEY = "setupSkipped";
-function readSetupSkip(): string | null {
-  try {
-    return localStorage.getItem(SETUP_SKIP_KEY);
-  } catch {
-    return null;
-  }
-}
-function saveSetupSkip(missing: string | null) {
-  try {
-    if (missing === null) localStorage.removeItem(SETUP_SKIP_KEY);
-    else localStorage.setItem(SETUP_SKIP_KEY, missing);
-  } catch {}
-}
-
 const SETUP_LABELS: Record<string, string> = {
   claude: "Claude Code",
+  "claude auth login": "Claude Code signed in",
   tmux: "tmux, which keeps sessions running",
   git: "git",
   gh: "GitHub CLI (gh)",
   "gh auth login": "GitHub CLI signed in",
 };
 
-// The first-start setup in the main area of the Mac window: how to install Claude Code while it is missing, then a
-// temporary Claude Code session that installs the rest, with a checklist the app's own check keeps up to date.
-function Setup({ check, onSkip }: { check: SetupCheck; onSkip: () => void }) {
+// Checklist items the temporary Claude Code session takes care of; the GitHub sign-in comes after it.
+const SESSION_ITEMS = ["claude auth login", "tmux", "git", "gh"];
+
+// The first-start setup in the main area of the Mac window, one step at a time, each moved on by the app's own check:
+// how to install Claude Code while it is missing; then a temporary Claude Code session, where the user signs in to
+// Claude Code and which installs the missing programs; then `gh auth login`. A checklist shows what is found.
+function Setup({ check }: { check: SetupCheck }) {
   const [copied, setCopied] = useState(false);
-  // The session's Claude Code exited (/exit, or a crash); a new run number remounts the terminal, which starts a new one.
-  const [ended, setEnded] = useState(false);
+  // The terminal whose program exited (/exit, a crash, or a sign-in that stopped); a new run number starts it again.
+  const [ended, setEnded] = useState<string | null>(null);
   const [run, setRun] = useState(0);
   const missing = check.items.filter((i) => !i.found).map((i) => i.name);
-  const skip = (
-    <button className="setup-skip" onClick={onSkip}>
-      Skip for now
-    </button>
-  );
   if (missing.includes("claude"))
     return (
       <div className="setup">
@@ -395,17 +385,27 @@ function Setup({ check, onSkip }: { check: SetupCheck; onSkip: () => void }) {
           </a>
           . This page moves on by itself once Claude Code is installed.
         </p>
-        {skip}
       </div>
     );
+  const gh = !missing.some((m) => SESSION_ITEMS.includes(m));
+  const key = `${gh ? "gh" : "session"}-${run}`;
   return (
     <div className="setup setup-session">
       <div className="setup-head">
-        <h2>Finish setting up this Mac</h2>
-        <p>
-          A temporary Claude Code session is installing what Harness still needs. Sign in and answer its questions yourself.
-          It closes by itself once everything below is found.
-        </p>
+        {gh ? (
+          <>
+            <h2>Sign in to GitHub</h2>
+            <p>Answer the questions below, then finish in the browser it opens. This page moves on by itself once you are signed in.</p>
+          </>
+        ) : (
+          <>
+            <h2>Finish setting up this Mac</h2>
+            <p>
+              A temporary Claude Code session installs what Harness still needs. When it asks you to sign in to Claude Code,
+              sign in here, and answer its questions yourself. It closes by itself once everything it handles is found.
+            </p>
+          </>
+        )}
         <ul className="setup-list">
           {check.items.map((i) => (
             <li key={i.name} className={i.found ? "found" : undefined}>
@@ -414,20 +414,19 @@ function Setup({ check, onSkip }: { check: SetupCheck; onSkip: () => void }) {
             </li>
           ))}
         </ul>
-        {skip}
-        {ended && (
+        {ended === key && (
           <p className="setup-ended">
-            The setup session ended.{" "}
-            <button onClick={() => (setEnded(false), setRun((r) => r + 1))}>Start it again</button>
+            {gh ? "The GitHub sign-in ended. If it did not finish, start it again." : "The setup session ended."}{" "}
+            <button onClick={() => setRun((r) => r + 1)}>Start it again</button>
           </p>
         )}
       </div>
       <SessionTerminal
-        key={run}
-        setup={missing}
+        key={key}
+        setup={gh ? "gh" : missing}
         shown
         onLink={(url) => void invoke("open_url", { url }).catch(() => {})}
-        onExit={() => setEnded(true)}
+        onExit={() => setEnded(key)}
       />
     </div>
   );
@@ -4482,12 +4481,13 @@ export default function App() {
   const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "connect" | "cloud" | "settings" | "delete"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // First-start setup, Mac window only: the last check while something Harness needs is missing, and `done` once all
-  // of it is found. Null when nothing was missing at start, or after Skip for now; the next start checks again.
+  // of it is found. Null when nothing was missing at start. Until it is done, the rest of the window is disabled.
   const [setup, setSetup] = useState<{ check: SetupCheck; done: boolean } | null>(null);
-  // What was missing when the user pressed Skip for now; null while setup is not skipped.
-  const [setupSkipped, setSetupSkipped] = useState<string[] | null>(null);
+  const setupLocked = !!setup && !setup.done;
+  const setupLockedRef = useRef(setupLocked);
+  setupLockedRef.current = setupLocked;
   useEffect(() => {
-    if (isRemote || setupSkipped) return;
+    if (isRemote) return;
     let stopped = false;
     let shown = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -4496,13 +4496,7 @@ export default function App() {
       invoke<SetupCheck>("setup_check").then(
         (check) => {
           if (stopped) return;
-          const missing = check.items.filter((i) => !i.found).map((i) => i.name).sort();
-          const done = !missing.length;
-          if (!shown) {
-            // A skip holds while exactly the same things are missing; anything else and setup shows again.
-            if (missing.join() === readSetupSkip()) return setSetupSkipped(missing);
-            saveSetupSkip(null);
-          }
+          const done = check.items.every((i) => i.found);
           if (done && !shown) return; // all found at start: no setup page, as before setup existed
           shown = true;
           setSetup({ check, done });
@@ -4516,14 +4510,7 @@ export default function App() {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [setupSkipped]);
-  const skipSetup = () => {
-    invoke("end_setup").catch(() => {});
-    const missing = setup ? setup.check.items.filter((i) => !i.found).map((i) => i.name).sort() : [];
-    saveSetupSkip(missing.join());
-    setSetupSkipped(missing);
-    setSetup(null);
-  };
+  }, []);
   // The project whose Bug or Feature dialog is open, saved so a reload opens it again.
   const [ask, setAsk] = useState(() => {
     const a = readAskOpen();
@@ -4578,7 +4565,7 @@ export default function App() {
       if (e.key === "," && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey) {
         e.preventDefault();
         e.stopPropagation();
-        setSettingsOpen(true);
+        if (!setupLockedRef.current) setSettingsOpen(true);
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -5027,7 +5014,7 @@ export default function App() {
     <div className={navOpen ? "app nav-open" : "app"}>
       <aside
         id="nav"
-        className="sidebar"
+        className={setupLocked ? "sidebar setup-locked" : "sidebar"}
         ref={sidebarRef}
         tabIndex={-1}
         aria-label="Projects and sessions"
@@ -5036,7 +5023,8 @@ export default function App() {
           if (e.key === "Escape" && !e.defaultPrevented && !(e.target as Element).closest("dialog")) closeNav();
         }}
       >
-        <div className="sidebar-top">
+        {/* While setup runs, all but the update check is inert: no clicks, no keyboard focus. */}
+        <div className="sidebar-top" inert={setupLocked}>
           {creating ? (
             <NameField
               id="new-project"
@@ -5056,7 +5044,7 @@ export default function App() {
           )}
         </div>
         {loadError && <p className="error">{loadError}</p>}
-        <ul className="list" aria-label="Projects">
+        <ul className="list" aria-label="Projects" inert={setupLocked}>
           {active.map((p) => (
             <ProjectRow
               key={p.id}
@@ -5106,7 +5094,7 @@ export default function App() {
           ))}
         </ul>
         <Updates />
-        <section className="archived">
+        <section className="archived" inert={setupLocked}>
           <button
             className="disclosure"
             aria-expanded={archivedOpen}
@@ -5139,18 +5127,13 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
-        {setupSkipped && (
-          <button className="settings-open" onClick={() => (saveSetupSkip(null), setSetupSkipped(null))}>
-            Set up this Mac ({setupSkipped.length} missing)
-          </button>
-        )}
         {!isRemote && (
-          <button className="settings-open" onClick={() => setPairOpen(true)}>
+          <button className="settings-open" inert={setupLocked} onClick={() => setPairOpen(true)}>
             Pair phone
           </button>
         )}
         {pairOpen && <PairPhoneDialog onClose={() => setPairOpen(false)} />}
-        <button className="settings-open" onClick={() => setSettingsOpen(true)}>
+        <button className="settings-open" inert={setupLocked} onClick={() => setSettingsOpen(true)}>
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
         </button>
         {settingsOpen && (
@@ -5181,7 +5164,7 @@ export default function App() {
               </span>
             )}
           </h1>
-          {selected && askHere && <AskMenu project={selected.id} onOpen={(k) => openAsk(selected.id, k)} />}
+          {selected && askHere && !setupLocked && <AskMenu project={selected.id} onOpen={(k) => openAsk(selected.id, k)} />}
         </div>
         {dialog?.kind === "connect" && dialogProject && (
           <ConnectDialog
@@ -5200,7 +5183,7 @@ export default function App() {
             onClose={closeDialog}
           />
         )}
-        {ask && askProject && (
+        {ask && askProject && !setupLocked && (
           <AskDialog
             key={`${ask.project}:${ask.kind}`}
             project={ask.project}
@@ -5253,7 +5236,7 @@ export default function App() {
             onClose={closeDialog}
           />
         )}
-        {selected && (
+        {selected && !setupLocked && (
           <AskControls
             project={selected.id}
             buttons={askHere}
@@ -5261,7 +5244,7 @@ export default function App() {
           />
         )}
         {setup && !setup.done ? (
-          <Setup check={setup.check} onSkip={skipSetup} />
+          <Setup check={setup.check} />
         ) : selected && !setup ? (
           paneContent()
         ) : (

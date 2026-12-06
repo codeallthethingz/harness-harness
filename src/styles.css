@@ -1389,10 +1389,9 @@ li.muted,
   border-color: var(--border);
 }
 
-.setup-skip {
-  font-size: 12px;
-  border-color: var(--border);
-  color: var(--muted);
+/* The rest of the sidebar while setup runs (inert: no clicks, no focus). */
+.sidebar.setup-locked > [inert] {
+  opacity: 0.4;
 }
 
 .empty {
