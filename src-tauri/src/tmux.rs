@@ -43,6 +43,40 @@ pub fn send(pane: &str, text: &str) -> Result<(), String> {
     tmux_ok(&["send-keys", "-t", pane, "Enter"])
 }
 
+/// The `session_…` ID if `text` is `session_<letters and digits>` or `https://claude.ai/code/` and that,
+/// optionally followed by `/`, `?` or `#` and anything after; None for anything else.
+pub fn cloud_session_id(text: &str) -> Option<&str> {
+    let id = match text.strip_prefix("https://claude.ai/code/") {
+        Some(rest) => &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())],
+        None => text,
+    };
+    let chars = id.strip_prefix("session_")?;
+    (!chars.is_empty() && chars.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(id)
+}
+
+/// The `owner/name` and the line, if the tmux session `name`'s pane shows the line `claude --teleport`
+/// prints when run outside a checkout of the session's repository:
+/// `Run claude --teleport <id> from a checkout of <owner>/<name>.` An error when the session is gone.
+pub fn teleport_repo(name: &str) -> Result<Option<(String, String)>, String> {
+    // -J joins lines the pane's width wrapped, so the line is whole however narrow the pane.
+    let out = tmux(&["capture-pane", "-p", "-J", "-t", &format!("={name}:")])?;
+    if !out.status.success() {
+        return Err("The session has ended.".into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        let l = l.trim();
+        let repo = l.strip_prefix("Run claude --teleport ")?.split_once(" from a checkout of ")?.1.strip_suffix('.')?;
+        // Goes to `gh repo clone` as an argument, so only owner/name of the characters GitHub allows.
+        crate::git::repo_name(repo).ok()?;
+        Some((repo.to_string(), l.to_string()))
+    }))
+}
+
+/// Ends the tmux session `name`; one already gone is not an error.
+pub fn kill(name: &str) {
+    let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
+}
+
 /// Names of every tmux session; none when tmux is missing or no tmux server is running.
 pub fn sessions() -> Vec<String> {
     match tmux(&["list-sessions", "-F", "#{session_name}"]) {
@@ -171,9 +205,10 @@ pub fn slug(name: &str) -> String {
 /// `claude --name <slug>-orchestrator --remote-control <slug>-orchestrator` into it (with
 /// `--model <model>`, `--append-system-prompt-file <rules_file>` and `--add-dir <add_dirs...>` when
 /// given), and returns the session's name: `harness-<slug>`, with a number added if that name is taken.
-/// With `cloud`, types `claude --cloud <cloud>` instead, ignoring `slug`, `add_dirs`, `model` and
-/// `rules_file`, and names the session `harness-cloud-<folder name>`;
-/// `cloud` is a task description, or the ID or claude.ai/code link of an existing cloud session.
+/// With `cloud`, ignores `slug`, `add_dirs`, `model` and `rules_file`, names the session
+/// `harness-cloud-<folder name>`, and types `claude --teleport <session ID>` when `cloud` is an existing
+/// cloud session's ID or claude.ai/code link (see `cloud_session_id`), else `claude --cloud <cloud>`,
+/// which starts a new cloud session on that task.
 pub fn start(
     folder: &str,
     slug: &str,
@@ -206,7 +241,11 @@ pub fn start(
         if text.starts_with('-') {
             return Err("The text cannot start with \"-\".".into());
         }
-        command = format!("claude --cloud {}", shell_quote(text));
+        command = match cloud_session_id(text) {
+            // `claude --cloud <id>` needs an account switch to attach; teleport resumes it here instead.
+            Some(id) => format!("claude --teleport {}", shell_quote(id)),
+            None => format!("claude --cloud {}", shell_quote(text)),
+        };
     }
     let path = Path::new(folder);
     if !path.is_dir() {

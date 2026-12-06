@@ -1892,8 +1892,8 @@ function RepoDialog({ onAdd, onClose }: { onAdd: (repo: string) => Promise<strin
   );
 }
 
-// Starts `claude --cloud <text>` in one of the project's folders, or the home folder if it has none: mainly to attach to an existing cloud
-// session by its claude.ai/code link (a bare session ID also works), or a new one from a task description.
+// Starts a cloud session in one of the project's folders, or the home folder if it has none: mainly to resume an existing cloud session
+// here with `claude --teleport` from its claude.ai/code link (a bare session ID also works), or `claude --cloud` for a new one from a task description.
 function CloudDialog({
   folders,
   onStart,
@@ -2402,9 +2402,11 @@ function ProjectRow({
   onToggleProductionQuality,
   view,
   onView,
+  note,
 }: {
   view: View | null;
   onView: (v: View) => void;
+  note: { message: string; error?: true } | null;
   project: Project;
   selected: boolean;
   rows: Row[];
@@ -2763,6 +2765,7 @@ function ProjectRow({
           {error}
         </p>
       )}
+      {note && <p className={note.error ? "error" : "muted"}>{note.message}</p>}
     </li>
   );
 }
@@ -2813,6 +2816,8 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
   const [addError, setAddError] = useState<{ id: string; message: string } | null>(null);
+  // What the app is doing for a cloud session the user added, or why it stopped, under the project's row.
+  const [cloudNote, setCloudNote] = useState<{ id: string; message: string; error?: true } | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionsFetches, setSessionsFetches] = useState(0);
   // Calls answered, so overlapping calls (the 5 s poll and refreshes after actions) count as in flight until all answer.
@@ -2827,6 +2832,9 @@ export default function App() {
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
   const [productionQuality, setProductionQuality] = useState(() => readIds(PRODUCTION_QUALITY_KEY));
   const [view, setView] = useState<View | null>(saved.view);
+  // For the wait in followTeleport, which outlives the render that started it.
+  const viewNow = useRef(view);
+  viewNow.current = view;
   const newFocus = useRefocus();
 
   // Capture phase on the window, so the shortcut works inside a terminal and never reaches xterm.
@@ -2946,13 +2954,55 @@ export default function App() {
 
   async function startCloud(p: Project, path: string, text: string): Promise<string | null> {
     try {
-      const name = await invoke<string>("start_cloud", { id: p.id, path, text });
+      const started = await invoke<{ name: string; teleport: boolean }>("start_cloud", { id: p.id, path, text });
       await Promise.all([load(), loadTmux()]);
       setSelectedId(p.id);
-      setView({ session: `cloud:${name}` });
+      setView({ session: `cloud:${started.name}` });
+      setCloudNote(null);
+      if (started.teleport) followTeleport(p, started.name, text, false);
       return null;
     } catch (e) {
       return String(e);
+    }
+  }
+
+  // `claude --teleport` only runs in a checkout of the cloud session's repository and names it otherwise, so this
+  // watches the terminal for that, then starts it again in the project's checkout, cloning the repository first if
+  // there is none. It stops once the user shows something else or the session ends; a second refusal is shown, not retried.
+  async function followTeleport(p: Project, name: string, text: string, again: boolean) {
+    const key = `cloud:${name}`;
+    // shortcut: 60 s, enough to answer Claude Code's trust prompt; watch longer if users take longer than that.
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      if (viewNow.current?.session !== key) return;
+      let found: [string, string] | null;
+      try {
+        found = await invoke<[string, string] | null>("teleport_repo", { name });
+      } catch {
+        return;
+      }
+      if (!found) continue;
+      const [repo, line] = found;
+      if (again) return setCloudNote({ id: p.id, message: line, error: true });
+      try {
+        let dir = await invoke<string | null>("repo_folder", { id: p.id, repo });
+        if (!dir) {
+          setCloudNote({ id: p.id, message: `Cloning ${repo} to open the cloud session in it…` });
+          dir = await invoke<string>("clone_repo", { id: p.id, repo });
+          const err = await addPath(p, dir, false);
+          if (err) throw err;
+        }
+        if (viewNow.current?.session !== key) return setCloudNote(null);
+        // Started before the first one ends, so its tmux name, and so its row, is never the first one's.
+        const started = await invoke<{ name: string }>("start_cloud", { id: p.id, path: dir, text });
+        await invoke("end_cloud", { id: p.id, name });
+        await Promise.all([load(), loadTmux()]);
+        setView({ session: `cloud:${started.name}` });
+        setCloudNote(null);
+        return followTeleport(p, started.name, text, true);
+      } catch (e) {
+        return setCloudNote({ id: p.id, message: `Could not open the cloud session in ${repo}: ${e}`, error: true });
+      }
     }
   }
 
@@ -2973,15 +3023,15 @@ export default function App() {
     }
   }
 
-  // Adds the folder to the project and tells its running Orchestrator, or starts the Orchestrator,
-  // which then gets the folder with the others; a folder already there is left alone.
+  // Adds the folder to the project and tells its running Orchestrator, or starts the Orchestrator (unless `start` is
+  // false), which then gets the folder with the others; a folder already there is left alone.
   // `/add-dir` is not typed: it asks whether to remember the folder, and typing could answer that.
-  async function addPath(p: Project, path: string): Promise<string | null> {
+  async function addPath(p: Project, path: string, start = true): Promise<string | null> {
     const added = await invoke<boolean>("add_folder", { id: p.id, path });
     await load();
     if (!added) return null;
     const o = orchestrator(p);
-    if (!o.tmux) return await startOrchestrator(p);
+    if (!o.tmux) return start ? await startOrchestrator(p) : null;
     queueTextNotice(
       o.session,
       `The user added the folder ${path} to this project. It becomes one of your working directories the next time the Orchestrator is started; until then, use its full path.`,
@@ -3208,6 +3258,7 @@ export default function App() {
                 setView(first ? { session: first.key } : null);
               }}
               view={p.id === selectedId ? view : null}
+              note={cloudNote?.id === p.id ? cloudNote : null}
               onView={(v) => {
                 setSelectedId(p.id);
                 setView(v);

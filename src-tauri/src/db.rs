@@ -219,6 +219,15 @@ pub fn add_cloud_session(conn: &Connection, id: &str, path: &str, tmux_session: 
     .map_err(err)
 }
 
+pub fn remove_cloud_session(conn: &Connection, id: &str, tmux_session: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM project_cloud_sessions WHERE project_id = ?1 AND tmux_session = ?2",
+        params![id, tmux_session],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
 /// A stored setting, or None if it was never saved.
 pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
