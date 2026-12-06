@@ -1241,11 +1241,11 @@ function SessionPanel({
             // button also comes through here once and finds nothing left.
             for (const old of prCache.get(cwd) ?? []) {
               if (r.some((p) => p.number === old.number)) continue;
-              // null: not merged (closed), so no note and no notice.
+              // null: not merged (closed), so no note and no notice. "": merged and fully tidied, so a notice but no note.
               invoke<string | null>("clean_up_merged", { cwd, number: old.number }).then((note) => {
                 if (note === null) return;
                 queueMergeNotice(cwd, pane, old.number, old.title, old.headRefName);
-                if (!stopped) setPrsNote(`Pull request #${old.number} was merged. ${note}`);
+                if (!stopped && note) setPrsNote(`Pull request #${old.number} was merged. ${note}`);
               },
                 (e) => !stopped && setPrsError(String(e)),
               );
