@@ -2214,13 +2214,17 @@ function FolderDialog({
   const [active, setActive] = useState(-1);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Focus goes back here on close when it is still on the page, as the empty project's Add folder button is.
+  const [before] = useState(() => document.activeElement as HTMLElement | null);
+  // On a phone, focus in the field would bring the keyboard up over the list, so the dialog takes it instead.
+  const [phone] = useState(() => matchMedia("(max-width: 700px)").matches);
 
   useEffect(() => {
     dialog.current?.showModal();
-    // On a phone, focus in the field would bring the keyboard up over the list.
-    if (matchMedia("(max-width: 700px)").matches) dialog.current?.focus();
+    dialog.current?.focus();
     invoke<FolderOptions>("folder_options").then(setOptions, (e) => setError(String(e)));
-  }, []);
+    return () => void (before?.isConnected && before.focus());
+  }, [before]);
 
   const typed = filter.trim().toLowerCase();
   const matches = (options?.folders ?? []).filter(
@@ -2276,6 +2280,8 @@ function FolderDialog({
         <>
           <input
             aria-label="Filter folders"
+            // Shown once the folders have loaded, so showModal could not focus it.
+            autoFocus={!phone}
             role="combobox"
             aria-expanded={matches.length > 0}
             aria-controls="folder-options"

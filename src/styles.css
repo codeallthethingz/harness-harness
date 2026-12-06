@@ -1688,6 +1688,7 @@ li.muted,
 
 .folders-location {
   flex: 1;
+  white-space: nowrap;
 }
 
 .request textarea {
