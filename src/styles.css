@@ -1237,6 +1237,11 @@ li.muted {
   margin-bottom: 12px;
 }
 
+/* Folder paths have no spaces to break at. */
+.delete-folders {
+  overflow-wrap: anywhere;
+}
+
 .session {
   display: flex;
   align-items: baseline;

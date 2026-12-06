@@ -2378,6 +2378,63 @@ function RequestDialog({
   );
 }
 
+// Confirms deleting a project. Cancel comes first, so it has the focus and Enter on opening does not delete.
+function DeleteDialog({ project, onDelete, onClose }: { project: Project; onDelete: () => Promise<string | null>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const folders = project.folders.map((f) => f.path);
+
+  useEffect(() => dialog.current?.showModal(), []);
+
+  // On success the parent closes the dialog by unmounting it.
+  async function remove() {
+    setDeleting(true);
+    setError(await onDelete());
+    setDeleting(false);
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      className="connect"
+      aria-labelledby="delete-title"
+      onClose={onClose}
+      onCancel={(e) => deleting && e.preventDefault()}
+    >
+      <h2 id="delete-title">Delete {project.name}?</h2>
+      <p>
+        This removes the project from Harness and cannot be undone. Archive hides a project and lets you restore it
+        later.
+      </p>
+      <p>
+        Its folders and repositories stay on disk, including any repository Harness cloned for it. Nothing in them is
+        deleted.
+      </p>
+      {folders.length > 0 && folders.length <= 5 && (
+        <ul className="list delete-folders">
+          {folders.map((f) => (
+            <li key={f} className="muted">
+              {f}
+            </li>
+          ))}
+        </ul>
+      )}
+      {folders.length > 5 && <p className="muted">The project has {folders.length} folders.</p>}
+      <p>Sessions that are running keep running in tmux, but no longer appear in Harness.</p>
+      {error && <p className="error">{error}</p>}
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" disabled={deleting} onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button type="button" className="close" disabled={deleting} onClick={remove}>
+          {deleting ? "Deleting…" : "Delete project"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 function ProjectRow({
   project,
   selected,
@@ -2386,6 +2443,7 @@ function ProjectRow({
   onSelect,
   onRename,
   onArchive,
+  onDelete,
   onAddFolder,
   onRemoveFolder,
   onAddRepo,
@@ -2413,6 +2471,7 @@ function ProjectRow({
   onSelect: () => void;
   onRename: Submit;
   onArchive: () => Promise<string | null>;
+  onDelete: () => void;
   onAddFolder: () => Promise<string | null>;
   onRemoveFolder: (path: string) => Promise<string | null>;
   onAddRepo: () => void;
@@ -2655,6 +2714,16 @@ function ProjectRow({
             <button role="menuitem" tabIndex={-1} onClick={archive}>
               Archive
             </button>
+            <button
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => {
+                setMenuOpen(false);
+                onDelete();
+              }}
+            >
+              Delete project…
+            </button>
             <hr />
             <button
               role="menuitemcheckbox"
@@ -2819,8 +2888,8 @@ export default function App() {
   const [sessionsDone, setSessionsDone] = useState(0);
   const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
-  // The project whose "Add repository…", Remote Control, cloud session or project settings dialog is open.
-  const [dialog, setDialog] = useState<{ kind: "repo" | "connect" | "cloud" | "settings"; id: string } | null>(null);
+  // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
+  const [dialog, setDialog] = useState<{ kind: "repo" | "connect" | "cloud" | "settings" | "delete"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
@@ -3021,6 +3090,21 @@ export default function App() {
     setUnarchiveError(message ? { id, message } : null);
   }
 
+  // Clears the selection as Archive does, and drops the id from the menu switches' lists.
+  async function deleteProject(id: string): Promise<string | null> {
+    try {
+      await invoke("delete_project", { id });
+    } catch (e) {
+      return String(e);
+    }
+    setDialog(null);
+    setSelectedId((s) => (s === id ? null : s));
+    if (showClosed.includes(id)) toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, id);
+    if (productionQuality.includes(id)) toggleId(PRODUCTION_QUALITY_KEY, productionQuality, setProductionQuality, id);
+    await load();
+    return null;
+  }
+
   const active = projects.filter((p) => !p.archived);
   const archived = projects.filter((p) => p.archived);
   const selected = active.find((p) => p.id === selectedId);
@@ -3218,6 +3302,7 @@ export default function App() {
                   setSelectedId((s) => (s === p.id ? null : s)),
                 )
               }
+              onDelete={() => setDialog({ kind: "delete", id: p.id })}
               {...adds(p)}
               onRemoveFolder={(path) => removePath(p, path)}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
@@ -3305,6 +3390,9 @@ export default function App() {
             onStart={(path, text) => startCloud(dialogProject, path, text)}
             onClose={closeDialog}
           />
+        )}
+        {dialog?.kind === "delete" && dialogProject && (
+          <DeleteDialog project={dialogProject} onDelete={() => deleteProject(dialogProject.id)} onClose={closeDialog} />
         )}
         {dialog?.kind === "settings" && dialogProject && (
           <ProjectSettingsDialog
