@@ -245,6 +245,12 @@ fn check_for_updates(app: AppHandle) -> update::Report {
     update::report(&app)
 }
 
+/// Every release's notes, for the About dialog; asked for when it opens.
+#[tauri::command]
+async fn release_history() -> Result<Vec<update::Notes>, String> {
+    tauri::async_runtime::spawn_blocking(update::history).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn restart_to_update(app: AppHandle) -> Result<(), String> {
     update::restart(&app)
@@ -849,6 +855,7 @@ fn main() {
             app_version,
             update_status,
             check_for_updates,
+            release_history,
             restart_to_update,
             tmux_sessions,
             list_remote_sessions,
