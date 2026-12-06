@@ -873,7 +873,7 @@ function AgentLine({
   );
 }
 
-// 12px line icons drawn in the text colour: a panel group's type on its heading, or, with a `label`
+// 12px line icons drawn in the icon colour (--icon): a panel group's type on its heading, or, with a `label`
 // (read out and shown on hover), what a pull request row says about you.
 function Icon({ children, label }: { children: ReactNode; label?: string }) {
   return (
