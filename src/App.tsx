@@ -2366,6 +2366,12 @@ function PhoneAccess() {
             <p>
               On your phone, open <strong>{status.url}</strong> and enter the pairing token <code>{status.token}</code>
             </p>
+            {import.meta.env.DEV && (
+              <p className="muted">
+                This is a development build, so the phone gets the page that <code>npm run build</code> last made. Run it
+                once, and again after changing the UI.
+              </p>
+            )}
             <div className="settings-row">
               <button className="close" onClick={() => run(invoke<RemoteStatus>("new_remote_token"))}>
                 Make a new token

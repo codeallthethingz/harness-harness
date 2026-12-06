@@ -58,6 +58,7 @@ const REMOTE: &[&str] = &[
     "end_cloud",
     "teleport_repo",
     "repo_folder",
+    "checkout_folder",
     "get_settings",
     "save_settings",
     "get_project_settings",
@@ -399,10 +400,30 @@ async fn run_terminal(app: AppHandle, open: Open, mut socket: WebSocket) {
 
 /// The built UI, embedded in the app at build time, as the window loads it.
 async fn page(State(s): State<Server>, uri: Uri) -> Response {
-    match s.app.asset_resolver().get(uri.path().to_string()) {
-        Some(asset) => ([(CONTENT_TYPE, asset.mime_type)], asset.bytes).into_response(),
-        None => reply(StatusCode::NOT_FOUND, "Only a built Harness app serves its page to a phone, not a development build."),
+    if let Some(asset) = s.app.asset_resolver().get(uri.path().to_string()) {
+        return ([(CONTENT_TYPE, asset.mime_type)], asset.bytes).into_response();
     }
+    #[cfg(debug_assertions)]
+    if let Some((bytes, mime)) = dev_file(uri.path()) {
+        return ([(CONTENT_TYPE, mime)], bytes).into_response();
+    }
+    reply(StatusCode::NOT_FOUND, "No such page. In a development build, run `npm run build` so there is a page to serve.")
+}
+
+/// A development build embeds no UI (the window loads it from the Vite dev server), so it serves what
+/// `npm run build` last wrote to the repository's dist/ folder. Never compiled into a release build.
+#[cfg(debug_assertions)]
+fn dev_file(path: &str) -> Option<(Vec<u8>, String)> {
+    let root = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../dist")).ok()?;
+    let relative = match path.trim_start_matches('/') {
+        "" => "index.html",
+        p => p,
+    };
+    // The path comes from the network: canonicalize resolves `..` and symlinks, so anything outside dist/ fails here.
+    let file = std::fs::canonicalize(root.join(relative)).ok().filter(|f| f.starts_with(&root) && f.is_file())?;
+    let bytes = std::fs::read(&file).ok()?;
+    let mime = tauri::utils::mime_type::MimeType::parse(&bytes, &file.to_string_lossy());
+    Some((bytes, mime))
 }
 
 const REFUSED_NOTE: &str =
