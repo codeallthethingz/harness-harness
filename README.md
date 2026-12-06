@@ -51,7 +51,9 @@ with "Add repository…" are cloned into the project folder.
   session… (link a session you started yourself), Add Claude cloud session…, Project settings…,
   Archive.
 - Switches in the same menu, per project: "Show recently closed agents", "Only Relevant PRs", and
-  Prototype / Production (it only remembers its setting for now).
+  Prototype / Production.
+- Production (💪 on the project) adds rules to the project's sessions: run `/deklonk` on new code,
+  terse pull request descriptions, and screenshots of interface changes.
 - Each folder is one line under its project, with a "start" button when its tmux session is not
   running.
 
@@ -88,6 +90,8 @@ with "Add repository…" are cloned into the project folder.
   that has changes the merge does not contain.
 - **After a merge** it also types a line into the folder's Orchestrator saying the pull request was
   merged, once the session is idle. Half-typed text in that terminal is sent with it.
+- **Flipping Prototype / Production** types the change, and the Production rules when turned on, into
+  the project's running Orchestrators once each is idle. Half-typed text there is sent with it.
 - **Move to CLAUDE.md** sends the instructions to the Orchestrator and clears them in the app.
 
 ## Known limits
