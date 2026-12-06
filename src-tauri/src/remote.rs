@@ -18,7 +18,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -349,8 +349,8 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn sent_token(req: &Request) -> Option<&str> {
-    req.headers()
+fn sent_token(headers: &HeaderMap) -> Option<&str> {
+    headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
@@ -380,7 +380,7 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
     if !on {
         return reply(StatusCode::SERVICE_UNAVAILABLE, "Phone access is switched off on the Mac.");
     }
-    let sent = sent_token(&req).map(|t| same(t.as_bytes(), token.as_bytes()) && !token.is_empty());
+    let sent = sent_token(req.headers()).map(|t| same(t.as_bytes(), token.as_bytes()) && !token.is_empty());
     let path = req.uri().path().to_string();
     if sent == Some(true) || path == "/pair" || (req.method() == Method::GET && PUBLIC.contains(&path.as_str())) {
         return next.run(req).await;
@@ -394,18 +394,30 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
 
 /// Checks the token typed on the pairing page and keeps it in a cookie, which the browser then sends with every
 /// request, the WebSocket included, so the token never goes in an address. HttpOnly keeps it from page scripts,
-/// SameSite=Strict from other sites, Secure on the HTTPS address from plain HTTP. Max-Age is the most browsers allow.
-async fn pair(State(s): State<Server>, body: String) -> Response {
+/// Secure on the HTTPS address from plain HTTP. Max-Age is the most browsers allow.
+///
+/// SameSite=Lax, not Strict: Chrome on Android treats opening the installed app from the home screen as arriving
+/// from another app, and sends no Strict cookie with that first page load, so the phone would be asked to pair
+/// again. Lax cookies also go with that load, but still not with requests other sites' pages make here (fetches,
+/// form posts, frames, WebSockets); a link from another site can only open the app in the paired phone's own tab.
+///
+/// An empty body takes the token from the cookie instead: the pairing page sends one when it loads, since a cookie
+/// held back from the page load still goes with the page's own requests. That pairs a phone whose cookie was set
+/// before it was Lax without asking for the token, and gives it the cookie as it is now.
+async fn pair(State(s): State<Server>, headers: HeaderMap, body: String) -> Response {
     let token = match with_db(&s.app.state::<Db>(), read) {
         Ok((_, t)) => t,
         Err(e) => return reply(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
-    let typed = body.trim();
+    let typed = match body.trim() {
+        "" => sent_token(&headers).unwrap_or_default(),
+        t => t,
+    };
     if token.is_empty() || !same(typed.as_bytes(), token.as_bytes()) {
         return reply(StatusCode::UNAUTHORIZED, "The Mac refused this token.");
     }
     let secure = if s.origin.starts_with("https:") { "; Secure" } else { "" };
-    let cookie = format!("{COOKIE_NAME}={typed}; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000{secure}");
+    let cookie = format!("{COOKIE_NAME}={typed}; Path=/; HttpOnly; SameSite=Lax; Max-Age=34560000{secure}");
     (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response()
 }
 
@@ -579,6 +591,7 @@ async function pair(token) {
   try {
     const res = await fetch("/pair", { method: "POST", body: token });
     if (res.ok) return location.reload();
+    if (!token) return;
     message.textContent = res.status === 401
       ? "The Mac refused this token. Check it against Settings on the Mac."
       : "The Mac answered: " + (await res.json());
@@ -596,6 +609,9 @@ const fromLink = location.hash.slice(1);
 if (fromLink) {
   history.replaceState(null, "", location.pathname + location.search);
   pair(fromLink);
+} else {
+  // An empty token asks the Mac to check the cookie this phone may already hold; see `pair` in remote.rs.
+  pair("");
 }
 </script>
 </body>
