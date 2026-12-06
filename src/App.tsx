@@ -127,6 +127,26 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
     if (e.type === "keydown") term.input("\x1b\r");
     return false;
   });
+  // xterm has no touch scrolling, so a one-finger vertical drag becomes a line-sized wheel event per row dragged,
+  // which xterm handles as it does the Mac's wheel: a mouse report if the app asked for them, else Up/Down on the alternate screen.
+  let touchY = 0;
+  const touch = new AbortController();
+  el.addEventListener("touchstart", (e) => (touchY = e.touches[0].clientY), { passive: true, signal: touch.signal });
+  el.addEventListener(
+    "touchmove",
+    (e) => {
+      if (e.touches.length !== 1) return;
+      e.preventDefault(); // no page scroll or bounce behind the terminal
+      const { clientX, clientY } = e.touches[0];
+      const row = el.clientHeight / term.rows;
+      while (Math.abs(clientY - touchY) >= row) {
+        const back = clientY > touchY; // finger moving down shows earlier lines, as with natural scrolling
+        touchY += back ? row : -row;
+        term.element?.dispatchEvent(new WheelEvent("wheel", { deltaY: back ? -1 : 1, deltaMode: WheelEvent.DOM_DELTA_LINE, clientX, clientY }));
+      }
+    },
+    { passive: false, signal: touch.signal },
+  );
   const refit = () => {
     const d = el.offsetWidth > 0 && fit.proposeDimensions();
     if (d) term.resize(d.cols, d.rows);
@@ -137,6 +157,7 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
     term,
     dispose: () => {
       observer.disconnect();
+      touch.abort();
       term.dispose();
     },
   };
