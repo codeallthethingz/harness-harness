@@ -8,6 +8,7 @@
   --hover: #333335;
   --selected: #1e3a5f;
   --accent: #60a5fa;
+  --icon: #93c5fd;
   --error: #f87171;
   --menu-bg: #2c2c2e;
   --ok: #4ade80;
@@ -349,6 +350,7 @@ span.name {
 .fable {
   flex: none;
   margin-left: 4px;
+  filter: grayscale(1) sepia(1) hue-rotate(180deg) saturate(2) brightness(0.95); /* colour emoji ignore `color`: tint 🧠 and 💪 to --icon */
 }
 
 /* The selected session's panel slides open: 0fr to 1fr animates to the content's height unmeasured. */
@@ -523,6 +525,7 @@ button.item {
 
 .icon {
   flex: none;
+  color: var(--icon); /* set on the svg itself, so it wins over the colour each row or button passes down */
   margin-left: auto;
   padding-left: 4px;
   box-sizing: content-box;
