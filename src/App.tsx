@@ -2608,8 +2608,8 @@ function WhatsNew({ version, notes }: { version: string; notes: ReleaseNotes[] }
 }
 
 // Restarting is left to the user, who may be typing in a terminal.
-// With `version`, the sidebar's upgrade button, labelled with the new version number.
-function RestartToUpdate({ className, version }: { className?: string; version?: string }) {
+// The sidebar's upgrade button, labelled with the new version number.
+function RestartToUpdate({ className, version }: { className: string; version: string }) {
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
@@ -2617,7 +2617,7 @@ function RestartToUpdate({ className, version }: { className?: string; version?:
       <button
         className={className}
         disabled={restarting}
-        aria-label={version && !restarting ? `Restart${isRemote ? " Harness on your Mac" : ""} to update to ${version}` : undefined}
+        aria-label={!restarting ? `Restart${isRemote ? " Harness on your Mac" : ""} to update to ${version}` : undefined}
         onClick={() => {
           setRestarting(true);
           setError(null);
@@ -2629,26 +2629,18 @@ function RestartToUpdate({ className, version }: { className?: string; version?:
           });
         }}
       >
-        {restarting
-          ? version
-            ? "Restarting…"
-            : `Restarting Harness${isRemote ? " on your Mac" : ""}…`
-          : version
-            ? `↑ ${version}`
-            : "Restart to update"}
+        {restarting ? "Restarting…" : `↑ ${version}`}
       </button>
       {error && <p className="error">{error}</p>}
     </>
   );
 }
 
-// The sidebar's version line, which follows the update check and download (see update.rs), and a prompt to
-// restart once a new version is installed, shown once per version for as long as this window runs.
+// The sidebar's version line, which follows the update check and download (see update.rs), with an upgrade
+// button once a new version is installed.
 function Updates() {
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [asked, setAsked] = useState<string | null>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     // Not while hidden, so a phone in a pocket does not wake its radio.
     const load = () => document.hidden || invoke<UpdateReport>("update_status").then(setReport, () => {});
@@ -2658,11 +2650,6 @@ function Updates() {
     return () => clearInterval(timer);
   }, []);
   const s = report?.status;
-  const ask = s?.state === "ready" && asked !== s.version;
-  // A modal opened after Settings sits above it.
-  useEffect(() => {
-    if (ask) dialog.current?.showModal();
-  }, [ask]);
   if (!report || !s) return null;
   const busy = s.state === "checking" || s.state === "downloading";
   const failure = error ?? (s.state === "failed" ? `Could not update: ${s.reason}` : null);
@@ -2679,51 +2666,36 @@ function Updates() {
             ? `Version ${s.version} is ready${isRemote ? " on your Mac" : ""}`
             : "");
   return (
-    <>
-      <div className="muted version">
-        Harness {report.version}
-        {s.state === "ready" ? (
-          <>
-            <RestartToUpdate className="update-restart" version={s.version} />
-            {s.notes.length > 0 && <WhatsNew version={s.version} notes={s.notes} />}
-          </>
-        ) : (
-          <button
-            className={`update-check${busy ? " busy" : ""}`}
-            aria-label="Check for updates"
-            title="Check for updates"
-            disabled={busy}
-            onClick={() =>
-              invoke<UpdateReport>("check_for_updates").then(
-                (r) => (setReport(r), setError(null)),
-                (e) => setError(String(e)),
-              )
-            }
-          >
-            <Icon>
-              <path d="M10 6a4 4 0 0 1-6.8 2.8M2 6a4 4 0 0 1 6.8-2.8" />
-              <path d="M3.2 11V8.8h2.2M8.8 1v2.2H6.6" />
-            </Icon>
-          </button>
-        )}
-        <span role="status" className={failure ? "update-failed" : "sr-only"}>
-          {text}
-        </span>
-      </div>
-      {ask && s.state === "ready" && (
-        <dialog ref={dialog} className="connect" aria-labelledby="update-title" onClose={() => setAsked(s.version)}>
-          <h2 id="update-title">Harness {s.version} is ready{isRemote && " on your Mac"}</h2>
-          <p>{isRemote ? "Restart it now?" : "Restart Harness now to use it?"} Your sessions keep running.</p>
-          {s.notes.length > 0 && <WhatsNewList notes={s.notes} />}
-          <div className="settings-row settings-actions">
-            <button className="close" onClick={() => dialog.current?.close()}>
-              Later
-            </button>
-            <RestartToUpdate className="close" />
-          </div>
-        </dialog>
+    <div className="muted version">
+      Harness {report.version}
+      {s.state === "ready" ? (
+        <>
+          <RestartToUpdate className="update-restart" version={s.version} />
+          {s.notes.length > 0 && <WhatsNew version={s.version} notes={s.notes} />}
+        </>
+      ) : (
+        <button
+          className={`update-check${busy ? " busy" : ""}`}
+          aria-label="Check for updates"
+          title="Check for updates"
+          disabled={busy}
+          onClick={() =>
+            invoke<UpdateReport>("check_for_updates").then(
+              (r) => (setReport(r), setError(null)),
+              (e) => setError(String(e)),
+            )
+          }
+        >
+          <Icon>
+            <path d="M10 6a4 4 0 0 1-6.8 2.8M2 6a4 4 0 0 1 6.8-2.8" />
+            <path d="M3.2 11V8.8h2.2M8.8 1v2.2H6.6" />
+          </Icon>
+        </button>
       )}
-    </>
+      <span role="status" className={failure ? "update-failed" : "sr-only"}>
+        {text}
+      </span>
+    </div>
   );
 }
 
