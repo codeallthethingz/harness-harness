@@ -2141,3 +2141,38 @@ li.muted,
   border-color: var(--accent);
   color: var(--accent);
 }
+
+/* The phone's connection log (Offline.tsx): under "Why?" on the "Can't connect" screen, and in its own dialog. */
+.connection-details {
+  margin-top: 24px;
+}
+
+.connection-details summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  color: var(--accent);
+}
+
+.connection-log-dialog {
+  width: 640px;
+}
+
+.connection-log .settings-row {
+  justify-content: flex-start;
+}
+
+.connection-log pre {
+  max-height: 40dvh;
+  overflow: auto;
+  margin: 12px 0 0;
+  padding: 8px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  -webkit-user-select: text;
+  user-select: text;
+}

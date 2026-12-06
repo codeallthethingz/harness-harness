@@ -1,5 +1,7 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote } from "./transport";
+import { copyText } from "./clipboard";
+import { ConnectionLogDialog } from "./Offline";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -3118,25 +3120,8 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
     invoke<ReleaseNotes[]>("release_history").then(setNotes, (e) => setError(String(e)));
     return () => before?.focus();
   }, [before]);
-  async function copy(e: MouseEvent<HTMLButtonElement>) {
-    const button = e.currentTarget;
-    try {
-      await navigator.clipboard.writeText(SHARE_LINK);
-    } catch {
-      // A phone on the plain-HTTP address has no navigator.clipboard; the older copy command works on a selection, here
-      // of a hidden text box. It goes inside the modal dialog, since nothing outside it can take focus.
-      const area = document.createElement("textarea");
-      area.value = SHARE_LINK;
-      area.readOnly = true; // no keyboard on a phone
-      area.style.cssText = "position: fixed; left: -9999px";
-      dialog.current?.append(area);
-      area.select();
-      area.setSelectionRange(0, SHARE_LINK.length); // iOS ignores select() on a read-only box
-      const ok = document.execCommand("copy");
-      area.remove();
-      button.focus();
-      if (!ok) return setCopied("Could not copy the link.");
-    }
+  async function copy() {
+    if (!(await copyText(SHARE_LINK, dialog.current!))) return setCopied("Could not copy the link.");
     setCopied("Copied");
     setTimeout(() => setCopied(null), 2000);
   }
@@ -3188,7 +3173,7 @@ function RestartToUpdate({ className, version, state }: { className: string; ver
         setClicked(true);
         invoke("restart_to_update").catch(async () => {
           // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
-          if (isRemote && (await checkConnection(), !connection.reachable())) return;
+          if (isRemote && (await checkConnection("update button"), !connection.reachable())) return;
           setClicked(false);
         });
       }}
@@ -4526,6 +4511,7 @@ export default function App() {
     setAsk({ project, kind });
   };
   const [pairOpen, setPairOpen] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
@@ -4541,13 +4527,60 @@ export default function App() {
   const sidebarRef = useRef<HTMLElement>(null);
   const navButtonRef = useRef<HTMLButtonElement>(null);
   const navWasOpen = useRef(false);
+  // On the phone each page shown (project and view) is a history entry { i, page, nav? }, so Back shows the one before.
+  // i is the entry's place in the stack, telling a step back from a step forward.
+  const page = { project: selectedId, view };
+  const pageNow = useRef(page);
+  pageNow.current = page;
+  const navNow = useRef(navOpen);
+  navNow.current = navOpen;
+  const entry = useRef(0);
+  const undoing = useRef(false);
+  const samePage = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  // A selection cleared (its project archived or deleted) replaces the entry, so Back does not return to a gone project.
+  const recordPage = () =>
+    pageNow.current.project === null
+      ? history.replaceState({ ...history.state, page: pageNow.current }, "")
+      : history.pushState({ i: ++entry.current, page: pageNow.current }, "");
   useEffect(() => {
-    // Not again when the entry is already there: after a reload, or React's second development mount.
-    if (navOpen && !history.state?.nav) history.pushState({ nav: true }, "");
-    const back = () => setNavOpen(false);
+    // The saved selection wins over the entry's own page after a reload; they differ only if the selection changed meanwhile.
+    // Not again when the drawer's entry is already there: after a reload, or React's second development mount.
+    const nav = navOpen && history.state?.nav;
+    entry.current = history.state?.i ?? 0;
+    history.replaceState(nav ? { i: entry.current, page, nav } : { i: entry.current, page }, "");
+    if (navOpen && !nav) history.pushState({ i: ++entry.current, page, nav: true }, "");
+    const back = (e: PopStateEvent) => {
+      const s = e.state;
+      if (undoing.current) return void (undoing.current = false);
+      // Back with a dialog, a menu or What's new open closes it as Escape would and steps forward again, so the page behind stays.
+      const shut = document.querySelector("dialog[open]") ?? document.querySelector('[role="menu"], #whats-new');
+      if (shut && typeof s?.i === "number" && s.i !== entry.current) {
+        undoing.current = true;
+        history.go(entry.current - s.i);
+        if (!(shut instanceof HTMLDialogElement)) shut.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        else if (shut.dispatchEvent(new Event("cancel", { cancelable: true }))) shut.close();
+        return;
+      }
+      entry.current = s?.i ?? 0;
+      if (navNow.current) {
+        // The drawer's entry is gone (Back, the backdrop, or a row chosen in it): a new page takes its place.
+        navNow.current = false;
+        setNavOpen(false);
+        if (s?.page && !samePage(s.page, pageNow.current)) recordPage();
+        return;
+      }
+      setNavOpen(!!s?.nav);
+      // A page whose project or session has gone shows what a stale saved selection shows: the "Select…" placeholder.
+      if (s?.page) (setSelectedId(s.page.project), setView(s.page.view));
+    };
     window.addEventListener("popstate", back);
     return () => window.removeEventListener("popstate", back);
   }, []);
+  useEffect(() => {
+    // While the drawer is open its entry is on top; the change is recorded when the drawer closes (see above).
+    if (!phoneLayout.matches || navNow.current || !history.state || samePage(history.state.page, page)) return;
+    recordPage();
+  }, [selectedId, view]);
   useEffect(() => {
     if (navOpen) sidebarRef.current?.focus();
     else if (navWasOpen.current) navButtonRef.current?.focus();
@@ -4555,7 +4588,7 @@ export default function App() {
   }, [navOpen]);
   const openNav = () => {
     if (!phoneLayout.matches || navOpen) return;
-    history.pushState({ nav: true }, "");
+    history.pushState({ i: ++entry.current, page, nav: true }, "");
     setNavOpen(true);
   };
   const closeNav = () => {
@@ -5130,12 +5163,17 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
-        {!isRemote && (
+        {isRemote ? (
+          <button className="settings-open" inert={setupLocked} onClick={() => setLogOpen(true)}>
+            Connection log
+          </button>
+        ) : (
           <button className="settings-open" inert={setupLocked} onClick={() => setPairOpen(true)}>
             Pair phone
           </button>
         )}
         {pairOpen && <PairPhoneDialog onClose={() => setPairOpen(false)} />}
+        {logOpen && <ConnectionLogDialog onClose={() => setLogOpen(false)} />}
         <button className="settings-open" inert={setupLocked} onClick={() => setSettingsOpen(true)}>
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
         </button>

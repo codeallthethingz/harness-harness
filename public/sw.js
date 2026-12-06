@@ -23,6 +23,10 @@ ul { padding-left: 20px; line-height: 1.6; }
 .muted { color: #a8a29e; }
 button { font: inherit; min-height: 44px; padding: 0 20px; background: none; color: #60a5fa;
   border: 1px solid #60a5fa; border-radius: 4px; }
+details { margin-top: 24px; }
+summary { min-height: 44px; display: flex; align-items: center; color: #60a5fa; }
+pre { max-height: 40vh; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+  border: 1px solid #44403c; border-radius: 4px; padding: 8px; }
 </style>
 </head>
 <body>
@@ -35,6 +39,12 @@ button { font: inherit; min-height: 44px; padding: 0 20px; background: none; col
 </ul>
 <p class="muted">Trying again every 5 seconds…</p>
 <button id="try">Try now</button>
+<details>
+<summary>Why?</summary>
+<p>This page loads when the Harness page itself could not. Its log, with the app's own, is below.</p>
+<button id="copy">Copy</button> <span id="copied" class="muted" role="status"></span>
+<pre id="log"></pre>
+</details>
 <script>
 const button = document.getElementById("try");
 async function check() {
@@ -43,7 +53,10 @@ async function check() {
   try {
     const res = await fetch("/sw.js", { cache: "no-store", signal: AbortSignal.timeout(4000) });
     if (res.ok || res.status === 401) return location.replace("/");
-  } catch {}
+    log("offline page check failed", "HTTP " + res.status);
+  } catch (e) {
+    log("offline page check failed", e.name === "TimeoutError" ? "timeout after 4 s" : "network error (" + e.name + ")");
+  }
   button.disabled = false;
   button.textContent = "Try now";
 }
@@ -51,6 +64,33 @@ button.onclick = check;
 setInterval(() => document.hidden || check(), 5000);
 document.addEventListener("visibilitychange", () => document.hidden || check());
 addEventListener("online", check);
+// The connection log src/connlog.ts keeps (same key and entry shape), so both pages' entries end up in one list.
+// Only fixed text is added here: no URL, host or error message (see the privacy rule there).
+const KEY = "harness-connection-log";
+let entries = [];
+try { entries = JSON.parse(localStorage.getItem(KEY)) || []; } catch {}
+const line = (e) => new Date(e.at).toISOString() + " " + e.kind + (e.text ? ": " + e.text : "");
+function log(kind, text) {
+  entries = [...entries, { at: Date.now(), up: Math.round(performance.now()), kind, text }].slice(-200);
+  try { localStorage.setItem(KEY, JSON.stringify(entries)); } catch {}
+  document.getElementById("log").textContent = entries.map(line).reverse().join("\\n");
+}
+log("offline page shown", location.protocol.slice(0, -1) + ", " + (navigator.onLine ? "online" : "offline"));
+document.getElementById("copy").onclick = async () => {
+  const text = "Harness connection log from the offline page, copied " + new Date().toISOString() + "\\n" +
+    navigator.userAgent + "\\n\\n" + document.getElementById("log").textContent;
+  let ok = true;
+  try { await navigator.clipboard.writeText(text); } catch {
+    const area = Object.assign(document.createElement("textarea"), { value: text, readOnly: true });
+    area.style.cssText = "position: fixed; left: -9999px";
+    document.body.append(area);
+    area.select();
+    area.setSelectionRange(0, text.length);
+    ok = document.execCommand("copy");
+    area.remove();
+  }
+  document.getElementById("copied").textContent = ok ? "Copied" : "Could not copy the log.";
+};
 </script>
 </body>
 </html>
