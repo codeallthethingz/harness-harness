@@ -650,7 +650,7 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 // `cwd` is its repository's folder; `to` is the session that gets requests and the merge notice;
 // `multi` names the repository wherever the number is shown, for a project with several folders.
-function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; multi: boolean; onMerged: () => void; onSent: () => void }) {
+function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void }) {
   const pane = to.pane;
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
@@ -675,6 +675,7 @@ function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; n
   const [approve, setApprove] = useState<"idle" | "approving" | "approved">("idle");
   const [approveError, setApproveError] = useState<string | null>(null);
   const [readying, setReadying] = useState(false);
+  const worktrees = useSyncExternalStore(subscribeWorktrees, () => worktreesOf)[cwd];
 
   // Three seconds on the merged screen, then back to the session's terminal.
   const merged = merge === "merged" || (pr !== null && typeof pr === "object" && pr.state === "MERGED");
@@ -735,6 +736,12 @@ function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; n
       : pr.mergeStateStatus === "BLOCKED"
         ? "Blocked by branch rules"
         : null;
+  const running = pr.checks.running ?? [];
+  const busy = [
+    running.length > 0 &&
+      `Checks running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? ` and ${running.length - 3} more` : ""}`,
+    ...agentsOn(agents, cwd, worktrees ?? [], pr.headRefName).map((a) => `Sub-agent ${a.name} is working on this`),
+  ].filter((t) => t !== false);
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
   const cancel = () => {
@@ -801,6 +808,12 @@ function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; n
                       .join(", ")}`}
               </div>
             )}
+            {busy.map((t) => (
+              <div key={t} className="muted">
+                <span className="spinner" role="img" aria-label="In progress" />
+                {t}
+              </div>
+            ))}
           </div>
           <div className="actions">
             {pr.autoMergeRequest ? (
@@ -1141,12 +1154,35 @@ const BranchIcon = () => (
 );
 
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
+
+// The sub-agents working in a linked working tree (never the repository's own folder `cwd`) that has
+// `branch` checked out: the folder their transcript last named is that tree or inside it.
+const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
+  agents.filter(
+    (a) => a.working && !a.closed && worktrees.some((w) => w.path !== cwd && w.branch === branch && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))),
+  );
+
+// Each repository's working trees as the open session panel last polled them, so the pull request
+// page can call agentsOn without polling git a second time.
+let worktreesOf: Record<string, Repo["worktrees"]> = {};
+const worktreesListeners = new Set<() => void>();
+function setWorktrees(cwd: string, worktrees: Repo["worktrees"]) {
+  if (JSON.stringify(worktreesOf[cwd]) === JSON.stringify(worktrees)) return;
+  worktreesOf = { ...worktreesOf, [cwd]: worktrees };
+  worktreesListeners.forEach((l) => l());
+}
+function subscribeWorktrees(l: () => void) {
+  worktreesListeners.add(l);
+  return () => worktreesListeners.delete(l);
+}
 type PullRequest = {
   number: number;
   title: string;
   headRefName: string;
   url: string;
-  checks: { state: "pending" | "passed" | "failed" | "none"; failing: string[] };
+  // `running` names every check still running, even when `state` is "failed"; missing from lists
+  // stored by an older version of the app.
+  checks: { state: "pending" | "passed" | "failed" | "none"; failing: string[]; running?: string[] };
   // Missing from lists stored by an older version of the app; counted as involved until the first fetch.
   involved?: boolean;
   // Whether a review is asked of me or I have reviewed it; missing like `involved`, then no icon shows.
@@ -1787,14 +1823,11 @@ function SessionPanel({
     }),
     ...shownPrs.filter((p) => !shared(p)),
   ];
-  // Branches of linked working trees (never a repository's own folder) that a working sub-agent last named.
-  const agentBranches = repoList.flatMap((r) =>
-    r.worktrees
-      .filter((w) => w.path !== r.cwd)
-      .filter((w) => session.agents.some((a) => a.working && !a.closed && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))))
-      .map((w) => at(r.cwd, w.branch)),
-  );
-  const agentOn = (p: FolderPr) => agentBranches.includes(at(p.cwd, p.headRefName));
+  useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
+  const agentOn = (p: FolderPr) => {
+    const r = repoList.find((r) => r.cwd === p.cwd);
+    return !!r && agentsOn(session.agents, r.cwd, r.worktrees, p.headRefName).length > 0;
+  };
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
   const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentOn(p));
   const [prsExpanded, setPrsExpanded] = useState(false);
@@ -4697,6 +4730,7 @@ export default function App() {
           cwd={view.cwd}
           number={view.pr}
           to={{ cwd: viewSession.cwd, pane: viewSession.tmuxPane }}
+          agents={viewSession.agents}
           multi={viewRow.cwds.length > 1}
           onMerged={showTerminal}
           onSent={showTerminal}
