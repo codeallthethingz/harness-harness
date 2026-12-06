@@ -1,5 +1,6 @@
-//! Lets a phone use the app over Tailscale: when switched on in Settings, an HTTP server on this Mac's Tailscale
-//! address serves the built UI, runs the window's own commands by name, and streams terminals over WebSockets.
+//! Lets a phone use the app over Tailscale: when switched on in the Pair phone dialog, an HTTP server on this Mac's
+//! Tailscale address serves the built UI, runs the window's own commands by name, and streams terminals over
+//! WebSockets.
 //!
 //! Anyone holding the pairing token can type into terminals here, so every request is checked in `guard`.
 //!
@@ -43,7 +44,7 @@ const TAILSCALE_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscal
 /// Served without the token: Chrome fetches the web app manifest, and the icons it names, without cookies.
 const PUBLIC: &[&str] = &["/manifest.json", "/icon-192.png", "/icon-512.png", "/icon-maskable.png"];
 /// How often the Tailscale address is looked up again, so the server follows Tailscale starting, stopping or
-/// changing address. Settings also looks it up each time it shows the phone section.
+/// changing address. The Pair phone dialog also looks it up when it opens and every few seconds while open.
 const RECHECK: Duration = Duration::from_secs(10);
 /// Keys in the `settings` table.
 pub const ON: &str = "remote_access";
@@ -131,7 +132,7 @@ impl Remote {
     }
 }
 
-/// What the Settings dialog shows.
+/// What the Pair phone dialog shows.
 #[derive(serde::Serialize)]
 pub struct Status {
     on: bool,
@@ -627,8 +628,9 @@ document.querySelector("form").onsubmit = (e) => {
   e.preventDefault();
   pair(document.getElementById("token").value);
 };
-// The QR code in Settings opens this address with the token after the # sign. Take it out of the address at once,
-// so it is not left in the address bar, history or a bookmark, and send it as if typed. Only sent, never put in the page.
+// The QR code in the Pair phone dialog opens this address with the token after the # sign. Take it out of the address
+// at once, so it is not left in the address bar, history or a bookmark, and send it as if typed. Only sent, never put
+// in the page.
 const fromLink = location.hash.slice(1);
 if (fromLink) {
   history.replaceState(null, "", location.pathname + location.search);
