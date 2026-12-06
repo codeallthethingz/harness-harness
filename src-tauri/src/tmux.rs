@@ -63,6 +63,11 @@ pub fn teleport_repo(name: &str) -> Result<Option<(String, String)>, String> {
     if !out.status.success() {
         return Err("The session has ended.".into());
     }
+    // While Claude runs (`claude*`, as the user's tmux config matches it) the line may be conversation text; the CLI exits after printing it.
+    let cmd = tmux(&["display-message", "-p", "-t", &format!("={name}:"), "#{pane_current_command}"])?;
+    if String::from_utf8_lossy(&cmd.stdout).trim().starts_with("claude") {
+        return Ok(None);
+    }
     Ok(String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
         let l = l.trim();
         let repo = l.strip_prefix("Run claude --teleport ")?.split_once(" from a checkout of ")?.1.strip_suffix('.')?;
