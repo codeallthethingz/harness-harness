@@ -350,22 +350,46 @@ fn viewer(cwd: &Path) -> Result<String, String> {
 /// Adds the `gh` user as a reviewer of the pull request, then approves it with the body "LGTM".
 /// `gh pr edit --add-reviewer` takes no "@me", so the login is looked up first.
 pub fn add_reviewer_and_approve(cwd: &Path, number: u32) -> Result<(), String> {
-    let me = viewer(cwd)?;
-    run("gh", cwd, &["pr", "edit", &number.to_string(), "--add-reviewer", &me])?;
+    add_reviewer(cwd, &number.to_string(), &viewer(cwd)?)?;
     approve_pull_request(cwd, number)
 }
 
-/// Squash-merges the pull request on GitHub, then tidies the local repository (see `clean_up`) and
-/// returns a note on whatever clean-up was left undone, empty if none. `head` is the commit whose diff
-/// was shown; GitHub refuses the merge if the branch has moved past it.
+fn add_reviewer(cwd: &Path, n: &str, login: &str) -> Result<(), String> {
+    run("gh", cwd, &["pr", "edit", n, "--add-reviewer", login]).map(|_| ())
+}
+
+/// Adds the `gh` user as a reviewer of the pull request unless they wrote it (GitHub refuses that)
+/// or have already reviewed it or been asked to. Returns why it failed, empty if it did not.
+fn add_me_as_reviewer(cwd: &Path, n: &str) -> String {
+    let added = viewer(cwd).and_then(|me| {
+        let out = run("gh", cwd, &["pr", "view", n, "--json", "author,reviewRequests,latestReviews"])?;
+        let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+        let logins = |k: &str, login: fn(&Value) -> &Value| pr[k].as_array().into_iter().flatten().any(|v| login(v).as_str() == Some(me.as_str()));
+        if pr["author"]["login"] == me.as_str() || logins("reviewRequests", |v| &v["login"]) || logins("latestReviews", |v| &v["author"]["login"]) {
+            return Ok(());
+        }
+        add_reviewer(cwd, n, &me)
+    });
+    match added {
+        Ok(()) => String::new(),
+        Err(e) => format!("You were not added as a reviewer: {}", e.trim_end_matches('.')) + ".",
+    }
+}
+
+/// Adds the `gh` user as a reviewer (see `add_me_as_reviewer`), squash-merges the pull request on
+/// GitHub, then tidies the local repository (see `clean_up`). Returns `reviewer`, why the user was not
+/// added, and `note`, whatever clean-up was left undone; each empty if none. `head` is the commit whose
+/// diff was shown; GitHub refuses the merge if the branch has moved past it.
 ///
 /// Not `gh pr merge --delete-branch`: it deletes the local branch with `git branch -D` even when that
 /// branch has commits the pull request lacks.
-pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<String, String> {
+pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<Value, String> {
     if !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid head commit.".into());
     }
     let n = number.to_string();
+    // A failure here does not stop the merge; it is reported beside it.
+    let reviewer = add_me_as_reviewer(cwd, &n);
     run("gh", cwd, &["pr", "merge", &n, "--squash", "--match-head-commit", head]).map_err(|e| {
         if e.contains("Head branch was modified") {
             "The branch has new commits. Review the updated changes, then merge again.".to_string()
@@ -377,10 +401,11 @@ pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<String,
     let pr = run("gh", cwd, &["pr", "view", &n, "--json", "headRefName,baseRefName,isCrossRepository"])
         .ok()
         .and_then(|out| serde_json::from_str::<Value>(&out).ok());
-    let Some(pr) = pr else {
-        return Ok("The branch was not cleaned up: GitHub did not say which branch it was.".into());
+    let note = match pr {
+        Some(pr) => clean_up_pull_request(cwd, &pr, head),
+        None => "The branch was not cleaned up: GitHub did not say which branch it was.".into(),
     };
-    Ok(clean_up_pull_request(cwd, &pr, head))
+    Ok(serde_json::json!({ "reviewer": reviewer, "note": note }))
 }
 
 /// For a pull request merged anywhere (GitHub's website, `gh`, someone else): if `gh` says it is merged,
