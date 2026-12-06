@@ -752,9 +752,6 @@ li.muted,
   padding: 6px 8px;
   border-radius: 4px;
   background: var(--code-bg);
-}
-
-.log pre {
   white-space: pre-wrap;
 }
 
@@ -858,6 +855,7 @@ li.muted,
 
 .pr-description {
   margin: 0 32px 16px;
+  overflow-wrap: anywhere;
 }
 
 .log-message {
@@ -1755,14 +1753,6 @@ li.muted,
   .diff-head {
     padding-left: 12px;
     padding-right: 12px;
-  }
-
-  /* Code in Markdown wraps instead of scrolling sideways; a pull request's description sits outside
-     .log, so its blocks otherwise keep the browser's white-space: pre. Table cells keep their own rule. */
-  .md pre,
-  .md :not(th, td) > code {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
 
   .pr-description,
