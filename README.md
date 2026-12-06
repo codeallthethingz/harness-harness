@@ -106,7 +106,7 @@ with "Add repository…" are cloned into the project folder.
 **Settings** (Cmd+, or Ctrl+, from anywhere, or the button at the bottom of the sidebar)
 - Rules for agents: instructions added to every Claude Code session the app starts.
 - Starting model for those sessions.
-- Claude accounts: add another Claude account by pasting a token from `claude setup-token`, or remove
+- Multiple Claude accounts: add another Claude account by pasting a token from `claude setup-token`, or remove
   one. Adding and removing work only in the window on the Mac.
 - Project settings…: instructions for one project's sessions, and "Move to CLAUDE.md", which asks
   the Orchestrator to move them into the repository's `CLAUDE.md` through a pull request. Also the
