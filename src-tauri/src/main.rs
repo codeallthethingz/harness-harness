@@ -138,6 +138,67 @@ async fn clone_repo(app: AppHandle, id: String, repo: String) -> Result<String, 
     .map_err(|e| e.to_string())?
 }
 
+/// Where "Add folder" on the phone looks when the folders location was never saved.
+const FOLDERS_LOCATION: &str = "~/Documents";
+
+#[derive(serde::Serialize)]
+struct FolderOptions {
+    /// As saved in Settings, `~` not expanded.
+    location: String,
+    folders: Vec<FolderOption>,
+}
+
+#[derive(serde::Serialize)]
+struct FolderOption {
+    name: String,
+    path: String,
+}
+
+/// The saved folders location; never saved or saved blank, `FOLDERS_LOCATION`.
+fn folders_location(c: &Connection) -> Result<String, String> {
+    Ok(db::get_setting(c, "folders_location")?
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| FOLDERS_LOCATION.into()))
+}
+
+/// The folders directly inside the folders location saved in Settings, for adding a folder from the phone. It takes
+/// no path: it lists only the saved location.
+#[tauri::command]
+async fn folder_options(app: AppHandle, db: State<'_, Db>) -> Result<FolderOptions, String> {
+    let location = with_db(&db, folders_location)?;
+    let home = home(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = match location.strip_prefix('~') {
+            Some("") => home,
+            Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
+            _ => PathBuf::from(&location),
+        };
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            // macOS guards Documents, Desktop and Downloads; a refused prompt gives "Operation not permitted".
+            let allow = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                " On the Mac, allow it in System Settings > Privacy & Security > Files and Folders > Harness."
+            } else {
+                ""
+            };
+            format!("Could not read {location}: {e}.{allow} The folders location is set in Settings.")
+        })?;
+        let mut folders: Vec<FolderOption> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                // fs::metadata follows symlinks, so a link to a folder counts as one.
+                let dir = !name.starts_with('.') && std::fs::metadata(e.path()).ok()?.is_dir();
+                dir.then(|| FolderOption { name, path: e.path().to_string_lossy().into_owned() })
+            })
+            .collect();
+        folders.sort_by_key(|f| f.name.to_lowercase());
+        Ok(FolderOptions { location, folders })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_data_dir().map_err(|e| e.to_string())
 }
@@ -148,6 +209,7 @@ struct Settings {
     /// One of `tmux::MODELS`, or empty for Claude Code's default.
     model: String,
     relevant_prs_only: bool,
+    folders_location: String,
     default_rules: &'static str,
     production_rules: &'static str,
 }
@@ -159,6 +221,7 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         model: db::get_setting(c, "model")?.unwrap_or_else(|| "fable".into()),
         // Never saved: on.
         relevant_prs_only: db::get_setting(c, "relevant_prs_only")?.as_deref() != Some("false"),
+        folders_location: folders_location(c)?,
         default_rules: tmux::DEFAULT_RULES,
         production_rules: tmux::PRODUCTION_RULES,
     })
@@ -176,6 +239,7 @@ fn save_settings(
     rules: String,
     model: String,
     relevant_prs_only: bool,
+    folders_location: String,
 ) -> Result<(), String> {
     if !model.is_empty() && !tmux::MODELS.contains(&model.as_str()) {
         return Err(format!("Unknown model {model}."));
@@ -184,7 +248,8 @@ fn save_settings(
     with_db(&db, |c| {
         db::set_setting(c, "rules", &rules)?;
         db::set_setting(c, "model", &model)?;
-        db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())
+        db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
+        db::set_setting(c, "folders_location", &folders_location)
     })
 }
 
@@ -831,6 +896,7 @@ fn main() {
             add_folder,
             remove_folder,
             repo_suggestions,
+            folder_options,
             clone_repo,
             start_orchestrator,
             start_cloud,
