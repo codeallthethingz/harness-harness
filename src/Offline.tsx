@@ -45,11 +45,38 @@ export default function Offline() {
       <button onClick={tryNow} disabled={trying}>
         {trying ? "Trying…" : "Try now"}
       </button>
-      <details className="connection-details">
+      <details className="connection-details" open>
         <summary>Why?</summary>
         <ConnectionLog />
       </details>
     </dialog>
+  );
+}
+
+// The phone's 2-pixel line at the top: green while the Mac answers, red from the first sign it may not (see
+// connection.trouble). A popover, so it sits in the top layer above the drawer and dialogs; raised again whenever a
+// dialog opens, as the last one shown is on top.
+export function ConnectionBar() {
+  const trouble = useSyncExternalStore(connection.subscribe, connection.trouble);
+  const bar = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const raise = () => {
+      const b = bar.current!;
+      if (b.matches(":popover-open")) b.hidePopover();
+      b.showPopover();
+    };
+    raise();
+    const observer = new MutationObserver(raise);
+    observer.observe(document.body, { subtree: true, attributeFilter: ["open"] });
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <>
+      <div ref={bar} popover="manual" className={trouble ? "connection-bar trouble" : "connection-bar"} aria-hidden="true" />
+      <span role="status" className="sr-only">
+        {trouble ? "Connection lost, trying again" : "Connected"}
+      </span>
+    </>
   );
 }
 
@@ -64,7 +91,6 @@ function ConnectionLog({ children }: { children?: ReactNode }) {
   }
   return (
     <div className="connection-log">
-      <p>{summary()}</p>
       <div className="settings-row">
         <button className="close" onClick={copy}>
           Copy
@@ -74,6 +100,7 @@ function ConnectionLog({ children }: { children?: ReactNode }) {
           {copied}
         </span>
       </div>
+      <p>{summary()}</p>
       <pre tabIndex={0} aria-label="Connection log entries, newest first">
         {lines().join("\n") || "Nothing recorded yet."}
       </pre>

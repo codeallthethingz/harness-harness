@@ -4650,6 +4650,7 @@ export default function App() {
     } catch {}
   }, []);
 
+  // Both fail only when the phone loses the Mac: the last lists stay, so the Orchestrator's terminal stays on screen.
   const loadSessions = useCallback(
     () => {
       setSessionsFetches((n) => n + 1);
@@ -4659,14 +4660,14 @@ export default function App() {
           setSessions(s);
           sendMergeNotices(s, asked);
           deliverHeld(s);
-        }, () => setSessions([]))
+        }, () => {})
         .finally(() => setSessionsDone((n) => n + 1));
     },
     [],
   );
 
   const loadTmux = useCallback(
-    () => invoke<string[]>("tmux_sessions").then(setTmuxSessions, () => setTmuxSessions([])),
+    () => invoke<string[]>("tmux_sessions").then(setTmuxSessions, () => {}),
     [],
   );
 

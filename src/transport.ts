@@ -31,12 +31,16 @@ if (isRemote && !("randomUUID" in crypto)) {
 let reachable = true;
 // A terminal socket that had been open a while dropped: the page reloads to reopen it once the Mac answers.
 let stale = false;
+// A sign the Mac may be gone (a failed check or command, a terminal socket closing): the bar at the top of the page
+// (src/Offline.tsx) turns red, and once it has been red for 10 seconds while the page is visible, the Mac is lost.
+let trouble = false;
 // The Mac answered 423: its first-start setup is not finished (remote.rs). src/main.tsx shows a message in place of the app.
 let settingUp = false;
 const listeners = new Set<() => void>();
 export const connection = {
   reachable: () => reachable,
   settingUp: () => settingUp,
+  trouble: () => trouble,
   subscribe(listener: () => void) {
     listeners.add(listener);
     return () => void listeners.delete(listener);
@@ -45,9 +49,9 @@ export const connection = {
 
 // /sw.js, because only Harness itself serves it, and only with the pairing cookie: 200 means the Mac's app answered,
 // 401 that this phone is no longer paired. Tailscale's error page (5xx), a network error or no answer within 4 seconds
-// is a failure. The Mac cannot be reached once checks have failed without a break for 6 seconds; until then they are
-// retried every 2 seconds, as a phone's network can stop for a few seconds when it wakes. The offline page in
-// public/sw.js makes the same request.
+// is a failure, retried every 2 seconds. The Mac cannot be reached once the bar has been red for 10 seconds without a
+// good check, counted only while the page is visible, as a phone's network can stop for a few seconds when it wakes.
+// The offline page in public/sw.js makes the same request.
 let checking: Promise<void> | null = null;
 // When the current run of failed checks began, and when the last one failed; 0 after a success.
 let failingSince = 0;
@@ -63,6 +67,25 @@ function state() {
   const now = Date.now();
   const oldest = Math.min(...[...waiting].map((c) => c.at));
   return context(waiting.size, waiting.size ? now - oldest : undefined, lastOk ? now - lastOk : undefined);
+}
+// Ends the 10 seconds of red: the Mac cannot be reached.
+let red: ReturnType<typeof setTimeout> | undefined;
+function setTrouble(reason: string | null) {
+  if (!reachable || !reason === !trouble) return;
+  trouble = !!reason;
+  record(reason ? "bar red" : "bar green", reason ?? "a check succeeded");
+  clearTimeout(red);
+  if (trouble && !document.hidden) red = setTimeout(lost, 10_000);
+  listeners.forEach((l) => l());
+}
+function lost() {
+  reachable = false;
+  record("unreachable", `red for 10 s, ${failed} failed checks over ${secs(Date.now() - failingSince)}; cancelling ${waiting.size} waiting commands`, {
+    since: failingSince,
+    ctx: state(),
+  });
+  calls.abort();
+  listeners.forEach((l) => l());
 }
 function reload(reason: string) {
   record("reload", reason);
@@ -110,7 +133,7 @@ export function checkConnection(trigger = "other"): Promise<void> {
     }
     // Back after a failure: a reload reopens every terminal and refetches everything; the selection is saved.
     if (up && (!reachable || stale)) return reload(!reachable ? "the Mac answered again" : "a terminal socket had closed and the Mac answers");
-    if (up) return void (lastFailure = 0);
+    if (up) return void ((lastFailure = 0), setTrouble(null));
     // Longer than a retry and a check, or the page was shown since: the phone slept or the page was hidden, so this
     // run starts again.
     if (now - lastFailure > 10_000 || lastFailure < shownAt) (failingSince = now), (failed = 0);
@@ -124,19 +147,9 @@ export function checkConnection(trigger = "other"): Promise<void> {
       });
     goodSinceFailure = 0;
     if (!reachable) return;
-    // A check while hidden can fail because the phone cut a background app's network; the page says so only once shown.
-    if (now - failingSince < 6000 || document.hidden) {
-      clearTimeout(retry);
-      retry = setTimeout(() => document.hidden || checkConnection("retry timer"), 2000);
-      return;
-    }
-    reachable = false;
-    record("unreachable", `checks failing for ${secs(now - failingSince)}, ${failed} failed checks; cancelling ${waiting.size} waiting commands`, {
-      since: failingSince,
-      ctx: state(),
-    });
-    calls.abort();
-    listeners.forEach((l) => l());
+    setTrouble(`a check failed: ${fail}`);
+    clearTimeout(retry);
+    retry = setTimeout(() => document.hidden || checkConnection("retry timer"), 2000);
   })());
 }
 
@@ -145,8 +158,11 @@ if (isRemote) {
   // Not while hidden, so a phone in a pocket does not wake its radio every 5 seconds; checked at once when shown.
   setInterval(() => document.hidden || checkConnection("interval"), 5000);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) return record("hidden", "polls paused"), hide();
+    // A check while hidden can fail because the phone cut a background app's network: hidden time does not count.
+    if (document.hidden) return record("hidden", "polls paused"), clearTimeout(red), hide();
     record("visible");
+    clearTimeout(red);
+    if (trouble && reachable) red = setTimeout(lost, 10_000);
     // A phone's network can die in the background, and a terminal socket closing says it did: commands sent before
     // now may never be answered, and they hold the connections the check needs. The page reloads once the Mac answers,
     // so cancelling them loses nothing; otherwise they may still be answered, a user's action among them.
@@ -183,7 +199,7 @@ async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   } catch (e) {
     waiting.delete(sent);
     // Cancelled all at once, when the Mac is lost or the page becomes visible; their own entry counts them.
-    if (!signal.aborted) record("command failed", `${cmd}: ${errorText(e)} after ${Date.now() - sent.at} ms`);
+    if (!signal.aborted) record("command failed", `${cmd}: ${errorText(e)} after ${Date.now() - sent.at} ms`), setTrouble("a command failed");
     checkConnection("failed command");
     throw UNREACHABLE;
   }
@@ -253,6 +269,7 @@ function openTerminal(args: Record<string, unknown>): Promise<void> {
       record("terminal socket closed", `code ${e.code}, ${e.wasClean ? "clean" : "not clean"}, ${open}`);
       // Open over 10 seconds, so a terminal that closes as soon as it opens cannot reload the page in a loop.
       if (opened && Date.now() - opened > 10_000) stale = true;
+      setTrouble("a terminal socket closed");
       checkConnection("socket closed");
     };
   });
