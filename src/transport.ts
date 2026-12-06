@@ -30,9 +30,12 @@ if (isRemote && !("randomUUID" in crypto)) {
 let reachable = true;
 // A terminal socket that had been open a while dropped: the page reloads to reopen it once the Mac answers.
 let stale = false;
+// The Mac answered 423: its first-start setup is not finished (remote.rs). src/main.tsx shows a message in place of the app.
+let settingUp = false;
 const listeners = new Set<() => void>();
 export const connection = {
   reachable: () => reachable,
+  settingUp: () => settingUp,
   subscribe(listener: () => void) {
     listeners.add(listener);
     return () => void listeners.delete(listener);
@@ -103,10 +106,20 @@ async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   if (res.status >= 500) checkConnection();
   // The token was replaced: reloading brings up the pairing page, which says so.
   if (res.status === 401) location.reload();
+  if (res.status === 423) waitForSetup();
   const text = await res.text();
   const value = text ? JSON.parse(text) : null;
   if (!res.ok) throw value;
   return value as T;
+}
+
+// Asks again every 3 seconds; the first command the Mac runs means setup is done, and a reload opens the app as on a
+// first load. Only after a success, so a Mac still being set up cannot make the page reload over and over.
+function waitForSetup() {
+  if (settingUp) return;
+  settingUp = true;
+  listeners.forEach((l) => l());
+  setInterval(() => document.hidden || call("update_status", {}).then(() => location.reload(), () => {}), 3000);
 }
 
 // Opens on the phone, as the desktop app opens links in the Mac's browser; anything but http(s) is refused there too.

@@ -6,6 +6,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use portable_pty::CommandBuilder;
@@ -17,6 +18,15 @@ const PROGRAMS: &[&str] = &["claude", "tmux", "git", "gh"];
 const CLAUDE_SIGN_IN: &str = "claude auth login";
 /// The checklist's item for gh being signed in to GitHub.
 const GH_SIGN_IN: &str = "gh auth login";
+
+/// Set once a check finds everything, and never cleared, as the Mac window's setup page only shows at start:
+/// a program removed later does not lock the app again until the next start.
+static DONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a check since the app started found everything. The phone is kept out until then (remote.rs).
+pub fn done() -> bool {
+    DONE.load(Ordering::Relaxed)
+}
 
 #[derive(serde::Serialize)]
 pub struct Item {
@@ -100,6 +110,9 @@ pub fn check(saved_accounts: bool) -> Check {
     let gh_signed_in = gh.is_some_and(|gh| succeeds(Command::new(gh).args(["auth", "token"]).env("GH_PROMPT_DISABLED", "1")));
     items.insert(1, Item { name: CLAUDE_SIGN_IN, found: signed_in });
     items.push(Item { name: GH_SIGN_IN, found: gh_signed_in });
+    if items.iter().all(|i| i.found) {
+        DONE.store(true, Ordering::Relaxed);
+    }
     Check { items, restart }
 }
 
