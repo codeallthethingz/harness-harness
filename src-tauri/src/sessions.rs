@@ -19,7 +19,7 @@ use serde_json::Value;
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pid: u32,
-    /// Present only while Remote Control is on for the session.
+    /// Present only while Remote Control is on for the session; a cloud session has none.
     bridge_session_id: Option<String>,
     name: Option<String>,
     cwd: String,
@@ -66,7 +66,8 @@ const RECENT: Duration = Duration::from_secs(60 * 60);
 // until the transcript is written again; upgrade if Claude Code ever records a stop or heartbeat.
 const STALE: Duration = Duration::from_secs(15 * 60);
 
-/// Running sessions with Remote Control on, read from `claude` (the `~/.claude` directory).
+/// Running sessions with Remote Control on, and the app's cloud sessions (`claude --teleport` runs
+/// without Remote Control), read from `claude` (the `~/.claude` directory).
 /// A missing or unreadable directory gives none.
 pub fn list(claude: &Path) -> Vec<Session> {
     let Ok(entries) = std::fs::read_dir(claude.join("sessions")) else {
@@ -77,7 +78,8 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
-        .filter(|s| s.bridge_session_id.is_some() && is_running(s.pid))
+        // `harness-cloud-` is the prefix `tmux::start` gives a cloud session's tmux session.
+        .filter(|s| (s.bridge_session_id.is_some() || s.tmux.as_deref().is_some_and(|t| t.starts_with("harness-cloud-"))) && is_running(s.pid))
         .map(|mut s| {
             s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
