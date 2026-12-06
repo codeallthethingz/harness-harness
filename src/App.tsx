@@ -3354,7 +3354,7 @@ export default function App() {
   const archived = projects.filter((p) => p.archived);
   const selected = active.find((p) => p.id === selectedId);
   const dialogProject = active.find((p) => p.id === dialog?.id);
-  // The Orchestrator first, then Orchestrators an older version started per folder while they run,
+  // The Orchestrator first, then the other Orchestrators an older version started per folder while they run,
   // then running cloud sessions, then hand-linked running sessions. A row whose tmux session is
   // running matches the Claude session in it; an Orchestrator that is not matches a session in the
   // project's first folder. A session matched to a row is not listed again.
@@ -3379,8 +3379,10 @@ export default function App() {
         const session = claim((s) => s.tmuxSession === c.tmux_session);
         return { key: `cloud:${c.tmux_session}`, cloud: c, session, tmux: c.tmux_session, cwds: session ? [session.cwd] : [] };
       });
-    const alive = live(p.tmux_session);
-    const session = claim((s) => (alive ? s.tmuxSession === alive : s.cwd === p.folders[0]?.path));
+    // With none of its own running, the first old one is the project's Orchestrator, so no second one is started beside it.
+    const adopted = live(p.tmux_session) ? undefined : old.shift();
+    const alive = live(p.tmux_session) ?? adopted?.tmux ?? null;
+    const session = adopted ? adopted.session : claim((s) => (alive ? s.tmuxSession === alive : s.cwd === p.folders[0]?.path));
     const cwds = p.folders.length ? p.folders.map((f) => f.path) : session ? [session.cwd] : [];
     const own: Row = { key: "orchestrator", orchestrator: true, session, tmux: alive ?? session?.tmuxSession ?? null, cwds };
     const linked = sessions
