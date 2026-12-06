@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, invoke, isRemote } from "./transport";
-import { Terminal, type ITerminalOptions } from "@xterm/xterm";
+import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import ReactMarkdown, { type Components } from "react-markdown";
@@ -84,9 +84,38 @@ const TERMINAL_OPTIONS: ITerminalOptions = {
   },
 };
 
+// The http(s) addresses printed in a terminal as clickable links, also one that wraps onto the next lines.
+// A click that ends a drag-selection is not taken as a click on the link.
+// shortcut: counts one cell per character, so a wide character (CJK, some emoji) earlier on the line shifts the
+// underline off the address; map through the line's cells if that shows up.
+function addressLinks(term: Terminal, open: (url: string) => void): ILinkProvider {
+  return {
+    provideLinks(y, callback) {
+      const buf = term.buffer.active;
+      let first = y - 1;
+      while (first > 0 && buf.getLine(first)?.isWrapped) first--;
+      let last = y - 1;
+      while (buf.getLine(last + 1)?.isWrapped) last++;
+      let text = "";
+      for (let i = first; i <= last; i++) text += buf.getLine(i)?.translateToString(i === last) ?? "";
+      const at = (o: number) => ({ x: (o % term.cols) + 1, y: first + Math.floor(o / term.cols) + 1 });
+      const links = [...text.matchAll(/https?:\/\/[^\s"'<>`]+/g)].flatMap((m) => {
+        const url = m[0].replace(/[.,;:!?)\]]+$/, "");
+        const range = { start: at(m.index), end: at(m.index + url.length - 1) };
+        if (range.start.y > y || range.end.y < y) return [];
+        return [{ range, text: url, activate: () => term.hasSelection() || open(url) }];
+      });
+      callback(links.length ? links : undefined);
+    },
+  };
+}
+
 // An xterm in `el` that refits whenever `el` changes size, including when it is unhidden.
-function mountTerminal(el: HTMLElement) {
-  const term = new Terminal(TERMINAL_OPTIONS);
+// `onLink` gets the http(s) address of a link clicked in it: a printed one or an OSC 8 hyperlink.
+function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
+  // xterm drops OSC 8 links that are not http(s) before calling `linkHandler`, since allowNonHttpProtocols is off.
+  const term = new Terminal({ ...TERMINAL_OPTIONS, linkHandler: { activate: (_e, url) => term.hasSelection() || onLink(url) } });
+  term.registerLinkProvider(addressLinks(term, onLink));
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(el);
@@ -113,13 +142,16 @@ function mountTerminal(el: HTMLElement) {
 }
 
 // A live, typeable terminal attached to a tmux session. Stays mounted while hidden so switching is instant.
-function SessionTerminal({ tmuxSession, shown }: { tmuxSession: string; shown: boolean }) {
+function SessionTerminal({ tmuxSession, shown, onLink }: { tmuxSession: string; shown: boolean; onLink: (url: string) => void }) {
   const el = useRef<HTMLDivElement>(null);
+  // Read at click time, so the terminal is not remounted when the handler changes.
+  const link = useRef(onLink);
+  link.current = onLink;
   const term = useRef<Terminal | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const { term: t, dispose } = mountTerminal(el.current!);
+    const { term: t, dispose } = mountTerminal(el.current!, (url) => link.current(url));
     term.current = t;
     // A fresh id per mount, so a quick remount cannot close the terminal it just opened.
     const id = crypto.randomUUID();
@@ -3493,6 +3525,17 @@ export default function App() {
   const terminals = [...new Set(active.flatMap((p) => projectRows(p).flatMap((r) => (r.tmux ? [r.tmux] : []))))];
   const viewRow = selected && view ? projectRows(selected).find((r) => r.key === view.session) : undefined;
   const viewSession = viewRow?.session;
+  // A link clicked in the shown terminal: a GitHub pull request opens in the pull request view when a folder of the
+  // terminal's row, or else of its project, is a checkout of that repository; anything else opens in the browser.
+  async function openTerminalLink(url: string) {
+    const pr = url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)(?:[/?#]|$)/);
+    if (pr && selected && viewRow) {
+      const paths = [...viewRow.cwds, ...selected.folders.map((f) => f.path)];
+      const cwd = await invoke<string | null>("checkout_folder", { paths, repo: pr[1] }).catch(() => null);
+      if (cwd) return setView({ session: viewRow.key, pr: Number(pr[2]), cwd });
+    }
+    invoke("open_url", { url }).catch(() => {});
+  }
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
 
   // The project menu's Add items, shared with the buttons shown for an empty project.
@@ -3744,7 +3787,7 @@ export default function App() {
         )}
         <div className="panes">
           {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} />
+            <SessionTerminal key={t} tmuxSession={t} shown={viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />
           ))}
         </div>
       </main>

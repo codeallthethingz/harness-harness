@@ -333,6 +333,15 @@ async fn repo_folder(db: State<'_, Db>, id: String, repo: String) -> Result<Opti
         .map_err(|e| e.to_string())
 }
 
+// The first of `paths` that is a checkout of the GitHub repository `repo` ("owner/name"), for a pull request
+// link clicked in a terminal.
+#[tauri::command]
+async fn checkout_folder(paths: Vec<String>, repo: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || paths.into_iter().find(|p| git::origin_is(Path::new(p), &repo)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn tmux_sessions() -> Vec<String> {
     tmux::sessions()
@@ -586,6 +595,7 @@ fn main() {
             end_cloud,
             teleport_repo,
             repo_folder,
+            checkout_folder,
             get_settings,
             save_settings,
             get_project_settings,
