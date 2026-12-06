@@ -177,31 +177,23 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
   // last word to backspace into it, and replaces it to autocorrect; iOS rewrites "  " to ". ". xterm assumes the text
   // only grows, so it resends or loses text and the line drifts from what the keyboard shows. On a touch screen the
   // textarea is the line instead: each change to it goes to the terminal as a backspace per character from the first
-  // change on, then the new text, and xterm's own handling of that text is stopped. Keys with a real key code (Enter,
-  // Backspace on an empty textarea, iOS letters) and paste stay xterm's. A desktop keyboard, and its IME, keep xterm's.
+  // change on, then the new text. xterm never sees a key that types text, even one with a real key code (iOS letters,
+  // Gboard's space, a paired keyboard), since it would send the character itself and the correction would be lost.
+  // Keys that do not type text (Enter, Backspace, arrows, Ctrl) and paste stay xterm's. A desktop keyboard keeps xterm's.
   if (matchMedia("(pointer: coarse)").matches) {
     const ta = term.textarea!;
     // Corrections and suggestions on; capitals stay off, since a command, a path or a "y" should not start with one.
     ta.setAttribute("autocorrect", "on");
     ta.setAttribute("spellcheck", "true");
     let line = ""; // the textarea's text as the terminal has it
-    let keyDown = false;
     let composing = false;
     let sending = false;
     const own = { capture: true, signal: touch.signal };
     const compose = (e: Event) => (e.stopPropagation(), (composing = e.type !== "compositionend"));
     for (const type of ["compositionstart", "compositionupdate", "compositionend"]) el.addEventListener(type, compose, own);
-    el.addEventListener(
-      "keydown",
-      (e) => {
-        const soft = e.keyCode === 229 || e.key === "Unidentified";
-        if (soft) e.stopPropagation();
-        keyDown = !soft; // assigned, not only set, so a keyup lost to the keyboard closing cannot leave it stuck
-      },
-      own,
-    );
-    el.addEventListener("keyup", () => (keyDown = false), own);
-    ta.addEventListener("blur", () => (keyDown = composing = false), { signal: touch.signal });
+    const types = (e: globalThis.KeyboardEvent) => e.keyCode === 229 || e.key === "Unidentified" || (/^.$/u.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey);
+    for (const type of ["keydown", "keypress"]) el.addEventListener(type as "keydown", (e) => types(e) && e.stopPropagation(), own);
+    ta.addEventListener("blur", () => (composing = false), { signal: touch.signal });
     const send = (data: string) => ((sending = true), term.input(data), (sending = false));
     // Backspace on an empty textarea changes nothing, so no input event follows.
     el.addEventListener("beforeinput", (e) => !ta.value && (e as InputEvent).inputType === "deleteContentBackward" && send("\x7f"), own);
@@ -209,7 +201,7 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
       "input",
       (e) => {
         const after = ta.value;
-        if (!keyDown && !/Paste|Drop/.test((e as InputEvent).inputType)) {
+        if (!/Paste|Drop/.test((e as InputEvent).inputType)) {
           e.stopPropagation();
           let same = 0;
           while (same < line.length && line[same] === after[same]) same++;
