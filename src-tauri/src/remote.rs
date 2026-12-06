@@ -149,6 +149,7 @@ fn read(c: &Connection) -> Result<(bool, String), String> {
 }
 
 /// 128 bits from the OS random source, as hex.
+// The token is the phone server's only access control: never make it shorter.
 pub fn new_token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).map_err(|e| e.to_string())?;
@@ -158,9 +159,12 @@ pub fn new_token() -> Result<String, String> {
 /// Starts, stops or moves the server to match the setting and the Tailscale address, and returns the result.
 pub fn refresh(app: &AppHandle) -> Result<Status, String> {
     let (on, token) = with_db(&app.state::<Db>(), read)?;
-    let ip = if on { tailscale_ip() } else { None };
     let remote = app.state::<Remote>();
     let mut server = remote.server.lock().map_err(|e| e.to_string())?;
+    let (ip, ip_error) = match if on { tailscale_ip(server.ip) } else { Ok(None) } {
+        Ok(ip) => (ip, None),
+        Err(e) => (None, Some(e)),
+    };
     if server.ip != ip {
         if let Some(task) = server.task.take() {
             task.abort();
@@ -187,6 +191,9 @@ pub fn refresh(app: &AppHandle) -> Result<Status, String> {
                 Err(e) => server.error = Some(format!("Could not listen on {host}: {e}")),
             }
         }
+    }
+    if ip.is_none() {
+        server.error = ip_error;
     }
     Ok(Status {
         on,
@@ -288,15 +295,33 @@ pub fn watch(app: AppHandle) {
     });
 }
 
-/// This Mac's Tailscale address: an IPv4 address in 100.64.0.0/10 on a `utun` interface. None when Tailscale is not up.
-fn tailscale_ip() -> Option<Ipv4Addr> {
+/// This Mac's Tailscale address. None when Tailscale is not up; an error when it cannot be confirmed.
+/// Other VPNs (NetBird, for one) also put 100.64.0.0/10 addresses on `utun` interfaces, so a candidate found there
+/// is bound only once Tailscale's command-line tool names it. `confirmed`, the address already listened on, is
+/// kept without asking again, since the tool takes about a second and this runs every `RECHECK`.
+fn tailscale_ip(confirmed: Option<Ipv4Addr>) -> Result<Option<Ipv4Addr>, String> {
+    let candidates = utun_cgnat_ips();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    if confirmed.is_some_and(|ip| candidates.contains(&ip)) {
+        return Ok(confirmed);
+    }
+    let out = tailscale(&["ip", "-4"]).map_err(|e| format!("Harness is not listening for the phone: it could not confirm this Mac's Tailscale address. {e}"))?;
+    let ip: Ipv4Addr = out.trim().parse().map_err(|_| format!("Tailscale's command-line tool gave no IPv4 address: {}", out.trim()))?;
+    // Not on an interface: Tailscale is stopped and the candidates belong to another VPN.
+    Ok(candidates.contains(&ip).then_some(ip))
+}
+
+/// The IPv4 addresses in 100.64.0.0/10 on `utun` interfaces.
+fn utun_cgnat_ips() -> Vec<Ipv4Addr> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `list`, which is only read here and freed once, after the last read.
     unsafe {
         if libc::getifaddrs(&mut list) != 0 {
-            return None;
+            return Vec::new();
         }
-        let mut found = None;
+        let mut found = Vec::new();
         let mut p = list;
         while let Some(ifa) = p.as_ref() {
             p = ifa.ifa_next;
@@ -309,8 +334,7 @@ fn tailscale_ip() -> Option<Ipv4Addr> {
             let ip = Ipv4Addr::from(u32::from_be((*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr));
             let [a, b, ..] = ip.octets();
             if a == 100 && b & 0xc0 == 64 {
-                found = Some(ip);
-                break;
+                found.push(ip);
             }
         }
         libc::freeifaddrs(list);
