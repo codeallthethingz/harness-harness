@@ -154,14 +154,19 @@ struct FolderOption {
     path: String,
 }
 
-/// The folders directly inside the folders location set in Settings, for adding a folder from the phone. It takes
-/// no path, so the phone cannot use it to list any other directory.
-#[tauri::command]
-async fn folder_options(app: AppHandle, db: State<'_, Db>) -> Result<FolderOptions, String> {
-    let location = with_db(&db, |c| db::get_setting(c, "folders_location"))?
+/// The saved folders location; never saved or saved blank, `FOLDERS_LOCATION`.
+fn folders_location(c: &Connection) -> Result<String, String> {
+    Ok(db::get_setting(c, "folders_location")?
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
-        .unwrap_or_else(|| FOLDERS_LOCATION.into());
+        .unwrap_or_else(|| FOLDERS_LOCATION.into()))
+}
+
+/// The folders directly inside the folders location saved in Settings, for adding a folder from the phone. It takes
+/// no path: it lists only the saved location.
+#[tauri::command]
+async fn folder_options(app: AppHandle, db: State<'_, Db>) -> Result<FolderOptions, String> {
+    let location = with_db(&db, folders_location)?;
     let home = home(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let dir = match location.strip_prefix('~') {
@@ -169,8 +174,15 @@ async fn folder_options(app: AppHandle, db: State<'_, Db>) -> Result<FolderOptio
             Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
             _ => PathBuf::from(&location),
         };
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|e| format!("Could not read {location}: {e}. The folders location is set in Settings."))?;
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            // macOS guards Documents, Desktop and Downloads; a refused prompt gives "Operation not permitted".
+            let allow = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                " On the Mac, allow it in System Settings > Privacy & Security > Files and Folders > Harness."
+            } else {
+                ""
+            };
+            format!("Could not read {location}: {e}.{allow} The folders location is set in Settings.")
+        })?;
         let mut folders: Vec<FolderOption> = entries
             .flatten()
             .filter_map(|e| {
@@ -209,7 +221,7 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         model: db::get_setting(c, "model")?.unwrap_or_else(|| "fable".into()),
         // Never saved: on.
         relevant_prs_only: db::get_setting(c, "relevant_prs_only")?.as_deref() != Some("false"),
-        folders_location: db::get_setting(c, "folders_location")?.unwrap_or_else(|| FOLDERS_LOCATION.into()),
+        folders_location: folders_location(c)?,
         default_rules: tmux::DEFAULT_RULES,
         production_rules: tmux::PRODUCTION_RULES,
     })
