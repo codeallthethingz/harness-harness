@@ -1945,7 +1945,13 @@ function CloudDialog({
   );
 }
 
-type Settings = { rules: string; model: string; default_rules: string; production_rules: string };
+type Settings = {
+  rules: string;
+  model: string;
+  relevant_prs_only: boolean;
+  default_rules: string;
+  production_rules: string;
+};
 
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
 const isMac = navigator.platform.startsWith("Mac");
@@ -2024,12 +2030,17 @@ function SettingsForm<T>({
   );
 }
 
-function SettingsDialog({ onClose }: { onClose: () => void }) {
+// `onSaved` gets the values once they are stored, so the app applies them without a restart.
+function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s: Settings) => void }) {
   return (
     <SettingsForm
       title="Settings"
       load={() => invoke<Settings>("get_settings")}
-      save={(s) => invoke("save_settings", { rules: s.rules, model: s.model })}
+      save={(s) =>
+        invoke("save_settings", { rules: s.rules, model: s.model, relevantPrsOnly: s.relevant_prs_only }).then(() =>
+          onSaved(s),
+        )
+      }
       onClose={onClose}
     >
       {(settings, setSettings) => (
@@ -2072,6 +2083,22 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
               </select>
             </label>
           </div>
+          <div className="settings-row">
+            <label>
+              <input
+                type="checkbox"
+                aria-describedby="relevant-prs-help"
+                disabled={!settings}
+                checked={settings?.relevant_prs_only ?? true}
+                onChange={(e) => settings && setSettings({ ...settings, relevant_prs_only: e.target.checked })}
+              />{" "}
+              Only relevant pull requests
+            </label>
+          </div>
+          <p id="relevant-prs-help" className="muted">
+            Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
+            whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
+          </p>
         </>
       )}
     </SettingsForm>
@@ -2325,7 +2352,6 @@ function ProjectRow({
   sessionsFetches,
   sessionsBusy,
   onToggleClosed,
-  onToggleWorktreePrs,
   productionQuality,
   onToggleProductionQuality,
   view,
@@ -2352,7 +2378,6 @@ function ProjectRow({
   sessionsFetches: number;
   sessionsBusy: boolean;
   onToggleClosed: () => void;
-  onToggleWorktreePrs: () => void;
   productionQuality: boolean;
   onToggleProductionQuality: () => void;
 }) {
@@ -2592,18 +2617,6 @@ function ProjectRow({
               Show recently closed agents
               <span className="switch" aria-hidden="true" />
             </button>
-            <button
-              role="menuitemcheckbox"
-              aria-checked={worktreePrsOnly}
-              tabIndex={-1}
-              onClick={(e) => {
-                onToggleWorktreePrs();
-                e.currentTarget.focus();
-              }}
-            >
-              Only Relevant PRs
-              <span className="switch" aria-hidden="true" />
-            </button>
             {/* A row holding two menu items, since the "?" cannot be a button inside the switch's button. */}
             <div role="none" className="quality-row">
               <button
@@ -2706,7 +2719,6 @@ function ProjectRow({
 // projects to another machine; move it into the projects table if that matters.
 // Each holds the ids of the projects with that "…" menu option turned on.
 const SHOW_CLOSED_KEY = "showClosed";
-const WORKTREE_PRS_KEY = "worktreePrsOnly";
 // Read by start_orchestrator (Production rules) and the 💪 on the project heading.
 const PRODUCTION_QUALITY_KEY = "productionQuality";
 
@@ -2759,7 +2771,8 @@ export default function App() {
   const [dialog, setDialog] = useState<{ kind: "repo" | "connect" | "cloud" | "settings"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
-  const [worktreePrs, setWorktreePrs] = useState(() => readIds(WORKTREE_PRS_KEY));
+  // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
+  const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
   const [productionQuality, setProductionQuality] = useState(() => readIds(PRODUCTION_QUALITY_KEY));
   const [view, setView] = useState<View | null>(saved.view);
   const newFocus = useRefocus();
@@ -2782,6 +2795,14 @@ export default function App() {
       localStorage.setItem(SELECTION_KEY, JSON.stringify({ project: selectedId, view }));
     } catch {}
   }, [selectedId, view]);
+
+  useEffect(() => {
+    invoke<Settings>("get_settings").then((s) => setRelevantPrsOnly(s.relevant_prs_only), () => {});
+    // The per-project ids of the "Only Relevant PRs" menu switch this setting replaced.
+    try {
+      localStorage.removeItem("worktreePrsOnly");
+    } catch {}
+  }, []);
 
   const loadSessions = useCallback(
     () => {
@@ -3127,11 +3148,10 @@ export default function App() {
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
               onStart={() => startOrchestrator(p)}
               showClosed={showClosed.includes(p.id)}
-              worktreePrsOnly={worktreePrs.includes(p.id)}
+              worktreePrsOnly={relevantPrsOnly}
               sessionsFetches={sessionsFetches}
               sessionsBusy={sessionsBusy}
               onToggleClosed={() => toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, p.id)}
-              onToggleWorktreePrs={() => toggleId(WORKTREE_PRS_KEY, worktreePrs, setWorktreePrs, p.id)}
               productionQuality={productionQuality.includes(p.id)}
               onToggleProductionQuality={() => {
                 flipQualityNotices(
@@ -3179,7 +3199,9 @@ export default function App() {
         <button className="settings-open" onClick={() => setSettingsOpen(true)}>
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
         </button>
-        {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+        {settingsOpen && (
+          <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={(s) => setRelevantPrsOnly(s.relevant_prs_only)} />
+        )}
       </aside>
       <main className="main">
         {dialog?.kind === "connect" && dialogProject && (

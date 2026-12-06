@@ -120,6 +120,7 @@ struct Settings {
     rules: String,
     /// One of `tmux::MODELS`, or empty for Claude Code's default.
     model: String,
+    relevant_prs_only: bool,
     default_rules: &'static str,
     production_rules: &'static str,
 }
@@ -129,6 +130,8 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         rules: db::get_setting(c, "rules")?.unwrap_or_else(|| tmux::DEFAULT_RULES.into()),
         // Never saved: fable. Saved empty ("Claude Code's default"): no --model.
         model: db::get_setting(c, "model")?.unwrap_or_else(|| "fable".into()),
+        // Never saved: on.
+        relevant_prs_only: db::get_setting(c, "relevant_prs_only")?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
         production_rules: tmux::PRODUCTION_RULES,
     })
@@ -140,14 +143,21 @@ fn get_settings(db: State<Db>) -> Result<Settings, String> {
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, db: State<Db>, rules: String, model: String) -> Result<(), String> {
+fn save_settings(
+    app: AppHandle,
+    db: State<Db>,
+    rules: String,
+    model: String,
+    relevant_prs_only: bool,
+) -> Result<(), String> {
     if !model.is_empty() && !tmux::MODELS.contains(&model.as_str()) {
         return Err(format!("Unknown model {model}."));
     }
     tmux::write_rules(&data_dir(&app)?, "rules.md", &rules)?;
     with_db(&db, |c| {
         db::set_setting(c, "rules", &rules)?;
-        db::set_setting(c, "model", &model)
+        db::set_setting(c, "model", &model)?;
+        db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())
     })
 }
 
