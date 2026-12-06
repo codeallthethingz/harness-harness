@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { Channel, checkConnection, connection, invoke, isRemote, poll, shown } from "./transport";
+import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE } from "./transport";
 import { copyText } from "./clipboard";
 import { ConnectionLogDialog } from "./Offline";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
@@ -1506,7 +1506,8 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
       setBusy(true);
       shown()
         .then(() => invoke<T>(cmd, { cwd, number, path }))
-        .then((r) => !stopped && setResult(r), (e) => !stopped && setResult(String(e)))
+        // The phone lost the Mac: keep the last answer, as the bar at the top says so.
+        .then((r) => !stopped && setResult(r), (e) => !stopped && e !== UNREACHABLE && setResult(String(e)))
         .then(() => {
           if (stopped) return;
           setBusy(false);
@@ -1914,7 +1915,8 @@ function usePolls<T>(cmd: string, cwds: string[], open: boolean, ms: number) {
           .then(() => invoke<T>(cmd, { cwd }))
           .then(
             (r) => !stopped && setResults((m) => ({ ...m, [cwd]: r })),
-            (e) => !stopped && setResults((m) => ({ ...m, [cwd]: String(e) })),
+            // The phone lost the Mac: keep the last answer, as the bar at the top says so.
+            (e) => !stopped && e !== UNREACHABLE && setResults((m) => ({ ...m, [cwd]: String(e) })),
           )
           .then(() => {
             if (stopped) return;
@@ -4740,6 +4742,7 @@ export default function App() {
     } catch {}
   }, []);
 
+  // Both fail only when the phone loses the Mac: the last lists stay, so the Orchestrator's terminal stays on screen.
   const loadSessions = useCallback(
     () => {
       setSessionsFetches((n) => n + 1);
@@ -4749,14 +4752,14 @@ export default function App() {
           setSessions(s);
           sendMergeNotices(s, asked);
           deliverHeld(s);
-        }, () => setSessions([]))
+        }, () => {})
         .finally(() => setSessionsDone((n) => n + 1));
     },
     [],
   );
 
   const loadTmux = useCallback(
-    () => invoke<string[]>("tmux_sessions").then(setTmuxSessions, () => setTmuxSessions([])),
+    () => invoke<string[]>("tmux_sessions").then(setTmuxSessions, () => {}),
     [],
   );
 

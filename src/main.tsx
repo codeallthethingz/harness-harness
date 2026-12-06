@@ -1,7 +1,7 @@
 import { StrictMode, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
-import Offline from "./Offline";
+import Offline, { ConnectionBar } from "./Offline";
 import { connection, isRemote } from "./transport";
 import "./styles.css";
 
@@ -25,6 +25,11 @@ function Root() {
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <Root />
-    {isRemote && <Offline />}
+    {isRemote && (
+      <>
+        <ConnectionBar />
+        <Offline />
+      </>
+    )}
   </StrictMode>,
 );

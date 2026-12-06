@@ -39,10 +39,10 @@ pre { max-height: 40vh; overflow: auto; font-size: 12px; white-space: pre-wrap; 
 </ul>
 <p class="muted">Trying again every 5 seconds…</p>
 <button id="try">Try now</button>
-<details>
+<details open>
 <summary>Why?</summary>
-<p>This page loads when the Harness page itself could not. Its log, with the app's own, is below.</p>
 <button id="copy">Copy</button> <span id="copied" class="muted" role="status"></span>
+<p>This page loads when the Harness page itself could not. Its log, with the app's own, is below.</p>
 <pre id="log"></pre>
 </details>
 <script>
