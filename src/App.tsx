@@ -598,7 +598,7 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 // `cwd` is its repository's folder; `to` is the session that gets requests and the merge notice;
 // `multi` names the repository wherever the number is shown, for a project with several folders.
-function DiffView({ cwd, number, to, multi, onMerged }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; multi: boolean; onMerged: () => void }) {
+function DiffView({ cwd, number, to, multi, onMerged, onSent }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; multi: boolean; onMerged: () => void; onSent: () => void }) {
   const pane = to.pane;
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
@@ -612,7 +612,6 @@ function DiffView({ cwd, number, to, multi, onMerged }: { cwd: string; number: n
   const body = pr !== null && typeof pr === "object" ? pr.body.replace(/<!--[\s\S]*?-->/g, "").trim() : "";
   const description = useMemo(() => body && <Markdown text={body} html />, [body]);
   const [asking, setAsking] = useState(false);
-  const [sent, setSent] = useState(false);
   const requestButton = useRef<HTMLButtonElement>(null);
   const [shut, setShut] = useState<Set<string>>(() => new Set());
   const [openError, setOpenError] = useState<string | null>(null);
@@ -624,12 +623,6 @@ function DiffView({ cwd, number, to, multi, onMerged }: { cwd: string; number: n
   const [approve, setApprove] = useState<"idle" | "approving" | "approved">("idle");
   const [approveError, setApproveError] = useState<string | null>(null);
   const [readying, setReadying] = useState(false);
-
-  useEffect(() => {
-    if (!sent) return;
-    const timer = setTimeout(() => setSent(false), 3000);
-    return () => clearTimeout(timer);
-  }, [sent]);
 
   // Three seconds on the merged screen, then back to the session's terminal.
   const merged = merge === "merged" || (pr !== null && typeof pr === "object" && pr.state === "MERGED");
@@ -866,9 +859,6 @@ function DiffView({ cwd, number, to, multi, onMerged }: { cwd: string; number: n
               Request changes
             </button>
             {!pane && <span className="muted">This session is not running in tmux</span>}
-            <span className="muted" role="status">
-              {sent && "Sent to the Orchestrator"}
-            </span>
           </div>
           {mergeError && <p className="error">{mergeError}</p>}
           {approveError && <p className="error">{approveError}</p>}
@@ -920,7 +910,7 @@ function DiffView({ cwd, number, to, multi, onMerged }: { cwd: string; number: n
           label={`What should change in pull request ${ref}?`}
           context={`In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`}
           pane={pane}
-          onSent={() => setSent(true)}
+          onSent={onSent}
           onClose={() => {
             setAsking(false);
             requestButton.current?.focus();
@@ -2962,19 +2952,12 @@ function ArtifactView({ url }: { url: string }) {
 
 // A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
-function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: string; pane: string | null }) {
+function FileView({ cwd, path, name, pane, onSent }: { cwd: string; path: string; name: string; pane: string | null; onSent: () => void }) {
   const [file] = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
   const [asking, setAsking] = useState(false);
-  const [sent, setSent] = useState(false);
   // Focus returns here when the dialog closes; WebKit does not focus a button on click, so it is not
   // read from document.activeElement.
   const button = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!sent) return;
-    const timer = setTimeout(() => setSent(false), 3000);
-    return () => clearTimeout(timer);
-  }, [sent]);
 
   if (file === null) return <p className="muted">Loading…</p>;
   if (typeof file === "string") return <p className="muted">{file}</p>;
@@ -2987,9 +2970,6 @@ function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: 
             Request changes
           </button>
           {!pane && <span className="muted">This session is not running in tmux</span>}
-          <span className="muted" role="status">
-            {sent && "Sent to the Orchestrator"}
-          </span>
         </div>
       </header>
       <div className="log" tabIndex={0} aria-label={`Contents of ${name}`}>
@@ -3001,7 +2981,7 @@ function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: 
           label={`What should change in ${name}?`}
           context={`In ${path}`}
           pane={pane}
-          onSent={() => setSent(true)}
+          onSent={onSent}
           onClose={() => {
             setAsking(false);
             button.current?.focus();
@@ -4042,6 +4022,9 @@ export default function App() {
       );
     }
     if (!viewRow) return <p className="muted">Select a session or sub-agent to show it here.</p>;
+    // Only from the view that asked, so a late reply does not move a user who has gone elsewhere.
+    const showTerminal = () =>
+      setView((v) => (v && view && v.session === view.session && v.pr === view.pr && v.cwd === view.cwd && v.file === view.file ? { session: v.session } : v));
     if (view?.file !== undefined)
       return (
         <FileView
@@ -4050,6 +4033,7 @@ export default function App() {
           path={view.file}
           name={view.label ?? view.file}
           pane={viewSession?.tmuxPane ?? null}
+          onSent={showTerminal}
         />
       );
     if (view?.artifact !== undefined) return <ArtifactView url={view.artifact} />;
@@ -4061,7 +4045,8 @@ export default function App() {
           number={view.pr}
           to={{ cwd: viewSession.cwd, pane: viewSession.tmuxPane }}
           multi={viewRow.cwds.length > 1}
-          onMerged={() => setView((v) => (v && v.pr === view.pr && v.cwd === view.cwd && v.session === view.session ? { session: v.session } : v))}
+          onMerged={showTerminal}
+          onSent={showTerminal}
         />
       ) : (
         <p className="muted">This session is not running.</p>
