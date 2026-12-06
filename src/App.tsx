@@ -4160,7 +4160,8 @@ function ProjectRow({
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
                     selected={selected}
                     expanded={s ? open : undefined}
-                    onSelect={() => (open && selected ? setHidden(view) : onView({ session: r.key }))}
+                    // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
+                    onSelect={() => (open && selected && !phoneLayout.matches ? setHidden(view) : onView({ session: r.key }))}
                   />
                   {r.orchestrator && !r.tmux && (
                     <button className="start" aria-label="Start the Orchestrator" disabled={starting} onClick={start}>
