@@ -31,6 +31,30 @@ npm install
 the window stops it. The first build takes several minutes. For a release bundle run
 `cargo tauri build` (output in `src-tauri/target/release/bundle/`).
 
+## Releasing
+
+To publish version 0.2.0, from an up-to-date `main`:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+GitHub Actions builds `Harness_0.2.0_aarch64.dmg` (Apple Silicon only) and attaches it to a new
+release on this repository's Releases page, where only people with access to the repository can
+download it. The version comes from the tag; nothing needs editing first.
+
+The app is not signed with an Apple developer certificate, so macOS blocks it after download. To
+install it:
+
+1. Open the `.dmg` and drag Harness to Applications.
+2. In Terminal, run `xattr -cr /Applications/Harness.app`.
+3. Open Harness.
+
+It needs `tmux`, `claude`, `git` and `gh` (signed in) installed, and Tailscale for phone access.
+If, opened from Finder, it says `tmux` or `gh` is not installed, start it from Terminal:
+`nohup /Applications/Harness.app/Contents/MacOS/harness >/dev/null 2>&1 &`. It uses the same data
+as a development build on the same Mac.
+
 ## Where the data lives
 
 | What | Path |
