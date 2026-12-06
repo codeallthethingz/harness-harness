@@ -189,6 +189,16 @@ pub fn add_folder(conn: &Connection, id: &str, path: &str) -> Result<bool, Strin
     .map_err(err)
 }
 
+/// Takes a folder off a project, never touching it on disk; returns false if it was not there.
+pub fn remove_folder(conn: &Connection, id: &str, path: &str) -> Result<bool, String> {
+    conn.execute(
+        "DELETE FROM project_folders WHERE project_id = ?1 AND path = ?2",
+        params![id, path],
+    )
+    .map(|n| n == 1)
+    .map_err(err)
+}
+
 /// Remembers the project's Orchestrator. Leaves `updated_at` alone.
 pub fn set_project_tmux(conn: &Connection, id: &str, tmux_session: &str) -> Result<(), String> {
     conn.execute(
