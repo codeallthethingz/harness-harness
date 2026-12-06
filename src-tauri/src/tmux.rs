@@ -1,4 +1,4 @@
-//! Starting Claude Code in a folder inside a new tmux session, and listing tmux sessions. No Tauri.
+//! Starting a project's Orchestrator, or a cloud session, inside a new tmux session, and listing tmux sessions. No Tauri.
 //!
 //! shortcut: runs `tmux` and `claude` by name, so a bundled app started from Finder may not find a
 //! Homebrew install on its PATH; look them up in known locations if that bites.
@@ -138,21 +138,54 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// A project's name as it appears in its Orchestrator's names: lowercased, each run of other
+/// characters than letters and digits turned into one `-`, no `-` at either end; `project` if
+/// nothing is left.
+pub fn slug(name: &str) -> String {
+    let mut s = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            s.push(c);
+        } else if !s.ends_with('-') {
+            s.push('-');
+        }
+    }
+    match s.trim_matches('-') {
+        "" => "project".into(),
+        t => t.to_string(),
+    }
+}
+
 /// Creates a detached tmux session in `folder` running the user's shell, types
-/// `claude --name Orchestrator --remote-control Orchestrator` into it (with `--model <model>` and
-/// `--append-system-prompt-file <rules_file>` when given), and returns the session's name:
-/// `harness-<folder name>`, with a number added if that name is taken.
-/// With `cloud`, types `claude --cloud <cloud>` instead, ignoring `model` and `rules_file`, and
-/// names the session `harness-cloud-<folder name>`;
+/// `claude --name <slug>-orchestrator --remote-control <slug>-orchestrator` into it (with
+/// `--model <model>`, `--append-system-prompt-file <rules_file>` and `--add-dir <add_dirs...>` when
+/// given), and returns the session's name: `harness-<slug>`, with a number added if that name is taken.
+/// With `cloud`, types `claude --cloud <cloud>` instead, ignoring `slug`, `add_dirs`, `model` and
+/// `rules_file`, and names the session `harness-cloud-<folder name>`;
 /// `cloud` is a task description, or the ID or claude.ai/code link of an existing cloud session.
-pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>, cloud: Option<&str>) -> Result<String, String> {
+pub fn start(
+    folder: &str,
+    slug: &str,
+    add_dirs: &[String],
+    model: Option<&str>,
+    rules_file: Option<&Path>,
+    cloud: Option<&str>,
+) -> Result<String, String> {
+    let name = shell_quote(&format!("{slug}-orchestrator"));
     // `--remote-control` takes an optional name, so it gets its value right after it, and nothing else can be read as one.
-    let mut command = String::from("claude --name Orchestrator --remote-control Orchestrator");
+    let mut command = format!("claude --name {name} --remote-control {name}");
     if let Some(m) = model.filter(|m| MODELS.contains(m)) {
         command += &format!(" --model {m}");
     }
     if let Some(f) = rules_file {
         command += &format!(" --append-system-prompt-file {}", shell_quote(&f.to_string_lossy()));
+    }
+    // `--add-dir` takes every word after it, so it comes last.
+    if !add_dirs.is_empty() {
+        command += " --add-dir";
+        for d in add_dirs {
+            command += &format!(" {}", shell_quote(d));
+        }
     }
     if let Some(text) = cloud.map(str::trim) {
         if text.is_empty() {
@@ -168,11 +201,13 @@ pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>, cloud
     if !path.is_dir() {
         return Err("This folder no longer exists.".into());
     }
-    let folder_name = path.file_name().unwrap_or_default().to_string_lossy();
-    // A cloud session gets its own prefix, so its name is never reused for a folder's own session.
-    let prefix = if cloud.is_some() { "harness-cloud" } else { "harness" };
+    // A cloud session gets its own prefix, so its name is never reused for an Orchestrator.
+    let base = match cloud {
+        Some(_) => format!("harness-cloud-{}", path.file_name().unwrap_or_default().to_string_lossy()),
+        None => format!("harness-{slug}"),
+    };
     // tmux reads `.` and `:` in a target as window and pane separators.
-    let base: String = format!("{prefix}-{folder_name}")
+    let base: String = base
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
