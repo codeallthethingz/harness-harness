@@ -2349,7 +2349,6 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
           </p>
           {!isRemote && <Updates />}
-          {!isRemote && <PhoneAccess />}
         </>
       )}
     </SettingsForm>
@@ -2461,46 +2460,45 @@ type RemoteStatus = {
   error: string | null;
 };
 
-// Phone access (see remote.rs). Applied at once rather than on Save, since the address and token it shows come
+// Phone access (see remote.rs). Changes apply at once rather than on Save, since the address and token shown come
 // from the server that switching it on starts. Checked again every few seconds, so Tailscale starting shows up.
-function PhoneAccess() {
+function PairPhoneDialog({ onClose }: { onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
   const [status, setStatus] = useState<RemoteStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const url = status?.https_url ?? status?.url;
   const run = (call: Promise<RemoteStatus>) => call.then((s) => (setStatus(s), setError(null)), (e) => setError(String(e)));
+  // Focus goes back here on close, as in SettingsForm.
+  const [before] = useState(() => document.activeElement as HTMLElement | null);
   useEffect(() => {
+    dialog.current?.showModal();
     const check = () => run(invoke<RemoteStatus>("remote_access"));
     check();
     const timer = setInterval(check, 5000);
-    return () => clearInterval(timer);
-  }, []);
+    return () => (clearInterval(timer), before?.focus());
+  }, [before]);
   return (
-    <>
-      <h3>Phone</h3>
-      <div className="settings-row">
-        <label>
-          <input
-            type="checkbox"
-            aria-describedby="phone-help"
-            disabled={!status}
-            checked={status?.on ?? false}
-            onChange={(e) => run(invoke<RemoteStatus>("set_remote_access", { on: e.target.checked }))}
-          />{" "}
-          Allow access from my phone over Tailscale
-        </label>
-      </div>
-      <p id="phone-help" className="muted">
-        Your phone's browser can then do everything this window does, including typing into terminals. Only devices
-        on your Tailscale network can reach it, and only after entering the pairing token. This applies at once.
+    <dialog ref={dialog} className="connect pair" aria-labelledby="pair-title" onClose={onClose}>
+      <h2 id="pair-title">Pair phone</h2>
+      <p>
+        Use Harness from your phone. The phone and this Mac must both be signed in to the same Tailscale network, with
+        Tailscale switched on.
       </p>
+      {status && !status.on && (
+        <div className="pair-main">
+          <button className="primary" onClick={() => run(invoke<RemoteStatus>("set_remote_access", { on: true }))}>
+            Turn on phone access
+          </button>
+        </div>
+      )}
       {status?.on &&
         (url ? (
-          <>
-            <p>
-              Point your phone's camera at this code and open the link it shows. Or, on your phone, open{" "}
-              <strong>{url}</strong> and enter the pairing token <code>{status.token}</code>
-            </p>
+          <div className="pair-main">
+            <p>Scan this code with the phone's camera.</p>
             <PairingCode link={`${url}#${status.token}`} />
+            <p>
+              Or open <strong>{url}</strong> on the phone and enter the pairing token below.
+            </p>
             {status.https_url ? (
               <p className="muted">
                 To keep Harness on an Android phone's home screen, open this address in Chrome on the phone, then choose
@@ -2511,12 +2509,39 @@ function PhoneAccess() {
                 This address cannot be installed as an app on the phone, because it is not HTTPS. {status.https_error}
               </p>
             )}
-            {import.meta.env.DEV && (
-              <p className="muted">
-                This is a development build, so the phone gets the page in <code>dist/</code>, which{" "}
-                <code>npm run dev</code> rebuilds whenever the UI changes. Reload the phone's page after a change.
-              </p>
-            )}
+          </div>
+        ) : (
+          <p className="error" role="status">
+            {status.error ??
+              "Tailscale is not running on this Mac, so your phone cannot connect. Start Tailscale; this updates within a few seconds."}
+          </p>
+        ))}
+      {error && <p className="error">{error}</p>}
+      <div className="pair-more">
+        {status?.on && (
+          <div className="settings-row">
+            <label>
+              Allow access from my phone over Tailscale
+              <input
+                type="checkbox"
+                role="switch"
+                className="switch"
+                aria-describedby="phone-help"
+                checked
+                onChange={() => run(invoke<RemoteStatus>("set_remote_access", { on: false }))}
+              />
+            </label>
+          </div>
+        )}
+        <p id="phone-help" className="muted">
+          Your phone's browser can then do everything this window does, including typing into terminals. Only devices
+          on your Tailscale network can reach it, and only after entering the pairing token. This applies at once.
+        </p>
+        {status?.on && url && (
+          <>
+            <p className="muted">
+              Pairing token: <code>{status.token}</code>
+            </p>
             <div className="settings-row">
               <button className="close" onClick={() => run(invoke<RemoteStatus>("new_remote_token"))}>
                 Make a new token
@@ -2526,15 +2551,21 @@ function PhoneAccess() {
                 with the old one.
               </span>
             </div>
+            {import.meta.env.DEV && (
+              <p className="muted">
+                This is a development build, so the phone gets the page in <code>dist/</code>, which{" "}
+                <code>npm run dev</code> rebuilds whenever the UI changes. Reload the phone's page after a change.
+              </p>
+            )}
           </>
-        ) : (
-          <p className="error" role="status">
-            {status.error ??
-              "Tailscale is not running on this Mac, so your phone cannot connect. Start Tailscale; this updates within a few seconds."}
-          </p>
-        ))}
-      {error && <p className="error">{error}</p>}
-    </>
+        )}
+      </div>
+      <div className="settings-row settings-actions">
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Close
+        </button>
+      </div>
+    </dialog>
   );
 }
 
@@ -2550,8 +2581,8 @@ function PairingCode({ link }: { link: string }) {
     for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) path += `M${c + 4} ${r + 4}h1v1h-1z`;
     return { size: n + 8, path }; // 4 modules of quiet zone on each side
   }, [link]);
-  // A whole number of CSS pixels per module keeps the edges sharp: about 180 to 220 px for this link's length.
-  const px = size * Math.ceil(180 / size);
+  // A whole number of CSS pixels per module keeps the edges sharp: about 240 to 290 px for this link's length.
+  const px = size * Math.ceil(240 / size);
   return (
     <svg className="pairing-code" role="img" aria-label="QR code for pairing your phone" width={px} height={px} viewBox={`0 0 ${size} ${size}`} shapeRendering="crispEdges">
       <rect width={size} height={size} fill="#fff" />
@@ -3367,6 +3398,7 @@ export default function App() {
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "connect" | "cloud" | "settings" | "delete"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [pairOpen, setPairOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
@@ -3946,6 +3978,12 @@ export default function App() {
           </ul>
         </section>
         {!isRemote && <UpdateReady />}
+        {!isRemote && (
+          <button className="settings-open" onClick={() => setPairOpen(true)}>
+            Pair phone
+          </button>
+        )}
+        {pairOpen && <PairPhoneDialog onClose={() => setPairOpen(false)} />}
         <button className="settings-open" onClick={() => setSettingsOpen(true)}>
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
         </button>

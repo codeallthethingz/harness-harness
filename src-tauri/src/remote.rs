@@ -390,7 +390,7 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
     {
         let header = |name| req.headers().get(name).map(|v| v.to_str().ok());
         if header(HOST) != Some(Some(s.host.as_str())) {
-            return reply(StatusCode::FORBIDDEN, "Open the address shown in the Mac's Settings.");
+            return reply(StatusCode::FORBIDDEN, "Open the address shown under Pair phone in Harness on the Mac.");
         }
         if header(ORIGIN).is_some_and(|o| o != Some(s.origin.as_str())) {
             return reply(StatusCode::FORBIDDEN, "Requests from other sites are refused.");
@@ -603,7 +603,7 @@ button { background: #2d5fa0; color: white; border: 0; }
 <h1>Pair with Harness</h1>
 {note}
 <form>
-<label for=token>Pairing token, from Settings in Harness on the Mac</label>
+<label for=token>Pairing token, from Pair phone in Harness on the Mac</label>
 <input id=token autocomplete=off autocapitalize=off spellcheck=false required>
 <button>Pair</button>
 </form>
@@ -617,7 +617,7 @@ async function pair(token) {
     if (res.ok) return location.reload();
     if (!token) return;
     message.textContent = res.status === 401
-      ? "The Mac refused this token. Check it against Settings on the Mac."
+      ? "The Mac refused this token. Check it against Pair phone in Harness on the Mac."
       : "The Mac answered: " + (await res.json());
   } catch {
     message.textContent = "Cannot reach the Mac. Check that Tailscale is on, on this phone and on the Mac, and that Harness is open there with phone access switched on.";

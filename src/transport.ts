@@ -5,7 +5,7 @@ import { Channel as TauriChannel, invoke as tauriInvoke } from "@tauri-apps/api/
 
 export const isRemote = !("__TAURI_INTERNALS__" in window);
 
-// A phone already paired that opens the pairing link (Settings' QR code) gets the app, not the pairing page, so the
+// A phone already paired that opens the pairing link (the Pair phone dialog's QR code) gets the app, not the pairing page, so the
 // token is still in the address; take it out, so it is not left in the address bar, history or a bookmark.
 if (isRemote && /^#[0-9a-f]{32}$/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search);
 

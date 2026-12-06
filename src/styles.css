@@ -1028,7 +1028,8 @@ li.muted {
 }
 
 /* The header's main action: the accent as an outline, so a merge reads as deliberate, not alarming. */
-.diff-head button.primary {
+.diff-head button.primary,
+.pair button.primary {
   border-color: var(--accent);
   color: var(--accent);
 }
@@ -1348,10 +1349,38 @@ li.muted {
   justify-content: flex-end;
 }
 
-/* Settings → Phone. The SVG sets its own colours, dark on white whatever the theme, so a phone camera reads it. */
+/* The QR code is the dialog's main content; the controls under it are quieter. */
+.pair-main {
+  margin: 16px 0;
+  text-align: center;
+}
+
+/* The SVG sets its own colours, dark on white whatever the theme, so a phone camera reads it. */
 .pairing-code {
   display: block;
-  margin-top: 12px;
+  max-width: 100%;
+  height: auto;
+  margin: 12px auto;
+}
+
+.pair-more {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.pair p {
+  margin: 8px 0;
+}
+
+.pair-more label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pair-more .settings-row button {
+  flex: none;
 }
 
 .settings-move {
