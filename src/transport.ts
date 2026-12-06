@@ -26,13 +26,61 @@ if (isRemote && !("randomUUID" in crypto)) {
     );
 }
 
+// Whether the Mac answered the last connection check; src/Offline.tsx covers the app while it did not.
+let reachable = true;
+// A terminal socket that had been open a while dropped: the page reloads to reopen it once the Mac answers.
+let stale = false;
+const listeners = new Set<() => void>();
+export const connection = {
+  reachable: () => reachable,
+  subscribe(listener: () => void) {
+    listeners.add(listener);
+    return () => void listeners.delete(listener);
+  },
+};
+
+// /sw.js, because only Harness itself serves it, and only with the pairing cookie: 200 means the Mac's app answered,
+// 401 that this phone is no longer paired. Tailscale's error page (5xx), a network error or no answer within 4 seconds
+// mean it cannot be reached. The offline page in public/sw.js makes the same request.
+let checking: Promise<void> | null = null;
+export function checkConnection(): Promise<void> {
+  return (checking ??= (async () => {
+    let up = false;
+    try {
+      const res = await fetch("/sw.js", { cache: "no-store", signal: AbortSignal.timeout(4000) });
+      // The token was replaced: reloading brings up the pairing page, which says so.
+      if (res.status === 401) return location.reload();
+      up = res.ok;
+    } catch {}
+    checking = null;
+    // Back after a failure: a reload reopens every terminal and refetches everything; the selection is saved.
+    if (up && (!reachable || stale)) return location.reload();
+    if (up !== reachable) {
+      reachable = up;
+      listeners.forEach((l) => l());
+    }
+  })());
+}
+
+if (isRemote) {
+  // Not while hidden, so a phone in a pocket does not wake its radio every 5 seconds; checked at once when shown.
+  setInterval(() => document.hidden || checkConnection(), 5000);
+  document.addEventListener("visibilitychange", () => document.hidden || checkConnection());
+  window.addEventListener("online", () => checkConnection());
+  // HTTPS only (it needs a secure context); lets the installed app open while the Mac is unreachable.
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+
 async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`/call/${cmd}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) });
   } catch {
+    checkConnection();
     throw UNREACHABLE;
   }
+  // Tailscale's error page when Harness is not running, or Harness's own 5xx: the check tells which.
+  if (res.status >= 500) checkConnection();
   // The token was replaced: reloading brings up the pairing page, which says so.
   if (res.status === 401) location.reload();
   const text = await res.text();
@@ -69,14 +117,21 @@ function openTerminal(args: Record<string, unknown>): Promise<void> {
   ws.binaryType = "arraybuffer";
   sockets.set(id, ws);
   return new Promise((resolve, reject) => {
+    let opened = 0;
     ws.onmessage = (e) => {
       if (typeof e.data !== "string") return output.onmessage(e.data);
       const { error } = JSON.parse(e.data);
       if (error) reject(error);
-      else resolve();
+      else (opened = Date.now()), resolve();
     };
-    // Does nothing once the terminal has opened.
-    ws.onclose = () => reject(UNREACHABLE);
+    ws.onclose = () => {
+      // Does nothing once the terminal has opened.
+      reject(UNREACHABLE);
+      if (sockets.get(id) !== ws) return; // closed by close_terminal
+      // Open over 10 seconds, so a terminal that closes as soon as it opens cannot reload the page in a loop.
+      if (opened && Date.now() - opened > 10_000) stale = true;
+      checkConnection();
+    };
   });
 }
 
