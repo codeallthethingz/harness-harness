@@ -225,10 +225,16 @@ fn save_collapsed_groups(db: State<Db>, groups: Vec<String>) -> Result<(), Strin
 fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: bool) -> Result<String, String> {
     // The id names the rules file and the project's folder, so only a real id may.
     uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
-    let project = with_db(&db, |c| db::list_projects(c, true))?
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| format!("No project with id {id}."))?;
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
+    // The sidebar shows a running one, its own or one an older version started in a folder (unless another
+    // project's Orchestrator has its name since), as the Orchestrator, so a call now would start a second.
+    let live = tmux::sessions();
+    let others = |t: &String| projects.iter().any(|q| q.id != id && q.tmux_session.as_ref() == Some(t));
+    let mut running = project.tmux_session.iter().chain(project.folders.iter().filter_map(|f| f.tmux_session.as_ref()));
+    if let Some(t) = running.find(|t| live.contains(t) && !others(t)) {
+        return Err(format!("This project's Orchestrator is already running, in tmux session {t}."));
+    }
     let settings = with_db(&db, read_settings)?;
     let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&id)))?.unwrap_or_default();
     let mut rules = settings.rules.trim_end().to_string();
