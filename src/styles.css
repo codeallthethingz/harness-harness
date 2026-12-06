@@ -729,28 +729,37 @@ li.muted,
   -webkit-user-select: text;
 }
 
+/* A pull request's description sits outside .log, so its code is listed beside the log's. */
 .log code,
 .log pre,
+.pr-description code,
+.pr-description pre,
 .log-tool {
   font-family: ui-monospace, Menlo, monospace;
   font-size: 12px;
 }
 
-.log code {
+.log code,
+.pr-description code {
   padding: 0 3px;
   border-radius: 3px;
   background: var(--code-bg);
 }
 
-.log pre {
+.log pre,
+.pr-description pre {
   margin: 4px 0;
   padding: 6px 8px;
   border-radius: 4px;
   background: var(--code-bg);
+}
+
+.log pre {
   white-space: pre-wrap;
 }
 
-.log pre code {
+.log pre code,
+.pr-description pre code {
   padding: 0;
   background: none;
 }
@@ -1663,6 +1672,8 @@ li.muted,
   .log,
   .log code,
   .log pre,
+  .pr-description code,
+  .pr-description pre,
   .log-tool,
   .log-time,
   .log-bar,
