@@ -1857,21 +1857,98 @@ function ConnectDialog({
   );
 }
 
+// Kept for the app run, so the dialog suggests at once when opened again; refreshed on each open.
+let repoCache: string[] = [];
+
+// Restricted edit distance: insertions, deletions, substitutions and swaps of neighbours.
+function editDistance(a: string, b: string): number {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array<number>(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++)
+    for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  return d[a.length][b.length];
+}
+
+// Best first, ignoring case: the name starts with the query; owner/name contains it; its letters
+// appear in order with gaps; one typo (two from 5 letters, none under 3) against owner/name or
+// the name, cut to the query's length give or take one letter. Ties keep gh's order.
+function rankRepos(query: string, repos: string[]): string[] {
+  const q = query.toLowerCase();
+  const typos = q.length < 3 ? 0 : q.length < 5 ? 1 : 2;
+  const inOrder = (s: string) => {
+    let i = 0;
+    for (const c of s) if (c === q[i]) i++;
+    return i === q.length;
+  };
+  const typo = (s: string) =>
+    [-1, 0, 1].some((n) => editDistance(q, s.slice(0, q.length + n)) <= typos);
+  const rank = (repo: string) => {
+    const full = repo.toLowerCase();
+    const name = full.slice(full.indexOf("/") + 1);
+    if (name.startsWith(q)) return 0;
+    if (full.includes(q)) return 1;
+    if (inOrder(full)) return 2;
+    if (typos && (typo(full) || typo(name))) return 3;
+    return 4;
+  };
+  return repos
+    .map((repo) => ({ repo, rank: rank(repo) }))
+    .filter((r) => r.rank < 4)
+    .sort((a, b) => a.rank - b.rank)
+    .map((r) => r.repo);
+}
+
 // Clones a GitHub repository into the project's folder. Suggests the repositories `gh` can see;
 // any owner/name or clone URL can be typed instead.
 function RepoDialog({ onAdd, onClose }: { onAdd: (repo: string) => Promise<string | null>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [repo, setRepo] = useState("");
-  const [repos, setRepos] = useState<string[]>([]);
+  const [repos, setRepos] = useState(repoCache);
   const [note, setNote] = useState<string | null>(null);
   const [cloning, setCloning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [listOpen, setListOpen] = useState(false);
+  const [active, setActive] = useState(-1);
 
   // showModal focuses the field, the first control.
   useEffect(() => {
     dialog.current?.showModal();
-    invoke<string[]>("repo_suggestions").then(setRepos, (e) => setNote(`No suggestions: ${e}`));
+    invoke<string[]>("repo_suggestions").then(
+      (r) => setRepos((repoCache = r)),
+      (e) => setNote(`No suggestions: ${e}`),
+    );
   }, []);
+
+  const typed = repo.trim().toLowerCase();
+  // Nothing for a clone URL, nor once the text is a suggestion exactly.
+  const matches =
+    listOpen && !cloning && typed && !/^(https?:|git@|ssh:)/.test(typed) && !repos.some((r) => r.toLowerCase() === typed)
+      ? rankRepos(typed, repos).slice(0, 8)
+      : [];
+  const highlighted = matches[active];
+
+  function pick(r: string) {
+    setRepo(r);
+    setListOpen(false);
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (!matches.length) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      // Up from the first suggestion goes back to the typed text.
+      setActive((a) => (e.key === "ArrowDown" ? Math.min(a + 1, matches.length - 1) : Math.max(a - 1, -1)));
+    } else if (e.key === "Enter" && highlighted) {
+      e.preventDefault();
+      pick(highlighted);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setListOpen(false);
+    }
+  }
 
   async function add(e: FormEvent) {
     e.preventDefault();
@@ -1886,35 +1963,57 @@ function RepoDialog({ onAdd, onClose }: { onAdd: (repo: string) => Promise<strin
   return (
     <dialog
       ref={dialog}
-      className="connect"
+      className="connect repo-dialog"
       aria-labelledby="repo-title"
       onClose={onClose}
-      // Escape waits for the clone, so its result is not lost.
-      onCancel={(e) => cloning && e.preventDefault()}
+      // Escape waits for the clone, so its result is not lost, and closes an open list first.
+      onCancel={(e) => (cloning || matches.length) && e.preventDefault()}
     >
       <h2 id="repo-title">Add repository</h2>
       <form onSubmit={add}>
         <label className="repo-label" htmlFor="repo-input">
           Repository
         </label>
-        <input
-          id="repo-input"
-          list="repo-list"
-          placeholder="owner/name or clone URL"
-          autoComplete="off"
-          spellCheck={false}
-          // Read-only, not disabled, so focus stays in the field while cloning.
-          readOnly={cloning}
-          value={repo}
-          onChange={(e) => setRepo(e.target.value)}
-          aria-invalid={error ? true : undefined}
-          aria-describedby={error ? "repo-error" : undefined}
-        />
-        <datalist id="repo-list">
-          {repos.map((r) => (
-            <option key={r} value={r} />
-          ))}
-        </datalist>
+        <div className="repo-field">
+          <input
+            id="repo-input"
+            role="combobox"
+            aria-expanded={matches.length > 0}
+            aria-controls="repo-options"
+            aria-autocomplete="list"
+            aria-activedescendant={highlighted ? `repo-option-${active}` : undefined}
+            placeholder="owner/name or clone URL"
+            autoComplete="off"
+            spellCheck={false}
+            // Read-only, not disabled, so focus stays in the field while cloning.
+            readOnly={cloning}
+            value={repo}
+            onChange={(e) => {
+              setRepo(e.target.value);
+              setListOpen(true);
+              setActive(-1);
+            }}
+            onKeyDown={onKeyDown}
+            onBlur={() => setListOpen(false)}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? "repo-error" : undefined}
+          />
+          <ul id="repo-options" role="listbox" aria-label="Suggestions" className="repo-options" hidden={!matches.length}>
+            {matches.map((r, i) => (
+              <li
+                key={r}
+                id={`repo-option-${i}`}
+                role="option"
+                aria-selected={i === active}
+                // Keeps focus in the field, so its blur does not close the list before the click.
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => pick(r)}
+              >
+                {r}
+              </li>
+            ))}
+          </ul>
+        </div>
         {note && <p className="muted repo-note">{note}</p>}
         {error && (
           <p id="repo-error" className="error">
