@@ -2304,8 +2304,6 @@ function ProjectSettingsDialog({
   );
 }
 
-// A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
-// show. An unchanged answer draws nothing new, so the reader keeps their place.
 // The artifact webview's calls, one at a time, so a hide never lands after the show that followed it.
 let artifactCalls: Promise<unknown> = Promise.resolve();
 function artifactCall(cmd: string, args: Record<string, unknown>) {
@@ -2348,6 +2346,8 @@ function ArtifactView({ url }: { url: string }) {
   return <div ref={box} className="pane">{error && <p className="error">{error}</p>}</div>;
 }
 
+// A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
+// show. An unchanged answer draws nothing new, so the reader keeps their place.
 function FileView({ cwd, path, name, pane }: { cwd: string; path: string; name: string; pane: string | null }) {
   const [file] = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
   const [asking, setAsking] = useState(false);
