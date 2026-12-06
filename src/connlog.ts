@@ -100,14 +100,6 @@ export function startLog() {
   record("page load", `${nav}; ${page()}`);
 }
 
-export function clearLog() {
-  entries = [];
-  try {
-    localStorage.removeItem(KEY);
-  } catch {}
-  listeners.forEach((l) => l());
-}
-
 const time = (at: number) => new Date(at).toLocaleTimeString();
 
 // A few sentences on the last time the Mac was lost, from the log alone, so it reads the same after the reload.

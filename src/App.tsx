@@ -1,7 +1,6 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE } from "./transport";
 import { copyText } from "./clipboard";
-import { ConnectionLogDialog } from "./Offline";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -4542,7 +4541,6 @@ export default function App() {
     setAsk({ project, kind });
   };
   const [pairOpen, setPairOpen] = useState(false);
-  const [logOpen, setLogOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
@@ -5205,17 +5203,12 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
-        {isRemote ? (
-          <button className="settings-open" inert={setupLocked} onClick={() => setLogOpen(true)}>
-            Connection log
-          </button>
-        ) : (
+        {!isRemote && (
           <button className="settings-open" inert={setupLocked} onClick={() => setPairOpen(true)}>
             Pair phone
           </button>
         )}
         {pairOpen && <PairPhoneDialog onClose={() => setPairOpen(false)} />}
-        {logOpen && <ConnectionLogDialog onClose={() => setLogOpen(false)} />}
         <button className="settings-open" inert={setupLocked} onClick={() => setSettingsOpen(true)}>
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
         </button>

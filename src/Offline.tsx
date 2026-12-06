@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { copyText } from "./clipboard";
-import { clearLog, connectionLog, lines, logText, summary } from "./connlog";
+import { connectionLog, lines, logText, summary } from "./connlog";
 import { checkConnection, connection } from "./transport";
 
 // Covers the phone's app while the Mac cannot be reached (see checkConnection). A modal dialog, so it sits above the
@@ -83,7 +83,7 @@ export function ConnectionBar() {
 }
 
 // What src/connlog.ts recorded: a summary, the entries newest first, and a Copy button for a bug report.
-function ConnectionLog({ children }: { children?: ReactNode }) {
+function ConnectionLog() {
   useSyncExternalStore(connectionLog.subscribe, connectionLog.entries);
   const [copied, setCopied] = useState<string | null>(null);
   async function copy(e: MouseEvent<HTMLButtonElement>) {
@@ -97,7 +97,6 @@ function ConnectionLog({ children }: { children?: ReactNode }) {
         <button className="close" onClick={copy}>
           Copy
         </button>
-        {children}
         <span role="status" className="muted">
           {copied}
         </span>
@@ -107,31 +106,5 @@ function ConnectionLog({ children }: { children?: ReactNode }) {
         {lines().join("\n") || "Nothing recorded yet."}
       </pre>
     </div>
-  );
-}
-
-// Opened from the phone's navigation drawer, to read or copy the log once the Mac answers again.
-export function ConnectionLogDialog({ onClose }: { onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  // Focus goes back here on close, as in SettingsForm.
-  const [before] = useState(() => document.activeElement as HTMLElement | null);
-  useEffect(() => {
-    dialog.current?.showModal();
-    return () => before?.focus();
-  }, [before]);
-  return (
-    <dialog ref={dialog} className="connect connection-log-dialog" aria-labelledby="connection-log-title" onClose={onClose}>
-      <h2 id="connection-log-title">Connection log</h2>
-      <ConnectionLog>
-        <button className="close" onClick={clearLog}>
-          Clear
-        </button>
-      </ConnectionLog>
-      <div className="settings-row settings-actions">
-        <button className="close" onClick={() => dialog.current?.close()}>
-          Close
-        </button>
-      </div>
-    </dialog>
   );
 }
