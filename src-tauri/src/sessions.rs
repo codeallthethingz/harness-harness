@@ -178,7 +178,7 @@ enum Kind {
         arg: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         diff: Option<Value>,
-        /// What the call returned, cut short; shown only for a research agent's latest call.
+        /// What the call returned, cut short, on the log's last call only; shown only for a research agent.
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<String>,
     },
@@ -218,6 +218,13 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Resu
     for v in lines.iter().filter(|v| ours(v)) {
         out.extend(log_lines(v, &results));
     }
+    // The log is polled every second, often over a phone's connection, and only the last response is shown.
+    let mut tools = out.iter_mut().rev().filter_map(|e| match &mut e.kind {
+        Kind::Tool { result, .. } => Some(result),
+        _ => None,
+    });
+    tools.next();
+    tools.for_each(|r| *r = None);
     Ok(out)
 }
 
