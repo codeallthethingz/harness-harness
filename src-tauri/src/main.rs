@@ -410,33 +410,53 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
-// An artifact's claude.ai page in a window of the app, one window per artifact. No capability names these
-// windows, and Tauri refuses every command from a remote page that no `remote` capability allows, so the page
-// gets no access to the app.
+// An artifact's claude.ai page, shown over the main area by a webview of its own in the main window: claude.ai
+// refuses to be framed (`frame-ancestors 'self'`), so an iframe cannot show it. No capability names this webview,
+// and Tauri refuses every command from a remote page that no `remote` capability allows, so the page gets no access
+// to the app. It uses the default WebKit data store, like the main webview, so a claude.ai sign-in carries over.
+// `bounds` is x, y, width and height in CSS pixels from the window's top-left corner.
 // shortcut: sign-in pop-ups (window.open) are dropped, since no new-window handler is set; add one if sign-in needs it.
+// shortcut: not async, so calls apply in order on the main thread; add_child deadlocks there on Windows, so make
+// these async with an ordering of their own if the app ships for Windows.
 #[tauri::command]
-async fn open_artifact(app: AppHandle, url: String, title: String) -> Result<(), String> {
+fn open_artifact(app: AppHandle, url: String, bounds: [f64; 4]) -> Result<(), String> {
     if !url.starts_with("https://claude.ai/") {
         return Err(format!("not a claude.ai link: {url}"));
     }
     let parsed: tauri::Url = url.parse().map_err(|e| format!("{url}: {e}"))?;
-    let id = parsed.path_segments().and_then(|mut s| s.next_back()).unwrap_or_default();
-    // Window labels allow only letters, digits, `-`, `/`, `:` and `_`.
-    let label: String = format!("artifact-{id}")
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
-        .collect();
-    if let Some(window) = app.get_webview_window(&label) {
-        let _ = window.unminimize();
-        return window.set_focus().map_err(|e| e.to_string());
+    if let Some(webview) = app.get_webview(ARTIFACT) {
+        webview.navigate(parsed).map_err(|e| e.to_string())?;
+        return place_artifact(app, Some(bounds));
     }
-    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed))
-        .title(title)
-        .inner_size(1000.0, 800.0)
-        .build()
+    let window = app.get_window("main").ok_or("the main window is gone")?;
+    let [x, y, width, height] = bounds;
+    window
+        .add_child(
+            tauri::webview::WebviewBuilder::new(ARTIFACT, tauri::WebviewUrl::External(parsed)),
+            tauri::LogicalPosition::new(x, y),
+            tauri::LogicalSize::new(width, height),
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
+
+// Moves the artifact's webview over `bounds` and shows it, or hides it when there are none.
+#[tauri::command]
+fn place_artifact(app: AppHandle, bounds: Option<[f64; 4]>) -> Result<(), String> {
+    let Some(webview) = app.get_webview(ARTIFACT) else { return Ok(()) };
+    match bounds {
+        Some([x, y, width, height]) => webview
+            .set_bounds(tauri::Rect {
+                position: tauri::LogicalPosition::new(x, y).into(),
+                size: tauri::LogicalSize::new(width, height).into(),
+            })
+            .and_then(|()| webview.show()),
+        None => webview.hide(),
+    }
+    .map_err(|e| e.to_string())
+}
+
+const ARTIFACT: &str = "artifact";
 
 #[tauri::command]
 async fn markdown_files(app: AppHandle, cwd: String) -> Result<Vec<files::Entry>, String> {
@@ -540,6 +560,7 @@ fn main() {
             open_pull_request,
             open_url,
             open_artifact,
+            place_artifact,
             merge_pull_request,
             ready_pull_request,
             update_and_merge,
