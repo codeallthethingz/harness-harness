@@ -381,23 +381,26 @@ async fn serve(app: AppHandle, host: String, origin: String, listener: std::net:
 /// The one answer to a phone while the Mac's first-start setup is not finished; src/transport.ts knows it by its status.
 const SETTING_UP: &str = "Harness on the Mac is still being set up. Try again once that is done.";
 
-/// Whether the Mac's setup is finished. Until it is, this runs the Mac window's own check, at most every 2 seconds, so
-/// the answer does not depend on the window polling (it stops when hidden to the tray or before it first loads).
+/// Whether the Mac's setup is finished. Until it is, this runs the Mac window's own check, one at a time and at most
+/// every 2 seconds, so the answer does not depend on the window polling (it stops when hidden to the tray or before
+/// it first loads). A request that arrives during a check waits for it, so only a check that found something missing
+/// refuses the phone; the phone page sends several requests at once as it loads.
 async fn setup_done(app: &AppHandle) -> bool {
-    // When the next check may run; pushed far ahead while one runs, as a check can take up to 10 s per program.
-    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    // When the last check finished.
+    static LAST: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
     if crate::setup::done() {
         return true;
     }
-    {
-        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
-        if next.is_some_and(|t| Instant::now() < t) {
-            return false;
-        }
-        *next = Some(Instant::now() + Duration::from_secs(3600));
+    let mut last = LAST.lock().await;
+    // Found by the check this request waited for, or by the Mac window's.
+    if crate::setup::done() {
+        return true;
+    }
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        return false;
     }
     let _ = crate::setup_check(app.state::<Db>()).await;
-    *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_secs(2));
+    *last = Some(Instant::now());
     crate::setup::done()
 }
 
