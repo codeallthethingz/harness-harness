@@ -20,13 +20,18 @@ pub fn fix() {
         return;
     }
     let mut path = login_shell_path().unwrap_or(current);
-    let home = std::env::var("HOME").unwrap_or_default();
-    for dir in ["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string(), format!("{home}/.local/bin")] {
+    for dir in install_dirs() {
         if !has(&path, &dir) && Path::new(&dir).is_dir() {
             path = if path.is_empty() { dir } else { format!("{path}:{dir}") };
         }
     }
     std::env::set_var("PATH", path);
+}
+
+/// Where Homebrew (Apple Silicon, then Intel) and Claude Code's own installer put their programs.
+pub fn install_dirs() -> [String; 3] {
+    let home = std::env::var("HOME").unwrap_or_default();
+    ["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string(), format!("{home}/.local/bin")]
 }
 
 /// PATH as the user's login, interactive shell sets it, or None if the shell fails or takes over 3 seconds.

@@ -247,8 +247,19 @@ const KEY_BAR: [label: string, name: string, bytes: string, kind?: "arrow" | "da
   ["^C", "Ctrl+C", "\x03", "danger"],
 ];
 
-// A live, typeable terminal attached to a tmux session. Stays mounted while hidden so switching is instant.
-function SessionTerminal({ tmuxSession, shown, onLink }: { tmuxSession: string; shown: boolean; onLink: (url: string) => void }) {
+// A live, typeable terminal attached to a tmux session. Stays mounted while hidden so switching is instant. With `setup`
+// instead, the first-start setup's Claude Code, told to install those missing items (read once, when it opens).
+function SessionTerminal({
+  tmuxSession,
+  setup,
+  shown,
+  onLink,
+}: {
+  tmuxSession?: string;
+  setup?: string[];
+  shown: boolean;
+  onLink: (url: string) => void;
+}) {
   const el = useRef<HTMLDivElement>(null);
   // Read at click time, so the terminal is not remounted when the handler changes.
   const link = useRef(onLink);
@@ -259,13 +270,15 @@ function SessionTerminal({ tmuxSession, shown, onLink }: { tmuxSession: string; 
   useEffect(() => {
     const { term: t, dispose } = mountTerminal(el.current!, (url) => link.current(url));
     term.current = t;
-    // A fresh id per mount, so a quick remount cannot close the terminal it just opened.
-    const id = crypto.randomUUID();
+    // A fresh id per mount, so a quick remount cannot close the terminal it just opened. The setup terminal's id is
+    // fixed in the app, which replaces an open one, so a remount cannot leave a second Claude Code running.
+    const id = setup ? "setup" : crypto.randomUUID();
     const output = new Channel<ArrayBuffer>();
     let live = true;
     output.onmessage = (bytes) => live && t.write(new Uint8Array(bytes));
     const fail = (e: unknown) => setError(String(e));
-    invoke("open_terminal", { id, session: tmuxSession, rows: t.rows, cols: t.cols, onOutput: output }).then(
+    const size = { rows: t.rows, cols: t.cols, onOutput: output };
+    (setup ? invoke("open_setup_terminal", { missing: setup, ...size }) : invoke("open_terminal", { id, session: tmuxSession, ...size })).then(
       () => {
         // Catch up on any refit that happened while it was opening.
         invoke("resize_terminal", { id, rows: t.rows, cols: t.cols }).catch(fail);
@@ -306,6 +319,79 @@ function SessionTerminal({ tmuxSession, shown, onLink }: { tmuxSession: string; 
           </button>
         ))}
       </div>
+    </div>
+  );
+}
+
+// What `setup_check` returns: each thing Harness needs on the Mac, and whether some of it was installed after the app
+// started, so the app can run it only after a restart.
+type SetupCheck = { items: { name: string; found: boolean }[]; restart: boolean };
+
+// The method Anthropic's install page marks Recommended for macOS, and that page.
+const CLAUDE_INSTALL = "curl -fsSL https://claude.ai/install.sh | bash";
+const CLAUDE_INSTALL_DOCS = "https://code.claude.com/docs/en/setup";
+
+const SETUP_LABELS: Record<string, string> = {
+  claude: "Claude Code",
+  tmux: "tmux, which keeps sessions running",
+  git: "git",
+  gh: "GitHub CLI (gh)",
+  "gh auth login": "GitHub CLI signed in",
+};
+
+// The first-start setup in the main area of the Mac window: how to install Claude Code while it is missing, then a
+// temporary Claude Code session that installs the rest, with a checklist the app's own check keeps up to date.
+function Setup({ check, onSkip }: { check: SetupCheck; onSkip: () => void }) {
+  const [copied, setCopied] = useState(false);
+  const missing = check.items.filter((i) => !i.found).map((i) => i.name);
+  const skip = (
+    <button className="setup-skip" onClick={onSkip}>
+      Skip for now
+    </button>
+  );
+  if (missing.includes("claude"))
+    return (
+      <div className="setup">
+        <h2>Install Claude Code</h2>
+        <p>Harness runs every session in Claude Code, which is not installed on this Mac.</p>
+        <p>Open the Terminal app, paste this command and press Return:</p>
+        <div className="setup-command">
+          <code>{CLAUDE_INSTALL}</code>
+          <button
+            onClick={() => navigator.clipboard.writeText(CLAUDE_INSTALL).then(() => setCopied(true), () => {})}
+          >
+            {copied ? "Copied" : "Copy"}
+          </button>
+        </div>
+        <p className="muted">
+          From Anthropic's{" "}
+          <a href={CLAUDE_INSTALL_DOCS} onClick={(e) => (e.preventDefault(), invoke("open_url", { url: CLAUDE_INSTALL_DOCS }).catch(() => {}))}>
+            Claude Code install page
+          </a>
+          . This page moves on by itself once Claude Code is installed.
+        </p>
+        {skip}
+      </div>
+    );
+  return (
+    <div className="setup setup-session">
+      <div className="setup-head">
+        <h2>Finish setting up this Mac</h2>
+        <p>
+          A temporary Claude Code session is installing what Harness still needs. Sign in and answer its questions yourself.
+          It closes by itself once everything below is found.
+        </p>
+        <ul className="setup-list">
+          {check.items.map((i) => (
+            <li key={i.name} className={i.found ? "found" : undefined}>
+              <span aria-hidden>{i.found ? "✓" : "○"}</span> {SETUP_LABELS[i.name] ?? i.name}
+              <span className="sr-only">{i.found ? ": found" : ": missing"}</span>
+            </li>
+          ))}
+        </ul>
+        {skip}
+      </div>
+      <SessionTerminal setup={missing} shown onLink={(url) => void invoke("open_url", { url }).catch(() => {})} />
     </div>
   );
 }
@@ -4321,6 +4407,40 @@ export default function App() {
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "connect" | "cloud" | "settings" | "delete"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // First-start setup, Mac window only: the last check while something Harness needs is missing, and `done` once all
+  // of it is found. Null when nothing was missing at start, or after Skip for now; the next start checks again.
+  const [setup, setSetup] = useState<{ check: SetupCheck; done: boolean } | null>(null);
+  const [setupSkipped, setSetupSkipped] = useState(false);
+  useEffect(() => {
+    if (isRemote || setupSkipped) return;
+    let stopped = false;
+    let shown = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Each check after the last answered, every 2 seconds, while the setup page is up.
+    const load = () =>
+      invoke<SetupCheck>("setup_check").then(
+        (check) => {
+          if (stopped) return;
+          const done = check.items.every((i) => i.found);
+          if (done && !shown) return; // all found at start: no setup page, as before setup existed
+          shown = true;
+          setSetup({ check, done });
+          if (done) return void invoke("end_setup").catch(() => {});
+          timer = setTimeout(load, 2000);
+        },
+        () => !stopped && (timer = setTimeout(load, 2000)),
+      );
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [setupSkipped]);
+  const skipSetup = () => {
+    invoke("end_setup").catch(() => {});
+    setSetupSkipped(true);
+    setSetup(null);
+  };
   // The project whose Bug or Feature dialog is open, saved so a reload opens it again.
   const [ask, setAsk] = useState(() => {
     const a = readAskOpen();
@@ -4625,6 +4745,8 @@ export default function App() {
   const active = projects.filter((p) => !p.archived);
   const archived = projects.filter((p) => p.archived);
   const selected = active.find((p) => p.id === selectedId);
+  // The setup-finished message stays until a project is picked or created.
+  useEffect(() => setSetup((s) => (s?.done ? null : s)), [selectedId]);
   const dialogProject = active.find((p) => p.id === dialog?.id);
   // The Orchestrator first, then the other Orchestrators an older version started per folder while they run,
   // then running cloud sessions, then hand-linked running sessions. A row whose tmux session is
@@ -5050,11 +5172,14 @@ export default function App() {
             onOpen={(k) => openAsk(selected.id, k)}
           />
         )}
-        {selected ? (
+        {setup && !setup.done ? (
+          <Setup check={setup.check} onSkip={skipSetup} />
+        ) : selected && !setup ? (
           paneContent()
         ) : (
           <div className="empty">
-            <p>No project selected.</p>
+            <p>{setup ? "Setup is finished: Harness has everything it needs." : "No project selected."}</p>
+            {setup?.check.restart && <p>Quit Harness (⌘Q) and open it again, so it can run what was just installed.</p>}
             <p className="muted">
               Pick a project from the sidebar, or use <strong>New project</strong> to create one.
             </p>
@@ -5062,7 +5187,7 @@ export default function App() {
         )}
         <div className="panes">
           {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />
+            <SessionTerminal key={t} tmuxSession={t} shown={!setup && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />
           ))}
         </div>
       </main>

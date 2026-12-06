@@ -1323,6 +1323,64 @@ li.muted,
   border-color: var(--border);
 }
 
+/* First-start setup (the Setup component): a page of text, or a heading over the temporary session's terminal. */
+.setup {
+  padding: 0 32px 16px;
+  max-width: 720px;
+}
+
+.setup-session {
+  max-width: none;
+  padding: 0;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.setup-head {
+  padding: 0 32px 12px;
+}
+
+.setup-command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 16px;
+}
+
+.setup-command code {
+  flex: 1;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+  user-select: all;
+}
+
+.setup-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+}
+
+.setup-list li {
+  color: var(--muted);
+}
+
+.setup-list li.found {
+  color: var(--ok);
+}
+
+.setup-skip {
+  font-size: 12px;
+  border-color: var(--border);
+  color: var(--muted);
+}
+
 .empty {
   margin-top: 20vh;
   text-align: center;
