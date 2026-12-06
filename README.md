@@ -50,6 +50,7 @@ with "Add repository…" are cloned into the project folder.
 - Each project's ☰ menu: Add folder…, Add repository… (clone from GitHub), Add Remote Control
   session… (link a session you started yourself), Add Claude cloud session…, Project settings…,
   Archive.
+- A project with nothing in it shows the four Add buttons in the main area.
 - Switches in the same menu, per project: "Show recently closed agents", "Only Relevant PRs", and
   Prototype / Production.
 - Production (💪 on the project) adds rules to the project's sessions: run `/deklonk` on new code,

@@ -614,8 +614,15 @@ li.muted {
 
 /* Text in .main keeps its padding; the terminal and log sit flush with its edges. */
 .main > .muted,
-.empty {
+.empty,
+.start {
   padding: 0 32px;
+}
+
+.start div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 /* Session terminals sit in .main's column like the other panes. */
