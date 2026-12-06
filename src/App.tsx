@@ -2597,6 +2597,7 @@ export default function App() {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
+  const [addError, setAddError] = useState<{ id: string; message: string } | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionsFetches, setSessionsFetches] = useState(0);
   // Calls answered, so overlapping calls (the 5 s poll and refreshes after actions) count as in flight until all answer.
@@ -2820,7 +2821,43 @@ export default function App() {
   const viewSession = viewRow?.session;
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
 
+  // The project menu's Add items, shared with the buttons shown for an empty project.
+  function adds(p: Project) {
+    return {
+      onAddFolder: () => addFolder(p),
+      onAddRepo: () => setDialog({ kind: "repo", id: p.id }),
+      onConnect: () => {
+        loadSessions();
+        setDialog({ kind: "connect", id: p.id });
+      },
+      onAddCloud: () => setDialog({ kind: "cloud", id: p.id }),
+    };
+  }
+
   function paneContent() {
+    if (selected && projectRows(selected).length === 0) {
+      const a = adds(selected);
+      const id = selected.id;
+      return (
+        <div className="start">
+          <p className="muted">This project is empty. Add something to start:</p>
+          <div>
+            <button
+              onClick={async () => {
+                const message = await a.onAddFolder();
+                setAddError(message ? { id, message } : null);
+              }}
+            >
+              Add folder…
+            </button>
+            <button onClick={a.onAddRepo}>Add repository…</button>
+            <button onClick={a.onConnect}>Add Remote Control session…</button>
+            <button onClick={a.onAddCloud}>Add Claude cloud session…</button>
+          </div>
+          {addError?.id === id && <p className="error">{addError.message}</p>}
+        </div>
+      );
+    }
     if (!viewRow) return <p className="muted">Select a session or sub-agent to show it here.</p>;
     if (view?.file !== undefined)
       return (
@@ -2906,13 +2943,7 @@ export default function App() {
                   setSelectedId((s) => (s === p.id ? null : s)),
                 )
               }
-              onAddFolder={() => addFolder(p)}
-              onAddRepo={() => setDialog({ kind: "repo", id: p.id })}
-              onConnect={() => {
-                loadSessions();
-                setDialog({ kind: "connect", id: p.id });
-              }}
-              onAddCloud={() => setDialog({ kind: "cloud", id: p.id })}
+              {...adds(p)}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
               onStartFolder={(path) => startFolder(p, path)}
               showClosed={showClosed.includes(p.id)}
