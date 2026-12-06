@@ -316,9 +316,10 @@ async fn release_history() -> Result<Vec<update::Notes>, String> {
     tauri::async_runtime::spawn_blocking(update::history).await.map_err(|e| e.to_string())?
 }
 
+/// Off the main thread: it can wait for an update under way.
 #[tauri::command]
-fn restart_to_update(app: AppHandle) -> Result<(), String> {
-    update::restart(&app)
+async fn restart_to_update(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || update::restart(&app)).await.map_err(|e| e.to_string())?
 }
 
 /// Empty instructions are saved as "", which means none.

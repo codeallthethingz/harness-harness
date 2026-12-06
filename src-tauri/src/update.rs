@@ -71,8 +71,8 @@ pub struct Notes {
 #[derive(Default)]
 pub struct Updates(Mutex<State>);
 
-/// Held across the swap of the installed app, and by `restart` from then on, so Harness never relaunches into a half-swapped app.
-static SWAP: Mutex<()> = Mutex::new(());
+/// Held for the whole of each update, and by `restart` from then on, so Harness never quits in the middle of one.
+static WORK: Mutex<()> = Mutex::new(());
 
 /// What Settings and the sidebar show.
 #[derive(serde::Serialize)]
@@ -129,6 +129,7 @@ pub fn check(app: &AppHandle) {
     }
     let app = app.clone();
     std::thread::spawn(move || {
+        let _work = WORK.lock().unwrap_or_else(|e| e.into_inner());
         let result = update(&app);
         if let Err(reason) = &result {
             eprintln!("Harness could not update itself: {reason}");
@@ -152,13 +153,14 @@ pub fn check(app: &AppHandle) {
 
 /// Quits and opens the installed app, which is now the new version. Through the normal exit, so the Exit hook in
 /// main.rs runs first; Tauri then relaunches the bundle at the path this process started from with `open -n`.
+/// Waits first for an update under way, up to its download's time limit, and restarts into whichever version is then installed.
 pub fn restart(app: &AppHandle) -> Result<(), String> {
-    // Waits for a swap under way, and is never released, so none starts before the relaunch.
-    let swap = SWAP.lock().unwrap_or_else(|e| e.into_inner());
+    // Never released, so no update starts before the relaunch.
+    let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(*lock(app), State::Ready { .. }) {
         return Err("No new version is installed yet.".into());
     }
-    std::mem::forget(swap);
+    std::mem::forget(work);
     app.request_restart();
     Ok(())
 }
@@ -265,13 +267,10 @@ fn update(app: &AppHandle) -> Result<Option<String>, String> {
     run(Command::new("/usr/bin/ditto").arg(&new).arg(&staged)).map_err(|e| format!("Could not copy version {version}: {e}"))?;
     // A copy an earlier update in this process could not remove would make the first rename fail.
     let _ = std::fs::remove_dir_all(&old);
-    {
-        let _swap = SWAP.lock().unwrap_or_else(|e| e.into_inner());
-        std::fs::rename(&installed, &old).map_err(|e| format!("Could not move the installed Harness aside: {e}"))?;
-        if let Err(e) = std::fs::rename(&staged, &installed) {
-            let _ = std::fs::rename(&old, &installed);
-            return Err(format!("Could not put version {version} in place: {e}"));
-        }
+    std::fs::rename(&installed, &old).map_err(|e| format!("Could not move the installed Harness aside: {e}"))?;
+    if let Err(e) = std::fs::rename(&staged, &installed) {
+        let _ = std::fs::rename(&old, &installed);
+        return Err(format!("Could not put version {version} in place: {e}"));
     }
     scratch.staged = None;
     // Removed now: this process keeps running from its open files, and anything it loads later from its bundle it
