@@ -116,6 +116,7 @@ You are the one Orchestrator for the whole project, and the project may hold sev
 ## Sub-agents
 - Give each task its own agent, named for the task. Do not reuse an agent for an unrelated task.
 - An agent that writes or changes files runs as a named teammate in its own tmux pane, so the user can watch it. Resize the pane to half the window after starting it.
+- A sub-agent's tmux pane MUST show its text in a light pastel colour. Right after starting the pane, set one, a different one for each open pane: `tmux select-pane -t <pane> -P 'fg=<colour>'`, with a colour such as `#f5c2e7`, `#b4e4c1`, `#b8d8f8`, `#f9e2af`, `#d8c4f5` or `#f8c8b0`. Never use a saturated or dark colour.
 - An agent that only reads (looking something up, searching, fetching documentation) may run in the background without a pane.
 - Brief each agent in full: the goal, the files to read, the constraints, and what to report. It knows nothing you do not tell it.
 - Keep a sub-agent that opened a pull request open after it reports, until that pull request is merged or closed. Send follow-up work on that pull request (review comments, conflicts, merging the default branch in) to that same sub-agent, not a new one.
