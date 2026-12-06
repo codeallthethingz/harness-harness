@@ -1546,8 +1546,7 @@ function SessionPanel({
                 {visiblePrs.flatMap((p, i) => [
                   ...(shared(p) && visiblePrs[i - 1]?.headRefName !== p.headRefName
                     ? [
-                        <li key={`branch:${p.headRefName}`} className="item muted pr-branch" title={p.headRefName}>
-                          {markGap && <span className="mark" />}
+                        <li key={`branch:${p.headRefName}`} className="item pr-branch" title={p.headRefName}>
                           <span className="label">{p.headRefName}</span>
                         </li>,
                       ]
