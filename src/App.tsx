@@ -214,16 +214,16 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
 }
 
 // The phone layout's key bar (see .keybar in styles.css): keys a phone keyboard lacks, as the bytes xterm sends for them.
-const KEY_BAR: [label: string, name: string, bytes: string][] = [
+// The kind, if any, is a class on the button: the arrows tinted as a group, Ctrl+C red at the end.
+const KEY_BAR: [label: string, name: string, bytes: string, kind?: "arrow" | "danger"][] = [
   ["Esc", "Escape", "\x1b"],
   ["Tab", "Tab", "\t"],
   ["⇧Tab", "Shift+Tab", "\x1b[Z"],
-  ["^C", "Ctrl+C", "\x03"],
-  ["←", "Left", "\x1b[D"],
-  ["↑", "Up", "\x1b[A"],
-  ["↓", "Down", "\x1b[B"],
-  ["→", "Right", "\x1b[C"],
-  ["⏎", "Enter", "\r"],
+  ["←", "Left", "\x1b[D", "arrow"],
+  ["↑", "Up", "\x1b[A", "arrow"],
+  ["↓", "Down", "\x1b[B", "arrow"],
+  ["→", "Right", "\x1b[C", "arrow"],
+  ["^C", "Ctrl+C", "\x03", "danger"],
 ];
 
 // A live, typeable terminal attached to a tmux session. Stays mounted while hidden so switching is instant.
@@ -278,9 +278,9 @@ function SessionTerminal({ tmuxSession, shown, onLink }: { tmuxSession: string; 
       {error && <p className="error">{error}</p>}
       <div ref={el} className="term" />
       <div className="keybar" role="toolbar" aria-label="Terminal keys">
-        {KEY_BAR.map(([label, name, bytes]) => (
+        {KEY_BAR.map(([label, name, bytes, kind]) => (
           // Mousedown would move focus off the terminal and close the on-screen keyboard.
-          <button key={name} aria-label={name} onMouseDown={(e) => e.preventDefault()} onClick={() => press(bytes)}>
+          <button key={name} className={kind} aria-label={name} onMouseDown={(e) => e.preventDefault()} onClick={() => press(bytes)}>
             {label}
           </button>
         ))}
