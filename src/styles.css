@@ -1482,6 +1482,33 @@ li.muted,
   gap: 4px;
 }
 
+/* The version text opens About: no box, like the text it replaces. */
+.about-open {
+  margin-left: -4px;
+  padding: 2px 4px;
+  line-height: 1;
+  color: inherit;
+}
+
+.about-link input {
+  flex: 1;
+}
+
+.about-link button {
+  flex: none;
+}
+
+/* Kept in the layout when empty, so "Copied" does not push the notes down. */
+.about-copied {
+  min-height: 1.5em;
+  margin: 4px 0 0;
+}
+
+.about h3 {
+  margin: 8px 0 0;
+  font-size: 14px;
+}
+
 .update-check,
 .update-notes {
   padding: 2px 4px;

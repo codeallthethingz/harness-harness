@@ -2556,7 +2556,8 @@ type UpdateReport = {
     | { state: "failed"; reason: string };
 };
 
-type ReleaseNotes = { version: string; items: string[] };
+// published: an ISO date, only in the About dialog's list. items is empty for releases before 0.4.0.
+type ReleaseNotes = { version: string; items: string[]; published?: string };
 
 // Plain text from the release pages (see whats_new in update.rs), never rendered as HTML or Markdown.
 function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
@@ -2564,12 +2565,17 @@ function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
     <div className="whats-new">
       {notes.map((n) => (
         <section key={n.version}>
-          <h3>Version {n.version}</h3>
-          <ul>
-            {n.items.map((item, i) => (
-              <li key={i}>{item}</li>
-            ))}
-          </ul>
+          <h3>
+            Version {n.version}
+            {n.published && <span className="muted"> · {new Date(n.published).toLocaleDateString()}</span>}
+          </h3>
+          {n.items.length > 0 && (
+            <ul>
+              {n.items.map((item, i) => (
+                <li key={i}>{item}</li>
+              ))}
+            </ul>
+          )}
         </section>
       ))}
     </div>
@@ -2623,6 +2629,64 @@ function WhatsNew({ version, notes }: { version: string; notes: ReleaseNotes[] }
   );
 }
 
+// The page people are sent to; it always shows the newest release and its download.
+const SHARE_LINK = "https://github.com/codeallthethingz/harness-harness/releases/latest";
+
+// Opened from the version line. The notes are fetched from GitHub each time it opens (see history in update.rs).
+function AboutDialog({ version, onClose }: { version: string; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const link = useRef<HTMLInputElement>(null);
+  const [notes, setNotes] = useState<ReleaseNotes[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+  // Focus goes back here on close, as in SettingsForm.
+  const [before] = useState(() => document.activeElement as HTMLElement | null);
+  useEffect(() => {
+    dialog.current?.showModal();
+    invoke<ReleaseNotes[]>("release_history").then(setNotes, (e) => setError(String(e)));
+    return () => before?.focus();
+  }, [before]);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(SHARE_LINK);
+    } catch {
+      // A phone on the plain-HTTP address has no navigator.clipboard; the older copy command works on a selection.
+      link.current?.select();
+      if (!document.execCommand("copy")) return setCopied("Could not copy. Select the link and copy it.");
+    }
+    setCopied("Copied");
+    setTimeout(() => setCopied(null), 2000);
+  }
+  return (
+    <dialog ref={dialog} className="connect about" aria-labelledby="about-title" onClose={onClose}>
+      <h2 id="about-title">Harness {version}</h2>
+      <label htmlFor="share-link">Share link</label>
+      <div className="settings-row about-link">
+        <input id="share-link" ref={link} readOnly value={SHARE_LINK} onFocus={(e) => e.target.select()} />
+        <button className="close" onClick={copy}>
+          Copy link
+        </button>
+      </div>
+      <p role="status" className="muted about-copied">
+        {copied}
+      </p>
+      <h3>Release notes</h3>
+      {error ? (
+        <p className="error">Could not load the release notes: {error}</p>
+      ) : notes ? (
+        <WhatsNewList notes={notes} />
+      ) : (
+        <p className="muted">Loading release notes…</p>
+      )}
+      <div className="settings-row settings-actions">
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Close
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // Restarting is left to the user, who may be typing in a terminal.
 // The sidebar's upgrade button, labelled with the new version number.
 function RestartToUpdate({ className, version }: { className: string; version: string }) {
@@ -2657,6 +2721,7 @@ function RestartToUpdate({ className, version }: { className: string; version: s
 function Updates() {
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [about, setAbout] = useState(false);
   useEffect(() => {
     // Not while hidden, so a phone in a pocket does not wake its radio.
     const load = () => document.hidden || invoke<UpdateReport>("update_status").then(setReport, () => {});
@@ -2683,7 +2748,10 @@ function Updates() {
             : "");
   return (
     <div className="muted version">
-      Harness {report.version}
+      <button className="about-open" aria-label={`About Harness ${report.version}`} onClick={() => setAbout(true)}>
+        Harness {report.version}
+      </button>
+      {about && <AboutDialog version={report.version} onClose={() => setAbout(false)} />}
       {s.state === "ready" ? (
         <>
           <RestartToUpdate className="update-restart" version={s.version} />
