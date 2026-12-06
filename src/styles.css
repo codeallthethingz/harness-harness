@@ -1940,6 +1940,18 @@ li.muted,
     margin-right: 12px;
   }
 
+  /* Diffs wrap instead of scrolling sideways; a wrapped line continues one character in, past its +/- marker. */
+  .diff-body td {
+    vertical-align: top;
+  }
+
+  .diff-body .code {
+    padding-left: calc(8px + 1ch);
+    text-indent: -1ch;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   .diff-files {
     padding: 0 4px;
   }
