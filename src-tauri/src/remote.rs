@@ -455,12 +455,11 @@ button { background: #2d5fa0; color: white; border: 0; }
 </form>
 <p id=message class=error role=alert></p>
 <script>
-document.querySelector("form").onsubmit = async (e) => {
-  e.preventDefault();
-  const message = document.getElementById("message");
+const message = document.getElementById("message");
+async function pair(token) {
   message.textContent = "";
   try {
-    const res = await fetch("/pair", { method: "POST", body: document.getElementById("token").value });
+    const res = await fetch("/pair", { method: "POST", body: token });
     if (res.ok) return location.reload();
     message.textContent = res.status === 401
       ? "The Mac refused this token. Check it against Settings on the Mac."
@@ -468,7 +467,18 @@ document.querySelector("form").onsubmit = async (e) => {
   } catch {
     message.textContent = "Cannot reach the Mac. Check that Tailscale is on, on this phone and on the Mac, and that Harness is open there with phone access switched on.";
   }
+}
+document.querySelector("form").onsubmit = (e) => {
+  e.preventDefault();
+  pair(document.getElementById("token").value);
 };
+// The QR code in Settings opens this address with the token after the # sign. Take it out of the address at once,
+// so it is not left in the address bar, history or a bookmark, and send it as if typed. Only sent, never put in the page.
+const fromLink = location.hash.slice(1);
+if (fromLink) {
+  history.replaceState(null, "", location.pathname + location.search);
+  pair(fromLink);
+}
 </script>
 </body>
 </html>
