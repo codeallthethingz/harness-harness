@@ -1746,6 +1746,14 @@ li.muted,
     padding-right: 12px;
   }
 
+  /* Code in Markdown wraps instead of scrolling sideways; a pull request's description sits outside
+     .log, so its blocks otherwise keep the browser's white-space: pre. Table cells keep their own rule. */
+  .md pre,
+  .md :not(th, td) > code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   .pr-description,
   .diff-note {
     margin-left: 12px;
