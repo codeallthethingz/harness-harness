@@ -173,30 +173,58 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
     },
     { passive: false, signal: touch.signal },
   );
-  // xterm finds what a phone keyboard typed (keyCode 229) by cutting the old textarea text out of the new, so when
-  // iOS rewrites earlier text (double-space to ". ", autocorrect) it resends the whole line. Send the edit instead:
-  // a backspace for each character from the first change on, then the new text. xterm keeps composition, paste and
-  // text from a key it handled itself (a space, say), which it has already sent when the browser fills the textarea.
-  let before = "";
-  let keyDown = false;
-  const own = { capture: true, signal: touch.signal };
-  el.addEventListener("keydown", (e) => (e.keyCode === 229 && !e.isComposing ? e.stopPropagation() : (keyDown = true)), own);
-  el.addEventListener("keyup", () => (keyDown = false), own);
-  el.addEventListener("beforeinput", () => (before = term.textarea!.value), own);
-  el.addEventListener(
-    "input",
-    (e) => {
-      const { isComposing, inputType } = e as InputEvent;
-      if (keyDown || isComposing || !/^(insert|delete)/.test(inputType) || /Composition|Paste|Drop|Drag|Cut/.test(inputType)) return;
-      e.stopPropagation();
-      const after = term.textarea!.value;
-      let same = 0;
-      while (same < before.length && before[same] === after[same]) same++;
-      const edit = "\x7f".repeat(before.length - same) + after.slice(same);
-      if (edit) term.input(edit);
-    },
-    own,
-  );
+  // A phone keyboard edits xterm's hidden textarea as a document: Gboard types each word as a composition, reopens the
+  // last word to backspace into it, and replaces it to autocorrect; iOS rewrites "  " to ". ". xterm assumes the text
+  // only grows, so it resends or loses text and the line drifts from what the keyboard shows. On a touch screen the
+  // textarea is the line instead: each change to it goes to the terminal as a backspace per character from the first
+  // change on, then the new text, and xterm's own handling of that text is stopped. Keys with a real key code (Enter,
+  // Backspace on an empty textarea, iOS letters) and paste stay xterm's. A desktop keyboard, and its IME, keep xterm's.
+  if (matchMedia("(pointer: coarse)").matches) {
+    const ta = term.textarea!;
+    // Corrections and suggestions on; capitals stay off, since a command, a path or a "y" should not start with one.
+    ta.setAttribute("autocorrect", "on");
+    ta.setAttribute("spellcheck", "true");
+    let line = ""; // the textarea's text as the terminal has it
+    let keyDown = false;
+    let composing = false;
+    let sending = false;
+    const own = { capture: true, signal: touch.signal };
+    const compose = (e: Event) => (e.stopPropagation(), (composing = e.type !== "compositionend"));
+    for (const type of ["compositionstart", "compositionupdate", "compositionend"]) el.addEventListener(type, compose, own);
+    el.addEventListener(
+      "keydown",
+      (e) => {
+        const soft = e.keyCode === 229 || e.key === "Unidentified";
+        if (soft) e.stopPropagation();
+        keyDown = !soft; // assigned, not only set, so a keyup lost to the keyboard closing cannot leave it stuck
+      },
+      own,
+    );
+    el.addEventListener("keyup", () => (keyDown = false), own);
+    ta.addEventListener("blur", () => (keyDown = composing = false), { signal: touch.signal });
+    const send = (data: string) => ((sending = true), term.input(data), (sending = false));
+    // Backspace on an empty textarea changes nothing, so no input event follows.
+    el.addEventListener("beforeinput", (e) => !ta.value && (e as InputEvent).inputType === "deleteContentBackward" && send("\x7f"), own);
+    el.addEventListener(
+      "input",
+      (e) => {
+        const after = ta.value;
+        if (!keyDown && !/Paste|Drop/.test((e as InputEvent).inputType)) {
+          e.stopPropagation();
+          let same = 0;
+          while (same < line.length && line[same] === after[same]) same++;
+          const edit = "\x7f".repeat(line.length - same) + after.slice(same);
+          if (edit) send(edit.replace(/\n/g, "\r"));
+        }
+        line = ta.value; // "" if a line break just reset it
+      },
+      own,
+    );
+    // Enter, Backspace, a key bar key or a line break leaves the terminal's line out of step with the textarea, so both start
+    // afresh. Not while a word is being composed: xterm's replies to the program (cursor position, focus and mouse reports)
+    // come through here too, and emptying the textarea under a composition can make the keyboard resend the whole word.
+    term.onData((d) => /[\0-\x1f\x7f]/.test(d) && (d.includes("\r") || (!sending && !composing)) && (ta.value = line = ""));
+  }
   const refit = () => {
     const d = el.offsetWidth > 0 && fit.proposeDimensions();
     if (d) term.resize(d.cols, d.rows);
