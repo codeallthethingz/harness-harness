@@ -255,15 +255,46 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
     Ok(name)
 }
 
-/// Runs `claude --cloud <text>` in the folder (the home folder when `path` is empty) in a new tmux
-/// session, remembers it as one of the project's cloud sessions with `path` as given (the project's
-/// Orchestrator is left as it is), and returns its name.
+#[derive(serde::Serialize)]
+struct CloudStarted {
+    name: String,
+    /// `text` named an existing cloud session, so `claude --teleport` runs, not `claude --cloud`.
+    teleport: bool,
+}
+
+/// Runs `claude --teleport <session ID>` when `text` is an existing cloud session's ID or link, else
+/// `claude --cloud <text>` (see `tmux::start`), in the folder (the home folder when `path` is empty)
+/// in a new tmux session, remembers it as one of the project's cloud sessions with `path` as given
+/// (the project's Orchestrator is left as it is), and returns its name.
 #[tauri::command]
-fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: String) -> Result<String, String> {
+fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: String) -> Result<CloudStarted, String> {
     let dir = if path.is_empty() { home(&app)?.to_string_lossy().into_owned() } else { path.clone() };
     let name = tmux::start(&dir, "", &[], None, None, Some(&text))?;
     with_db(&db, |c| db::add_cloud_session(c, &id, &path, &name))?;
-    Ok(name)
+    Ok(CloudStarted { name, teleport: tmux::cloud_session_id(text.trim()).is_some() })
+}
+
+/// Ends one of the project's cloud sessions and forgets it.
+#[tauri::command]
+fn end_cloud(db: State<Db>, id: String, name: String) -> Result<(), String> {
+    tmux::kill(&name);
+    with_db(&db, |c| db::remove_cloud_session(c, &id, &name))
+}
+
+/// `[owner/name, line]` once the session's pane shows that `claude --teleport` must run in a checkout of owner/name.
+#[tauri::command]
+fn teleport_repo(name: String) -> Result<Option<(String, String)>, String> {
+    tmux::teleport_repo(&name)
+}
+
+/// The first of the project's folders whose `origin` is GitHub's `repo`, if any.
+#[tauri::command]
+async fn repo_folder(db: State<'_, Db>, id: String, repo: String) -> Result<Option<String>, String> {
+    let project = with_db(&db, |c| db::list_projects(c, true))?.into_iter().find(|p| p.id == id);
+    let paths: Vec<String> = project.map(|p| p.folders.into_iter().map(|f| f.path).collect()).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || paths.into_iter().find(|p| git::origin_is(Path::new(p), &repo)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -448,6 +479,9 @@ fn main() {
             clone_repo,
             start_orchestrator,
             start_cloud,
+            end_cloud,
+            teleport_repo,
+            repo_folder,
             get_settings,
             save_settings,
             get_project_settings,

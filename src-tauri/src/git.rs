@@ -459,6 +459,17 @@ pub fn repo_name(repo: &str) -> Result<&str, String> {
     if word(name) { Ok(name) } else { Err(bad()) }
 }
 
+/// Whether the `origin` remote of the repository at `cwd` is GitHub's `repo` (`owner/name`, any case),
+/// in https, git@ or ssh form, with or without `.git`.
+pub fn origin_is(cwd: &Path, repo: &str) -> bool {
+    let Ok(url) = run("git", cwd, &["remote", "get-url", "origin"]) else { return false };
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let mut parts = url.rsplit(['/', ':']);
+    let (name, owner) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    format!("{owner}/{name}").eq_ignore_ascii_case(repo)
+}
+
 /// Clones `repo` into `dest` with `gh repo clone`, never waiting for input: no stdin, no gh or git
 /// prompts, and ssh in batch mode. A failure gives the last line gh or git printed.
 pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
