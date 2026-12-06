@@ -43,6 +43,10 @@ export const connection = {
 // 401 that this phone is no longer paired. Tailscale's error page (5xx), a network error or no answer within 4 seconds
 // mean it cannot be reached. The offline page in public/sw.js makes the same request.
 let checking: Promise<void> | null = null;
+// Commands still waiting for an answer. The browser opens only 6 connections to the Mac, and the app polls every
+// second; when the Mac stops answering, unanswered commands hold all 6, so the check that would see it back waits
+// behind them and times out. Losing the Mac cancels them; the page reloads when it is back, so none is retried.
+const calls = new AbortController();
 export function checkConnection(): Promise<void> {
   return (checking ??= (async () => {
     let up = false;
@@ -57,6 +61,7 @@ export function checkConnection(): Promise<void> {
     if (up && (!reachable || stale)) return location.reload();
     if (up !== reachable) {
       reachable = up;
+      calls.abort();
       listeners.forEach((l) => l());
     }
   })());
@@ -74,7 +79,7 @@ if (isRemote) {
 async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(`/call/${cmd}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) });
+    res = await fetch(`/call/${cmd}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args), signal: calls.signal });
   } catch {
     checkConnection();
     throw UNREACHABLE;
