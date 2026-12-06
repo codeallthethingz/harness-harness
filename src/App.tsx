@@ -141,6 +141,19 @@ function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
   };
 }
 
+// The phone layout's key bar (see .keybar in styles.css): keys a phone keyboard lacks, as the bytes xterm sends for them.
+const KEY_BAR: [label: string, name: string, bytes: string][] = [
+  ["Esc", "Escape", "\x1b"],
+  ["Tab", "Tab", "\t"],
+  ["⇧Tab", "Shift+Tab", "\x1b[Z"],
+  ["^C", "Ctrl+C", "\x03"],
+  ["←", "Left", "\x1b[D"],
+  ["↑", "Up", "\x1b[A"],
+  ["↓", "Down", "\x1b[B"],
+  ["→", "Right", "\x1b[C"],
+  ["⏎", "Enter", "\r"],
+];
+
 // A live, typeable terminal attached to a tmux session. Stays mounted while hidden so switching is instant.
 function SessionTerminal({ tmuxSession, shown, onLink }: { tmuxSession: string; shown: boolean; onLink: (url: string) => void }) {
   const el = useRef<HTMLDivElement>(null);
@@ -182,10 +195,24 @@ function SessionTerminal({ tmuxSession, shown, onLink }: { tmuxSession: string; 
     if (shown) term.current?.focus();
   }, [shown]);
 
+  // Through term.input, so the bytes take the typed keys' path to tmux. Arrows follow the application cursor mode as xterm's do.
+  const press = (bytes: string) => {
+    const t = term.current;
+    t?.input(t.modes.applicationCursorKeysMode && /^\x1b\[[A-D]$/.test(bytes) ? bytes.replace("[", "O") : bytes);
+  };
+
   return (
     <div className="pane" hidden={!shown}>
       {error && <p className="error">{error}</p>}
       <div ref={el} className="term" />
+      <div className="keybar" role="toolbar" aria-label="Terminal keys">
+        {KEY_BAR.map(([label, name, bytes]) => (
+          // Mousedown would move focus off the terminal and close the on-screen keyboard.
+          <button key={name} aria-label={name} onMouseDown={(e) => e.preventDefault()} onClick={() => press(bytes)}>
+            {label}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
@@ -2518,8 +2545,10 @@ function ArtifactView({ url }: { url: string }) {
   useEffect(() => {
     const el = box.current!;
     let covered = false;
+    // Also covered when the phone layout shows the sidebar and hides the main area.
+    const isCovered = () => !!document.querySelector("dialog[open], [role=menu]") || getComputedStyle(el).visibility === "hidden";
     const place = () => {
-      covered = !!document.querySelector("dialog[open], [role=menu]");
+      covered = isCovered();
       const r = el.getBoundingClientRect();
       artifactCall("place_artifact", { bounds: covered ? null : [r.x, r.y, r.width, r.height] });
     };
@@ -2529,11 +2558,11 @@ function ArtifactView({ url }: { url: string }) {
     const resize = new ResizeObserver(place);
     resize.observe(el);
     window.addEventListener("resize", place);
-    // Every DOM change lands here; only a dialog or menu opening or closing moves the webview.
+    // Every DOM change lands here; only a dialog or menu opening or closing, or the main area hiding, moves the webview.
     const overlays = new MutationObserver(() => {
-      if (covered !== !!document.querySelector("dialog[open], [role=menu]")) place();
+      if (covered !== isCovered()) place();
     });
-    overlays.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
+    overlays.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open", "class"] });
     return () => {
       resize.disconnect();
       window.removeEventListener("resize", place);
@@ -3170,6 +3199,9 @@ function readSelection(): { project: string | null; view: View | null } {
   }
 }
 
+// The phone layout (see styles.css) shows one of two levels: the sidebar, or the main area full-screen.
+const phoneLayout = matchMedia("(max-width: 700px)");
+
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   // Folders found by the sweep below to have an open Dependabot pull request.
@@ -3201,6 +3233,18 @@ export default function App() {
   const viewNow = useRef(view);
   viewNow.current = view;
   const newFocus = useRefocus();
+  // The phone layout's second level. Opening it pushes a history entry, so Back, on screen or the phone's own, pops it.
+  const [mainShown, setMainShown] = useState(false);
+  useEffect(() => {
+    const back = () => setMainShown(false);
+    window.addEventListener("popstate", back);
+    return () => window.removeEventListener("popstate", back);
+  }, []);
+  const showMain = () => {
+    if (!phoneLayout.matches || mainShown) return;
+    history.pushState(null, "");
+    setMainShown(true);
+  };
 
   // Capture phase on the window, so the shortcut works inside a terminal and never reaches xterm.
   useEffect(() => {
@@ -3631,7 +3675,7 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <div className={mainShown ? "app main-shown" : "app"}>
       <aside className="sidebar">
         <div className="sidebar-top">
           {creating ? (
@@ -3672,6 +3716,7 @@ export default function App() {
               onView={(v) => {
                 setSelectedId(p.id);
                 setView(v);
+                showMain();
               }}
               onRename={(name) => mutate("rename_project", { id: p.id, name })}
               onArchive={() =>
@@ -3741,6 +3786,18 @@ export default function App() {
         )}
       </aside>
       <main className="main">
+        <div className="main-bar">
+          <button className="back" onClick={() => history.back()}>
+            ‹ Back
+          </button>
+          <span className="main-title">
+            {!view || !viewRow
+              ? selected?.name ?? "Harness"
+              : view.label ??
+                view.agent ??
+                (view.pr !== undefined ? `Pull request #${view.pr}` : viewRow.orchestrator ? "Orchestrator" : viewSession?.name ?? "Session")}
+          </span>
+        </div>
         {dialog?.kind === "connect" && dialogProject && (
           <ConnectDialog
             sessions={sessions.filter((s): s is Session & { bridgeSessionId: string } => !!s.bridgeSessionId)}
