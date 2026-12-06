@@ -729,20 +729,25 @@ li.muted,
   -webkit-user-select: text;
 }
 
+/* A pull request's description sits outside .log, so its code is listed beside the log's. */
 .log code,
 .log pre,
+.pr-description code,
+.pr-description pre,
 .log-tool {
   font-family: ui-monospace, Menlo, monospace;
   font-size: 12px;
 }
 
-.log code {
+.log code,
+.pr-description code {
   padding: 0 3px;
   border-radius: 3px;
   background: var(--code-bg);
 }
 
-.log pre {
+.log pre,
+.pr-description pre {
   margin: 4px 0;
   padding: 6px 8px;
   border-radius: 4px;
@@ -750,7 +755,8 @@ li.muted,
   white-space: pre-wrap;
 }
 
-.log pre code {
+.log pre code,
+.pr-description pre code {
   padding: 0;
   background: none;
 }
@@ -849,6 +855,7 @@ li.muted,
 
 .pr-description {
   margin: 0 32px 16px;
+  overflow-wrap: anywhere;
 }
 
 .log-message {
@@ -1663,6 +1670,8 @@ li.muted,
   .log,
   .log code,
   .log pre,
+  .pr-description code,
+  .pr-description pre,
   .log-tool,
   .log-time,
   .log-bar,
@@ -1744,14 +1753,6 @@ li.muted,
   .diff-head {
     padding-left: 12px;
     padding-right: 12px;
-  }
-
-  /* Code in Markdown wraps instead of scrolling sideways; a pull request's description sits outside
-     .log, so its blocks otherwise keep the browser's white-space: pre. Table cells keep their own rule. */
-  .md pre,
-  .md :not(th, td) > code {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
 
   .pr-description,
