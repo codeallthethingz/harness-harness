@@ -35,8 +35,9 @@ impl Terminals {
     ) -> Result<(), String> {
         let pair = native_pty_system().openpty(size(rows, cols)).map_err(|e| e.to_string())?;
         let mut cmd = CommandBuilder::new("tmux");
-        // `=` makes tmux match the name exactly rather than as a prefix or pattern.
-        cmd.args(["attach-session", "-t", &format!("={session}")]);
+        // `=` makes tmux match the name exactly rather than as a prefix or pattern. `-T hyperlinks` has tmux pass
+        // OSC 8 links on to xterm.js, which its terminal-features do not grant xterm-256color by default.
+        cmd.args(["-T", "hyperlinks", "attach-session", "-t", &format!("={session}")]);
         cmd.env("TERM", "xterm-256color");
         // The app is often started from inside tmux, and tmux refuses to nest when TMUX is set.
         cmd.env_remove("TMUX");
