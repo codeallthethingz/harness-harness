@@ -1,8 +1,9 @@
 # Harness
 
 A desktop app for keeping a list of projects and the Claude Code sessions that work on them. Each
-project has folders; the app starts Claude Code (the "Orchestrator") in each folder inside tmux and
-shows its terminal, its sub-agents, and the repository's pull requests, branches and files.
+project has folders; the app starts one Claude Code session per project (the "Orchestrator") inside
+tmux, in the project's first folder with the others as extra working directories, and shows its
+terminal, its sub-agents, and the repositories' pull requests, branches and files.
 
 It is built with [Tauri 2](https://v2.tauri.app/): a React + TypeScript front end in `src/` and a
 Rust back end in `src-tauri/`.
@@ -55,8 +56,9 @@ with "Add repository…" are cloned into the project folder.
   Prototype / Production.
 - Production (💪 on the project) adds rules to the project's sessions: run `/deklonk` on new code,
   terse pull request descriptions, and screenshots of interface changes.
-- Each folder is one line under its project, with a "start" button when its tmux session is not
-  running.
+- Each project has one Orchestrator line, with a "start" button when its tmux session is not
+  running. An Orchestrator an older version of the app started in a single folder shows as
+  "<folder> (old Orchestrator)" until it ends, so you can open and stop it.
 
 **Settings** (Cmd+, or Ctrl+, from anywhere, or the button at the bottom of the sidebar)
 - Rules for agents: instructions added to every Claude Code session the app starts.
@@ -67,9 +69,13 @@ with "Add repository…" are cloned into the project folder.
 **Session panel** (opens under the selected session)
 - The session's live terminal in the main area; you can type into it.
 - Sub-agents and teammates, each showing its transcript read-only.
+- Folders: the project's folders, under the Orchestrator.
 - Open pull requests with their CI state and marks for your reviews and comments.
-- Important files: the Markdown files in the folder and the `CLAUDE.md` files, shown rendered.
+- Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered.
 - Local branches and linked git working trees.
+- With several folders, each of these lists covers all of them, and each row starts with its
+  repository's folder name. Pull requests of different repositories on the same branch are shown
+  together under the branch name.
 - Click a heading to hide that group under every session.
 
 **Pull request view**
@@ -78,8 +84,10 @@ with "Add repository…" are cloned into the project folder.
 
 ## What it changes outside the app
 
-- **Starting a folder** creates a tmux session named `harness-<folder name>` and types the `claude`
-  command into it.
+- **Starting the Orchestrator** creates a tmux session named `harness-<project name>` and types the
+  `claude` command into it, naming the session `<project name>-orchestrator`.
+- **Adding a folder or linking a session** while the Orchestrator runs types a line about it into its
+  terminal once it is idle. A new folder becomes one of its working directories at its next start.
 - **Request changes** (on a file or a pull request) types your text into the Orchestrator's
   terminal and presses Enter.
 - **Merge pull request** squash-merges with `gh pr merge`. "Update and merge" updates the branch on
@@ -89,7 +97,7 @@ with "Add repository…" are cloned into the project folder.
 - **After a merge**, including one made outside the app, it fast-forwards the local default branch,
   deletes the merged branch on GitHub and locally, and removes its working tree, leaving any of them
   that has changes the merge does not contain.
-- **After a merge** it also types a line into the folder's Orchestrator saying the pull request was
+- **After a merge** it also types a line into the project's Orchestrator saying the pull request was
   merged, once the session is idle. Half-typed text in that terminal is sent with it.
 - **Flipping Prototype / Production** types the change, and the Production rules when turned on, into
   the project's running Orchestrators once each is idle. Half-typed text there is sent with it.

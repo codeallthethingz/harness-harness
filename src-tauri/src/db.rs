@@ -13,6 +13,8 @@ pub struct Project {
     pub archived: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// The tmux session the app last started the project's Orchestrator in; it may have ended since.
+    pub tmux_session: Option<String>,
     /// Remote Control sessions this project is linked to.
     pub session_ids: Vec<String>,
     /// Folders added to this project, in the order they were added.
@@ -24,7 +26,8 @@ pub struct Project {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Folder {
     pub path: String,
-    /// The tmux session the app last started in this folder; it may have ended since.
+    /// The tmux session the app last started in this folder; it may have ended since. Only an older
+    /// version of the app, which started one Orchestrator per folder, set it for a project's folders.
     pub tmux_session: Option<String>,
 }
 
@@ -67,9 +70,11 @@ const MIGRATIONS: &[&str] = &[
         tmux_session TEXT NOT NULL,
         PRIMARY KEY (project_id, tmux_session)
     );",
+    // One Orchestrator per project; project_folders.tmux_session is kept for the ones started per folder before.
+    "ALTER TABLE projects ADD COLUMN tmux_session TEXT;",
 ];
 
-const COLUMNS: &str = "id, name, archived, created_at, updated_at";
+const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
 
 // ISO 8601 UTC with milliseconds, e.g. 2026-12-05T14:03:07.412Z.
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -184,10 +189,11 @@ pub fn add_folder(conn: &Connection, id: &str, path: &str) -> Result<bool, Strin
     .map_err(err)
 }
 
-pub fn set_folder_tmux(conn: &Connection, id: &str, path: &str, tmux_session: &str) -> Result<(), String> {
+/// Remembers the project's Orchestrator. Leaves `updated_at` alone.
+pub fn set_project_tmux(conn: &Connection, id: &str, tmux_session: &str) -> Result<(), String> {
     conn.execute(
-        "UPDATE project_folders SET tmux_session = ?3 WHERE project_id = ?1 AND path = ?2",
-        params![id, path, tmux_session],
+        "UPDATE projects SET tmux_session = ?2 WHERE id = ?1",
+        params![id, tmux_session],
     )
     .map(drop)
     .map_err(err)
@@ -270,6 +276,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         archived: row.get(2)?,
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
+        tmux_session: row.get(5)?,
         session_ids: Vec::new(),
         folders: Vec::new(),
         cloud_sessions: Vec::new(),

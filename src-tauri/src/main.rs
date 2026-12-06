@@ -192,9 +192,17 @@ fn save_collapsed_groups(db: State<Db>, groups: Vec<String>) -> Result<(), Strin
     with_db(&db, |c| db::set_setting(c, "collapsed_groups", &value))
 }
 
-/// Starts Claude Code in the folder in a new tmux session, remembers it, and returns its name.
+/// Starts the project's Orchestrator in a new tmux session, remembers it, and returns its name. It
+/// runs in the project's first folder with the others as extra working directories, or in the
+/// project's own folder when it has none.
 #[tauri::command]
-fn start_folder(app: AppHandle, db: State<Db>, id: String, path: String, production: bool) -> Result<String, String> {
+fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: bool) -> Result<String, String> {
+    // The id names the rules file and the project's folder, so only a real id may.
+    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
+    let project = with_db(&db, |c| db::list_projects(c, true))?
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("No project with id {id}."))?;
     let settings = with_db(&db, read_settings)?;
     let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&id)))?.unwrap_or_default();
     let mut rules = settings.rules.trim_end().to_string();
@@ -204,30 +212,30 @@ fn start_folder(app: AppHandle, db: State<Db>, id: String, path: String, product
     if production {
         rules = format!("{rules}\n\n{}", tmux::PRODUCTION_RULES.trim_end());
     }
-    // A project with instructions or Production rules gets its own file, so two projects starting at once never share one.
-    let file = if instructions.is_empty() && !production {
-        "rules.md".to_string()
-    } else {
-        // The id names the file, so only a real id may.
-        uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
-        format!("rules-{id}.md")
-    };
+    let paths: Vec<String> = project.folders.into_iter().map(|f| f.path).collect();
+    // Listed per start, which is why every project has its own rules file.
+    rules = format!("{rules}\n\n{}", tmux::folders_rules(&paths));
+    // Each project gets its own file, so two projects starting at once never share one.
+    let file = format!("rules-{id}.md");
     let rules = format!("{}\n", rules.trim_start());
-    // Written on every start too, so the file exists on a fresh install that never saved settings.
     let rules_file = tmux::write_rules(&data_dir(&app)?, &file, &rules)?;
     let model = Some(settings.model.as_str()).filter(|m| !m.is_empty());
-    let name = tmux::start(&path, model, rules_file.as_deref(), None)?;
-    with_db(&db, |c| db::set_folder_tmux(c, &id, &path, &name))?;
+    let (dir, add_dirs) = match paths.split_first() {
+        Some((first, rest)) => (first.clone(), rest.to_vec()),
+        None => (workspace::ensure(&home(&app)?, &id)?.to_string_lossy().into_owned(), Vec::new()),
+    };
+    let name = tmux::start(&dir, &tmux::slug(&project.name), &add_dirs, model, rules_file.as_deref(), None)?;
+    with_db(&db, |c| db::set_project_tmux(c, &id, &name))?;
     Ok(name)
 }
 
 /// Runs `claude --cloud <text>` in the folder (the home folder when `path` is empty) in a new tmux
-/// session, remembers it as one of the project's cloud sessions with `path` as given (the folder's
-/// own session is left as it is), and returns its name.
+/// session, remembers it as one of the project's cloud sessions with `path` as given (the project's
+/// Orchestrator is left as it is), and returns its name.
 #[tauri::command]
 fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: String) -> Result<String, String> {
     let dir = if path.is_empty() { home(&app)?.to_string_lossy().into_owned() } else { path.clone() };
-    let name = tmux::start(&dir, None, None, Some(&text))?;
+    let name = tmux::start(&dir, "", &[], None, None, Some(&text))?;
     with_db(&db, |c| db::add_cloud_session(c, &id, &path, &name))?;
     Ok(name)
 }
@@ -410,7 +418,7 @@ fn main() {
             add_folder,
             repo_suggestions,
             clone_repo,
-            start_folder,
+            start_orchestrator,
             start_cloud,
             get_settings,
             save_settings,

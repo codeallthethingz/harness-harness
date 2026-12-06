@@ -17,13 +17,16 @@ type Project = {
   archived: boolean;
   created_at: string;
   updated_at: string;
+  // The tmux session the app last started the project's Orchestrator in (it may have ended).
+  tmux_session: string | null;
   session_ids: string[];
   folders: Folder[];
   // Cloud sessions the app started, each with its folder and tmux session (they may have ended).
   cloud_sessions: Folder[];
 };
 
-// A folder added to a project, with the tmux session the app last started in it (it may have ended).
+// A folder added to a project, with the tmux session an older version of the app last started in it,
+// one Orchestrator per folder (it may have ended).
 type Folder = { path: string; tmux_session: string | null };
 
 // A Claude Code session on this computer with Remote Control on.
@@ -54,18 +57,16 @@ type Agent = {
   worktree?: string | null;
 };
 
-// A line under a project: one of its folders, with the Claude session running there if any, a
-// running cloud session (`cloud`), or a hand-linked session. `tmux` is the tmux session its
-// terminal attaches to, if one is running.
-type Row = { key: string; folder?: Folder; cloud?: Folder; session?: Session; tmux: string | null };
-// The folders whose pull request lists stand for a row: its own folder and its session's.
-const rowCwds = (r: Row) => [...new Set([r.folder?.path, r.session?.cwd].filter((c): c is string => !!c))];
+// A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
+// any; one an older version of the app started in one of its folders (`old`), while it runs; a
+// running cloud session (`cloud`), or a hand-linked session. `tmux` is the tmux session its terminal
+// attaches to, if one is running. `cwds` are the folders whose pull requests stand for the row.
+type Row = { key: string; orchestrator?: true; old?: Folder; cloud?: Folder; session?: Session; tmux: string | null; cwds: string[] };
 
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
-// the pull requests of the repository at its session's folder by number, or one of the Markdown
-// files in its folder by name.
-// `file` is an important file's absolute path and `label` its row label.
-type View = { session: string; agent?: string; pr?: number; file?: string; label?: string };
+// the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
+// of the folder `cwd`. `file` is an important file's absolute path and `label` its row label.
+type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; label?: string };
 
 const baseName = (path: string) => path.split("/").pop() || path;
 
@@ -480,7 +481,11 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 
 // A pull request's diff, one column, refreshed every 15 seconds (5 while waiting to merge), with a
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
-function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: string | null }) {
+// `cwd` is its repository's folder; `to` is the session that gets requests and the merge notice;
+// `multi` names the repository wherever the number is shown, for a project with several folders.
+function DiffView({ cwd, number, to, multi }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; multi: boolean }) {
+  const pane = to.pane;
+  const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
   // Bumped to reload the pull request at once.
   const [reload, setReload] = useState(0);
@@ -516,7 +521,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
     setMergeError(null);
     invoke<string>("merge_pull_request", { cwd, number, head }).then(
       (note) => {
-        if (pr !== null && typeof pr === "object") queueMergeNotice(cwd, pane, number, pr.title, pr.headRefName, note);
+        if (pr !== null && typeof pr === "object") queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, note);
         setMergeNote(note);
         setMerge("merged");
       },
@@ -577,7 +582,7 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
     invoke<{ state: "merged" | "scheduled" | "wait"; note?: string }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
       (r) => {
         if (r.state === "merged") {
-          queueMergeNotice(cwd, pane, number, pr.title, pr.headRefName, r.note ?? "");
+          queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, r.note ?? "");
           setMergeNote(r.note ?? "");
           setMerge("merged");
         } else if (r.state === "wait") {
@@ -604,11 +609,11 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
 
   return (
     <div className="pane">
-      <div className="diff" tabIndex={0} aria-label={`Changes in pull request #${pr.number}`}>
+      <div className="diff" tabIndex={0} aria-label={`Changes in pull request ${ref}`}>
         <header className="diff-head pr-head">
           <div className="pr-title">
             <h2>
-              #{pr.number} {pr.title}
+              {ref} {pr.title}
             </h2>
             <div className="muted">
               {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
@@ -691,8 +696,8 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
               >
                 <span>
                   {behind
-                    ? `Update #${pr.number} with ${pr.baseRefName}, then squash and merge it?`
-                    : `Squash and merge #${pr.number} into ${pr.baseRefName}?`}
+                    ? `Update ${ref} with ${pr.baseRefName}, then squash and merge it?`
+                    : `Squash and merge ${ref} into ${pr.baseRefName}?`}
                   {checksNote}
                 </span>
                 <button className="primary" disabled={merge === "merging"} onClick={behind ? updateAndMerge : () => mergeAt(pr.headRefOid)}>
@@ -789,8 +794,8 @@ function DiffView({ cwd, number, pane }: { cwd: string; number: number; pane: st
       </div>
       {asking && pane && (
         <RequestDialog
-          label={`What should change in pull request #${pr.number}?`}
-          context={`In pull request #${pr.number} (${pr.title}, branch ${pr.headRefName})`}
+          label={`What should change in pull request ${ref}?`}
+          context={`In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`}
           pane={pane}
           onSent={() => setSent(true)}
           onClose={() => {
@@ -1120,14 +1125,15 @@ const prCache = new Map<string, PullRequest[]>(
   })(),
 );
 
-// Notices to type into the pane of the session in a folder (the Orchestrator): that a pull request
-// was merged, so it shuts down the sub-agent it kept and updates its other pull requests, or that its
-// project's Prototype / Production toggle flipped. Stored, as a merge in this repository often
+// Notices to type into the pane of a project's Orchestrator: that a pull request was merged, so it
+// shuts down the sub-agent it kept and updates its other pull requests, that its project's
+// Prototype / Production toggle flipped, or that a folder or session was added to the project (`text`). Stored, as a merge in this repository often
 // restarts the app; a sent merge notice stays (`sent`) so the second path that reports the same merge
 // does not queue it again. Unreadable or day-old entries are dropped.
 type Notice = { pane: string; cwd: string; at: number; sent?: true } & (
-  | { kind?: undefined; number: number; title: string; branch: string; note?: string }
+  | { kind?: undefined; repo?: string; number: number; title: string; branch: string; note?: string }
   | { kind: "quality"; production: boolean }
+  | { kind: "text"; text: string }
 );
 type MergeNotice = Extract<Notice, { number: number }>;
 const MERGE_NOTICES_KEY = "mergeNotices";
@@ -1139,7 +1145,10 @@ let mergeNotices: Notice[] = (() => {
       typeof n?.pane === "string" && typeof n.cwd === "string" && typeof n.at === "number" && Date.now() - n.at < DAY &&
       (n.kind === "quality"
         ? typeof n.production === "boolean"
-        : typeof n.number === "number" && typeof n.title === "string" && typeof n.branch === "string" && (n.note === undefined || typeof n.note === "string"));
+        : n.kind === "text"
+          ? typeof n.text === "string"
+          : typeof n.number === "number" && typeof n.title === "string" && typeof n.branch === "string" && (n.note === undefined || typeof n.note === "string") &&
+          (n.repo === undefined || typeof n.repo === "string"));
     return Array.isArray(v) ? v.filter(ok) : [];
   } catch {
     return [];
@@ -1151,11 +1160,24 @@ const saveMergeNotices = (q: Notice[]) => {
     localStorage.setItem(MERGE_NOTICES_KEY, JSON.stringify(q));
   } catch {}
 };
-// Called by both the Merge button and the pull request list; a session outside tmux gets no notice.
-// `note` is what the clean-up left undone, empty if nothing.
-const queueMergeNotice = (cwd: string, pane: string | null, number: number, title: string, branch: string, note: string) => {
-  if (!pane || mergeNotices.some((n) => n.cwd === cwd && !n.kind && n.number === number)) return;
-  saveMergeNotices([...mergeNotices, { pane, cwd, number, title, branch, ...(note ? { note } : {}), at: Date.now() }]);
+// Called by both the Merge button and the pull request list, for the session `to`; one outside tmux
+// gets no notice. `repo` is the pull request's folder, named in the notice, when the project has more
+// than one. `note` is what the clean-up left undone, empty if nothing.
+const queueMergeNotice = (
+  to: { cwd: string; pane: string | null },
+  repo: string | undefined,
+  number: number,
+  title: string,
+  branch: string,
+  note: string,
+) => {
+  const { cwd, pane } = to;
+  if (!pane || mergeNotices.some((n) => n.cwd === cwd && !n.kind && n.repo === repo && n.number === number)) return;
+  saveMergeNotices([...mergeNotices, { pane, cwd, ...(repo ? { repo } : {}), number, title, branch, ...(note ? { note } : {}), at: Date.now() }]);
+};
+// A one-line notice for a running Orchestrator; one outside tmux gets none.
+const queueTextNotice = (to: Session | undefined, text: string) => {
+  if (to?.tmuxPane) saveMergeNotices([...mergeNotices, { kind: "text", pane: to.tmuxPane, cwd: to.cwd, text, at: Date.now() }]);
 };
 // On a flip of the toggle, for each of the project's sessions in tmux. A session holds at most one
 // unsent quality notice, and it always says the opposite of what the session was last told (or of the
@@ -1185,7 +1207,8 @@ function mergeNoticesDue(queue: Notice[], sessions: Session[], asked: number, no
 }
 
 const mergeNoticeText = (ns: MergeNotice[]) => {
-  const pr = (n: MergeNotice) => `#${n.number} (${n.title}, branch ${n.branch})`;
+  const ref = (n: MergeNotice) => `${n.repo ? `${baseName(n.repo)} ` : ""}#${n.number}`;
+  const pr = (n: MergeNotice) => `${ref(n)} (${n.title}, branch ${n.branch})`;
   const one = ns.length === 1;
   // A pull request whose clean-up left something gets the app's note instead of the claim that all was removed.
   const done = ns.every((n) => !n.note)
@@ -1193,10 +1216,10 @@ const mergeNoticeText = (ns: MergeNotice[]) => {
     : ns
         .map((n) =>
           !n.note
-            ? `The Harness app has removed the branch and working tree of #${n.number}.`
+            ? `The Harness app has removed the branch and working tree of ${ref(n)}.`
             : one
               ? `The app's clean-up reported: ${n.note}`
-              : `For #${n.number}, the app's clean-up reported: ${n.note}`,
+              : `For ${ref(n)}, the app's clean-up reported: ${n.note}`,
         )
         .join(" ");
   return `${one ? "Pull request" : "Pull requests"} ${ns.map(pr).join("; ")} ${one ? "was" : "were"} merged. ${done} Do the rest of your clean-up after a merge now: shut down the ${one ? "sub-agent kept for that pull request" : "sub-agents kept for those pull requests"}, then bring your other open pull requests up to date with the default branch.`;
@@ -1214,7 +1237,7 @@ const getProductionBullets = () =>
     },
   ));
 
-// Merge notices and a quality notice for the same pane go as one message.
+// Merge notices, a quality notice and added folders or sessions for the same pane go as one message.
 async function noticeText(ns: Notice[]) {
   const merges = ns.filter((n): n is MergeNotice => !n.kind);
   const quality = ns.find((n) => n.kind === "quality");
@@ -1225,13 +1248,14 @@ async function noticeText(ns: Notice[]) {
       : quality.production
         ? `This project is now in Production mode. From now on, follow these rules for everything new you build:\n${await getProductionBullets()}`
         : "This project is back in Prototype mode. The Production quality rules no longer apply.",
+    ...ns.flatMap((n) => (n.kind === "text" ? [n.text] : [])),
   ]
     .filter(Boolean)
     .join("\n\n");
 }
 
 // Run with each sessions poll that answered. A notice whose session is gone is dropped; one whose
-// send failed is kept for a later poll. A sent quality notice is dropped, as nothing checks it again.
+// send failed is kept for a later poll. A sent quality or text notice is dropped, as nothing checks it again.
 function sendMergeNotices(sessions: Session[], asked: number) {
   for (const s of sessions) if (s.working && s.tmuxPane && (mergeNoticeHolds.get(s.tmuxPane) ?? Infinity) < asked) mergeNoticeHolds.delete(s.tmuxPane);
   const now = Date.now();
@@ -1249,12 +1273,56 @@ function sendMergeNotices(sessions: Session[], asked: number) {
 
 const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
-// Slides open under the selected session: its agents, the pull requests of the repository at its
-// folder, the Markdown and CLAUDE.md files of the folder, then the repository's branches (less
-// those with an open pull request) and linked working trees.
+// A pull request with the folder of the repository it belongs to; numbers repeat across repositories.
+type FolderPr = PullRequest & { cwd: string };
+const prKey = (p: FolderPr) => `${p.cwd}#${p.number}`;
+
+// usePoll for several folders at once: each folder's last answer under its path, fetch starts summed,
+// busy while any call is in flight.
+function usePolls<T>(cmd: string, cwds: string[], open: boolean, ms: number) {
+  const [results, setResults] = useState<Record<string, T | string>>({});
+  const [fetches, setFetches] = useState(0);
+  const [inFlight, setInFlight] = useState(0);
+  const key = cwds.join("\n");
+  useEffect(() => {
+    if (!open) return;
+    let stopped = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    for (const cwd of key ? key.split("\n") : []) {
+      const load = () => {
+        setFetches((n) => n + 1);
+        setInFlight((n) => n + 1);
+        invoke<T>(cmd, { cwd })
+          .then(
+            (r) => !stopped && setResults((m) => ({ ...m, [cwd]: r })),
+            (e) => !stopped && setResults((m) => ({ ...m, [cwd]: String(e) })),
+          )
+          .then(() => {
+            if (stopped) return;
+            setInFlight((n) => n - 1);
+            timers.push(setTimeout(load, ms));
+          });
+      };
+      load();
+    }
+    return () => {
+      stopped = true;
+      timers.forEach(clearTimeout);
+      setInFlight(0);
+    };
+  }, [cmd, key, open, ms]);
+  return [results, fetches, inFlight > 0] as const;
+}
+
+// Slides open under the selected session: its agents, the project's folders (for its Orchestrator),
+// then, merged across `cwds`, the pull requests of their repositories, their Markdown and CLAUDE.md
+// files, the repositories' branches (less those with an open pull request) and linked working trees.
+// With more than one folder each row starts with its repository's folder name.
 function SessionPanel({
   session,
   rowKey,
+  folders,
+  cwds,
   open,
   showClosed,
   worktreePrsOnly,
@@ -1265,6 +1333,9 @@ function SessionPanel({
 }: {
   session: Session;
   rowKey: string;
+  // The project's folders, listed for its Orchestrator.
+  folders?: string[];
+  cwds: string[];
   open: boolean;
   showClosed: boolean;
   worktreePrsOnly: boolean;
@@ -1273,65 +1344,95 @@ function SessionPanel({
   view: View | null;
   onView: (v: View) => void;
 }) {
-  const [repo, repoFetches, repoBusy] = usePoll<Repo>("git_repo", session.cwd, open, 5000);
-  // shortcut: one GitHub API call per open panel every 5 s (~720/hour of gh's 5000/hour limit);
-  // if that ever matters, use a longer interval or webhooks. The checks rollup makes each answer
-  // larger (every check of every open pull request) and slower in busy repositories, not more calls.
-  // The cached list shows at once; a fresh fetch starts on every opening and then every 5 s.
-  const prs = prCache.get(session.cwd);
-  const [prsError, setPrsError] = useState<string | null>(null);
+  const multi = cwds.length > 1;
+  const pre = (cwd: string) => (multi ? `${baseName(cwd)} ` : "");
+  const [repos, repoFetches, repoBusy] = usePolls<Repo>("git_repo", cwds, open, 5000);
+  const repoList = cwds.flatMap((cwd) => {
+    const r = repos[cwd];
+    return r && typeof r === "object" ? [{ cwd, ...r }] : [];
+  });
+  const repoErrors = cwds.flatMap((cwd) => {
+    const r = repos[cwd];
+    return typeof r === "string" ? [`${pre(cwd)}${r}`] : [];
+  });
+  // shortcut: one GitHub API call per folder of an open panel every 5 s (~720/hour each of gh's
+  // 5000/hour limit); if that ever matters, use a longer interval or webhooks. The checks rollup makes
+  // each answer larger (every check of every open pull request) and slower in busy repositories, not
+  // more calls. The cached lists show at once; fresh fetches start on every opening and then every 5 s.
+  const loaded = cwds.filter((cwd) => prCache.has(cwd));
+  // shortcut: one folder's pull requests after another's, in folder order; sort by date if the first five should mix them.
+  const prs: FolderPr[] | undefined = loaded.length ? loaded.flatMap((cwd) => prCache.get(cwd)!.map((p) => ({ ...p, cwd }))) : undefined;
+  const [prsErrors, setPrsErrors] = useState<Record<string, string>>({});
   const [prsFetch, setPrsFetch] = useState(0);
-  const [prsBusy, setPrsBusy] = useState(false);
+  const [prsInFlight, setPrsInFlight] = useState(0);
+  const cwdsKey = cwds.join("\n");
   useEffect(() => {
     if (!open) return;
-    const cwd = session.cwd;
-    const pane = session.tmuxPane;
+    const to = { cwd: session.cwd, pane: session.tmuxPane };
+    const list = cwdsKey ? cwdsKey.split("\n") : [];
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    setPrsError(null);
-    const load = () => {
-      setPrsFetch((n) => n + 1);
-      setPrsBusy(true);
-      invoke<PullRequest[]>("pull_requests", { cwd })
-        // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
-        .then(
-          (r) => {
-            // A pull request gone from the list may have been merged elsewhere: tidy up after it as the
-            // Merge button does. The cached list survives a restart, so a merge while the app was closed
-            // is cleaned up on the folder's first fetch. shortcut: only for pull requests in the last list
-            // stored for the folder, and only once a panel for it is fetching; a merge from the app's own
-            // button also comes through here once and finds nothing left.
-            for (const old of prCache.get(cwd) ?? []) {
-              if (r.some((p) => p.number === old.number)) continue;
-              // null: not merged (closed), so no notice.
-              invoke<string | null>("clean_up_merged", { cwd, number: old.number }).then((note) => {
-                if (note !== null) queueMergeNotice(cwd, pane, old.number, old.title, old.headRefName, note);
-              },
-                (e) => !stopped && setPrsError(String(e)),
-              );
-            }
-            prCache.set(cwd, r);
-            try {
-              localStorage.setItem(PR_CACHE_KEY, JSON.stringify(Object.fromEntries(prCache)));
-            } catch {}
-            if (!stopped) setPrsError(null);
-          },
-          (e) => !stopped && setPrsError(String(e)),
-        )
-        .then(() => {
-          if (stopped) return;
-          setPrsBusy(false);
-          timer = setTimeout(load, 5000);
-        });
-    };
-    load();
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const setError = (cwd: string, e: string | null) =>
+      setPrsErrors((m) => {
+        const next = { ...m };
+        if (e === null) delete next[cwd];
+        else next[cwd] = e;
+        return next;
+      });
+    setPrsErrors({});
+    for (const cwd of list) {
+      const load = () => {
+        setPrsFetch((n) => n + 1);
+        setPrsInFlight((n) => n + 1);
+        invoke<PullRequest[]>("pull_requests", { cwd })
+          // A late answer still updates its own folder's entry; `stopped` keeps it off the new folder's screen.
+          .then(
+            (r) => {
+              // A pull request gone from the list may have been merged elsewhere: tidy up after it as the
+              // Merge button does. The cached list survives a restart, so a merge while the app was closed
+              // is cleaned up on the folder's first fetch. shortcut: only for pull requests in the last list
+              // stored for the folder, and only once a panel for it is fetching; a merge from the app's own
+              // button also comes through here once and finds nothing left.
+              for (const old of prCache.get(cwd) ?? []) {
+                if (r.some((p) => p.number === old.number)) continue;
+                // null: not merged (closed), so no notice.
+                invoke<string | null>("clean_up_merged", { cwd, number: old.number }).then(
+                  (note) => {
+                    if (note !== null) queueMergeNotice(to, list.length > 1 ? cwd : undefined, old.number, old.title, old.headRefName, note);
+                  },
+                  (e) => !stopped && setError(cwd, String(e)),
+                );
+              }
+              prCache.set(cwd, r);
+              try {
+                localStorage.setItem(PR_CACHE_KEY, JSON.stringify(Object.fromEntries(prCache)));
+              } catch {}
+              if (!stopped) setError(cwd, null);
+            },
+            (e) => !stopped && setError(cwd, String(e)),
+          )
+          .then(() => {
+            if (stopped) return;
+            setPrsInFlight((n) => n - 1);
+            timers.push(setTimeout(load, 5000));
+          });
+      };
+      load();
+    }
     return () => {
       stopped = true;
-      clearTimeout(timer);
-      setPrsBusy(false);
+      timers.forEach(clearTimeout);
+      setPrsInFlight(0);
     };
-  }, [session.cwd, open]);
-  const [files, filesFetches, filesBusy] = usePoll<{ label: string; path: string }[]>("markdown_files", session.cwd, open, 5000);
+  }, [cwdsKey, open]);
+  const [filesBy, filesFetches, filesBusy] = usePolls<{ label: string; path: string }[]>("markdown_files", cwds, open, 5000);
+  // The global CLAUDE.md is in every folder's list: it is listed once, with no folder name.
+  const files = cwds
+    .flatMap((cwd) => {
+      const f = filesBy[cwd];
+      return Array.isArray(f) ? f.map((e) => ({ ...e, cwd, label: e.path.startsWith(cwd + "/") ? `${pre(cwd)}${e.label}` : e.label })) : [];
+    })
+    .filter((f, i, all) => all.findIndex((g) => g.path === f.path) === i);
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
   const row = (key: string | number, label: ReactNode, title?: string, className = "item", mark?: ReactNode) => (
     <li key={key} className={className} title={title}>
@@ -1341,28 +1442,42 @@ function SessionPanel({
   );
   // Searched once a minute, not with every pull request fetch: each search costs a point of GitHub's
   // GraphQL budget, and that list already polls every 5 s.
-  const [commented] = usePoll<number[]>("commented_pull_requests", session.cwd, open, 60000);
-  const commentedOn = (p: PullRequest) => Array.isArray(commented) && commented.includes(p.number);
+  const [commented] = usePolls<number[]>("commented_pull_requests", cwds, open, 60000);
+  const commentedOn = (p: FolderPr) => {
+    const c = commented[p.cwd];
+    return Array.isArray(c) && c.includes(p.number);
+  };
+  const isOpen = (p: FolderPr) => view?.session === rowKey && view.pr === p.number && view.cwd === p.cwd;
+  // A branch in its own repository, as working trees and pull requests are matched by both.
+  const at = (cwd: string, branch: string | null) => `${cwd}\n${branch}`;
   // With the option on, only pull requests I am involved in (author, reviewer, commenter, or branch checked
   // out in a linked working tree), plus the open one, until "Show all" appends the others;
-  // unfiltered until the repository loads. The Branches group still uses the full list.
+  // unfiltered until a repository loads. The Branches group still uses the full list.
   const [prsAll, setPrsAll] = useState(false);
-  const trees = worktreePrsOnly && repo && typeof repo !== "string" ? repo.worktrees.map((w) => w.branch) : null;
+  const trees = worktreePrsOnly && repoList.length ? repoList.flatMap((r) => r.worktrees.map((w) => at(r.cwd, w.branch))) : null;
   const involvedPrs =
     prs && trees
-      ? prs.filter(
-          (p) => p.involved !== false || commentedOn(p) || trees.includes(p.headRefName) || (view?.session === rowKey && view.pr === p.number),
-        )
+      ? prs.filter((p) => p.involved !== false || commentedOn(p) || trees.includes(at(p.cwd, p.headRefName)) || isOpen(p))
       : prs;
   const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
   const shownPrs = prsAll && involvedPrs ? [...involvedPrs, ...otherPrs] : involvedPrs;
-  // Branches of linked working trees (never the main folder) that a working sub-agent last named.
-  const agentBranches = (repo && typeof repo !== "string" ? repo.worktrees : [])
-    .filter((w) => w.path !== session.cwd)
-    .filter((w) => session.agents.some((a) => a.working && !a.closed && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))))
-    .map((w) => w.branch);
+  // Pull requests of different repositories on the same branch sit together under that branch's name.
+  const shared = (p: FolderPr) => multi && !!shownPrs?.some((q) => q.cwd !== p.cwd && q.headRefName === p.headRefName);
+  const orderedPrs = shownPrs?.flatMap((p, _, all) => {
+    if (!shared(p)) return [p];
+    const group = all.filter((q) => q.headRefName === p.headRefName);
+    return group[0] === p ? group : [];
+  });
+  // Branches of linked working trees (never a repository's own folder) that a working sub-agent last named.
+  const agentBranches = repoList.flatMap((r) =>
+    r.worktrees
+      .filter((w) => w.path !== r.cwd)
+      .filter((w) => session.agents.some((a) => a.working && !a.closed && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))))
+      .map((w) => at(r.cwd, w.branch)),
+  );
+  const agentOn = (p: FolderPr) => agentBranches.includes(at(p.cwd, p.headRefName));
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
-  const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentBranches.includes(p.headRefName));
+  const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentOn(p));
   const [prsExpanded, setPrsExpanded] = useState(false);
   // Leaving the session (another session, another project, or folding this one) folds the list back.
   useEffect(() => {
@@ -1371,9 +1486,9 @@ function SessionPanel({
     setPrsAll(false);
   }, [open]);
   // The selected pull request stays visible even when it is past the first few.
-  const selectedHidden =
-    !!shownPrs && view?.session === rowKey && shownPrs.findIndex((p) => p.number === view.pr) >= PR_ROWS;
+  const selectedHidden = !!orderedPrs && orderedPrs.findIndex(isOpen) >= PR_ROWS;
   const showAllPrs = prsExpanded || selectedHidden;
+  const visiblePrs = orderedPrs && (showAllPrs ? orderedPrs : orderedPrs.slice(0, PR_ROWS));
 
   return (
     <div className="slide" data-open={open} inert={!open}>
@@ -1391,31 +1506,49 @@ function SessionPanel({
             ))}
           </ul>
         </Group>
-        {repo === null || typeof repo === "string" ? (
-          <p className="muted">{repo ?? "Loading…"}</p>
+        {!!folders?.length && (
+          <Group text="Folders" icon={<TreeIcon />} fetches={0} busy={false}>
+            <ul>{folders.map((f) => row(f, baseName(f), f, "item tree"))}</ul>
+          </Group>
+        )}
+        {repoList.length === 0 ? (
+          <p className="muted">{repoErrors.length ? repoErrors.join(" ") : "Loading…"}</p>
         ) : (
-          <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsBusy}>
-            {prsError && <p className="muted">{prsError}</p>}
-            {shownPrs && (
+          <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsInFlight > 0}>
+            {repoErrors.map((e) => (
+              <p key={e} className="muted">{e}</p>
+            ))}
+            {Object.entries(prsErrors).map(([cwd, e]) => (
+              <p key={cwd} className="muted">{`${pre(cwd)}${e}`}</p>
+            ))}
+            {shownPrs && visiblePrs && (
               <ul>
-                {(showAllPrs ? shownPrs : shownPrs.slice(0, PR_ROWS)).map((p) => (
-                  <li key={p.number} title={p.title}>
+                {visiblePrs.flatMap((p, i) => [
+                  ...(shared(p) && visiblePrs[i - 1]?.headRefName !== p.headRefName
+                    ? [
+                        <li key={`branch:${p.headRefName}`} className="item muted pr-branch" title={p.headRefName}>
+                          {markGap && <span className="mark" />}
+                          <span className="label">{p.headRefName}</span>
+                        </li>,
+                      ]
+                    : []),
+                  <li key={prKey(p)} title={p.title}>
                     <button
                       className="item pr"
-                      aria-current={view?.session === rowKey && view.pr === p.number ? "true" : undefined}
-                      onClick={() => onView({ session: rowKey, pr: p.number })}
+                      aria-current={isOpen(p) ? "true" : undefined}
+                      onClick={() => onView({ session: rowKey, pr: p.number, cwd: p.cwd })}
                     >
-                      {agentBranches.includes(p.headRefName) && p.checks.state !== "pending" ? (
+                      {agentOn(p) && p.checks.state !== "pending" ? (
                         <span className="spinner" role="img" aria-label="A sub-agent is working on this" title="A sub-agent is working on this" />
                       ) : (
                         <ChecksMark checks={p.checks} gap={markGap} />
                       )}
-                      <span className="label">{`#${p.number} ${p.title}`}</span>
+                      <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
                       {p.reviewer && <ReviewIcon />}
                       {commentedOn(p) && <CommentIcon />}
                     </button>
-                  </li>
-                ))}
+                  </li>,
+                ])}
                 {(shownPrs.length > PR_ROWS || prsAll) && (
                   <li>
                     <button
@@ -1451,7 +1584,7 @@ function SessionPanel({
             )}
           </Group>
         )}
-        {Array.isArray(files) && files.length > 0 && (
+        {files.length > 0 && (
           <Group text="Important files" icon={<FileIcon />} fetches={filesFetches} busy={filesBusy}>
             <ul>
               {files.map((f) => (
@@ -1459,7 +1592,7 @@ function SessionPanel({
                   <button
                     className="item file"
                     aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
-                    onClick={() => onView({ session: rowKey, file: f.path, label: f.label })}
+                    onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd })}
                   >
                     <span className="label">{f.label}</span>
                   </button>
@@ -1468,20 +1601,22 @@ function SessionPanel({
             </ul>
           </Group>
         )}
-        {repo !== null && typeof repo !== "string" && (
+        {repoList.length > 0 && (
           <>
             <Group text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy}>
               <ul>
-                {repo.branches
-                  // The pull request row stands for its branch; while pull requests load or fail, all branches show.
-                  // shortcut: a pull request from a fork with the same branch name also hides the local branch.
-                  .filter((b) => !prs || !prs.some((p) => p.headRefName === b.name))
-                  .map((b) => row(b.name, b.name, b.name, "item branch"))}
+                {repoList.flatMap((r) =>
+                  r.branches
+                    // The pull request row stands for its branch; while pull requests load or fail, all branches show.
+                    // shortcut: a pull request from a fork with the same branch name also hides the local branch.
+                    .filter((b) => !prCache.get(r.cwd)?.some((p) => p.headRefName === b.name))
+                    .map((b) => row(at(r.cwd, b.name), `${pre(r.cwd)}${b.name}`, b.name, "item branch")),
+                )}
               </ul>
             </Group>
             <Group text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy}>
               <ul>
-                {repo.worktrees.map((w) => row(w.path, w.path.split("/").pop() || w.path, w.path, "item tree"))}
+                {repoList.flatMap((r) => r.worktrees.map((w) => row(w.path, `${pre(r.cwd)}${baseName(w.path)}`, w.path, "item tree")))}
               </ul>
             </Group>
           </>
@@ -1960,7 +2095,7 @@ The instructions are everything between the BEGIN and END lines:
 ${text}
 ----- END INSTRUCTIONS -----`;
 
-// `orchestrators`: the project's folders whose Claude Code session runs in a tmux pane.
+// `orchestrators`: each of the project's folders with the pane of its Orchestrator, while that runs in tmux.
 function ProjectSettingsDialog({
   project,
   orchestrators,
@@ -2044,7 +2179,7 @@ function ProjectSettingsDialog({
             value={settings?.instructions ?? ""}
             onChange={(e) => settings && setSettings({ ...settings, instructions: e.target.value })}
           />
-          {orchestrators.length === 0 && <p className="muted">Start an Orchestrator in this project to move the text.</p>}
+          {orchestrators.length === 0 && <p className="muted">Start the Orchestrator of this project to move the text.</p>}
           <p className="muted" role="status">
             {moved && "Sent to the Orchestrator. It will open a pull request that adds this to CLAUDE.md."}
           </p>
@@ -2184,7 +2319,7 @@ function ProjectRow({
   onConnect,
   onAddCloud,
   onSettings,
-  onStartFolder,
+  onStart,
   showClosed,
   worktreePrsOnly,
   sessionsFetches,
@@ -2211,7 +2346,7 @@ function ProjectRow({
   onConnect: () => void;
   onAddCloud: () => void;
   onSettings: () => void;
-  onStartFolder: (path: string) => Promise<string | null>;
+  onStart: () => Promise<string | null>;
   showClosed: boolean;
   worktreePrsOnly: boolean;
   sessionsFetches: number;
@@ -2224,7 +2359,7 @@ function ProjectRow({
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [folderError, setFolderError] = useState<{ path: string; message: string } | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   // The view whose session panel the user hid; any new view (a later click) shows it again.
   const [hidden, setHidden] = useState<View | null>(null);
@@ -2295,11 +2430,10 @@ function ProjectRow({
     setError(await onAddFolder());
   }
 
-  async function start(path: string) {
+  async function start() {
     setStarting(true);
-    const message = await onStartFolder(path);
+    setStartError(await onStart());
     setStarting(false);
-    setFolderError(message ? { path, message } : null);
   }
 
   return (
@@ -2510,14 +2644,17 @@ function ProjectRow({
         <ul className="sessions">
           {rows.map((r) => {
             const s = r.session;
-            const name =
-              r.folder && s ? "Orchestrator" : s?.name ?? (r.folder ? baseName(r.folder.path) : r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
-            const errorFor = r.folder && folderError?.path === r.folder.path ? folderError.message : null;
+            const name = r.orchestrator
+              ? "Orchestrator"
+              : r.old
+                ? `${baseName(r.old.path)} (old Orchestrator)`
+                : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
+            const errorFor = r.orchestrator ? startError : null;
             const open = !!s && view?.session === r.key && hidden !== view;
             const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined;
             return (
               <li key={r.key}>
-                <div className="row-line" title={(r.folder ?? r.cloud)?.path || undefined}>
+                <div className="row-line" title={(r.old ?? r.cloud)?.path || undefined}>
                   <AgentLine
                     name={name}
                     working={!!s?.working}
@@ -2527,15 +2664,9 @@ function ProjectRow({
                     selected={selected}
                     expanded={s ? open : undefined}
                     onSelect={() => (open && selected ? setHidden(view) : onView({ session: r.key }))}
-                    icon={r.folder && s && <span className="sr-only">, {baseName(r.folder.path)}</span>}
                   />
-                  {r.folder && !r.tmux && (
-                    <button
-                      className="start"
-                      aria-label={`Start Claude Code in ${baseName(r.folder.path)}`}
-                      disabled={starting}
-                      onClick={() => start(r.folder!.path)}
-                    >
+                  {r.orchestrator && !r.tmux && (
+                    <button className="start" aria-label="Start the Orchestrator" disabled={starting} onClick={start}>
                       start
                     </button>
                   )}
@@ -2545,6 +2676,8 @@ function ProjectRow({
                   <SessionPanel
                     session={s}
                     rowKey={r.key}
+                    folders={r.orchestrator ? project.folders.map((f) => f.path) : undefined}
+                    cwds={r.cwds}
                     open={open}
                     showClosed={showClosed}
                     worktreePrsOnly={worktreePrsOnly}
@@ -2574,7 +2707,7 @@ function ProjectRow({
 // Each holds the ids of the projects with that "…" menu option turned on.
 const SHOW_CLOSED_KEY = "showClosed";
 const WORKTREE_PRS_KEY = "worktreePrsOnly";
-// Read by start_folder (Production rules) and the 💪 on the project heading.
+// Read by start_orchestrator (Production rules) and the 💪 on the project heading.
 const PRODUCTION_QUALITY_KEY = "productionQuality";
 
 function readIds(key: string): string[] {
@@ -2594,7 +2727,11 @@ function readSelection(): { project: string | null; view: View | null } {
     const s = JSON.parse(localStorage.getItem(SELECTION_KEY) ?? "null");
     return {
       project: typeof s?.project === "string" ? s.project : null,
-      view: typeof s?.view?.session === "string" ? s.view : null,
+      // A pull request or file saved by an older version, without its folder, is dropped.
+      view:
+        typeof s?.view?.session === "string" && ((s.view.pr === undefined && s.view.file === undefined) || typeof s.view.cwd === "string")
+          ? s.view
+          : null,
     };
   } catch {
     return { project: null, view: null };
@@ -2665,7 +2802,7 @@ export default function App() {
     [],
   );
 
-  // Poll so the orb goes out when a linked session ends, and a folder's start button returns when its tmux session does.
+  // Poll so the orb goes out when a linked session ends, and the Orchestrator's start button returns when its tmux session does.
   useEffect(() => {
     const refresh = () => {
       loadSessions();
@@ -2720,14 +2857,14 @@ export default function App() {
     setCreating(false);
   }
 
-  // Starts Claude Code in the folder, then shows its terminal straight away, before Claude Code has
+  // Starts the project's Orchestrator, then shows its terminal straight away, before Claude Code has
   // written the session record that sessions are otherwise found by.
-  async function startFolder(p: Project, path: string): Promise<string | null> {
+  async function startOrchestrator(p: Project): Promise<string | null> {
     try {
-      await invoke<string>("start_folder", { id: p.id, path, production: productionQuality.includes(p.id) });
+      await invoke<string>("start_orchestrator", { id: p.id, production: productionQuality.includes(p.id) });
       await Promise.all([load(), loadTmux()]);
       setSelectedId(p.id);
-      setView({ session: `folder:${path}` });
+      setView({ session: "orchestrator" });
       return null;
     } catch (e) {
       return String(e);
@@ -2763,11 +2900,20 @@ export default function App() {
     }
   }
 
-  // Adds the folder to the project and starts Claude Code in it; a folder already there is left alone.
+  // Adds the folder to the project and tells its running Orchestrator, or starts the Orchestrator,
+  // which then gets the folder with the others; a folder already there is left alone.
+  // `/add-dir` is not typed: it asks whether to remember the folder, and typing could answer that.
   async function addPath(p: Project, path: string): Promise<string | null> {
     const added = await invoke<boolean>("add_folder", { id: p.id, path });
     await load();
-    return added ? await startFolder(p, path) : null;
+    if (!added) return null;
+    const o = orchestrator(p);
+    if (!o.tmux) return await startOrchestrator(p);
+    queueTextNotice(
+      o.session,
+      `The user added the folder ${path} to this project. It becomes one of your working directories the next time the Orchestrator is started; until then, use its full path.`,
+    );
+    return null;
   }
 
   function closeDialog() {
@@ -2785,30 +2931,43 @@ export default function App() {
   const archived = projects.filter((p) => p.archived);
   const selected = active.find((p) => p.id === selectedId);
   const dialogProject = active.find((p) => p.id === dialog?.id);
-  // Folders first, then running cloud sessions, then hand-linked running sessions. A folder whose own tmux session is running
-  // matches the Claude session in that tmux session; otherwise it matches a session whose folder
-  // is the same path. A session matched to a folder is not listed again.
+  // The Orchestrator first, then Orchestrators an older version started per folder while they run,
+  // then running cloud sessions, then hand-linked running sessions. A row whose tmux session is
+  // running matches the Claude session in it; an Orchestrator that is not matches a session in the
+  // project's first folder. A session matched to a row is not listed again.
   function projectRows(p: Project): Row[] {
     const claimed = new Set<Session>();
-    const folders = p.folders.map((f): Row => {
-      const alive = f.tmux_session && tmuxSessions.includes(f.tmux_session) ? f.tmux_session : null;
-      const session = sessions.find((s) => !claimed.has(s) && (alive ? s.tmuxSession === alive : s.cwd === f.path));
+    const claim = (match: (s: Session) => boolean) => {
+      const session = sessions.find((s) => !claimed.has(s) && match(s));
       if (session) claimed.add(session);
-      return { key: `folder:${f.path}`, folder: f, session, tmux: alive ?? session?.tmuxSession ?? null };
+      return session;
+    };
+    const live = (t: string | null) => (t && tmuxSessions.includes(t) ? t : null);
+    // An old session's name may since have been taken by an Orchestrator of this version.
+    const old = p.folders.flatMap((f): Row[] => {
+      const alive = live(f.tmux_session);
+      if (!alive || projects.some((q) => q.tmux_session === alive)) return [];
+      return [{ key: `old:${alive}`, old: f, session: claim((s) => s.tmuxSession === alive), tmux: alive, cwds: [f.path] }];
     });
+    const alive = live(p.tmux_session);
+    const session = claim((s) => (alive ? s.tmuxSession === alive : s.cwd === p.folders[0]?.path));
+    const cwds = p.folders.length ? p.folders.map((f) => f.path) : session ? [session.cwd] : [];
+    const own: Row = { key: "orchestrator", orchestrator: true, session, tmux: alive ?? session?.tmuxSession ?? null, cwds };
     const cloud = p.cloud_sessions
-      .filter((c) => c.tmux_session && tmuxSessions.includes(c.tmux_session))
-      .map((c): Row => ({ key: `cloud:${c.tmux_session}`, cloud: c, tmux: c.tmux_session }));
+      .filter((c) => live(c.tmux_session))
+      .map((c): Row => ({ key: `cloud:${c.tmux_session}`, cloud: c, tmux: c.tmux_session, cwds: [] }));
     const linked = sessions
       .filter((s) => !claimed.has(s) && p.session_ids.includes(s.bridgeSessionId))
-      .map((s): Row => ({ key: s.bridgeSessionId, session: s, tmux: s.tmuxSession }));
-    return [...folders, ...cloud, ...linked];
+      .map((s): Row => ({ key: s.bridgeSessionId, session: s, tmux: s.tmuxSession, cwds: [s.cwd] }));
+    return [own, ...old, ...cloud, ...linked];
   }
+  // Always the first row.
+  const orchestrator = (p: Project) => projectRows(p)[0];
   // Every sidebar project's folders, checked one after another every 5 minutes, from when the
   // projects have loaded, for an open Dependabot pull request; only the answer is kept, in memory.
   // The orb also reads an open session panel's own list, which it refreshes every 5 s.
   const sweepCwds = useRef<string[]>([]);
-  sweepCwds.current = [...new Set(active.flatMap((p) => projectRows(p).flatMap(rowCwds)))];
+  sweepCwds.current = [...new Set(active.flatMap((p) => projectRows(p).flatMap((r) => r.cwds)))];
   const projectsLoaded = projects.length > 0;
   useEffect(() => {
     if (!projectsLoaded) return;
@@ -2849,7 +3008,8 @@ export default function App() {
   }
 
   function paneContent() {
-    if (selected && projectRows(selected).length === 0) {
+    // Nothing in it: no folder, and no session running but perhaps the Orchestrator's row.
+    if (selected && !selected.folders.length && projectRows(selected).every((r) => r.orchestrator && !r.tmux)) {
       const a = adds(selected);
       const id = selected.id;
       return (
@@ -2877,24 +3037,30 @@ export default function App() {
       return (
         <FileView
           key={`${viewRow.key}/${view.file}`}
-          cwd={viewSession?.cwd ?? viewRow.folder?.path ?? ""}
+          cwd={view.cwd ?? viewSession?.cwd ?? viewRow.cwds[0] ?? ""}
           path={view.file}
           name={view.label ?? view.file}
           pane={viewSession?.tmuxPane ?? null}
         />
       );
     if (view?.pr !== undefined)
-      return viewSession ? (
-        <DiffView key={`${viewSession.cwd}#${view.pr}`} cwd={viewSession.cwd} number={view.pr} pane={viewSession.tmuxPane ?? null} />
+      return viewSession && view.cwd ? (
+        <DiffView
+          key={`${view.cwd}#${view.pr}`}
+          cwd={view.cwd}
+          number={view.pr}
+          to={{ cwd: viewSession.cwd, pane: viewSession.tmuxPane }}
+          multi={viewRow.cwds.length > 1}
+        />
       ) : (
-        <p className="muted">No session is running in this folder.</p>
+        <p className="muted">This session is not running.</p>
       );
     if (!view?.agent) {
       if (viewRow.tmux) return null;
       return viewSession ? (
         <p className="muted">This session is not running inside tmux, so it cannot be shown here.</p>
       ) : (
-        <p className="muted">No session is running in this folder.</p>
+        <p className="muted">This session is not running.</p>
       );
     }
     if (!viewSession) return <p className="muted">This sub-agent is no longer listed.</p>;
@@ -2939,7 +3105,7 @@ export default function App() {
               project={p}
               selected={p.id === selectedId}
               rows={projectRows(p)}
-              dependabot={projectRows(p).some((r) => rowCwds(r).some((c) => dependabotCwds.has(c) || !!prCache.get(c)?.some(isDependabot)))}
+              dependabot={projectRows(p).some((r) => r.cwds.some((c) => dependabotCwds.has(c) || !!prCache.get(c)?.some(isDependabot)))}
               onSelect={() => {
                 if (p.id === selectedId) return;
                 const first = projectRows(p)[0];
@@ -2959,7 +3125,7 @@ export default function App() {
               }
               {...adds(p)}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
-              onStartFolder={(path) => startFolder(p, path)}
+              onStart={() => startOrchestrator(p)}
               showClosed={showClosed.includes(p.id)}
               worktreePrsOnly={worktreePrs.includes(p.id)}
               sessionsFetches={sessionsFetches}
@@ -3021,7 +3187,14 @@ export default function App() {
             sessions={sessions}
             linked={dialogProject.session_ids}
             onToggle={(sessionId, connected) =>
-              mutate("set_project_session", { id: dialogProject.id, sessionId, connected })
+              mutate("set_project_session", { id: dialogProject.id, sessionId, connected }, () => {
+                const s = sessions.find((s) => s.bridgeSessionId === sessionId);
+                if (connected && s)
+                  queueTextNotice(
+                    orchestrator(dialogProject).session,
+                    `The user linked the session "${s.name ?? "Untitled session"}" in ${s.cwd} to this project.`,
+                  );
+              })
             }
             onClose={closeDialog}
           />
@@ -3039,9 +3212,10 @@ export default function App() {
         {dialog?.kind === "settings" && dialogProject && (
           <ProjectSettingsDialog
             project={dialogProject}
-            orchestrators={projectRows(dialogProject).flatMap((r) =>
-              r.folder && r.session?.tmuxPane ? [{ path: r.folder.path, pane: r.session.tmuxPane }] : [],
-            )}
+            orchestrators={dialogProject.folders.flatMap((f) => {
+              const pane = orchestrator(dialogProject).session?.tmuxPane;
+              return pane ? [{ path: f.path, pane }] : [];
+            })}
             onClose={closeDialog}
           />
         )}

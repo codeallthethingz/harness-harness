@@ -1,4 +1,4 @@
-//! Starting Claude Code in a folder inside a new tmux session, and listing tmux sessions. No Tauri.
+//! Starting a project's Orchestrator, or a cloud session, inside a new tmux session, and listing tmux sessions. No Tauri.
 //!
 //! shortcut: runs `tmux` and `claude` by name, so a bundled app started from Finder may not find a
 //! Homebrew install on its PATH; look them up in known locations if that bites.
@@ -67,6 +67,7 @@ This project is in Production mode. These rules apply to everything new you buil
 pub const DEFAULT_RULES: &str = r#"# How to work in this project
 
 You are the Orchestrator: the session the user talks to. You plan, decide, and hand work to sub-agents.
+You are the one Orchestrator for the whole project, and the project may hold several repositories; its folders are listed at the end of these rules.
 
 ## Models
 - Do coding work on Opus: writing, changing or refactoring code, and fixing bugs.
@@ -86,31 +87,32 @@ You are the Orchestrator: the session the user talks to. You plan, decide, and h
 
 ## Branches and pull requests
 - Never commit directly to the default branch, and never push to it. Make every change on a branch named for the task, created before the first edit.
+- A task that touches several repositories uses the same branch name in each of them, so the Harness app shows its pull requests together. Open one pull request per repository.
 - After the first commit, push the branch and open a pull request for it with `gh`. Tell the user the pull request's number.
 - Keep committing and pushing to the same branch as the work continues, so the pull request always shows the current state. Say when you consider the work done.
 - Do not merge the pull request; the user merges.
 - When starting new work, or when the user mentions merging, check the state of your open pull requests (`gh pr view <number> --json state,headRefOid`).
-- When a pull request's state is MERGED, clean up in this order: remove its working tree (see Working trees), delete its branch locally (`git branch -D <branch>`) and on the remote (`git push origin --delete <branch>`), then update the main checkout (`git fetch` and `git merge --ff-only` on the default branch), then shut down the sub-agent kept for that pull request. A squash merge hides the merge from `git branch --merged`, so the pull request's state is the test.
+- When a pull request's state is MERGED, clean up in this order: remove its working tree (see Working trees), delete its branch locally (`git branch -D <branch>`) and on the remote (`git push origin --delete <branch>`), then update that repository's main checkout (`git fetch` and `git merge --ff-only` on the default branch), then shut down the sub-agent kept for that pull request. A squash merge hides the merge from `git branch --merged`, so the pull request's state is the test.
 - Before deleting, compare the branch tip with the pull request's `headRefOid`. If the branch has commits that are not in the merged pull request, leave it and tell the user.
 - The Harness app may type a line saying a pull request was merged and that it has already removed the branch and working tree. Treat it as the user telling you about the merge: check the state with `gh pr view`, skip the clean-up steps already done, and do the rest (shut down the sub-agent kept for that pull request, then update your other open pull requests).
 - When a pull request is closed without merging, shut down the sub-agent kept for it.
 - Never delete the default branch, or a branch whose pull request is open or was closed without merging, unless the user says to.
 - If a deletion is refused, for example by a permission check, tell the user the exact command to run; do not try another way.
-- After the clean-up, bring each of your other open pull requests up to date with the default branch. If a sub-agent is kept for the pull request, ask it to merge the default branch in, resolve any conflicts, run the project's checks again, and push. Otherwise do it yourself: in its working tree, `git fetch origin`, then `git merge origin/<default branch>` (merge, do not rebase, and never force push), then push.
+- After the clean-up, bring each of your other open pull requests up to date with its repository's default branch. If a sub-agent is kept for the pull request, ask it to merge the default branch in, resolve any conflicts, run the project's checks again, and push. Otherwise do it yourself: in its working tree, `git fetch origin`, then `git merge origin/<default branch>` (merge, do not rebase, and never force push), then push.
 - If your own merge has conflicts, have a new sub-agent resolve them, keeping the behaviour of both sides, run the project's checks again, and push. Tell the user which pull requests were updated and which had conflicts.
 - Skip a pull request a sub-agent is still working on; tell that sub-agent the default branch has moved, so it merges it in before it finishes.
 - Skip pull requests you did not open, unless the user says to.
 
 ## Working trees
-- The main checkout is the folder the Orchestrator was started in. Keep it on the default branch. From there, keep track of the task branches, their working trees and their pull requests.
+- Each repository's main checkout is its folder in the project's folder list; the first is the folder the Orchestrator was started in. Keep each on the default branch. From there, keep track of the task branches, their working trees and their pull requests.
 - By default, give each task a new branch and a new git working tree together, from the up-to-date default branch: `git fetch origin`, then `git worktree add -b <branch> <path> origin/<default branch>`. All work on the task, by the Orchestrator or a sub-agent, happens in that working tree.
-- Put working trees under `~/harness-harness/worktrees/<repository folder name>/<branch>`, where the repository folder name is the last part of the main checkout's path. Create the parent folders as needed; a `/` in the branch name may become a folder. Never put a working tree next to the repository or inside it.
+- Put working trees under `~/harness-harness/worktrees/<repository folder name>/<branch>`, where the repository folder name is the last part of that repository's main checkout path. Create the parent folders as needed; a `/` in the branch name may become a folder. Never put a working tree next to the repository or inside it.
 - A sub-agent's brief must give the working tree's path and tell it to work only there.
 - Install the dependencies in a new working tree (for example `npm ci`) before running checks there; a check that fails only for a missing install is not a failure to report.
-- For a small change, such as a small UI tweak, you may instead create the branch in the main checkout without a working tree. After its pull request merges, switch the main checkout back to the default branch and update it.
+- For a small change, such as a small UI tweak, you may instead create the branch in the repository's main checkout without a working tree. After its pull request merges, switch that main checkout back to the default branch and update it.
 - Remove a working tree after its pull request merges only if its work is complete: no uncommitted changes, no commits that are not in the merged pull request, and no other task still using it. Use `git worktree remove <path>`. Otherwise leave it and tell the user what is left.
 - Remove an abandoned working tree only when the user says to.
-- Never remove the main checkout, and never use `--force` to remove a working tree with uncommitted changes.
+- Never remove a main checkout, and never use `--force` to remove a working tree with uncommitted changes.
 
 ## Questions
 - When you need an answer from the user before you can go on, ask with the `AskUserQuestion` tool, not as a question in the text of your reply.
@@ -121,6 +123,15 @@ You are the Orchestrator: the session the user talks to. You plan, decide, and h
 ## Reporting
 - Say what was changed, what was checked and how, and what was not checked.
 "#;
+
+/// The end of the rules: the project's folders at start time, the first being where the Orchestrator starts.
+pub fn folders_rules(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return "## This project's folders\nThe project has no folders yet. You were started in the project's own folder.".into();
+    }
+    let list: Vec<String> = paths.iter().map(|p| format!("- {p}")).collect();
+    format!("## This project's folders\nYou were started in the first one.\n{}", list.join("\n"))
+}
 
 /// Writes `rules` to `file` in `dir`, replacing it, and returns its path; None when `rules` is
 /// empty, so no file is passed to Claude Code.
@@ -138,21 +149,54 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// A project's name as it appears in its Orchestrator's names: lowercased, each run of other
+/// characters than letters and digits turned into one `-`, no `-` at either end; `project` if
+/// nothing is left.
+pub fn slug(name: &str) -> String {
+    let mut s = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            s.push(c);
+        } else if !s.ends_with('-') {
+            s.push('-');
+        }
+    }
+    match s.trim_matches('-') {
+        "" => "project".into(),
+        t => t.to_string(),
+    }
+}
+
 /// Creates a detached tmux session in `folder` running the user's shell, types
-/// `claude --name Orchestrator --remote-control Orchestrator` into it (with `--model <model>` and
-/// `--append-system-prompt-file <rules_file>` when given), and returns the session's name:
-/// `harness-<folder name>`, with a number added if that name is taken.
-/// With `cloud`, types `claude --cloud <cloud>` instead, ignoring `model` and `rules_file`, and
-/// names the session `harness-cloud-<folder name>`;
+/// `claude --name <slug>-orchestrator --remote-control <slug>-orchestrator` into it (with
+/// `--model <model>`, `--append-system-prompt-file <rules_file>` and `--add-dir <add_dirs...>` when
+/// given), and returns the session's name: `harness-<slug>`, with a number added if that name is taken.
+/// With `cloud`, types `claude --cloud <cloud>` instead, ignoring `slug`, `add_dirs`, `model` and
+/// `rules_file`, and names the session `harness-cloud-<folder name>`;
 /// `cloud` is a task description, or the ID or claude.ai/code link of an existing cloud session.
-pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>, cloud: Option<&str>) -> Result<String, String> {
+pub fn start(
+    folder: &str,
+    slug: &str,
+    add_dirs: &[String],
+    model: Option<&str>,
+    rules_file: Option<&Path>,
+    cloud: Option<&str>,
+) -> Result<String, String> {
+    let name = shell_quote(&format!("{slug}-orchestrator"));
     // `--remote-control` takes an optional name, so it gets its value right after it, and nothing else can be read as one.
-    let mut command = String::from("claude --name Orchestrator --remote-control Orchestrator");
+    let mut command = format!("claude --name {name} --remote-control {name}");
     if let Some(m) = model.filter(|m| MODELS.contains(m)) {
         command += &format!(" --model {m}");
     }
     if let Some(f) = rules_file {
         command += &format!(" --append-system-prompt-file {}", shell_quote(&f.to_string_lossy()));
+    }
+    // `--add-dir` takes every word after it, so it comes last.
+    if !add_dirs.is_empty() {
+        command += " --add-dir";
+        for d in add_dirs {
+            command += &format!(" {}", shell_quote(d));
+        }
     }
     if let Some(text) = cloud.map(str::trim) {
         if text.is_empty() {
@@ -168,11 +212,13 @@ pub fn start(folder: &str, model: Option<&str>, rules_file: Option<&Path>, cloud
     if !path.is_dir() {
         return Err("This folder no longer exists.".into());
     }
-    let folder_name = path.file_name().unwrap_or_default().to_string_lossy();
-    // A cloud session gets its own prefix, so its name is never reused for a folder's own session.
-    let prefix = if cloud.is_some() { "harness-cloud" } else { "harness" };
+    // A cloud session gets its own prefix, so its name is never reused for an Orchestrator.
+    let base = match cloud {
+        Some(_) => format!("harness-cloud-{}", path.file_name().unwrap_or_default().to_string_lossy()),
+        None => format!("harness-{slug}"),
+    };
     // tmux reads `.` and `:` in a target as window and pane separators.
-    let base: String = format!("{prefix}-{folder_name}")
+    let base: String = base
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
