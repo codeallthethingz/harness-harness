@@ -2163,7 +2163,7 @@ li.muted,
   background: var(--error);
 }
 
-/* The phone's connection log (Offline.tsx): under "Why?" on the "Can't connect" screen, and in its own dialog. */
+/* The phone's connection log (Offline.tsx): under "Why?" on the "Can't connect" screen. */
 .connection-details {
   margin-top: 24px;
 }
@@ -2174,10 +2174,6 @@ li.muted,
   align-items: center;
   cursor: pointer;
   color: var(--accent);
-}
-
-.connection-log-dialog {
-  width: 640px;
 }
 
 .connection-log .settings-row {
