@@ -86,6 +86,8 @@ const MIGRATIONS: &[&str] = &[
         label TEXT NOT NULL,
         added_at TEXT NOT NULL
     );",
+    // A random id the phone's browser keeps, so a phone that subscribes again replaces its own row.
+    "ALTER TABLE push_subscriptions ADD COLUMN device TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
@@ -297,14 +299,18 @@ pub struct PushPhone {
     pub added_at: String,
 }
 
-/// Adds a subscription, or replaces the one with the same endpoint.
-pub fn add_push_subscription(conn: &Connection, endpoint: &str, p256dh: &str, auth: &str, label: &str) -> Result<(), String> {
-    conn.execute(
-        &format!("INSERT OR REPLACE INTO push_subscriptions (endpoint, p256dh, auth, label, added_at) VALUES (?1, ?2, ?3, ?4, {NOW})"),
-        params![endpoint, p256dh, auth, label],
+/// Adds a subscription, or replaces the one with the same endpoint, and any other the same `device` made.
+pub fn add_push_subscription(conn: &Connection, endpoint: &str, p256dh: &str, auth: &str, label: &str, device: Option<&str>) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    if let Some(d) = device {
+        tx.execute("DELETE FROM push_subscriptions WHERE device = ?1", [d]).map_err(err)?;
+    }
+    tx.execute(
+        &format!("INSERT OR REPLACE INTO push_subscriptions (endpoint, p256dh, auth, label, added_at, device) VALUES (?1, ?2, ?3, ?4, {NOW}, ?5)"),
+        params![endpoint, p256dh, auth, label, device],
     )
-    .map(drop)
-    .map_err(err)
+    .map_err(err)?;
+    tx.commit().map_err(err)
 }
 
 pub fn has_push_subscription(conn: &Connection, endpoint: &str) -> Result<bool, String> {
