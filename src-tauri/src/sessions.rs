@@ -38,6 +38,9 @@ pub struct Session {
     /// Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
     #[serde(skip_deserializing)]
     pub asking: bool,
+    /// While `asking`: the AskUserQuestion's first question, else the last line of the reply. Not sent to the page.
+    #[serde(skip)]
+    pub question: Option<String>,
     #[serde(skip_deserializing)]
     fable: bool,
     /// Live teammates, then unfinished in-process sub-agents, then those closed within the hour.
@@ -98,10 +101,11 @@ pub fn list(claude: &Path) -> Vec<Session> {
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working, asking) =
+                let (model, working, asking, question) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
                 s.working = working;
                 s.asking = asking;
+                s.question = question;
                 s.fable = is_fable(model.as_deref());
                 s.agents = teammates(claude, dir.as_deref(), id, s.pid, panes.as_ref()).unwrap_or_default();
                 let subagents = dir.and_then(|d| subagents(&d, id));
@@ -524,9 +528,9 @@ fn unwrap_pastes(text: &str) -> String {
     out
 }
 
-/// Model of the last assistant turn, and whether the session is mid-task, from the transcript.
-/// The session record's own `status` goes stale, so it is not used.
-fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool)> {
+/// Model of the last assistant turn, whether the session is mid-task, whether it is asking, and the question's text
+/// (see `Session::question`), from the transcript. The session record's own `status` goes stale, so it is not used.
+fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, Option<String>)> {
     let path = dir.join(format!("{id}.jsonl"));
     let recent = is_recent(&path, STALE);
     let mut lines = read_tail(&path)?;
@@ -569,7 +573,18 @@ fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool)>
             && (blocks.any(|b| b["type"] == "tool_use" && b["name"] == "AskUserQuestion")
                 || !working && last_text.is_some_and(ends_in_question))
     });
-    Some((model, working, asking))
+    let question = last_turn.filter(|_| asking).and_then(|v| {
+        let blocks = v["message"]["content"].as_array().into_iter().flatten();
+        let asked = blocks.clone().find(|b| b["type"] == "tool_use" && b["name"] == "AskUserQuestion");
+        asked
+            .and_then(|b| b["input"]["questions"][0]["question"].as_str())
+            .or_else(|| {
+                let text = blocks.filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).last()?;
+                text.lines().rev().find(|l| !l.trim().is_empty())
+            })
+            .map(String::from)
+    });
+    Some((model, working, asking, question))
 }
 
 /// Teammates whose pane is alive, plus those whose pane is gone and who closed within the hour.
