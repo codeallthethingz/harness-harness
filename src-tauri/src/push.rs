@@ -94,7 +94,7 @@ pub fn subscribe(c: &Connection, endpoint: &str, p256dh: &str, auth: &str, label
 }
 
 /// Sends `title`, `body` and `open` (what a tap opens, see notify::send) to every subscribed phone, on a thread of its
-/// own so the caller never waits. Nothing is sent, and nothing kept for later, while the user is at the Mac (`IN_USE`).
+/// own so the caller never waits. The phone shows only `body` (public/sw.js). Nothing is sent, and nothing kept for later, while the user is at the Mac (`IN_USE`).
 pub fn send(app: &AppHandle, title: &str, body: &str, open: &serde_json::Value) {
     if now().saturating_sub(LAST_INPUT.load(Ordering::Relaxed)) < IN_USE {
         return;
