@@ -1,4 +1,4 @@
-import { StrictMode, useSyncExternalStore } from "react";
+import { Component, type ErrorInfo, type ReactNode, StrictMode, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import Offline, { ConnectionBar } from "./Offline";
@@ -22,9 +22,34 @@ function Root() {
   );
 }
 
+// An exception while drawing would otherwise leave an empty window with no word of what went wrong.
+class Crash extends Component<{ children: ReactNode }, { error?: Error; stack?: string }> {
+  state: { error?: Error; stack?: string } = {};
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  componentDidCatch(_: Error, info: ErrorInfo) {
+    this.setState({ stack: info.componentStack ?? undefined });
+  }
+  render() {
+    const { error, stack } = this.state;
+    if (!error) return this.props.children;
+    return (
+      <main className="offline">
+        <h1>Harness stopped showing this window</h1>
+        <p>Something went wrong while drawing the page. Reload to try again; copy the text below if you report it.</p>
+        <pre style={{ userSelect: "text", whiteSpace: "pre-wrap", textAlign: "left" }}>{`${error.message}\n${stack ?? ""}`}</pre>
+        <button onClick={() => location.reload()}>Reload</button>
+      </main>
+    );
+  }
+}
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <Root />
+    <Crash>
+      <Root />
+    </Crash>
     {isRemote && (
       <>
         <ConnectionBar />
