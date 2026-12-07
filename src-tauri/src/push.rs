@@ -58,7 +58,7 @@ pub fn status(c: &Connection, endpoint: Option<&str>) -> Result<Status, String> 
 }
 
 /// Checks a subscription from the phone (input from the network) and saves it.
-pub fn subscribe(c: &Connection, endpoint: &str, p256dh: &str, auth: &str, label: &str) -> Result<(), String> {
+pub fn subscribe(c: &Connection, endpoint: &str, p256dh: &str, auth: &str, label: &str, device: Option<&str>) -> Result<(), String> {
     // No quote, backslash, space or control character: the endpoint goes into curl's configuration.
     let clean = !endpoint.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '"' || ch == '\\');
     if !endpoint.starts_with("https://") || endpoint.len() > 2048 || !clean {
@@ -73,8 +73,9 @@ pub fn subscribe(c: &Connection, endpoint: &str, p256dh: &str, auth: &str, label
         "" => "Phone",
         l => l,
     };
+    let device = device.filter(|d| (1..=100).contains(&d.len()));
     private_key(c)?;
-    db::add_push_subscription(c, endpoint, p256dh, auth, label)
+    db::add_push_subscription(c, endpoint, p256dh, auth, label, device)
 }
 
 /// Sends `title`, `body` and `open` (what a tap opens, see notify::send) to every subscribed phone, on a thread of its
