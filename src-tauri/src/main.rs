@@ -696,8 +696,14 @@ fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(
     let Some(session) = running_orchestrator(&projects, project) else {
         return launch_orchestrator(&app, &id, Some(message.as_str())).map(drop);
     };
+    // As the page finds it: the session's `-orchestrator`, else any Claude in that tmux session.
     let records = sessions::list(&home(&app)?.join(".claude"));
-    let record = orchestrator_record(&records, &session);
+    let in_session = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(session.as_str());
+    let record = records
+        .iter()
+        .filter(in_session)
+        .find(|s| s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
+        .or_else(|| records.iter().find(in_session));
     let Some(pane) = record.and_then(|r| r.tmux_pane.as_deref()) else {
         return Err("Claude Code is not running in this project's Orchestrator's terminal yet. Try again in a moment.".into());
     };
@@ -705,17 +711,6 @@ fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(
         return Err("Not sent: the Orchestrator is asking a question or for permission in its terminal. Answer it there, then send again.".into());
     }
     tmux::send(pane, &message)
-}
-
-/// The Orchestrator's Claude session in its tmux session `tmux`, as the page finds it: the one named `-orchestrator`,
-/// else any Claude in that tmux session.
-fn orchestrator_record<'a>(records: &'a [sessions::Session], tmux: &str) -> Option<&'a sessions::Session> {
-    let in_session = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(tmux);
-    records
-        .iter()
-        .filter(in_session)
-        .find(|s| s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
-        .or_else(|| records.iter().find(in_session))
 }
 
 /// Makes the running Claude session `session_id`, started by the user in tmux on this computer, the project's

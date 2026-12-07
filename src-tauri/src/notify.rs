@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
@@ -79,7 +80,7 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), Turn>) -> HashM
     let records = sessions::list(&home.join(".claude"));
     for p in projects.iter().filter(|p| !p.archived) {
         let Some(tmux) = crate::running_orchestrator(&projects, p) else { continue };
-        let Some(s) = crate::orchestrator_record(&records, &tmux) else { continue };
+        let Some(s) = orchestrator_record(&records, &tmux) else { continue };
         let key = (p.id.clone(), s.pid);
         let turn = (s.working, s.asking);
         if let Some(what) = session_event(seen.get(&key).copied(), turn) {
@@ -90,24 +91,50 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), Turn>) -> HashM
     now
 }
 
-/// Compares the check state of each pull request marked `involved` in each project folder with `seen` (by folder and
-/// number), and records the new state there. A folder whose list cannot be read keeps its old entries.
+// shortcut: a copy of send_task's lookup; call main.rs's shared `orchestrator_record` once it is on main.
+/// The Orchestrator's Claude session in its tmux session `tmux`, as the page finds it: the one named `-orchestrator`,
+/// else any Claude in that tmux session.
+fn orchestrator_record<'a>(records: &'a [sessions::Session], tmux: &str) -> Option<&'a sessions::Session> {
+    let in_session = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(tmux);
+    records
+        .iter()
+        .filter(in_session)
+        .find(|s| s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
+        .or_else(|| records.iter().find(in_session))
+}
+
+/// Compares the check state of each pull request marked `involved` in each project folder's repository with `seen`
+/// (by `origin` URL and number), and records the new state there. A repository whose list cannot be read keeps its
+/// old entries.
 // shortcut: entries for closed pull requests stay in `seen` until the app quits; prune them if that ever matters.
 fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<(String, u64), String>) {
     let Ok(projects) = with_db(&app.state::<Db>(), |c| db::list_projects(c, false)) else { return };
     let mut done = HashSet::new();
     for p in &projects {
-        // A folder in two projects is read once.
-        for f in p.folders.iter().filter(|f| done.insert(f.path.clone())) {
-            // Not GitHub, or not a repository: gh fails before going to the network.
-            let Ok(prs) = git::pull_requests(Path::new(&f.path)) else { continue };
+        for f in &p.folders {
+            // No origin: not a repository, or nothing to ask GitHub about. Folders sharing a repository read it once.
+            let Some(repo) = origin(&f.path).filter(|r| done.insert(r.clone())) else { continue };
+            let Some(prs) = pull_requests(&f.path) else { continue };
             for pr in prs.as_array().into_iter().flatten().filter(|pr| pr["involved"] == true) {
                 let (Some(n), Some(state)) = (pr["number"].as_u64(), pr["checks"]["state"].as_str()) else { continue };
-                let old = seen.insert((f.path.clone(), n), state.to_string());
+                let old = seen.insert((repo.clone(), n), state.to_string());
                 if let Some(what) = checks_event(old.as_deref(), state) {
                     send(app, &format!("{}: #{n} {what}", p.name));
                 }
             }
         }
     }
+}
+
+/// The repository's open pull requests, as `git::pull_requests` gives them; None when gh fails (a remote that is not
+/// GitHub, no network).
+// shortcut: one gh call per repository per pass; read the shared per-repository cache instead once it is on main.
+fn pull_requests(folder: &str) -> Option<serde_json::Value> {
+    git::pull_requests(Path::new(folder)).ok()
+}
+
+/// The folder's `origin` remote URL; None when it is not a git repository or has no `origin`.
+fn origin(folder: &str) -> Option<String> {
+    let out = Command::new("git").args(["remote", "get-url", "origin"]).current_dir(folder).stdin(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
