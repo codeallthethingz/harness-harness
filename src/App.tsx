@@ -6705,7 +6705,6 @@ export default function App() {
             />
           ))}
         </ul>
-        <Updates />
         <section className="archived" inert={setupLocked}>
           <button
             className="disclosure"
@@ -6751,6 +6750,7 @@ export default function App() {
         {settingsOpen && (
           <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={(s) => setRelevantPrsOnly(s.relevant_prs_only)} />
         )}
+        <Updates />
       </aside>
       {navOpen && <div className="nav-backdrop" onClick={closeNav} />}
       <main className="main">
