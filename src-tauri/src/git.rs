@@ -12,9 +12,9 @@ use serde_json::Value;
 
 #[derive(Serialize)]
 pub struct Worktree {
-    path: String,
+    pub path: String,
     /// The branch checked out there; None when the working tree is detached.
-    branch: Option<String>,
+    pub branch: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -25,7 +25,7 @@ pub struct Branch {
 /// The repository's linked working trees (less the main one) and its local branches, less the default branch.
 #[derive(Serialize)]
 pub struct Repo {
-    worktrees: Vec<Worktree>,
+    pub worktrees: Vec<Worktree>,
     branches: Vec<Branch>,
 }
 
