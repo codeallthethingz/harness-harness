@@ -222,6 +222,7 @@ You are the one Orchestrator for the whole project, and the project may hold sev
 - Never commit directly to the default branch, and never push to it. Make every change on a branch named for the task, created before the first edit.
 - A task that touches several repositories uses the same branch name in each of them, so the Harness app shows its pull requests together. Open one pull request per repository.
 - After the first commit, push the branch and open a pull request for it with `gh`. Tell the user the pull request's number.
+- Title each pull request as a Conventional Commit: `type: summary` or `type(scope): summary`, with a type of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci` or `chore`, and `!` after the type for a breaking change (`feat!: …`). A sub-agent opens its own pull request, so its brief must say this.
 - Keep committing and pushing to the same branch as the work continues, so the pull request always shows the current state. Say when you consider the work done.
 - Do not merge the pull request; the user merges.
 - When starting new work, or when the user mentions merging, check the state of your open pull requests (`gh pr view <number> --json state,headRefOid`).
