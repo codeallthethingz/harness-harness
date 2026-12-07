@@ -139,7 +139,8 @@ pub fn list(claude: &Path) -> Vec<Session> {
                 s.agents.extend(subagents.unwrap_or_default());
                 let intents = known.entry(id.clone()).or_default();
                 intents.extend(intents_in);
-                s.agents.iter_mut().for_each(|a| a.intent = intents.get(&a.name).cloned());
+                // An in-process sub-agent starts with its meta's description, kept when the transcript tail no longer has its start.
+                s.agents.iter_mut().for_each(|a| a.intent = intents.get(&a.name).cloned().or(a.intent.take()));
                 s.agents.sort_by_key(|a| a.closed);
             }
             s
@@ -864,7 +865,10 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                 if closed && !is_recent(p, RECENT) && !is_recent(&log, RECENT) {
                     return None;
                 }
-                let name = m["description"].as_str().or(m["agentType"].as_str())?;
+                // Named like the Agent call's `name`, which SendMessage and the intents map use; the description is then its intent.
+                let named = m["name"].as_str().filter(|n| !n.is_empty());
+                let name = named.or(m["description"].as_str()).or(m["agentType"].as_str())?;
+                let intent = named.and(m["description"].as_str()).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
                 let transcript = format!("{id}/subagents/{stem}");
                 Some(Agent {
                     name: name.to_string(),
@@ -876,7 +880,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     worktree: if closed { None } else { worktree_in(&log) },
                     pane: None,
                     cold: None,
-                    intent: None,
+                    intent,
                 })
             })
             .collect(),
