@@ -1,6 +1,7 @@
 //! Tells the user when a project's Orchestrator asks a question, and when a pull request they wrote or review is
-//! opened (or newly asks for their review) or its checks fail or pass. State is kept in memory only: the first pass
-//! after the app starts, a session seen for the first time and a repository's first read only record.
+//! opened (or newly asks for their review) or its checks fail or pass: the project's name as the title, the question
+//! or the pull request's number, event and title as the body. State is kept in memory only: the first pass after the
+//! app starts, a session seen for the first time and a repository's first read only record.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,16 +16,16 @@ use crate::{db, git, sessions, with_db, Db};
 /// The setting for notifications on this Mac; on unless saved as "false".
 pub const MAC: &str = "notify_mac";
 
-/// Hands one notification's text to every sender.
-pub fn send(app: &AppHandle, text: &str) {
-    mac(app, text);
+/// Hands one notification to every sender: `title` the project's name, `body` from `one_line`.
+pub fn send(app: &AppHandle, title: &str, body: &str) {
+    mac(app, title, body);
 }
 
-fn mac(app: &AppHandle, text: &str) {
+fn mac(app: &AppHandle, title: &str, body: &str) {
     let on = with_db(&app.state::<Db>(), |c| db::get_setting(c, MAC)).ok().flatten().as_deref() != Some("false");
     let focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
     if on && !focused {
-        let _ = app.notification().builder().title("Harness").body(text).show();
+        let _ = app.notification().builder().title(title).body(body).show();
     }
 }
 
@@ -49,9 +50,20 @@ pub fn watch(app: AppHandle) {
     });
 }
 
-/// The event for an Orchestrator whose `asking` went from `old` (None: not seen before) to `asking`.
-fn session_event(old: Option<bool>, asking: bool) -> Option<&'static str> {
-    (!old? && asking).then_some("needs an answer")
+/// Whether an Orchestrator whose `asking` went from `old` (None: not seen before) to `asking` has just asked.
+fn starts_asking(old: Option<bool>, asking: bool) -> bool {
+    old == Some(false) && asking
+}
+
+/// `text` as one notification's body: control characters and runs of whitespace as one space, trimmed, at most 200
+/// characters (Unicode scalar values) with "…" when cut. "" when nothing is left.
+fn one_line(text: &str) -> String {
+    let spaced: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= 200 {
+        return flat;
+    }
+    format!("{}…", flat.chars().take(199).collect::<String>().trim_end())
 }
 
 /// The event for an involved pull request whose check state went from `old` to `new`. `old` is None when it was not
@@ -77,8 +89,9 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), bool>) -> HashM
         let Some(tmux) = crate::running_orchestrator(&projects, p) else { continue };
         let Some(s) = crate::orchestrator_record(&records, p, &tmux) else { continue };
         let key = (p.id.clone(), s.pid);
-        if let Some(what) = session_event(seen.get(&key).copied(), s.asking) {
-            send(app, &format!("{}: {what}", p.name));
+        if starts_asking(seen.get(&key).copied(), s.asking) {
+            let question = one_line(s.question.as_deref().unwrap_or(""));
+            send(app, &p.name, if question.is_empty() { "Needs an answer" } else { question.as_str() });
         }
         now.insert(key, s.asking);
     }
@@ -117,7 +130,11 @@ fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, 
                     let (Some(n), Some(state)) = (pr["number"].as_u64(), pr["checks"]["state"].as_str()) else { continue };
                     let old = known.insert(n, state.to_string());
                     if let Some(what) = pull_request_event(first, old.as_deref(), state) {
-                        send(app, &format!("{name}: #{n} {what}"));
+                        let text = match pr["title"].as_str() {
+                            Some(t) if !t.trim().is_empty() => format!("#{n} {what}: {t}"),
+                            _ => format!("#{n} {what}"),
+                        };
+                        send(app, name, &one_line(&text));
                     }
                 }
             }
