@@ -39,7 +39,8 @@ impl Terminals {
         let mut cmd = CommandBuilder::new("tmux");
         // `=` makes tmux match the name exactly rather than as a prefix or pattern. `-T hyperlinks` has tmux pass
         // OSC 8 links on to xterm.js, which its terminal-features do not grant xterm-256color by default.
-        cmd.args(["-T", "hyperlinks", "attach-session", "-t", &format!("={session}")]);
+        // `-u`: an app started by macOS has no locale, and tmux then draws `_` for every non-ASCII character.
+        cmd.args(["-u", "-T", "hyperlinks", "attach-session", "-t", &format!("={session}")]);
         // The app is often started from inside tmux, and tmux refuses to nest when TMUX is set.
         cmd.env_remove("TMUX");
         self.spawn(id, cmd, rows, cols, on_output)
