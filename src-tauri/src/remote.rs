@@ -117,6 +117,10 @@ const REMOTE: &[&str] = &[
     "send_to_pane",
     "pane_prompting",
     "app_version",
+    // Not push_phones or remove_push_phone: the list of phones is managed at the Mac.
+    "push_status",
+    "push_subscribe",
+    "push_unsubscribe",
 ];
 
 pub struct Remote {
