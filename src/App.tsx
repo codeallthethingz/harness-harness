@@ -3948,7 +3948,7 @@ function ClaudeAccounts() {
 
   const [automatic, setAutomatic] = useState<boolean | null>(null);
   const reload = () => invoke<string[]>("list_claude_accounts").then(setNames, (e) => setError(String(e)));
-  useEffect(() => void (!isRemote && reload()), []);
+  useEffect(() => void reload(), []);
   useEffect(() => void invoke<Settings>("get_settings").then((s) => setAutomatic(s.automatic), (e) => setError(String(e))), []);
 
   const automaticSwitch = (
@@ -4001,6 +4001,16 @@ function ClaudeAccounts() {
       <div className="accounts">
         <h3>Multiple Claude accounts</h3>
         {automaticSwitch}
+        <ul className="list accounts-list">
+          <li className="settings-row">
+            <span>Main login (the account signed in on this Mac)</span>
+          </li>
+          {names.map((n) => (
+            <li key={n} className="settings-row">
+              <span>{n}</span>
+            </li>
+          ))}
+        </ul>
         {error && <p className="error">{error}</p>}
         <p className="muted">For security reasons, you can only add or remove Claude accounts in Harness on your Mac.</p>
       </div>
@@ -4073,7 +4083,7 @@ function SlackToken() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const reload = () => invoke<boolean>("slack_token_status").then(setSaved, (e) => setError(String(e)));
-  useEffect(() => void (!isRemote && reload()), []);
+  useEffect(() => void reload(), []);
 
   async function run(call: () => Promise<unknown>) {
     setBusy(true);
@@ -4091,6 +4101,8 @@ function SlackToken() {
     return (
       <div className="accounts">
         <h3>Slack token</h3>
+        {saved !== null && <p className="settings-row">{saved ? "A Slack token is saved." : "No Slack token is saved."}</p>}
+        {error && <p className="error">{error}</p>}
         <p className="muted">For security reasons, you can only add or remove the Slack token in Harness on your Mac.</p>
       </div>
     );
