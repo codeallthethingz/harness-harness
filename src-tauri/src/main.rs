@@ -228,6 +228,8 @@ struct Settings {
     relevant_prs_only: bool,
     folders_location: String,
     notify_mac: bool,
+    /// The app-wide Automatic switch (`db::AUTOMATIC`), saved by `set_automatic`, not `save_settings`.
+    automatic: bool,
     default_rules: &'static str,
     production_rules: &'static str,
 }
@@ -235,13 +237,15 @@ struct Settings {
 fn read_settings(c: &Connection) -> Result<Settings, String> {
     Ok(Settings {
         rules: db::get_setting(c, "rules")?.unwrap_or_else(|| tmux::DEFAULT_RULES.into()),
-        // Never saved: fable. Saved empty ("Claude Code's default"): no --model.
-        model: db::get_setting(c, "model")?.unwrap_or_else(|| "fable".into()),
+        // Never saved: opus. Saved empty ("Claude Code's default"): no --model.
+        model: db::get_setting(c, "model")?.unwrap_or_else(|| "opus".into()),
         // Never saved: on.
         relevant_prs_only: db::get_setting(c, "relevant_prs_only")?.as_deref() != Some("false"),
         folders_location: folders_location(c)?,
         // Never saved: on.
         notify_mac: db::get_setting(c, notify::MAC)?.as_deref() != Some("false"),
+        // Never saved: on.
+        automatic: db::get_setting(c, db::AUTOMATIC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
         production_rules: tmux::PRODUCTION_RULES,
     })
@@ -491,28 +495,55 @@ fn remove_claude_account(db: State<Db>, name: String) -> Result<(), String> {
     with_db(&db, |c| accounts::remove(c, &name))
 }
 
-/// Puts the project on the main login (`account` empty), Automatic (`accounts::AUTO`) or a saved account, and if its
-/// Orchestrator runs on another account than the one that now applies, starts it again in place on that one,
-/// continuing its conversation. True when it did.
+/// Puts the project on the main login (`account` empty) or a saved account, the one it uses while Automatic is off for
+/// it. True when its Orchestrator restarted (see `apply_account`).
 #[tauri::command]
 fn set_project_account(app: AppHandle, db: State<Db>, id: String, account: String) -> Result<bool, String> {
-    let projects = with_db(&db, |c| db::list_projects(c, true))?;
-    let mut project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
-    if !account.is_empty() && account != accounts::AUTO && !with_db(&db, accounts::names)?.contains(&account) {
+    if !account.is_empty() && !with_db(&db, accounts::names)?.contains(&account) {
         return Err(format!("There is no saved account named {account}."));
     }
-    let usage = usage_dir(&app)?;
-    let now_on = with_db(&db, |c| accounts::pick(c, Some(account.as_str()), &usage))?;
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let mut project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
+    project.account = Some(account.clone()).filter(|a| !a.is_empty());
+    apply_account(&app, &projects, &project, |c| db::set_setting(c, &db::account_key(&id), &account))
+}
+
+/// Turns Automatic on or off for this project alone, over the app-wide switch. True when its Orchestrator restarted.
+#[tauri::command]
+fn set_project_automatic(app: AppHandle, db: State<Db>, id: String, on: bool) -> Result<bool, String> {
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let mut project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
+    project.automatic = on;
+    apply_account(&app, &projects, &project, |c| db::set_setting(c, &db::automatic_key(&id), if on { "1" } else { "0" }))
+}
+
+/// The app-wide Automatic switch, for every project without its own; their running Orchestrators follow as in `apply_account`.
+#[tauri::command]
+fn set_automatic(app: AppHandle, db: State<Db>, on: bool) -> Result<(), String> {
+    let before = with_db(&db, |c| db::list_projects(c, true))?;
+    with_db(&db, |c| db::set_setting(c, db::AUTOMATIC, &on.to_string()))?;
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    for p in projects.iter().filter(|p| before.iter().any(|b| b.id == p.id && b.automatic != p.automatic)) {
+        let _ = apply_account(&app, &projects, p, |_| Ok(()));
+    }
+    Ok(())
+}
+
+/// Saves with `save` the account settings `project` already holds, and if its Orchestrator runs on another account than
+/// the one that now applies, starts it again in place on that one, continuing its conversation. True when it did.
+fn apply_account(app: &AppHandle, projects: &[db::Project], project: &db::Project, save: impl FnOnce(&Connection) -> Result<(), String>) -> Result<bool, String> {
+    let db = app.state::<Db>();
+    let usage = usage_dir(app)?;
+    let now_on = with_db(&db, |c| accounts::pick(c, project.choice(), &usage))?;
     // Read before anything changes, so a missing token leaves the project and its Orchestrator as they were.
     let token = accounts::token_for(&now_on)?;
-    with_db(&db, |c| db::set_setting(c, &db::account_key(&id), &account))?;
-    project.account = Some(account).filter(|a| !a.is_empty());
-    let Some(session) = running_orchestrator(&projects, &project) else { return Ok(false) };
+    with_db(&db, save)?;
+    let Some(session) = running_orchestrator(projects, project) else { return Ok(false) };
     // Already on it (Main login → Automatic while Main login has usage): a restart would only cut a turn short.
     if tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into()) == now_on {
         return Ok(false);
     }
-    restart_orchestrator(&app, &project, &session, None, &now_on, token.as_deref(), None)?;
+    restart_orchestrator(app, project, &session, None, &now_on, token.as_deref(), None)?;
     Ok(true)
 }
 
@@ -613,7 +644,7 @@ fn measure_usage(app: &AppHandle, scans: &mut std::collections::HashMap<PathBuf,
             // The account its Orchestrator runs on; while it is not running, the one it is set to, Automatic as the main login.
             let account = match running_orchestrator(&projects, p) {
                 Some(session) => tmux::account(&session),
-                None => p.account.clone().filter(|a| a != accounts::AUTO),
+                None => p.choice().filter(|a| *a != accounts::AUTO).map(String::from),
             };
             let own = workspace::root(&home).join(&p.id).to_string_lossy().into_owned();
             // The folders an Orchestrator runs in, as in `earlier_orchestrator`; its teammates' and sub-agents' transcripts are kept there too.
@@ -635,7 +666,7 @@ fn check_accounts(app: &AppHandle) -> Result<(), String> {
     let now = usage::now();
     let free = |a: &String| usage::limited_until(&usage, a, now).is_none();
     let mut records = None;
-    for p in projects.iter().filter(|p| p.account.as_deref() == Some(accounts::AUTO)) {
+    for p in projects.iter().filter(|p| p.automatic) {
         let Some(session) = running_orchestrator(&projects, p) else { continue };
         let current = tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into());
         let Some(want) = order.iter().find(|a| free(*a)) else { continue };
@@ -680,7 +711,7 @@ fn account_states(app: AppHandle, db: State<Db>) -> Result<Vec<AccountState>, St
     let until = |a: &String| usage::limited_until(&usage, a, now);
     Ok(projects
         .iter()
-        .filter(|p| p.account.as_deref() == Some(accounts::AUTO))
+        .filter(|p| p.automatic)
         .filter_map(|p| {
             let current = tmux::account(&running_orchestrator(&projects, p)?).unwrap_or_else(|| accounts::MAIN.into());
             let earlier = &order[..order.iter().position(|a| *a == current).unwrap_or(order.len())];
@@ -817,7 +848,7 @@ fn launch_orchestrator(app: &AppHandle, id: &str, prompt: Option<&str>) -> Resul
     }
     // Before anything is written, so a missing token leaves the Orchestrator stopped with the error shown.
     let usage = usage_dir(app)?;
-    let account = with_db(&db, |c| accounts::pick(c, project.account.as_deref(), &usage))?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &usage))?;
     let token = accounts::token_for(&account)?;
     let settings = with_db(&db, read_settings)?;
     let earlier = earlier_orchestrator(&home(app)?, &project);
@@ -967,7 +998,7 @@ fn make_orchestrator(app: AppHandle, db: State<Db>, id: String, session_id: Stri
         return Err("This session is waiting for an answer to a question. Try again once it is answered.".into());
     }
     // Before anything is written, so a missing token leaves everything as it was.
-    let account = with_db(&db, |c| accounts::pick(c, project.account.as_deref(), &usage_dir(&app)?))?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &usage_dir(&app)?))?;
     let token = accounts::token_for(&account)?;
     write_project_rules(&app, &project, Some(record.cwd.as_str()))?;
     // restart_orchestrator remembers it as the project's Orchestrator once restarted.
@@ -988,8 +1019,8 @@ struct CloudStarted {
 #[tauri::command]
 fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: String) -> Result<CloudStarted, String> {
     let dir = if path.is_empty() { home(&app)?.to_string_lossy().into_owned() } else { path.clone() };
-    let choice = with_db(&db, |c| db::get_setting(c, &db::account_key(&id)))?;
-    let account = with_db(&db, |c| accounts::pick(c, choice.as_deref(), &usage_dir(&app)?))?;
+    let project = with_db(&db, |c| db::list_projects(c, true))?.into_iter().find(|p| p.id == id).ok_or_else(|| format!("No project with id {id}."))?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &usage_dir(&app)?))?;
     let token = accounts::token_for(&account)?;
     let launch = tmux::Launch {
         slug: "",
@@ -1431,6 +1462,8 @@ fn main() {
             add_claude_account,
             remove_claude_account,
             set_project_account,
+            set_project_automatic,
+            set_automatic,
             set_project_production,
             send_task,
             account_states,
