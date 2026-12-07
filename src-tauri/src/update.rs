@@ -13,7 +13,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -42,16 +41,14 @@ const MAX_DMG: &str = "200000000";
 pub enum State {
     #[default]
     Unchecked,
-    Checking,
     UpToDate,
     /// Newer than the running version, not downloaded. `notes` lists what is new since the running version, newest
-    /// first; `failed` is why the last click or check could not finish.
+    /// first; `failed` is why the last click could not finish.
     Available { version: String, notes: Vec<Notes>, failed: Option<String> },
     /// Downloading and installing, after a click on the upgrade button.
     Updating { version: String },
     /// Installed; quitting to open it.
     Restarting { version: String },
-    Failed { reason: String },
     Dev,
 }
 
@@ -72,16 +69,12 @@ pub struct Updates(Mutex<State>);
 static SWAP: Mutex<()> = Mutex::new(());
 /// One look at GitHub at a time, so the notes of a newly found version are fetched once.
 static LOOKING: Mutex<()> = Mutex::new(());
-/// While a check started by a click runs, in any state; changed only under the state lock, so a report sees it with the state.
-static CHECKING: AtomicBool = AtomicBool::new(false);
 
 /// What Settings and the sidebar show.
 #[derive(serde::Serialize)]
 pub struct Report {
     /// The running version.
     version: String,
-    /// A check started by a click is running; the sidebar spins its button.
-    checking: bool,
     status: State,
 }
 
@@ -91,7 +84,7 @@ fn lock(app: &AppHandle) -> MutexGuard<'_, State> {
 
 pub fn report(app: &AppHandle) -> Report {
     let status = lock(app);
-    Report { version: app.package_info().version.to_string(), checking: CHECKING.load(Ordering::Relaxed), status: status.clone() }
+    Report { version: app.package_info().version.to_string(), status: status.clone() }
 }
 
 /// Every `RECHECK`, for as long as the app runs, looks for a newer version without showing the check itself.
@@ -103,36 +96,16 @@ pub fn start(app: AppHandle) {
     std::thread::spawn(move || {
         std::thread::sleep(FIRST_CHECK);
         loop {
-            if matches!(*lock(&app), State::Unchecked | State::UpToDate | State::Failed { .. } | State::Available { .. }) {
-                look(&app, true);
+            if matches!(*lock(&app), State::Unchecked | State::UpToDate | State::Available { .. }) {
+                look(&app);
             }
             std::thread::sleep(RECHECK);
         }
     });
 }
 
-/// Starts a check on its own thread, unless one is running or an update is under way, and returns at once. A version
-/// already found keeps its button shown while the check runs.
-pub fn check(app: &AppHandle) {
-    {
-        let mut state = lock(app);
-        if CHECKING.load(Ordering::Relaxed) {
-            return;
-        }
-        match &mut *state {
-            State::Dev | State::Checking | State::Updating { .. } | State::Restarting { .. } => return,
-            State::Available { .. } => {}
-            other => *other = State::Checking,
-        }
-        CHECKING.store(true, Ordering::Relaxed);
-    }
-    let app = app.clone();
-    std::thread::spawn(move || look(&app, false));
-}
-
-/// Asks GitHub whether a newer version exists and shows the answer. `quiet`, for the background check, leaves the
-/// state as it is when GitHub cannot be reached.
-fn look(app: &AppHandle, quiet: bool) {
+/// Asks GitHub whether a newer version exists and shows the answer; when GitHub cannot be reached, the state stays as it is.
+fn look(app: &AppHandle) {
     let _one = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
     let found = latest(app);
     let shown = match &*lock(app) {
@@ -148,18 +121,11 @@ fn look(app: &AppHandle, quiet: bool) {
     *state = match (found, std::mem::take(&mut *state)) {
         // A click started an update while GitHub was asked.
         (_, s @ (State::Updating { .. } | State::Restarting { .. } | State::Dev)) => s,
-        (Ok(Some(found)), State::Available { version, notes, failed }) if found == version => {
-            State::Available { version, notes, failed: failed.filter(|_| quiet) }
-        }
+        (Ok(Some(found)), State::Available { version, notes, failed }) if found == version => State::Available { version, notes, failed },
         (Ok(Some(version)), _) => State::Available { version, notes: new_notes, failed: None },
         (Ok(None), _) => State::UpToDate,
-        (Err(_), s) if quiet => s,
-        (Err(reason), State::Available { version, notes, .. }) => State::Available { version, notes, failed: Some(reason) },
-        (Err(reason), _) => State::Failed { reason },
+        (Err(_), s) => s,
     };
-    if !quiet {
-        CHECKING.store(false, Ordering::Relaxed);
-    }
 }
 
 /// Downloads and installs the newest version, then quits and opens it. Through the normal exit, so the Exit hook in

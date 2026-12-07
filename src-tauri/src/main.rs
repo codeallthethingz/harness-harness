@@ -460,13 +460,6 @@ fn free_space(path: &Path) -> Option<u64> {
     (unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0).then(|| u64::from(s.f_bavail) * u64::from(s.f_frsize))
 }
 
-/// Starts a check unless one is running; the sidebar's version line follows it with `update_status`.
-#[tauri::command]
-fn check_for_updates(app: AppHandle) -> update::Report {
-    update::check(&app);
-    update::report(&app)
-}
-
 /// Every release's notes, for the About dialog; asked for when it opens.
 #[tauri::command]
 async fn release_history() -> Result<Vec<update::Notes>, String> {
@@ -1557,7 +1550,6 @@ fn main() {
             app_version,
             update_status,
             health,
-            check_for_updates,
             release_history,
             restart_to_update,
             tmux_sessions,
