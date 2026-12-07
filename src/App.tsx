@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE } from "./transport";
 import { copyText } from "./clipboard";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
@@ -630,12 +630,132 @@ const touch = matchMedia("(pointer: coarse)").matches;
 // `assistant`: the Assistant's page (see AssistantView), a conversation with these parts; the field stays while it has no pane.
 type AssistantParts = { intro: ReactNode; notice: ReactNode; bar: ReactNode };
 
+// Pictures added to a message (ImageField): each is saved on the Mac as soon as it is added (attachments.rs), and
+// the message ends with the saved files' paths, one per line, which Claude Code reads as images.
+const MAX_IMAGE = 10 * 1024 * 1024;
+const MAX_IMAGES = 6;
+// What Claude Code reads; anything else that the browser can show (HEIC from an iPhone) is redrawn as JPEG.
+const SENDABLE = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+// A redrawn picture's longest side; Claude scales larger pictures down to about this anyway.
+const MAX_SIDE = 2048;
+type Picture = { id: number; name: string; url?: string; path?: string; error?: string };
+let imageIds = 0;
+
+const withImages = (text: string, images: Picture[]) =>
+  [text, ...images.flatMap((i) => (i.path ? [i.path] : []))].filter(Boolean).join("\n\n");
+
+async function sendableImage(file: File): Promise<Blob> {
+  if (SENDABLE.includes(file.type) && file.size <= MAX_IMAGE) return file;
+  if (file.type && !file.type.startsWith("image/")) throw "This file is not a picture. Add a PNG, JPEG, GIF, WebP or HEIC picture.";
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode().catch(() => {
+      throw file.size > MAX_IMAGE ? "This picture is larger than 10 MB." : "This picture's format cannot be read here. Add a PNG, JPEG, GIF or WebP picture.";
+    });
+    const scale = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.85));
+    if (!blob || blob.size > MAX_IMAGE) throw "This picture is larger than 10 MB.";
+    return blob;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function useImages() {
+  const [images, setImages] = useState<Picture[]>([]);
+  const [note, setNote] = useState<string | null>(null);
+  const update = (id: number, change: Partial<Picture>) => setImages((list) => list.map((i) => (i.id === id ? { ...i, ...change } : i)));
+  function add(files: File[]) {
+    const room = MAX_IMAGES - images.length;
+    setNote(files.length > room ? `A message can carry at most ${MAX_IMAGES} pictures${room > 0 ? `; only the first ${room} were added` : ""}.` : null);
+    for (const file of files.slice(0, Math.max(room, 0))) {
+      const id = ++imageIds;
+      setImages((list) => [...list, { id, name: file.name || "Pasted picture" }]);
+      sendableImage(file)
+        .then(async (blob) => {
+          update(id, { url: URL.createObjectURL(blob) });
+          update(id, { path: await invoke<string>("save_attachment", new Uint8Array(await blob.arrayBuffer())) });
+        })
+        .catch((e) => update(id, { error: String(e) }));
+    }
+  }
+  function remove(id: number) {
+    const url = images.find((i) => i.id === id)?.url;
+    if (url) URL.revokeObjectURL(url);
+    setImages((list) => list.filter((i) => i.id !== id));
+    setNote(null);
+  }
+  // Pictures pasted from the clipboard; text pastes as usual.
+  function onPaste(e: ClipboardEvent) {
+    const files = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
+    if (!files.length) return;
+    e.preventDefault();
+    add(files);
+  }
+  return {
+    images,
+    note,
+    add,
+    remove,
+    onPaste,
+    uploading: images.some((i) => !i.path && !i.error),
+    ready: images.some((i) => i.path),
+    clear: () => (images.forEach((i) => i.url && URL.revokeObjectURL(i.url)), setImages([]), setNote(null)),
+  };
+}
+
+// The "Add picture" button and the added pictures, above a message field.
+function ImageField({ state, disabled }: { state: ReturnType<typeof useImages>; disabled?: boolean }) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <div className="images">
+      {state.images.map((i, n) => (
+        <div key={i.id} className="image">
+          {i.url && !i.error ? <img src={i.url} alt={`Picture ${n + 1}: ${i.name}`} /> : <span className="image-empty" role="img" aria-label={`Picture ${n + 1}: ${i.name}`} />}
+          <span className={i.error ? "error" : "muted"} role={i.error ? "alert" : undefined}>
+            {i.error ? `Not added: ${i.error}` : i.path ? "Ready" : "Uploading…"}
+          </span>
+          <button type="button" aria-label={`Remove picture ${n + 1}`} disabled={disabled} onClick={() => state.remove(i.id)}>
+            Remove
+          </button>
+        </div>
+      ))}
+      {state.note && (
+        <p className="error" role="alert">
+          {state.note}
+        </p>
+      )}
+      <input
+        ref={input}
+        type="file"
+        accept="image/*"
+        multiple
+        hidden
+        onChange={(e) => {
+          state.add([...(e.target.files ?? [])]);
+          e.target.value = "";
+        }}
+      />
+      <button type="button" className="close add-image" disabled={disabled || state.images.length >= MAX_IMAGES} onClick={() => input.current?.click()}>
+        Add picture
+      </button>
+    </div>
+  );
+}
+
 function LogView({ sessionId, transcript, agent, assistant }: { sessionId: string; transcript: string; agent: Agent; assistant?: AssistantParts }) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const pictures = useImages();
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // shortcut: same localStorage store as showClosed.
@@ -701,7 +821,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
 
   async function send() {
     const pane = agent.pane;
-    if (!pane || !text.trim() || sending) return;
+    if (!pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending) return;
     setSending(true);
     setSendError(null);
     try {
@@ -709,8 +829,9 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
       if (await invoke<boolean>("pane_prompting", { pane }))
         setSendError(`Not sent: ${who} is asking a question or for permission in its terminal. Answer it there, then send again. Your text is kept.`);
       else if (await confirmCold(pane)) {
-        await invoke("send_to_pane", { pane, text });
+        await invoke("send_to_pane", { pane, text: withImages(text, pictures.images) });
         setText("");
+        pictures.clear();
       }
     } catch (e) {
       setSendError(`Not sent: ${String(e)} Your text is kept.`);
@@ -779,6 +900,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
               {sendError}
             </p>
           )}
+          <ImageField state={pictures} disabled={sending} />
           <div className="log-send-row">
             <textarea
               ref={box}
@@ -793,6 +915,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
               autoCorrect="on"
               autoCapitalize="sentences"
               onChange={(e) => setText(e.target.value)}
+              onPaste={pictures.onPaste}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
@@ -800,8 +923,8 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
                 }
               }}
             />
-            <button className="close" disabled={!agent.pane || !text.trim() || sending} onClick={send}>
-              {sending ? "Sending…" : "Send"}
+            <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
+              {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
             </button>
           </div>
         </div>
@@ -4414,6 +4537,8 @@ function AskDialog({
   const busy = useRef(false);
   const a = ASKS[kind];
   const message = text.trim();
+  const pictures = useImages();
+  const canSend = (!!message || pictures.ready) && !pictures.uploading;
 
   // While the phone's "Can't connect" screen covers the app it takes the focus; the box had it before.
   const remember = (focused = document.activeElement === box.current || !connection.reachable() && !!readAskOpen()?.focused) => {
@@ -4438,12 +4563,12 @@ function AskDialog({
   const onSelection = () => document.activeElement === box.current && remember();
 
   async function send() {
-    if (!message || busy.current) return;
+    if (!canSend || busy.current) return;
     busy.current = true;
     setSending(true);
     setError(null);
     try {
-      await onSend(message);
+      await onSend(withImages(message, pictures.images));
       dialog.current?.close();
     } catch (e) {
       setError(`Not sent: ${String(e)} Your text is kept.`);
@@ -4469,8 +4594,9 @@ function AskDialog({
     >
       <h2 id="ask-title">{a.title}</h2>
       <p id="ask-note" className="muted">
-        Sent to the Orchestrator of {name}. What you type is saved on this device as you go.
+        Sent to the Orchestrator of {name}. What you type is saved on this device as you go; added pictures are kept only while this window is open.
       </p>
+      <ImageField state={pictures} disabled={sending} />
       <textarea
         ref={box}
         aria-labelledby="ask-title"
@@ -4486,6 +4612,7 @@ function AskDialog({
           saveDraft(project, kind, e.target.value);
           remember();
         }}
+        onPaste={pictures.onPaste}
         onScroll={() => remember()}
         onFocus={() => remember()}
         onBlur={() => remember()}
@@ -4512,8 +4639,8 @@ function AskDialog({
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button className="close" disabled={!message || sending} onClick={send}>
-          {sending ? "Sending…" : "Send"}
+        <button className="close" disabled={!canSend || sending} onClick={send}>
+          {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
         </button>
       </div>
     </dialog>

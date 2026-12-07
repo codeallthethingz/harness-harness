@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -55,7 +56,8 @@ const COOKIE_NAME: &str = "harness_token";
 /// WebSocket in `terminal` does their work), `open_url` and `open_pull_request` (the phone opens the address
 /// itself, see src/transport.ts), and what only works at the Mac: the folder picker, the artifact webview, phone
 /// access itself and the first-start setup (setup_check, open_setup_terminal, open_gh_login, end_setup). Until that
-/// setup is finished, `guard` refuses all of these with `SETTING_UP`.
+/// setup is finished, `guard` refuses all of these with `SETTING_UP`. `save_attachment` is not listed: it has a route
+/// of its own, `attach`, for its raw body.
 const REMOTE: &[&str] = &[
     "list_projects",
     "create_project",
@@ -384,6 +386,8 @@ async fn serve(app: AppHandle, host: String, origin: String, listener: std::net:
     let state = Server { app, host, origin };
     let router = Router::new()
         .route("/pair", post(pair))
+        // Before `/call/{cmd}` in effect: axum prefers the fixed path.
+        .route("/call/save_attachment", post(attach).layer(DefaultBodyLimit::max(crate::attachments::MAX)))
         .route("/call/{cmd}", post(call))
         .route("/terminal", get(terminal))
         .fallback(page)
@@ -521,6 +525,21 @@ async fn call(State(s): State<Server>, Path(cmd): Path<String>, body: Bytes) -> 
             (StatusCode::BAD_REQUEST, [(CONTENT_TYPE, "application/json")], e.0.to_string()).into_response()
         }
         Err((status, e)) => reply(status, &e),
+    }
+}
+
+/// `save_attachment` for the phone: the body is the picture's bytes, read only up to `attachments::MAX`, so an
+/// oversized upload is cut off at that size and never held whole in memory or written to disk.
+async fn attach(State(s): State<Server>, body: Result<Bytes, BytesRejection>) -> Response {
+    let body = match body {
+        Ok(b) => b,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return reply(e.status(), crate::attachments::TOO_LARGE),
+        Err(e) => return reply(e.status(), &e.body_text()),
+    };
+    match tauri::async_runtime::spawn_blocking(move || crate::attachments::save(&s.app, &body)).await {
+        Ok(Ok(path)) => reply(StatusCode::OK, &path),
+        Ok(Err(e)) => reply(StatusCode::BAD_REQUEST, &e),
+        Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 

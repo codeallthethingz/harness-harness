@@ -207,14 +207,17 @@ if (isRemote) {
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
-async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+// `args` is bytes for save_attachment, sent as the raw body as Tauri sends them to the window.
+async function call<T>(cmd: string, args: Record<string, unknown> | Uint8Array<ArrayBuffer>): Promise<T> {
   let res: Response;
   const sent = { at: Date.now() };
   const { signal } = calls;
   waiting.add(sent);
   if (cmd === "restart_to_update") updating = true;
   try {
-    res = await fetch(`/call/${cmd}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args), signal });
+    const raw = args instanceof Uint8Array;
+    const headers = { "Content-Type": raw ? "application/octet-stream" : "application/json" };
+    res = await fetch(`/call/${cmd}`, { method: "POST", headers, body: raw ? args : JSON.stringify(args), signal });
   } catch (e) {
     waiting.delete(sent);
     // Cancelled all at once, when the Mac is lost or the page becomes visible; their own entry counts them.
@@ -313,6 +316,7 @@ export function poll<T>(cmd: string, args: Record<string, unknown> = {}): Promis
 }
 
 async function remoteInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (args instanceof Uint8Array) return call<T>(cmd, args as Uint8Array<ArrayBuffer>);
   switch (cmd) {
     case "open_url":
       return openHere(args.url as string) as T;

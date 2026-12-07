@@ -2,6 +2,7 @@
 compile_error!("Harness does not support Windows.");
 
 mod accounts;
+mod attachments;
 mod db;
 mod files;
 mod git;
@@ -1159,6 +1160,15 @@ async fn read_markdown(app: AppHandle, cwd: String, path: String) -> Result<file
     tauri::async_runtime::spawn_blocking(move || files::read(Path::new(&cwd), &home, &path)).await.map_err(|e| e.to_string())?
 }
 
+/// Saves a picture added to a message at the Mac; the page sends its bytes as the raw body. The phone's comes
+/// through remote.rs `attach`.
+#[tauri::command]
+async fn save_attachment(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("No picture was sent.".into()) };
+    let bytes = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || attachments::save(&app, &bytes)).await.map_err(|e| e.to_string())?
+}
+
 /// Types `text` into a session's own tmux pane (`%<number>`) and presses Enter.
 #[tauri::command]
 async fn send_to_pane(pane: String, text: String) -> Result<(), String> {
@@ -1289,6 +1299,8 @@ fn main() {
             app.manage(sessions::ArtifactScans::default());
             app.manage(remote::Remote::default());
             remote::watch(app.handle().clone());
+            let handle = app.handle().clone();
+            std::thread::spawn(move || attachments::clean(&handle));
             // Without it the app still runs; `start_assistant` says the tools did not start.
             if let Ok(tools) = tools::start(app.handle()) {
                 app.manage(tools);
@@ -1375,6 +1387,7 @@ fn main() {
             markdown_files,
             read_markdown,
             send_to_pane,
+            save_attachment,
             pane_prompting,
             open_terminal,
             write_terminal,
