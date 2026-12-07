@@ -429,7 +429,8 @@ fn restart_orchestrator(
             account,
             token,
             settings: Some(&settings),
-            resume: Some((record.and_then(|r| r.session_id.as_deref()), prompt)),
+            resume: Some(record.and_then(|r| r.session_id.as_deref())),
+            prompt,
         },
     )
 }
@@ -543,9 +544,9 @@ fn running_orchestrator(projects: &[Project], project: &Project) -> Option<Strin
 }
 
 /// Writes the project's rules file as an Orchestrator starts with it: the rules from Settings, the project's
-/// instructions, the Production rules when `production`, then its folders and `started_in`, the folder it runs in when
+/// instructions, the Production rules when it is set to production quality, then its folders and `started_in`, the folder it runs in when
 /// that is not the first. None when there are no rules.
-fn write_project_rules(app: &AppHandle, project: &Project, production: bool, started_in: Option<&str>) -> Result<Option<PathBuf>, String> {
+fn write_project_rules(app: &AppHandle, project: &Project, started_in: Option<&str>) -> Result<Option<PathBuf>, String> {
     let db = app.state::<Db>();
     let settings = with_db(&db, read_settings)?;
     let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&project.id)))?.unwrap_or_default();
@@ -553,7 +554,7 @@ fn write_project_rules(app: &AppHandle, project: &Project, production: bool, sta
     if !instructions.is_empty() {
         rules = format!("{rules}\n\n## Instructions for this project\n\n{instructions}");
     }
-    if production {
+    if project.production {
         rules = format!("{rules}\n\n{}", tmux::PRODUCTION_RULES.trim_end());
     }
     let paths: Vec<String> = project.folders.iter().map(|f| f.path.clone()).collect();
@@ -565,13 +566,23 @@ fn write_project_rules(app: &AppHandle, project: &Project, production: bool, sta
     tmux::write_rules(&data_dir(app)?, &file, &rules)
 }
 
+/// Held while an Orchestrator starts, so two calls cannot both find none running and start two.
+static STARTING: Mutex<()> = Mutex::new(());
+
 /// Starts the project's Orchestrator in a new tmux session, remembers it, and returns its name. It
 /// runs in the project's first folder with the others as extra working directories, or in the
 /// project's own folder when it has none.
 #[tauri::command]
-fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: bool) -> Result<String, String> {
+fn start_orchestrator(app: AppHandle, id: String) -> Result<String, String> {
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    launch_orchestrator(&app, &id, None)
+}
+
+/// The body of `start_orchestrator`, with `prompt` as Claude's first prompt; the caller holds `STARTING`.
+fn launch_orchestrator(app: &AppHandle, id: &str, prompt: Option<&str>) -> Result<String, String> {
+    let db = app.state::<Db>();
     // The id names the rules file and the project's folder, so only a real id may.
-    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
+    uuid::Uuid::parse_str(id).map_err(|_| format!("No project with id {id}."))?;
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
     let project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
     // The sidebar shows a running one, its own or one an older version started in a folder (unless another
@@ -580,16 +591,16 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
         return Err(format!("This project's Orchestrator is already running, in tmux session {t}."));
     }
     // Before anything is written, so a missing token leaves the Orchestrator stopped with the error shown.
-    let usage = usage_dir(&app)?;
+    let usage = usage_dir(app)?;
     let account = with_db(&db, |c| accounts::pick(c, project.account.as_deref(), &usage))?;
     let token = accounts::token_for(&account)?;
     let settings = with_db(&db, read_settings)?;
-    let rules_file = write_project_rules(&app, &project, production, None)?;
+    let rules_file = write_project_rules(app, &project, None)?;
     let paths: Vec<String> = project.folders.into_iter().map(|f| f.path).collect();
     let model = Some(settings.model.as_str()).filter(|m| !m.is_empty());
     let (dir, add_dirs) = match paths.split_first() {
         Some((first, rest)) => (first.clone(), rest.to_vec()),
-        None => (workspace::ensure(&home(&app)?, &id)?.to_string_lossy().into_owned(), Vec::new()),
+        None => (workspace::ensure(&home(app)?, id)?.to_string_lossy().into_owned(), Vec::new()),
     };
     let settings = usage::settings(&usage)?;
     let launch = tmux::Launch {
@@ -602,10 +613,68 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
         token: token.as_deref(),
         settings: Some(&settings),
         resume: None,
+        prompt,
     };
     let name = tmux::start(&dir, &launch)?;
-    with_db(&db, |c| db::set_project_tmux(c, &id, Some(name.as_str())))?;
+    with_db(&db, |c| db::set_project_tmux(c, id, Some(name.as_str())))?;
     Ok(name)
+}
+
+/// Turns the project's production quality switch on or off; its Orchestrator starts with the Production rules
+/// when on. Running sessions are not told: a caller changing it on a running project must tell them.
+#[tauri::command]
+fn set_project_production(db: State<Db>, id: String, production: bool) -> Result<Project, String> {
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let mut project = projects.into_iter().find(|p| p.id == id).ok_or_else(|| format!("No project with id {id}."))?;
+    with_db(&db, |c| db::set_setting(c, &db::production_key(&id), if production { "1" } else { "0" }))?;
+    project.production = production;
+    Ok(project)
+}
+
+/// The most text `send_task` takes, in bytes; on a fresh start it is typed into a shell as part of the command line.
+const MAX_TASK_BYTES: usize = 100_000;
+
+/// Hands the project's Orchestrator a task as the page's Bug, Feature and Research buttons do (`Bug: <text>`):
+/// types it into its terminal when it runs, or starts it with the task as its first prompt when it does not.
+/// An error, and nothing sent, while its terminal shows a question or permission prompt.
+#[tauri::command]
+fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(), String> {
+    let prefix = match kind.as_str() {
+        "bug" => "Bug",
+        "feature" => "Feature",
+        "research" => "Research",
+        _ => return Err("The kind of task must be bug, feature or research.".into()),
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("The task has no text.".into());
+    }
+    if text.len() > MAX_TASK_BYTES {
+        return Err(format!("The task is longer than {MAX_TASK_BYTES} bytes."));
+    }
+    let message = format!("{prefix}: {text}");
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
+    let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, true))?;
+    let project = projects.iter().find(|p| p.id == id).ok_or_else(|| format!("No project with id {id}."))?;
+    let Some(session) = running_orchestrator(&projects, project) else {
+        return launch_orchestrator(&app, &id, Some(message.as_str())).map(drop);
+    };
+    // As the page finds it: the session's `-orchestrator`, else any Claude in that tmux session.
+    let records = sessions::list(&home(&app)?.join(".claude"));
+    let in_session = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(session.as_str());
+    let record = records
+        .iter()
+        .filter(in_session)
+        .find(|s| s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
+        .or_else(|| records.iter().find(in_session));
+    let Some(pane) = record.and_then(|r| r.tmux_pane.as_deref()) else {
+        return Err("Claude Code is not running in this project's Orchestrator's terminal yet. Try again in a moment.".into());
+    };
+    if tmux::prompting(pane)? {
+        return Err("Not sent: the Orchestrator is asking a question or for permission in its terminal. Answer it there, then send again.".into());
+    }
+    tmux::send(pane, &message)
 }
 
 /// Makes the running Claude session `session_id`, started by the user in tmux on this computer, the project's
@@ -613,7 +682,8 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
 /// project's, and starts Claude again in its pane on the same conversation, with the rules, name and account an
 /// Orchestrator gets.
 #[tauri::command]
-fn make_orchestrator(app: AppHandle, db: State<Db>, id: String, session_id: String, production: bool) -> Result<(), String> {
+fn make_orchestrator(app: AppHandle, db: State<Db>, id: String, session_id: String) -> Result<(), String> {
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     // The id names the rules file, so only a real id may.
     uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
@@ -644,7 +714,7 @@ fn make_orchestrator(app: AppHandle, db: State<Db>, id: String, session_id: Stri
     // Before anything is written, so a missing token leaves everything as it was.
     let account = with_db(&db, |c| accounts::pick(c, project.account.as_deref(), &usage_dir(&app)?))?;
     let token = accounts::token_for(&account)?;
-    write_project_rules(&app, &project, production, Some(record.cwd.as_str()))?;
+    write_project_rules(&app, &project, Some(record.cwd.as_str()))?;
     with_db(&db, |c| db::set_project_tmux(c, &id, Some(session.as_str())))?;
     if let Err(e) = restart_orchestrator(&app, &project, &session, Some(record), &account, token.as_deref(), None) {
         let _ = with_db(&db, |c| db::set_project_tmux(c, &id, project.tmux_session.as_deref()));
@@ -683,6 +753,7 @@ fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: St
         token: token.as_deref(),
         settings: None,
         resume: None,
+        prompt: None,
     };
     let name = tmux::start(&dir, &launch)?;
     with_db(&db, |c| db::add_cloud_session(c, &id, &path, &name))?;
@@ -1068,6 +1139,8 @@ fn main() {
             add_claude_account,
             remove_claude_account,
             set_project_account,
+            set_project_production,
+            send_task,
             account_states,
             get_collapsed_groups,
             save_collapsed_groups,
