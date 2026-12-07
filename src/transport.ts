@@ -36,10 +36,15 @@ let stale = false;
 let trouble = false;
 // The Mac answered 423: its first-start setup is not finished (remote.rs). src/main.tsx shows a message in place of the app.
 let settingUp = false;
+// The Mac said it is installing an update, or this phone asked it to: when it then stops answering, src/Offline.tsx
+// says it is restarting, for up to a minute, in place of "Can't connect".
+let updating = false;
+let restarting = false;
 const listeners = new Set<() => void>();
 export const connection = {
   reachable: () => reachable,
   settingUp: () => settingUp,
+  restarting: () => restarting,
   trouble: () => trouble,
   subscribe(listener: () => void) {
     listeners.add(listener);
@@ -85,6 +90,11 @@ function lost() {
     ctx: state(),
   });
   calls.abort();
+  if (updating) {
+    restarting = true;
+    record("Mac restarting to update", "it was installing an update when it stopped answering; Can't connect shows if it is not back within 60 s");
+    setTimeout(() => (record("Mac not back", "60 s after it began restarting to update"), (restarting = false), listeners.forEach((l) => l())), 60_000);
+  }
   listeners.forEach((l) => l());
 }
 function reload(reason: string) {
@@ -194,6 +204,7 @@ async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   const sent = { at: Date.now() };
   const { signal } = calls;
   waiting.add(sent);
+  if (cmd === "restart_to_update") updating = true;
   try {
     res = await fetch(`/call/${cmd}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args), signal });
   } catch (e) {
@@ -212,7 +223,7 @@ async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   const text = await res.text().finally(() => waiting.delete(sent));
   const value = text ? JSON.parse(text) : null;
   if (!res.ok) throw value;
-  if (cmd === "update_status") setVersion(value?.version);
+  if (cmd === "update_status") setVersion(value?.version), (updating = ["updating", "restarting"].includes(value?.status?.state));
   return value as T;
 }
 
