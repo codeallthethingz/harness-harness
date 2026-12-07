@@ -102,7 +102,7 @@ const REMOTE: &[&str] = &[
     "session_artifacts",
     "git_repo",
     "pull_requests",
-    "dependabot_open",
+    "swept_pull_requests",
     "commented_pull_requests",
     "pull_request_diff",
     "pull_request_image",

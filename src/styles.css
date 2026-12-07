@@ -381,6 +381,19 @@ span.name {
   color: var(--muted);
 }
 
+/* How many questions and ready pull requests wait in a project, beside its name. */
+.waiting {
+  flex: none;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--bg);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
 .fable {
   flex: none;
   margin-left: 4px;
