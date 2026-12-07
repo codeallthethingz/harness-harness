@@ -157,7 +157,7 @@ pub fn shares(dir: &Path, scans: &mut HashMap<PathBuf, Scan>, projects: &[(Strin
         if !scans.contains_key(path) {
             let mut scan = old.remove(path).unwrap_or_default();
             read_new(path, &mut scan);
-            scan.hours.retain(|h| (h + 1) * 3600 + WEEK > now);
+            scan.hours.retain(|h, _| (h + 1) * 3600 + WEEK > now);
             scans.insert(path.clone(), scan);
         }
     }
