@@ -504,6 +504,9 @@ pub fn start(folder: &str, l: &Launch) -> Result<String, String> {
         .collect();
     for i in 1..100 {
         let name = if i == 1 { base.clone() } else { format!("{base}-{i}") };
+        if name == ASSISTANT {
+            continue;
+        }
         // new-session refuses a taken name, so an existing session is never touched.
         let out = tmux(&["new-session", "-d", "-s", &name, "-c", folder])?;
         if out.status.success() {
@@ -524,4 +527,38 @@ pub fn start(folder: &str, l: &Launch) -> Result<String, String> {
         }
     }
     Err(format!("tmux sessions {base} to {base}-99 all exist already."))
+}
+
+/// The assistant's tmux session (see `assistant`); never given to an Orchestrator.
+pub const ASSISTANT: &str = "harness-assistant";
+/// The session option holding the app start (`tools::Tools::start`) the assistant's Claude was started under.
+const ASSISTANT_START: &str = "@harness-assistant-start";
+
+/// Starts the assistant's tmux session in `folder`, on the main login, typing `command` into it, or finds it running.
+/// One left from an earlier app start holds an old port and token for the tool server, so Claude is started again in
+/// its pane with `--continue`.
+pub fn assistant(folder: &str, start: &str, command: &str) -> Result<(), String> {
+    let target = format!("={ASSISTANT}:");
+    let command = if sessions().iter().any(|s| s == ASSISTANT) {
+        let out = tmux(&["show-options", "-qv", "-t", &target, ASSISTANT_START])?;
+        match String::from_utf8_lossy(&out.stdout).trim() {
+            s if s == start => return Ok(()),
+            "" => return Err(format!("A tmux session named {ASSISTANT}, not started by Harness, is in the way. End it, then try again.")),
+            _ => {}
+        }
+        set_account(ASSISTANT, crate::accounts::MAIN, None)?;
+        // -k ends the old Claude; the new shell gets the session's environment as just set.
+        tmux_ok(&["respawn-pane", "-k", "-t", &orchestrator_pane(ASSISTANT)?])?;
+        format!("{command} --continue")
+    } else {
+        tmux_ok(&["new-session", "-d", "-s", ASSISTANT, "-c", folder])?;
+        // The pane's shell started before the environment was set, so it is started again.
+        if let Err(e) = set_account(ASSISTANT, crate::accounts::MAIN, None).and_then(|_| tmux_ok(&["respawn-pane", "-k", "-t", &target])) {
+            kill(ASSISTANT);
+            return Err(e);
+        }
+        command.to_string()
+    };
+    tmux_ok(&["send-keys", "-t", &orchestrator_pane(ASSISTANT)?, &command, "Enter"])?;
+    tmux_ok(&["set-option", "-t", &target, ASSISTANT_START, start])
 }

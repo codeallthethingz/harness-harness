@@ -89,7 +89,9 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .filter(|s| {
             let harness = |prefix: &str| s.tmux.as_deref().is_some_and(|t| t.starts_with(prefix));
             let orchestrator = s.tmux.is_some() && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator"));
-            (s.bridge_session_id.is_some() || harness("harness-cloud-") || orchestrator) && is_running(s.pid)
+            // The assistant is never a project's session, even with Remote Control on.
+            let assistant = s.tmux.as_deref().is_some_and(|t| t.split(':').next() == Some(crate::tmux::ASSISTANT));
+            (s.bridge_session_id.is_some() || harness("harness-cloud-") || orchestrator) && !assistant && is_running(s.pid)
         })
         .map(|mut s| {
             s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
