@@ -135,6 +135,31 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .collect()
 }
 
+/// The assistant's Claude Code session (see `tmux::assistant`), for its conversation page.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Assistant {
+    /// Its `%<pane>`, where messages are typed; the caller clears it while a prompt shows there.
+    pub pane: Option<String>,
+    /// For `transcript_log`; None until the first message has been written.
+    transcript: Option<String>,
+    working: bool,
+}
+
+/// The running assistant session, read from `claude` as `list` reads others; None while Claude Code is starting.
+pub fn assistant(claude: &Path) -> Option<Assistant> {
+    let entries = std::fs::read_dir(claude.join("sessions")).ok()?;
+    let s = entries
+        .flatten()
+        .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
+        .find(|s| s.tmux.as_deref().is_some_and(|t| t.split(':').next() == Some(crate::tmux::ASSISTANT)) && is_running(s.pid))?;
+    let pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
+    let id = s.session_id?;
+    let dir = project_dir(claude, &id);
+    let working = dir.as_deref().and_then(|d| read_transcript(d, &id)).is_some_and(|(_, working, ..)| working);
+    Some(Assistant { pane, transcript: dir.map(|_| id), working })
+}
+
 fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }

@@ -569,6 +569,9 @@ function Markdown({ text, html, cwd }: { text: string; html?: boolean; cwd?: str
   );
 }
 
+// The Assistant's tools by their own names, without the prefix Claude Code gives a tool server's tools.
+const toolName = (name: string) => name.replace(/^mcp__harness__/, "");
+
 // An entry's content never changes under its key, so a refresh re-parses only new entries.
 const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
   switch (e.kind) {
@@ -585,7 +588,7 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
     case "tool":
       return (
         <div className="log-tool">
-          <span className={`tool-name ${TOOL_FAMILY[e.name] ?? ""}`}>{e.name}</span> {e.arg}
+          <span className={`tool-name ${TOOL_FAMILY[e.name] ?? ""}`}>{toolName(e.name)}</span> {e.arg}
           {e.diff && <LogDiff path={e.arg} hunks={e.diff} />}
         </div>
       );
@@ -624,7 +627,10 @@ function Time({ iso }: { iso: string }) {
 // On a touch screen Return adds a line, as in the Bug and Feature boxes, and the Send button sends.
 const touch = matchMedia("(pointer: coarse)").matches;
 
-function LogView({ sessionId, transcript, agent }: { sessionId: string; transcript: string; agent: Agent }) {
+// `assistant`: the Assistant's page (see AssistantView), a conversation with these parts; the field stays while it has no pane.
+type AssistantParts = { intro: ReactNode; notice: ReactNode; bar: ReactNode };
+
+function LogView({ sessionId, transcript, agent, assistant }: { sessionId: string; transcript: string; agent: Agent; assistant?: AssistantParts }) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState("");
@@ -636,6 +642,11 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
   const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
 
   useEffect(() => {
+    // The Assistant before its first message: no transcript yet.
+    if (!transcript) {
+      setLog(null);
+      return;
+    }
     let stopped = false;
     const load = () =>
       poll<Entry[]>("transcript_log", { sessionId, transcript }).then(
@@ -658,7 +669,8 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
 
   // A research agent's page is a conversation: its question, its text and the user's messages, and while it
   // works its latest tool call since then.
-  const research = agent.name.startsWith("research-");
+  const research = agent.name.startsWith("research-") || !!assistant;
+  const who = assistant ? "the Assistant" : "the sub-agent";
   let rows = log;
   let live: Extract<Entry, { kind: "tool" }> | undefined;
   if (research && log) {
@@ -695,7 +707,7 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
     try {
       // Typed text and Enter would answer the prompt instead.
       if (await invoke<boolean>("pane_prompting", { pane }))
-        setSendError("Not sent: the sub-agent is asking a question or for permission in its terminal. Answer it there, then send again. Your text is kept.");
+        setSendError(`Not sent: ${who} is asking a question or for permission in its terminal. Answer it there, then send again. Your text is kept.`);
       else if (await confirmCold(pane)) {
         await invoke("send_to_pane", { pane, text });
         setText("");
@@ -710,6 +722,7 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
   return (
     <div className="pane">
       <div className="log-bar">
+        {assistant?.bar}
         <label>
           Timestamps
           <input
@@ -739,17 +752,17 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
           ? rows.map((e, i) => (
               <div key={e.key} className="log-row">
                 {times && e.time && <Time iso={e.time} />}
-                {research && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
+                {research && !assistant && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
               </div>
             ))
-          : "No messages yet."}
+          : (assistant?.intro ?? "No messages yet.")}
         {research && agent.working && (
           <div className="log-row" aria-live="off">
             <div className="log-live">
               <span className="spinner" role="img" aria-label="Working" />
               {live && (
                 <div className="log-tool">
-                  <span className={`tool-name ${TOOL_FAMILY[live.name] ?? ""}`}>{live.name}</span> {live.arg}
+                  <span className={`tool-name ${TOOL_FAMILY[live.name] ?? ""}`}>{toolName(live.name)}</span> {live.arg}
                   {live.result && <pre>{live.result}</pre>}
                 </div>
               )}
@@ -757,7 +770,8 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
           </div>
         )}
       </div>
-      {agent.pane ? (
+      {assistant?.notice}
+      {agent.pane || assistant ? (
         <div className="log-send">
           {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
           {sendError && (
@@ -771,6 +785,7 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
               rows={1}
               aria-label={`Message to ${agent.name}`}
               aria-describedby={sendError ? "log-send-error" : undefined}
+              autoFocus={!!assistant}
               placeholder={`Message ${agent.name}`}
               value={text}
               readOnly={sending}
@@ -785,7 +800,7 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
                 }
               }}
             />
-            <button className="close" disabled={!text.trim() || sending} onClick={send}>
+            <button className="close" disabled={!agent.pane || !text.trim() || sending} onClick={send}>
               {sending ? "Sending…" : "Send"}
             </button>
           </div>
@@ -798,6 +813,96 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
         </p>
       )}
     </div>
+  );
+}
+
+// The Assistant's Claude Code session, as `assistant_state` returns it: `pane` is null while a choice shows in its
+// terminal, and `transcript` until its first message is written.
+type AssistantState = { pane: string | null; transcript: string | null; working: boolean };
+
+// What the Assistant can do, from its tools (src-tauri/src/tools.rs), with instructions it would carry out.
+const ASSISTANT_INTRO = (
+  <div className="md">
+    <p>
+      Tell Harness what to do in your own words. It can create, rename and archive projects, add folders and GitHub
+      repositories to them, make new folders inside the folders location set in Settings, and start a project's
+      Orchestrator and give it a task.
+    </p>
+    <p>For example:</p>
+    <ul>
+      <li>Create a project called Garden and add the repository my-name/garden to it.</li>
+      <li>Ask the Garden Orchestrator to fix the broken sign-in page.</li>
+      <li>Make a new folder called taxes for the Taxes project.</li>
+    </ul>
+  </div>
+);
+
+// The Assistant's page: its Claude Code session runs hidden in tmux (`session`, once started) and shows here as a
+// conversation. Its terminal (App's SessionTerminal) is shown only to answer a question there; the conversation
+// stays mounted meanwhile, so typed text is kept.
+function AssistantView({ session, error, onRetry, terminal, onTerminal }: {
+  session: string | null;
+  error: string | null;
+  onRetry: () => void;
+  terminal: boolean;
+  onTerminal: (shown: boolean) => void;
+}) {
+  const el = useRef<HTMLDivElement>(null);
+  const [state, setState] = useState<AssistantState | null>(null);
+  useEffect(() => {
+    if (!session) return;
+    let stopped = false;
+    // An error keeps the last state, as LogView keeps its last log.
+    const load = () => poll<AssistantState | null>("assistant_state").then((s) => !stopped && setState(s), () => {});
+    load();
+    const timer = setInterval(load, 1000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [session]);
+  useEffect(() => {
+    if (!terminal) el.current?.querySelector("textarea")?.focus();
+  }, [terminal]);
+
+  const showTerminal = <button className="close" onClick={() => onTerminal(true)}>Show terminal</button>;
+  const notice = error ? (
+    <div className="log-send error" role="alert">
+      The Assistant did not start: {error} <button className="close" onClick={onRetry}>Try again</button>
+    </div>
+  ) : !session ? (
+    <p className="log-send muted" role="status">
+      <span className="spinner" aria-hidden="true" /> Starting the Assistant…
+    </p>
+  ) : !state ? (
+    <p className="log-send muted" role="status">
+      Claude Code is starting. If it asks something first, such as whether to trust its folder or to sign in, answer
+      it in the terminal. {showTerminal}
+    </p>
+  ) : !state.pane ? (
+    <p className="log-send muted" role="status">
+      The Assistant is waiting for an answer in its terminal: it asks before it archives a project, creates a GitHub
+      repository or files a feature request, and Claude Code asks its own questions there too. Your message is kept
+      until then. {showTerminal}
+    </p>
+  ) : null;
+
+  return (
+    <>
+      {terminal && (
+        <div className="log-bar">
+          <button className="close" onClick={() => onTerminal(false)}>Back to conversation</button>
+        </div>
+      )}
+      <div ref={el} className="pane" hidden={terminal}>
+        <LogView
+          sessionId={state?.transcript ?? ""}
+          transcript={state?.transcript ?? ""}
+          agent={{ name: "Assistant", working: !!state?.working, pane: state?.pane ?? null }}
+          assistant={{ intro: ASSISTANT_INTRO, notice, bar: session && state?.pane && showTerminal }}
+        />
+      </div>
+    </>
   );
 }
 
@@ -5049,6 +5154,8 @@ export default function App() {
   const [assistant, setAssistant] = useState<string | null>(null);
   const [assistantShown, setAssistantShown] = useState(false);
   const [assistantError, setAssistantError] = useState<string | null>(null);
+  // Its terminal instead of its conversation, to answer a question there.
+  const [assistantTerminal, setAssistantTerminal] = useState(false);
   useEffect(() => {
     if (selectedId) setAssistantShown(false);
   }, [selectedId]);
@@ -5599,13 +5706,14 @@ export default function App() {
   }
 
   async function openAssistant() {
+    setSelectedId(null);
+    setView(null);
+    setAssistantShown(true);
+    setAssistantTerminal(false);
+    setAssistantError(null);
+    closeNav();
     try {
       setAssistant(await invoke<string>("start_assistant"));
-      setAssistantError(null);
-      setSelectedId(null);
-      setView(null);
-      setAssistantShown(true);
-      closeNav();
     } catch (e) {
       setAssistantError(String(e));
     }
@@ -5726,7 +5834,6 @@ export default function App() {
           )}
         </div>
         {loadError && <p className="error">{loadError}</p>}
-        {assistantError && <p className="error">{assistantError}</p>}
         <ul className="list" aria-label="Projects" inert={setupLocked}>
           {active.map((p) => (
             <ProjectRow
@@ -5934,7 +6041,9 @@ export default function App() {
           <Setup check={setup.check} />
         ) : selected && !setup ? (
           paneContent()
-        ) : assistantShown && !setup ? null : (
+        ) : assistantShown && !setup ? (
+          <AssistantView session={assistant} error={assistantError} onRetry={openAssistant} terminal={assistantTerminal} onTerminal={setAssistantTerminal} />
+        ) : (
           <div className="empty">
             <p>{setup ? "Setup is finished: Harness has everything it needs." : "No project selected."}</p>
             {setup?.check.restart && <p>Quit Harness (⌘Q) and open it again, so it can run what was just installed.</p>}
@@ -5945,7 +6054,7 @@ export default function App() {
         )}
         <div className="panes">
           {assistant && (
-            <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && !setup} onLink={openTerminalLink} />
+            <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
           {terminals.map((t) => (
             <SessionTerminal key={t} tmuxSession={t} shown={!setup && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />

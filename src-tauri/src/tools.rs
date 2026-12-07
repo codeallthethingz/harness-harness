@@ -55,7 +55,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "create_project", ask: false, description: "Creates a project and returns its id.", args: &[("name", "string", "The project's name.")] },
     Tool { name: "rename_project", ask: false, description: "Renames a project.", args: &[ID, ("name", "string", "The new name.")] },
     Tool { name: "set_project_production", ask: false, description: "Sets a project to production quality (true) or prototype (false). Refused while its Orchestrator runs.", args: &[ID, ("production", "boolean", "True for production quality.")] },
-    Tool { name: "add_repository", ask: false, description: "Adds a folder to a project: a GitHub repository as owner/name is cloned into the project's folder first; an absolute path to an existing folder on this Mac is added as it is.", args: &[ID, ("repository", "string", "owner/name, or an absolute folder path.")] },
+    Tool { name: "add_repository", ask: false, description: "Adds a folder to a project: a GitHub repository as owner/name is cloned into the project's folder first; an absolute path to an existing folder on this Mac is added as it is. A folder that does not exist yet, as an absolute path or a plain name (no slashes, meaning a folder of that name directly in the folders location), is created first, but only inside the folders location set in Harness's Settings and only one level deep: its parent folder must exist.", args: &[ID, ("repository", "string", "owner/name; an absolute folder path; or a plain folder name for a new folder in the folders location.")] },
     Tool { name: "start_orchestrator", ask: false, description: "Starts a project's Orchestrator. Add the project's folders first.", args: &[ID] },
     Tool { name: "send_task", ask: false, description: "Gives a project's Orchestrator a task, starting it if it is not running.", args: &[ID, ("kind", "string", "bug, feature or research."), ("text", "string", "The task, in the user's words.")] },
     Tool { name: "unarchive_project", ask: false, description: "Brings an archived project back to the project list.", args: &[ID] },
@@ -280,13 +280,13 @@ async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<String, String
         "add_repository" => {
             let p = project(app, args)?;
             let given = text(args, "repository", 4096)?;
-            let path = if given.starts_with('/') {
-                let path = given.to_string();
-                let check = path.clone();
-                if !blocking(move || Ok(Path::new(&check).is_dir())).await? {
-                    return Err(format!("{path} is not a folder on this Mac."));
-                }
-                path
+            let path = if given.starts_with('/') || !given.contains('/') {
+                let given = given.to_string();
+                let home = app.path().home_dir().map_err(|e| e.to_string())?;
+                // As Settings shows it, the default included.
+                let saved = with_db(&app.state::<Db>(), crate::folders_location)?;
+                let path = blocking(move || crate::workspace::folder(&home, &saved, &given)).await?;
+                path.to_string_lossy().into_owned()
             } else {
                 let repo = github_repo(args)?;
                 let cloned = command(app, "clone_repo", json!({ "id": p.id, "repo": repo })).await?;

@@ -75,20 +75,32 @@ fn check_pane(pane: &str) -> Result<(), String> {
 /// shortcut: read from the screen: a selected numbered choice (`❯ 1.`) with "Esc to cancel" in the last
 /// 4 lines or a "Do you want to" line; a prompt Claude Code rewords is missed and the message is sent at once.
 pub fn prompting(pane: &str) -> Result<bool, String> {
+    let (choice, lines) = screen_choice(pane)?;
+    let footer = lines[lines.len().saturating_sub(4)..].iter().any(|l| l.contains("Esc to cancel"));
+    Ok(choice && (footer || lines.iter().any(|l| l.starts_with("Do you want to"))))
+}
+
+/// Whether the pane shows any selected numbered choice (`❯ 1.`): stricter than `prompting`, for the assistant, whose
+/// terminal is hidden, so Claude Code's first-start prompts (trusting the folder, signing in) count too.
+pub fn choosing(pane: &str) -> Result<bool, String> {
+    screen_choice(pane).map(|(choice, _)| choice)
+}
+
+/// Whether the pane's screen has a selected numbered choice, and its non-empty lines, trimmed.
+fn screen_choice(pane: &str) -> Result<(bool, Vec<String>), String> {
     check_pane(pane)?;
     let out = tmux(&["capture-pane", "-p", "-t", pane])?;
     if !out.status.success() {
         return Err("The terminal has closed.".into());
     }
     let screen = String::from_utf8_lossy(&out.stdout);
-    let lines: Vec<&str> = screen.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<String> = screen.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
     let choice = lines.iter().any(|l| {
         l.strip_prefix('❯')
             .and_then(|r| r.trim_start().split_once('.'))
             .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     });
-    let footer = lines[lines.len().saturating_sub(4)..].iter().any(|l| l.contains("Esc to cancel"));
-    Ok(choice && (footer || lines.iter().any(|l| l.starts_with("Do you want to"))))
+    Ok((choice, lines))
 }
 
 /// The `session_…` ID if `text` is `session_<letters and digits>` or `https://claude.ai/code/` and that,
