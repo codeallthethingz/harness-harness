@@ -14,6 +14,7 @@
   --ok: #4ade80;
   --ok-light: #bbf7d0;
   --error-light: #fecaca;
+  --badge: #dc2626; /* white text on it is 4.8:1; --error is too light for that */
   /* Failed CI checks: amber, apart from the --error red of app errors and the pastel rows. */
   --warn: #f59e0b;
   /* Session panel: group headings a touch darker than the sidebar, and one pastel or gray per kind of row. */
@@ -379,6 +380,23 @@ span.name {
   padding: 0 16px 0 6px;
   font-size: 11px;
   color: var(--muted);
+}
+
+/* How many questions and ready pull requests wait in a project, beside its name. */
+.waiting {
+  flex: none;
+  box-sizing: border-box;
+  min-width: 16px;
+  height: 16px;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--badge);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
 }
 
 .fable {
