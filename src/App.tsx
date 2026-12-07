@@ -815,13 +815,14 @@ const ASSISTANT_INTRO = (
   <div className="md">
     <p>
       Tell Harness what to do in your own words. It can create, rename and archive projects, add folders and GitHub
-      repositories to them, and start a project's Orchestrator and give it a task.
+      repositories to them, make new folders inside the folders location set in Settings, and start a project's
+      Orchestrator and give it a task.
     </p>
     <p>For example:</p>
     <ul>
       <li>Create a project called Garden and add the repository my-name/garden to it.</li>
       <li>Ask the Garden Orchestrator to fix the broken sign-in page.</li>
-      <li>Which projects are set to production quality?</li>
+      <li>Make a new folder called taxes for the Taxes project.</li>
     </ul>
   </div>
 );

@@ -171,11 +171,7 @@ async fn folder_options(app: AppHandle, db: State<'_, Db>) -> Result<FolderOptio
     let location = with_db(&db, folders_location)?;
     let home = home(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let dir = match location.strip_prefix('~') {
-            Some("") => home,
-            Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
-            _ => PathBuf::from(&location),
-        };
+        let dir = workspace::location(&home, &location);
         let entries = std::fs::read_dir(&dir).map_err(|e| {
             // macOS guards Documents, Desktop and Downloads; a refused prompt gives "Operation not permitted".
             let allow = if e.kind() == std::io::ErrorKind::PermissionDenied {
