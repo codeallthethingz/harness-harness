@@ -104,6 +104,8 @@ type Agent = {
   // A teammate's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
   pane?: string | null;
   cold?: Cold | null;
+  // What the Orchestrator last gave it to do, in a few words.
+  intent?: string | null;
 };
 
 // A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
@@ -1351,7 +1353,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const busy = [
     running.length > 0 &&
       `Checks running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? ` and ${running.length - 3} more` : ""}`,
-    ...agentsOn(agents, cwd, worktrees ?? [], pr.headRefName).map((a) => `Sub-agent ${a.name} is working on this`),
+    ...agentsOn(agents, cwd, worktrees ?? [], pr.headRefName).map(workingOn),
   ].filter((t) => t !== false);
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
@@ -1803,6 +1805,8 @@ const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], br
   agents.filter(
     (a) => a.working && !a.closed && worktrees.some((w) => w.path !== cwd && w.branch === branch && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))),
   );
+
+const workingOn = (a: Agent) => `Sub-agent ${a.name} is working on this${a.intent ? `: ${a.intent}` : ""}`;
 
 // Each repository's working trees as the open session panel last polled them, so the pull request
 // page can call agentsOn without polling git a second time.
@@ -2545,9 +2549,14 @@ function SessionPanel({
     ...shownPrs.filter((p) => !shared(p)),
   ];
   useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
-  const agentOn = (p: FolderPr) => {
+  const agentsOnPr = (p: FolderPr) => {
     const r = repoList.find((r) => r.cwd === p.cwd);
-    return !!r && agentsOn(session.agents, r.cwd, r.worktrees, p.headRefName).length > 0;
+    return r ? agentsOn(session.agents, r.cwd, r.worktrees, p.headRefName) : [];
+  };
+  const agentOn = (p: FolderPr) => agentsOnPr(p).length > 0;
+  const spinnerLabel = (p: FolderPr) => {
+    const on = agentsOnPr(p);
+    return on.length === 1 && on[0].intent ? workingOn(on[0]) : "A sub-agent is working on this";
   };
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
   const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentOn(p));
@@ -2615,7 +2624,7 @@ function SessionPanel({
                       onClick={() => onView({ session: rowKey, pr: p.number, cwd: p.cwd })}
                     >
                       {agentOn(p) && p.checks.state !== "pending" ? (
-                        <span className="spinner" role="img" aria-label="A sub-agent is working on this" title="A sub-agent is working on this" />
+                        <span className="spinner" role="img" aria-label={spinnerLabel(p)} title={spinnerLabel(p)} />
                       ) : (
                         <ChecksMark checks={p.checks} gap={markGap} />
                       )}

@@ -80,6 +80,8 @@ pub struct Agent {
     pane: Option<String>,
     /// For a live teammate; see `Cold`.
     cold: Option<Cold>,
+    /// What the Orchestrator last gave it to do; see `intents`.
+    intent: Option<String>,
 }
 
 /// How long a closed agent is still listed.
@@ -118,7 +120,7 @@ pub fn list(claude: &Path) -> Vec<Session> {
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working, asking, question, cold) =
+                let (model, working, asking, question, cold, intents) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
                 s.cold = cold;
                 s.working = working;
@@ -128,6 +130,7 @@ pub fn list(claude: &Path) -> Vec<Session> {
                 s.agents = teammates(claude, dir.as_deref(), id, s.pid, panes.as_ref()).unwrap_or_default();
                 let subagents = dir.and_then(|d| subagents(&d, id));
                 s.agents.extend(subagents.unwrap_or_default());
+                s.agents.iter_mut().for_each(|a| a.intent = intents.get(&a.name).cloned());
                 s.agents.sort_by_key(|a| a.closed);
             }
             s
@@ -593,9 +596,12 @@ fn unwrap_pastes(text: &str) -> String {
 }
 
 /// Model of the last assistant turn, whether the session is mid-task, whether it is asking, the question's text
-/// (see `Session::question`), and whether it is `Cold`, from the transcript. The session record's own `status` goes
+/// (see `Session::question`), whether it is `Cold`, and its sub-agents' `intents`, from the transcript. The session record's own `status` goes
 /// stale, so it is not used.
-fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, Option<String>, Option<Cold>)> {
+fn read_transcript(
+    dir: &Path,
+    id: &str,
+) -> Option<(Option<String>, bool, bool, Option<String>, Option<Cold>, HashMap<String, String>)> {
     let path = dir.join(format!("{id}.jsonl"));
     let recent = is_recent(&path, STALE);
     let idle = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -665,7 +671,37 @@ fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, 
         .filter(|age| *age >= CACHE_LIFE)
         .zip(context.filter(|t| *t > COLD_TOKENS))
         .map(|(age, tokens)| Cold { minutes: age.as_secs() / 60, tokens });
-    Some((model, working, asking, question, cold))
+    Some((model, working, asking, question, cold, intents(&lines)))
+}
+
+/// What the session last gave each sub-agent to do, by its name: the `summary` of the newest
+/// `SendMessage` to it with a written message, or else the `description` of the `Agent` call that
+/// started it. `lines` are newest first.
+// shortcut: only the transcript's tail is read, so a sub-agent started and last messaged long ago
+// has none; scan the whole file if long-running sub-agents show no intent.
+fn intents(lines: &[Value]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let calls = lines
+        .iter()
+        .filter(|v| v["type"] == "assistant" && v["isSidechain"] != true)
+        .flat_map(|v| v["message"]["content"].as_array().into_iter().flatten())
+        .filter(|b| b["type"] == "tool_use");
+    for b in calls {
+        let input = &b["input"];
+        // A protocol message such as a shutdown request has an object `message`, and gives no work.
+        let (name, text) = match b["name"].as_str() {
+            Some("SendMessage") if input["message"].is_string() => (&input["to"], &input["summary"]),
+            Some("Agent") => (&input["name"], &input["description"]),
+            _ => continue,
+        };
+        let (Some(name), Some(text)) = (name.as_str(), text.as_str().map(str::trim).filter(|t| !t.is_empty())) else {
+            continue;
+        };
+        // Shown on one line.
+        let text = if text.chars().count() > 80 { format!("{}…", text.chars().take(79).collect::<String>()) } else { text.to_string() };
+        out.entry(name.to_string()).or_insert(text);
+    }
+    out
 }
 
 /// Teammates whose pane is alive, plus those whose pane is gone and who closed within the hour.
@@ -732,6 +768,7 @@ fn teammates(
             worktree: None,
             pane: None,
             cold: None,
+            intent: None,
         })
         .collect();
     Some(
@@ -753,9 +790,9 @@ fn teammates(
                     .filter(|id| m["backendType"] == "tmux" && panes.is_some_and(|p| p.contains(*id)))
                     .map(String::from);
                 let read = transcript.as_deref().zip(dir).and_then(|(t, d)| read_transcript(d, t));
-                let (fable, cold) = read.map_or((false, None), |(model, .., cold)| (is_fable(model.as_deref()), cold));
+                let (fable, cold) = read.map_or((false, None), |(model, .., cold, _)| (is_fable(model.as_deref()), cold));
                 let cold = cold.filter(|_| !closed);
-                Some(Agent { name: name.to_string(), working, closed, fable, transcript, worktree, pane, cold })
+                Some(Agent { name: name.to_string(), working, closed, fable, transcript, worktree, pane, cold, intent: None })
             })
             .chain(gone)
             .collect(),
@@ -825,6 +862,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     worktree: if closed { None } else { worktree_in(&log) },
                     pane: None,
                     cold: None,
+                    intent: None,
                 })
             })
             .collect(),
