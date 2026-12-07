@@ -23,6 +23,8 @@ pub struct Project {
     pub cloud_sessions: Vec<Folder>,
     /// The saved Claude account (see accounts.rs) its sessions start under; None for the main login.
     pub account: Option<String>,
+    /// On Automatic (see `accounts::pick`): its own switch in the project menu if flipped, else the app-wide one in Settings.
+    pub automatic: bool,
     /// Its Orchestrator starts with the Production rules (tmux::PRODUCTION_RULES).
     pub production: bool,
     /// Its Orchestrator is not running and an earlier conversation of it can be resumed; set by the `list_projects` command only.
@@ -90,6 +92,10 @@ const MIGRATIONS: &[&str] = &[
     );",
     // A random id the phone's browser keeps, so a phone that subscribes again replaces its own row.
     "ALTER TABLE push_subscriptions ADD COLUMN device TEXT;",
+    // Automatic moved from a project's account choice ("@auto") to its own switch; those projects keep it on.
+    "INSERT OR REPLACE INTO settings (key, value)
+        SELECT 'project_automatic:' || substr(key, 17), '1' FROM settings WHERE key LIKE 'project_account:%' AND value = '@auto';
+    UPDATE settings SET value = '' WHERE key LIKE 'project_account:%' AND value = '@auto';",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
@@ -182,6 +188,14 @@ pub fn account_key(id: &str) -> String {
     format!("project_account:{id}")
 }
 
+/// The app-wide Automatic switch: "false" when off, on when never saved.
+pub const AUTOMATIC: &str = "automatic";
+
+/// The settings key of a project's own Automatic switch: "1" on, "0" off, absent to follow `AUTOMATIC`.
+pub fn automatic_key(id: &str) -> String {
+    format!("project_automatic:{id}")
+}
+
 /// The settings key of a project's production quality switch: "1" when on.
 pub fn production_key(id: &str) -> String {
     format!("project_production:{id}")
@@ -194,7 +208,7 @@ pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
     for table in ["project_sessions", "project_folders", "project_cloud_sessions"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id]).map_err(err)?;
     }
-    for key in [instructions_key(id), account_key(id), production_key(id)] {
+    for key in [instructions_key(id), account_key(id), automatic_key(id), production_key(id)] {
         tx.execute("DELETE FROM settings WHERE key = ?1", [key]).map_err(err)?;
     }
     if tx.execute("DELETE FROM projects WHERE id = ?1", [id]).map_err(err)? == 0 {
@@ -390,6 +404,10 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
         .collect::<Result<_, _>>()
         .map_err(err)?;
     project.account = get_setting(conn, &account_key(&project.id))?.filter(|a| !a.is_empty());
+    project.automatic = match get_setting(conn, &automatic_key(&project.id))?.as_deref() {
+        Some(own) => own == "1",
+        None => get_setting(conn, AUTOMATIC)?.as_deref() != Some("false"),
+    };
     project.production = get_setting(conn, &production_key(&project.id))?.as_deref() == Some("1");
     Ok(project)
 }
@@ -406,6 +424,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         folders: Vec::new(),
         cloud_sessions: Vec::new(),
         account: None,
+        automatic: false,
         production: false,
         reconnect: false,
         usage: None,
