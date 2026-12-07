@@ -32,12 +32,17 @@ type Project = {
   production: boolean;
   // Its Orchestrator is not running and an earlier conversation of it can be resumed, so Start reads Reconnect.
   reconnect: boolean;
+  // Its estimated percent of its Claude account's 5-hour and weekly limits; null when it has used none.
+  usage: [number, number] | null;
 };
 
 // A project on Automatic whose Orchestrator runs (see account_states): its account ("@main" for the main login), when
 // that account's usage comes back if it is at a limit, and the earlier account it moves back to and when (null: once idle).
 type AccountState = { id: string; current: string; limited_until: number | null; back_to: string | null; back_at: number | null };
 const accountLabel = (a: string) => (a === "@main" ? "Main login" : a);
+const usagePercent = (u: number) => (u === 0 ? "none" : u < 1 ? "less than 1%" : `about ${Math.round(u)}%`);
+const usageText = ([fiveHour, week]: [number, number]) =>
+  `Estimated use by this project: ${usagePercent(fiveHour)} of the Claude account's 5-hour limit and ${usagePercent(week)} of its weekly limit`;
 const clock = (secs: number) => new Date(secs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 // The faded line under a project's name, short, and the full sentence for its tooltip: its saved account, or on
@@ -5354,6 +5359,15 @@ function ProjectRow({
           </div>
         )}
       </div>
+      {project.usage && (
+        <div className="usage-bars" role="img" aria-label={usageText(project.usage)} title={usageText(project.usage)}>
+          {project.usage.map((u, i) => (
+            <div key={i}>
+              <span style={{ width: `${Math.min(100, u)}%` }} />
+            </div>
+          ))}
+        </div>
+      )}
       {rows.length > 0 && (
         <div className="slide" data-open={selected} inert={!selected}>
         <ul className="sessions">

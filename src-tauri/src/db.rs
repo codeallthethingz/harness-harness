@@ -27,6 +27,8 @@ pub struct Project {
     pub production: bool,
     /// Its Orchestrator is not running and an earlier conversation of it can be resumed; set by the `list_projects` command only.
     pub reconnect: bool,
+    /// Its estimated percent of its account's five-hour and weekly limits (see `usage::shares`); set by `list_projects` only.
+    pub usage: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -406,6 +408,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         account: None,
         production: false,
         reconnect: false,
+        usage: None,
     })
 }
 

@@ -49,6 +49,10 @@ async fn list_projects(app: AppHandle, include_archived: bool) -> Result<Vec<Pro
             .map(|p| !p.archived && running_orchestrator(&projects, p).is_none() && earlier_orchestrator(&home, p).is_some())
             .collect();
         projects.iter_mut().zip(reconnect).for_each(|(p, r)| p.reconnect = r);
+        let shares = usage::SHARES.lock().map_err(|e| e.to_string())?;
+        for p in &mut projects {
+            p.usage = shares.iter().find(|s| s.0 == p.id && s.1.iter().any(|&u| u > 0.0)).map(|s| s.1);
+        }
         Ok(projects)
     })
     .await
@@ -579,6 +583,41 @@ fn watch_accounts(app: AppHandle) {
         let _ = check_accounts(&app);
         std::thread::sleep(std::time::Duration::from_secs(20));
     });
+}
+
+/// Every minute, each project's share of its account's usage limits, for `list_projects`; see `usage::shares`.
+fn watch_usage(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut scans = std::collections::HashMap::new();
+        loop {
+            let _ = measure_usage(&app, &mut scans);
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    });
+}
+
+fn measure_usage(app: &AppHandle, scans: &mut std::collections::HashMap<PathBuf, usage::Scan>) -> Result<(), String> {
+    let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false))?;
+    let home = home(app)?;
+    let claude = home.join(".claude");
+    let list: Vec<_> = projects
+        .iter()
+        .map(|p| {
+            // The account its Orchestrator runs on; while it is not running, the one it is set to, Automatic as the main login.
+            let account = match running_orchestrator(&projects, p) {
+                Some(session) => tmux::account(&session),
+                None => p.account.clone().filter(|a| a != accounts::AUTO),
+            };
+            let own = workspace::root(&home).join(&p.id).to_string_lossy().into_owned();
+            // The folders an Orchestrator runs in, as in `earlier_orchestrator`; its teammates' and sub-agents' transcripts are kept there too.
+            // shortcut: all of a folder's conversations count, those started outside Harness and other projects' in a shared first folder included; follow the Orchestrator's own conversations and team if the bars read high.
+            let folders = p.folders.first().map(|f| f.path.clone()).into_iter().chain([own]).map(|f| sessions::records_dir(&claude, &f)).collect();
+            (p.id.clone(), account.unwrap_or_else(|| accounts::MAIN.into()), folders)
+        })
+        .collect();
+    let shares = usage::shares(&usage_dir(app)?, scans, &list);
+    *usage::SHARES.lock().map_err(|e| e.to_string())? = shares;
+    Ok(())
 }
 
 fn check_accounts(app: &AppHandle) -> Result<(), String> {
@@ -1349,6 +1388,7 @@ fn main() {
             app.manage(update::Updates::default());
             update::start(app.handle().clone());
             watch_accounts(app.handle().clone());
+            watch_usage(app.handle().clone());
             notify::watch(app.handle().clone());
             Ok(())
         })
