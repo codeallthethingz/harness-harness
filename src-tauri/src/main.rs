@@ -2,6 +2,7 @@
 compile_error!("Harness does not support Windows.");
 
 mod accounts;
+mod attachments;
 mod db;
 mod files;
 mod git;
@@ -846,7 +847,7 @@ fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(
     if tmux::prompting(pane)? {
         return Err("Not sent: the Orchestrator is asking a question or for permission in its terminal. Answer it there, then send again.".into());
     }
-    tmux::send(pane, &message)
+    send_message(&app, pane, &message)
 }
 
 /// Makes the running Claude session `session_id`, started by the user in tmux on this computer, the project's
@@ -1159,10 +1160,26 @@ async fn read_markdown(app: AppHandle, cwd: String, path: String) -> Result<file
     tauri::async_runtime::spawn_blocking(move || files::read(Path::new(&cwd), &home, &path)).await.map_err(|e| e.to_string())?
 }
 
+/// Saves an image added to a message at the Mac; the page sends its bytes as the raw body. The phone's comes
+/// through remote.rs `attach`.
+#[tauri::command]
+async fn save_attachment(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("No image was sent.".into()) };
+    let bytes = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || attachments::save(&app, &bytes)).await.map_err(|e| e.to_string())?
+}
+
 /// Types `text` into a session's own tmux pane (`%<number>`) and presses Enter.
 #[tauri::command]
-async fn send_to_pane(pane: String, text: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || tmux::send(&pane, &text)).await.map_err(|e| e.to_string())?
+async fn send_to_pane(app: AppHandle, pane: String, text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || send_message(&app, &pane, &text)).await.map_err(|e| e.to_string())?
+}
+
+/// Every message typed into a session's pane goes through here: the saved images it carries are pasted on their own,
+/// so Claude Code attaches them (attachments::split, tmux::send).
+fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
+    let (images, text) = attachments::split(app, text)?;
+    tmux::send(pane, &images, &text)
 }
 
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
@@ -1289,6 +1306,8 @@ fn main() {
             app.manage(sessions::ArtifactScans::default());
             app.manage(remote::Remote::default());
             remote::watch(app.handle().clone());
+            let handle = app.handle().clone();
+            std::thread::spawn(move || attachments::clean(&handle));
             // Without it the app still runs; `start_assistant` says the tools did not start.
             if let Ok(tools) = tools::start(app.handle()) {
                 app.manage(tools);
@@ -1375,6 +1394,7 @@ fn main() {
             markdown_files,
             read_markdown,
             send_to_pane,
+            save_attachment,
             pane_prompting,
             open_terminal,
             write_terminal,
