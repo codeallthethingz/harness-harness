@@ -2578,36 +2578,6 @@ function SessionPanel({
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
         {session.cold && <p className="muted">{coldNote(session.cold)}</p>}
-        <Group text="Sub-agents" icon={<AgentIcon />} fetches={sessionsFetches} busy={sessionsBusy} count={agents.length}>
-          <ul>
-            {agents.map((a, i) => (
-              <li key={i}>
-                <AgentLine
-                  {...a}
-                  selected={view?.session === rowKey && view.agent === a.name}
-                  onSelect={() => onView({ session: rowKey, agent: a.name })}
-                />
-              </li>
-            ))}
-          </ul>
-        </Group>
-        {!!folders?.length && (
-          <Group text="Folders" icon={<TreeIcon />} fetches={0} busy={false} count={folders.length}>
-            <ul>
-              {folders.map((f) => {
-                const label = `Remove ${baseName(f)} from this project (the folder stays on disk)`;
-                return (
-                  <li key={f} className="item tree" title={f}>
-                    <span className="label">{baseName(f)}</span>
-                    <button className="remove" aria-label={label} title={label} onClick={() => onRemoveFolder?.(f)}>
-                      <TrashIcon />
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </Group>
-        )}
         {/* Always rendered, so collapsing it also hides a folder's error or the loading note. */}
         <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsInFlight > 0} count={shownPrs?.length}>
             {repoList.length === 0 && !repoErrors.length && <p className="muted">Loading…</p>}
@@ -2689,6 +2659,36 @@ function SessionPanel({
               </ul>
             )}
         </Group>
+        <Group text="Sub-agents" icon={<AgentIcon />} fetches={sessionsFetches} busy={sessionsBusy} count={agents.length}>
+          <ul>
+            {agents.map((a, i) => (
+              <li key={i}>
+                <AgentLine
+                  {...a}
+                  selected={view?.session === rowKey && view.agent === a.name}
+                  onSelect={() => onView({ session: rowKey, agent: a.name })}
+                />
+              </li>
+            ))}
+          </ul>
+        </Group>
+        {!!folders?.length && (
+          <Group text="Folders" icon={<TreeIcon />} fetches={0} busy={false} count={folders.length}>
+            <ul>
+              {folders.map((f) => {
+                const label = `Remove ${baseName(f)} from this project (the folder stays on disk)`;
+                return (
+                  <li key={f} className="item tree" title={f}>
+                    <span className="label">{baseName(f)}</span>
+                    <button className="remove" aria-label={label} title={label} onClick={() => onRemoveFolder?.(f)}>
+                      <TrashIcon />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </Group>
+        )}
         {files.length > 0 && (
           <Group text="Important files" icon={<FileIcon />} fetches={filesFetches} busy={filesBusy} count={filesKnown ? files.length : undefined}>
             <ul>
