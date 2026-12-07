@@ -9,6 +9,7 @@ mod git;
 mod notify;
 mod push;
 mod remote;
+mod secrets;
 mod sessions;
 mod setup;
 mod shell_path;
@@ -876,6 +877,7 @@ fn write_project_rules(app: &AppHandle, project: &Project, started_in: Option<&s
     let paths: Vec<String> = project.folders.iter().map(|f| f.path.clone()).collect();
     // Listed per start, which is why every project has its own rules file.
     rules = format!("{rules}\n\n{}", tmux::folders_rules(&paths, started_in));
+    rules = format!("{rules}\n\n{}", tmux::secrets_rules());
     // Each project gets its own file, so two projects starting at once never share one.
     let file = format!("rules-{}.md", project.id);
     let rules = format!("{}\n", rules.trim_start());
@@ -1450,6 +1452,22 @@ fn end_setup(app: AppHandle, terms: State<Terminals>) -> Result<(), String> {
     Ok(())
 }
 
+/// The secrets agents are waiting for (see secrets.rs): name and reason, never a value.
+#[tauri::command]
+fn secret_requests() -> Vec<secrets::Request> {
+    secrets::requests()
+}
+
+#[tauri::command]
+fn save_secret(id: String, value: String) -> Result<(), String> {
+    secrets::save(&id, &value)
+}
+
+#[tauri::command]
+fn cancel_secret(id: String) {
+    secrets::cancel(&id)
+}
+
 fn main() {
     // Claude Code runs this binary as an Orchestrator's status line and hook (see usage.rs): no window then.
     let args: Vec<String> = std::env::args().collect();
@@ -1457,6 +1475,10 @@ fn main() {
         if what == "statusline" || what == "limit-hit" {
             std::process::exit(usage::run(what, Path::new(dir)));
         }
+    }
+    // An agent asking for a secret (see secrets.rs): no window then.
+    if args.get(1).is_some_and(|a| a == "secret") {
+        std::process::exit(secrets::run(&args[2..]));
     }
     // First, while this is the only thread: it sets PATH, which other threads may be reading.
     shell_path::fix();
@@ -1491,6 +1513,7 @@ fn main() {
             watch_accounts(app.handle().clone());
             watch_usage(app.handle().clone());
             notify::watch(app.handle().clone());
+            secrets::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1588,7 +1611,10 @@ fn main() {
             setup_check,
             open_setup_terminal,
             open_gh_login,
-            end_setup
+            end_setup,
+            secret_requests,
+            save_secret,
+            cancel_secret
         ])
         .build(tauri::generate_context!())
         .expect("error while running Harness")
