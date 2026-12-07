@@ -2264,3 +2264,7 @@ li.muted,
   flex: 1;
   min-width: 0;
 }
+
+.log-send .muted {
+  margin: 0 0 6px;
+}
