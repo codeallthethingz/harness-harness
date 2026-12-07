@@ -81,6 +81,8 @@ type Agent = {
   name: string;
   working: boolean;
   closed?: boolean;
+  // Whether its last assistant turn ran on Fable.
+  fable?: boolean;
   // Passed back to transcript_log to read the agent's transcript.
   transcript?: string | null;
   // While working: the working tree (or a folder in it) its transcript last named.
@@ -1288,9 +1290,7 @@ function AgentLine({
   onSelect,
   icon,
   mark,
-}: Pick<Agent, "name" | "working" | "closed"> & {
-  // Whether the Orchestrator runs on Fable; left out for sub-agent lines.
-  fable?: boolean;
+}: Pick<Agent, "name" | "working" | "closed" | "fable"> & {
   waiting?: boolean;
   selected: boolean;
   // Whether the panel under a session line is open; left out for sub-agent lines.
