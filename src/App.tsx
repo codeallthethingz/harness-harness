@@ -3731,7 +3731,7 @@ function PhoneNotifications() {
     "home-screen":
       "To get notifications on an iPhone, first add Harness to the Home Screen: tap Share, then Add to Home Screen, and open it from there.",
     blocked: "Notifications are blocked for this page. Allow them in the phone's settings, then come back here.",
-    off: "Get a notification on this phone when an Orchestrator asks a question, and when a pull request opens or its checks fail or pass.",
+    off: "Get a notification on this phone when an Orchestrator asks a question, and when a pull request is ready to merge.",
     on: "Notifications are on for this phone.",
   };
   return (

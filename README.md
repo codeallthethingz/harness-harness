@@ -31,7 +31,7 @@ Every session Harness shows is a Claude Code session. These tables list only wha
 | A research agent's page as a conversation: its question, its answers and your messages, with a message field | ✅ | 🟡 |
 | A Production switch per project that sends code review rules to its running sessions and adds them to new ones | ✅ | 🟡 |
 | Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
-| Mac notifications when a project's Orchestrator asks a question, with the question's text, and when a pull request you wrote or review opens, asks for your review, or its checks fail or pass | ✅ | 🟡 |
+| Mac notifications when a project's Orchestrator asks a question, with the question's text, and when a pull request you wrote or review is ready to merge | ✅ | 🟡 |
 | An Assistant that creates projects, adds repositories, switches Production and hands an Orchestrator a task from one typed instruction | ✅ | 🟡 |
 
 ### On the phone
@@ -42,7 +42,7 @@ Compared with Claude Code on a phone: Remote Control and the Claude mobile app.
 | --- | :---: | :---: |
 | Connects straight to your Mac over your own Tailscale network, with no Claude sign-in on the phone | ✅ | — |
 | Each session's terminal itself, with Esc, Tab, Shift+Tab, arrow and Ctrl+C keys under it | ✅ | — |
-| Notifications on the phone when an Orchestrator asks a question, a pull request you wrote or review opens, or its checks fail or pass | ✅ | 🟡 |
+| Notifications on the phone when an Orchestrator asks a question, or a pull request you wrote or review is ready to merge | ✅ | 🟡 |
 | Every open pull request of each project's repositories, with CI state | ✅ | 🟡 |
 | Merge, Update and merge, and LGTM on a pull request | ✅ | — |
 | Bug, Feature and Research buttons, with the draft kept on the phone while the Mac cannot be reached | ✅ | 🟡 |
@@ -160,7 +160,7 @@ with "Add repository…" are cloned into the project folder.
 **Settings** (Cmd+, or Ctrl+, from anywhere, or the button at the bottom of the sidebar)
 - Rules for agents: instructions added to every Claude Code session the app starts.
 - Starting model for those sessions.
-- Notifications on this Mac: a checkbox, on by default, for the Mac's own notifications when an Orchestrator asks a question or a pull request opens or its checks fail or pass. Phones get theirs either way.
+- Notifications on this Mac: a checkbox, on by default, for the Mac's own notifications when an Orchestrator asks a question or a pull request is ready to merge. Phones get theirs either way.
 - Multiple Claude accounts: add another Claude account by pasting a token from `claude setup-token`, or remove
   one. Adding and removing work only in the window on the Mac.
 - Project settings…: instructions for one project's sessions, and "Move to CLAUDE.md", which asks
