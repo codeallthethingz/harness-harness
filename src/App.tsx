@@ -28,6 +28,8 @@ type Project = {
   cloud_sessions: Folder[];
   // The saved Claude account its sessions start under, "@auto" for Automatic; null for the main login.
   account: string | null;
+  // Its Orchestrator starts with the Production rules; the 💪 on the project heading.
+  production: boolean;
 };
 
 // A project on Automatic whose Orchestrator runs (see account_states): its account ("@main" for the main login), when
@@ -4637,7 +4639,7 @@ function ProjectRow({
 // projects to another machine; move it into the projects table if that matters.
 // Each holds the ids of the projects with that "…" menu option turned on.
 const SHOW_CLOSED_KEY = "showClosed";
-// Read by start_orchestrator (Production rules) and the 💪 on the project heading.
+// Where an older version kept the ids of the projects set to production quality, now in the database.
 const PRODUCTION_QUALITY_KEY = "productionQuality";
 
 function readIds(key: string): string[] {
@@ -4742,7 +4744,6 @@ export default function App() {
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
-  const [productionQuality, setProductionQuality] = useState(() => readIds(PRODUCTION_QUALITY_KEY));
   const [view, setView] = useState<View | null>(saved.view);
   // For the wait in followTeleport, which outlives the render that started it.
   const viewNow = useRef(view);
@@ -4870,6 +4871,43 @@ export default function App() {
     [],
   );
 
+  // Only the latest call's answer is shown, so a poll that answers after a change cannot put back the list from before it.
+  // The poll's (quiet) keeps the last list and shows no error when the Mac cannot be reached.
+  const loads = useRef(0);
+  const load = useCallback((quiet = false) => {
+    const n = ++loads.current;
+    return invoke<Project[]>("list_projects", { includeArchived: true }).then(
+      (p) => {
+        if (n !== loads.current) return;
+        setProjects(p);
+        setLoadError(null);
+      },
+      (e) => void (n === loads.current && !quiet && setLoadError(String(e))),
+    );
+  }, []);
+
+  useEffect(() => void load(), [load]);
+
+  // Copies the switch an older version kept in this window's storage into the database, once; on the phone that list
+  // is the phone's own, so it is left alone. Each id leaves the list once saved, and the key goes when none is left.
+  useEffect(() => {
+    if (isRemote) return;
+    const ids = readIds(PRODUCTION_QUALITY_KEY);
+    if (!ids.length) return;
+    let left = ids;
+    Promise.allSettled(
+      ids.map((id) =>
+        invoke("set_project_production", { id, production: true }).then(() => {
+          left = left.filter((x) => x !== id);
+          try {
+            if (left.length) localStorage.setItem(PRODUCTION_QUALITY_KEY, JSON.stringify(left));
+            else localStorage.removeItem(PRODUCTION_QUALITY_KEY);
+          } catch {}
+        }),
+      ),
+    ).then(() => load());
+  }, [load]);
+
   // Poll so the orb goes out when a linked session ends, and the Orchestrator's start button returns when its tmux session does.
   useEffect(() => {
     let busy = false;
@@ -4882,6 +4920,7 @@ export default function App() {
           Promise.all([
             loadSessions(),
             loadTmux(),
+            load(true),
             invoke<AccountState[]>("account_states").then(setAccountStates, () => setAccountStates([])),
           ]),
         )
@@ -4890,23 +4929,7 @@ export default function App() {
     refresh();
     const timer = setInterval(refresh, 5000);
     return () => clearInterval(timer);
-  }, [loadSessions, loadTmux]);
-
-  const load = useCallback(
-    () =>
-      invoke<Project[]>("list_projects", { includeArchived: true }).then(
-        (p) => {
-          setProjects(p);
-          setLoadError(null);
-        },
-        (e) => setLoadError(String(e)),
-      ),
-    [],
-  );
-
-  useEffect(() => {
-    load();
-  }, [load]);
+  }, [loadSessions, loadTmux, load]);
 
   async function mutate(
     cmd: string,
@@ -4939,7 +4962,7 @@ export default function App() {
   // Restarts a linked session as the project's Orchestrator, then shows it in the Orchestrator row.
   async function makeOrchestrator(p: Project, s: Session): Promise<string | null> {
     try {
-      await invoke("make_orchestrator", { id: p.id, sessionId: s.sessionId, production: productionQuality.includes(p.id) });
+      await invoke("make_orchestrator", { id: p.id, sessionId: s.sessionId });
       await Promise.all([load(), loadTmux(), loadSessions()]);
       setSelectedId(p.id);
       setView({ session: "orchestrator" });
@@ -4953,7 +4976,7 @@ export default function App() {
   // written the session record that sessions are otherwise found by.
   async function startOrchestrator(p: Project): Promise<string | null> {
     try {
-      await invoke<string>("start_orchestrator", { id: p.id, production: productionQuality.includes(p.id) });
+      await invoke<string>("start_orchestrator", { id: p.id });
       await Promise.all([load(), loadTmux()]);
       setSelectedId(p.id);
       setView({ session: "orchestrator" });
@@ -5094,7 +5117,6 @@ export default function App() {
     setDialog(null);
     setSelectedId((s) => (s === id ? null : s));
     if (showClosed.includes(id)) toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, id);
-    if (productionQuality.includes(id)) toggleId(PRODUCTION_QUALITY_KEY, productionQuality, setProductionQuality, id);
     await load();
     return null;
   }
@@ -5201,12 +5223,19 @@ export default function App() {
   const orchestratorPane = (p: Project) => orchestrator(p).session?.tmuxPane ?? null;
   // Bug and Feature show on the selected project's running Orchestrator only.
   const askHere = !!selected && !!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected);
-  function toggleQuality(p: Project) {
+  // Ignores a second click until the first is saved, so both cannot send the same value and cancel each other's notices.
+  const qualitySaving = useRef(new Set<string>());
+  async function toggleQuality(p: Project) {
+    if (qualitySaving.current.has(p.id)) return;
+    qualitySaving.current.add(p.id);
+    const production = !p.production;
+    const err = await mutate("set_project_production", { id: p.id, production });
+    qualitySaving.current.delete(p.id);
+    if (err) return setLoadError(err);
     flipQualityNotices(
       projectRows(p).flatMap((r) => (r.session?.tmuxPane ? [{ cwd: r.session.cwd, pane: r.session.tmuxPane }] : [])),
-      !productionQuality.includes(p.id),
+      production,
     );
-    toggleId(PRODUCTION_QUALITY_KEY, productionQuality, setProductionQuality, p.id);
   }
   // Typed at once while the Orchestrator is idle or working (Claude Code queues it); held while it shows a prompt.
   async function sendAsk(p: Project, kind: Ask, text: string) {
@@ -5399,7 +5428,7 @@ export default function App() {
               sessionsFetches={sessionsFetches}
               sessionsBusy={sessionsBusy}
               onToggleClosed={() => toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, p.id)}
-              productionQuality={productionQuality.includes(p.id)}
+              productionQuality={p.production}
               accountTag={accountTag(p, accountStates.find((a) => a.id === p.id))}
             />
           ))}
@@ -5479,7 +5508,7 @@ export default function App() {
             <AskMenu
               project={selected.id}
               onOpen={(k) => openAsk(selected.id, k)}
-              production={productionQuality.includes(selected.id)}
+              production={selected.production}
               onToggleProduction={() => toggleQuality(selected)}
             />
           )}
@@ -5559,7 +5588,7 @@ export default function App() {
             project={selected.id}
             buttons={askHere}
             onOpen={(k) => openAsk(selected.id, k)}
-            production={productionQuality.includes(selected.id)}
+            production={selected.production}
             onToggleProduction={() => toggleQuality(selected)}
           />
         )}

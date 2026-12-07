@@ -321,8 +321,10 @@ pub struct Launch<'a> {
     pub token: Option<&'a str>,
     /// JSON for `--settings`: the status line and hook of usage.rs.
     pub settings: Option<&'a str>,
-    /// Resume this conversation (`--resume <id>`, or `--continue` when the id is unknown), then send the prompt.
-    pub resume: Option<(Option<&'a str>, Option<&'a str>)>,
+    /// Resume this conversation (`--resume <id>`, or `--continue` when the id is unknown).
+    pub resume: Option<Option<&'a str>>,
+    /// The first prompt, on a fresh start or a resume.
+    pub prompt: Option<&'a str>,
 }
 
 /// The `claude` command line for `l`.
@@ -356,15 +358,15 @@ fn command(l: &Launch) -> Result<String, String> {
     if let Some(s) = l.settings {
         command += &format!(" --settings {}", shell_quote(s));
     }
-    if let Some((id, prompt)) = l.resume {
+    if let Some(id) = l.resume {
         command += &match id {
             Some(id) => format!(" --resume {}", shell_quote(id)),
             None => " --continue".into(),
         };
-        // The first prompt, a plain argument; before `--add-dir`, which would take it as a folder.
-        if let Some(p) = prompt {
-            command += &format!(" {}", shell_quote(p));
-        }
+    }
+    // A plain argument; before `--add-dir`, which would take it as a folder.
+    if let Some(p) = l.prompt {
+        command += &format!(" {}", shell_quote(p));
     }
     // `--add-dir` takes every word after it, so it comes last.
     if !l.add_dirs.is_empty() {
