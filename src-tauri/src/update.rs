@@ -13,6 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -71,12 +72,16 @@ pub struct Updates(Mutex<State>);
 static SWAP: Mutex<()> = Mutex::new(());
 /// One look at GitHub at a time, so the notes of a newly found version are fetched once.
 static LOOKING: Mutex<()> = Mutex::new(());
+/// While a check started by a click runs, in any state; changed only under the state lock, so a report sees it with the state.
+static CHECKING: AtomicBool = AtomicBool::new(false);
 
 /// What Settings and the sidebar show.
 #[derive(serde::Serialize)]
 pub struct Report {
     /// The running version.
     version: String,
+    /// A check started by a click is running; the sidebar spins its button.
+    checking: bool,
     status: State,
 }
 
@@ -85,7 +90,8 @@ fn lock(app: &AppHandle) -> MutexGuard<'_, State> {
 }
 
 pub fn report(app: &AppHandle) -> Report {
-    Report { version: app.package_info().version.to_string(), status: lock(app).clone() }
+    let status = lock(app);
+    Report { version: app.package_info().version.to_string(), checking: CHECKING.load(Ordering::Relaxed), status: status.clone() }
 }
 
 /// Every `RECHECK`, for as long as the app runs, looks for a newer version without showing the check itself.
@@ -110,11 +116,15 @@ pub fn start(app: AppHandle) {
 pub fn check(app: &AppHandle) {
     {
         let mut state = lock(app);
+        if CHECKING.load(Ordering::Relaxed) {
+            return;
+        }
         match &mut *state {
             State::Dev | State::Checking | State::Updating { .. } | State::Restarting { .. } => return,
             State::Available { .. } => {}
             other => *other = State::Checking,
         }
+        CHECKING.store(true, Ordering::Relaxed);
     }
     let app = app.clone();
     std::thread::spawn(move || look(&app, false));
@@ -147,6 +157,9 @@ fn look(app: &AppHandle, quiet: bool) {
         (Err(reason), State::Available { version, notes, .. }) => State::Available { version, notes, failed: Some(reason) },
         (Err(reason), _) => State::Failed { reason },
     };
+    if !quiet {
+        CHECKING.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Downloads and installs the newest version, then quits and opens it. Through the normal exit, so the Exit hook in
