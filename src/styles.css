@@ -937,6 +937,8 @@ li.muted,
 .log-bar {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 12px;
   padding: 6px 32px;
   border-bottom: 1px solid var(--border);
   color: var(--muted);

@@ -933,6 +933,22 @@ fn list_remote_sessions(app: AppHandle) -> Result<Vec<sessions::Session>, String
     Ok(sessions::list(&home(&app)?.join(".claude")))
 }
 
+/// The assistant's session for its conversation page, with no pane while one of Claude Code's choices shows in
+/// its terminal, so nothing is typed into it; None while Claude Code is starting.
+#[tauri::command]
+async fn assistant_state(app: AppHandle) -> Result<Option<sessions::Assistant>, String> {
+    let claude = home(&app)?.join(".claude");
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut a = sessions::assistant(&claude);
+        if let Some(a) = a.as_mut() {
+            a.pane = a.pane.take().filter(|p| tmux::choosing(p) == Ok(false));
+        }
+        a
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn transcript_log(app: AppHandle, session_id: String, transcript: String) -> Result<Vec<sessions::Entry>, String> {
     sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript)
@@ -1292,6 +1308,7 @@ fn main() {
             tmux_sessions,
             list_remote_sessions,
             transcript_log,
+            assistant_state,
             session_artifacts,
             git_repo,
             pull_requests,

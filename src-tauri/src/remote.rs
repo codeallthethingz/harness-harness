@@ -96,6 +96,7 @@ const REMOTE: &[&str] = &[
     "tmux_sessions",
     "list_remote_sessions",
     "transcript_log",
+    "assistant_state",
     "session_artifacts",
     "git_repo",
     "pull_requests",
