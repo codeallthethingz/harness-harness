@@ -70,6 +70,7 @@ const REMOTE: &[&str] = &[
     "folder_options",
     "clone_repo",
     "start_orchestrator",
+    "start_assistant",
     "make_orchestrator",
     "start_cloud",
     "end_cloud",
@@ -411,7 +412,7 @@ fn reply(status: StatusCode, message: &str) -> Response {
 }
 
 /// Constant time for equal lengths; the length is not secret.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
@@ -494,8 +495,6 @@ async fn pair(State(s): State<Server>, headers: HeaderMap, body: String) -> Resp
     (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response()
 }
 
-/// Runs a command through the main window's own invoke handler, so arguments, state and errors are handled exactly
-/// as for the window. The request names the window's own address, so Tauri treats it as the window's call.
 async fn call(State(s): State<Server>, Path(cmd): Path<String>, body: Bytes) -> Response {
     if !REMOTE.contains(&cmd.as_str()) {
         return reply(StatusCode::FORBIDDEN, &format!("{cmd} cannot be used from a phone."));
@@ -504,10 +503,24 @@ async fn call(State(s): State<Server>, Path(cmd): Path<String>, body: Bytes) -> 
         Ok(v) => v,
         Err(e) => return reply(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    let Some(webview) = s.app.get_webview_window("main") else {
-        return reply(StatusCode::SERVICE_UNAVAILABLE, "The app's window is closed.");
+    match invoke(&s.app, cmd, args).await {
+        Ok(InvokeResponse::Ok(InvokeResponseBody::Json(json))) => ([(CONTENT_TYPE, "application/json")], json).into_response(),
+        Ok(InvokeResponse::Ok(InvokeResponseBody::Raw(bytes))) => bytes.into_response(),
+        Ok(InvokeResponse::Err(e)) => {
+            (StatusCode::BAD_REQUEST, [(CONTENT_TYPE, "application/json")], e.0.to_string()).into_response()
+        }
+        Err((status, e)) => reply(status, &e),
+    }
+}
+
+/// Runs a command through the main window's own invoke handler, so arguments, state and errors are handled exactly
+/// as for the window. The request names the window's own address, so Tauri treats it as the window's call. Callers
+/// decide which commands may be run: the phone's `call` and the assistant's tools (tools.rs).
+pub(crate) async fn invoke(app: &AppHandle, cmd: String, args: serde_json::Value) -> Result<InvokeResponse, (StatusCode, String)> {
+    let Some(webview) = app.get_webview_window("main") else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "The app's window is closed.".into()));
     };
-    let invoke_key = s.app.invoke_key().to_string();
+    let invoke_key = app.invoke_key().to_string();
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Blocking: `url` waits on the main thread, and commands that are not async run on the calling thread.
     let started = tauri::async_runtime::spawn_blocking(move || {
@@ -526,16 +539,9 @@ async fn call(State(s): State<Server>, Path(cmd): Path<String>, body: Bytes) -> 
     })
     .await;
     if let Err(e) = started.map_err(|e| e.to_string()).and_then(|r| r) {
-        return reply(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
     }
-    match rx.await {
-        Ok(InvokeResponse::Ok(InvokeResponseBody::Json(json))) => ([(CONTENT_TYPE, "application/json")], json).into_response(),
-        Ok(InvokeResponse::Ok(InvokeResponseBody::Raw(bytes))) => bytes.into_response(),
-        Ok(InvokeResponse::Err(e)) => {
-            (StatusCode::BAD_REQUEST, [(CONTENT_TYPE, "application/json")], e.0.to_string()).into_response()
-        }
-        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, "The command gave no answer."),
-    }
+    rx.await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "The command gave no answer.".into()))
 }
 
 #[derive(serde::Deserialize)]

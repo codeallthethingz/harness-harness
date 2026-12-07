@@ -135,6 +135,13 @@ input[aria-invalid="true"] {
 
 .sidebar-top {
   padding: 8px;
+  display: flex;
+  gap: 8px;
+}
+
+.sidebar-top > :first-child {
+  flex: 1;
+  min-width: 0;
 }
 
 .new {

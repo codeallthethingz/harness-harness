@@ -4745,6 +4745,13 @@ export default function App() {
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
   const [view, setView] = useState<View | null>(saved.view);
+  // The assistant's tmux session once opened, kept mounted while hidden; shown until a project is selected.
+  const [assistant, setAssistant] = useState<string | null>(null);
+  const [assistantShown, setAssistantShown] = useState(false);
+  const [assistantError, setAssistantError] = useState<string | null>(null);
+  useEffect(() => {
+    if (selectedId) setAssistantShown(false);
+  }, [selectedId]);
   // For the wait in followTeleport, which outlives the render that started it.
   const viewNow = useRef(view);
   viewNow.current = view;
@@ -5280,6 +5287,19 @@ export default function App() {
     };
   }
 
+  async function openAssistant() {
+    try {
+      setAssistant(await invoke<string>("start_assistant"));
+      setAssistantError(null);
+      setSelectedId(null);
+      setView(null);
+      setAssistantShown(true);
+      closeNav();
+    } catch (e) {
+      setAssistantError(String(e));
+    }
+  }
+
   function paneContent() {
     // Nothing in it: no folder, and no session running but perhaps the Orchestrator's row.
     if (selected && !selected.folders.length && projectRows(selected).every((r) => r.orchestrator && !r.tmux)) {
@@ -5384,12 +5404,18 @@ export default function App() {
               onCancel={stopCreating}
             />
           ) : (
-            <button ref={newFocus.ref} className="new" onClick={() => setCreating(true)}>
-              New project
-            </button>
+            <>
+              <button ref={newFocus.ref} className="new" onClick={() => setCreating(true)}>
+                New project
+              </button>
+              <button title="Tell Harness what to do, in your own words" onClick={openAssistant}>
+                Assistant
+              </button>
+            </>
           )}
         </div>
         {loadError && <p className="error">{loadError}</p>}
+        {assistantError && <p className="error">{assistantError}</p>}
         <ul className="list" aria-label="Projects" inert={setupLocked}>
           {active.map((p) => (
             <ProjectRow
@@ -5596,7 +5622,7 @@ export default function App() {
           <Setup check={setup.check} />
         ) : selected && !setup ? (
           paneContent()
-        ) : (
+        ) : assistantShown && !setup ? null : (
           <div className="empty">
             <p>{setup ? "Setup is finished: Harness has everything it needs." : "No project selected."}</p>
             {setup?.check.restart && <p>Quit Harness (⌘Q) and open it again, so it can run what was just installed.</p>}
@@ -5606,6 +5632,9 @@ export default function App() {
           </div>
         )}
         <div className="panes">
+          {assistant && (
+            <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && !setup} onLink={openTerminalLink} />
+          )}
           {terminals.map((t) => (
             <SessionTerminal key={t} tmuxSession={t} shown={!setup && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />
           ))}

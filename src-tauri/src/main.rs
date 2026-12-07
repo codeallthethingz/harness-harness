@@ -11,6 +11,7 @@ mod setup;
 mod shell_path;
 mod terminal;
 mod tmux;
+mod tools;
 mod update;
 mod usage;
 mod workspace;
@@ -620,6 +621,35 @@ fn launch_orchestrator(app: &AppHandle, id: &str, prompt: Option<&str>) -> Resul
     Ok(name)
 }
 
+/// Starts the assistant (see tools.rs), or finds it running, and returns its tmux session's name: Claude Code in a
+/// folder of its own, on the main login, with the tool server as its only tools and no Remote Control.
+#[tauri::command]
+async fn start_assistant(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        let tools = app.try_state::<tools::Tools>().ok_or("The assistant's tools did not start with Harness. Quit Harness and open it again.")?;
+        let dir = home(&app)?.join("harness-harness").join("assistant");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        let rules = tmux::write_rules(&data_dir(&app)?, "assistant-rules.md", tools::RULES)?.ok_or("The assistant has no rules.")?;
+        let model = with_db(&app.state::<Db>(), read_settings)?.model;
+        let mut command = format!("claude --name {}", tmux::ASSISTANT);
+        if tmux::MODELS.contains(&model.as_str()) {
+            command += &format!(" --model {model}");
+        }
+        // Manual, so a default mode in the user's settings cannot skip the questions for the tools that ask first.
+        command += &format!(
+            " --append-system-prompt-file {} --mcp-config {} --strict-mcp-config --permission-mode manual --tools '' --allowedTools {}",
+            tmux::shell_quote(&rules.to_string_lossy()),
+            tmux::shell_quote(&tools::config_file(&app)?.to_string_lossy()),
+            tmux::shell_quote(&tools::allowed()),
+        );
+        tmux::assistant(&dir.to_string_lossy(), &tools.start, &command)?;
+        Ok(tmux::ASSISTANT.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Turns the project's production quality switch on or off; its Orchestrator starts with the Production rules
 /// when on. Running sessions are not told: a caller changing it on a running project must tell them.
 #[tauri::command]
@@ -1105,6 +1135,10 @@ fn main() {
             app.manage(sessions::ArtifactScans::default());
             app.manage(remote::Remote::default());
             remote::watch(app.handle().clone());
+            // Without it the app still runs; `start_assistant` says the tools did not start.
+            if let Ok(tools) = tools::start(app.handle()) {
+                app.manage(tools);
+            }
             app.manage(update::Updates::default());
             update::start(app.handle().clone());
             watch_accounts(app.handle().clone());
@@ -1125,6 +1159,7 @@ fn main() {
             folder_options,
             clone_repo,
             start_orchestrator,
+            start_assistant,
             make_orchestrator,
             start_cloud,
             end_cloud,
