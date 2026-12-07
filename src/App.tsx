@@ -563,6 +563,9 @@ function Markdown({ text, html, cwd }: { text: string; html?: boolean; cwd?: str
   );
 }
 
+// The Assistant's tools by their own names, without the prefix Claude Code gives a tool server's tools.
+const toolName = (name: string) => name.replace(/^mcp__harness__/, "");
+
 // An entry's content never changes under its key, so a refresh re-parses only new entries.
 const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
   switch (e.kind) {
@@ -579,7 +582,7 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
     case "tool":
       return (
         <div className="log-tool">
-          <span className={`tool-name ${TOOL_FAMILY[e.name] ?? ""}`}>{e.name}</span> {e.arg}
+          <span className={`tool-name ${TOOL_FAMILY[e.name] ?? ""}`}>{toolName(e.name)}</span> {e.arg}
           {e.diff && <LogDiff path={e.arg} hunks={e.diff} />}
         </div>
       );
@@ -753,7 +756,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
               <span className="spinner" role="img" aria-label="Working" />
               {live && (
                 <div className="log-tool">
-                  <span className={`tool-name ${TOOL_FAMILY[live.name] ?? ""}`}>{live.name}</span> {live.arg}
+                  <span className={`tool-name ${TOOL_FAMILY[live.name] ?? ""}`}>{toolName(live.name)}</span> {live.arg}
                   {live.result && <pre>{live.result}</pre>}
                 </div>
               )}
