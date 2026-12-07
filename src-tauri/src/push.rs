@@ -120,7 +120,7 @@ fn post(key: &str, sub: SubscriptionInfo, payload: &str) -> Result<u16, String> 
         .and_then(|mut f| f.write_all(request.body()));
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let mut config = format!(
-        "url = {}\nrequest = POST\ndata-binary = {}\nproto = \"=https\"\nmax-time = 20\nsilent\noutput = \"/dev/null\"\nwrite-out = \"%{{http_code}}\"\n",
+        "url = {}\nrequest = POST\ndata-binary = {}\ngloboff\nproto = \"=https\"\nmax-time = 20\nsilent\noutput = \"/dev/null\"\nwrite-out = \"%{{http_code}}\"\n",
         quote(&request.uri().to_string()),
         quote(&format!("@{}", file.display())),
     );
