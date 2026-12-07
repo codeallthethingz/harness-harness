@@ -5083,6 +5083,7 @@ function ProjectRow({
     : rows.flatMap((r) => (!r.orchestrator && !r.old && !r.cloud && r.session?.tmuxPane && r.session.tmuxSession && !r.session.tmuxSession.startsWith("harness-cloud-") ? [r.session] : []));
   // The view whose session panel the user hid; any new view (a later click) shows it again.
   const [hidden, setHidden] = useState<View | null>(null);
+  const projectSelected = selected;
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const nameFocus = useRefocus();
@@ -5379,7 +5380,8 @@ function ProjectRow({
                 ? s?.name ?? baseName(r.old.path)
                 : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
             const errorFor = r.orchestrator ? startError : null;
-            const open = !!s && view?.session === r.key && hidden !== view;
+            // The Orchestrator's panel stays open while its project is; gated on that so closed projects do not poll.
+            const open = !!s && (r.orchestrator ? projectSelected : view?.session === r.key && hidden !== view);
             const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined;
             return (
               <li key={r.key}>
@@ -5391,9 +5393,11 @@ function ProjectRow({
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
                     selected={selected}
-                    expanded={s ? open : undefined}
+                    expanded={s && !r.orchestrator ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
-                    onSelect={() => (open && selected && !phoneLayout.matches ? setHidden(view) : onView({ session: r.key }))}
+                    onSelect={() =>
+                      open && selected && !r.orchestrator && !phoneLayout.matches ? setHidden(view) : onView({ session: r.key })
+                    }
                   />
                   {r.orchestrator && !r.tmux && (
                     <button
