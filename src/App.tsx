@@ -5083,7 +5083,12 @@ function ProjectRow({
     : rows.flatMap((r) => (!r.orchestrator && !r.old && !r.cloud && r.session?.tmuxPane && r.session.tmuxSession && !r.session.tmuxSession.startsWith("harness-cloud-") ? [r.session] : []));
   // The view whose session panel the user hid; any new view (a later click) shows it again.
   const [hidden, setHidden] = useState<View | null>(null);
-  const projectSelected = selected;
+  // A click on the open project's row hides its list; opening another project resets it.
+  const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => {
+    if (!selected) setCollapsed(false);
+  }, [selected]);
+  const projectSelected = selected && !collapsed;
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const nameFocus = useRefocus();
@@ -5188,8 +5193,9 @@ function ProjectRow({
             ref={nameFocus.ref}
             className="name"
             aria-current={selected ? "true" : undefined}
+            aria-expanded={selected && rows.length > 0 ? !collapsed : undefined}
             aria-describedby={error ? errorId : undefined}
-            onClick={onSelect}
+            onClick={() => (selected ? setCollapsed((c) => !c) : onSelect())}
             onDoubleClick={() => setRenaming(true)}
             onKeyDown={(e) => {
               if (e.key === "F2") {
@@ -5370,7 +5376,7 @@ function ProjectRow({
         </div>
       )}
       {rows.length > 0 && (
-        <div className="slide" data-open={selected} inert={!selected}>
+        <div className="slide" data-open={projectSelected} inert={!projectSelected}>
         <ul className="sessions">
           {rows.map((r) => {
             const s = r.session;
@@ -5381,7 +5387,7 @@ function ProjectRow({
                 : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
             const errorFor = r.orchestrator ? startError : null;
             // The Orchestrator's panel stays open while its project is; gated on that so closed projects do not poll.
-            const open = !!s && (r.orchestrator ? projectSelected : view?.session === r.key && hidden !== view);
+            const open = !!s && projectSelected && (r.orchestrator || (view?.session === r.key && hidden !== view));
             const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined;
             return (
               <li key={r.key}>
