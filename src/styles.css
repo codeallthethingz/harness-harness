@@ -336,7 +336,7 @@ span.name {
 
 /* Inset the text, not the row: .sessions has no padding so the row's background reaches both edges. */
 .sessions .line {
-  padding: 1px 16px 1px 36px;
+  padding: 1px 16px 1px 26px;
 }
 
 .line[aria-current="true"] {
@@ -438,7 +438,7 @@ span.name {
 
 .panel h3 {
   margin: 6px 0 1px;
-  padding: 3px 16px 3px 37px; /* text in line with the session's; the band spans the column */
+  padding: 3px 16px 3px 27px; /* text in line with the session's; the band spans the column */
   background: var(--heading-bg);
   font-size: 10px;
   font-weight: 600;
@@ -514,14 +514,14 @@ span.name {
 
 .panel .muted {
   margin: 0;
-  padding: 1px 16px 1px 37px;
+  padding: 1px 16px 1px 27px;
 }
 
 .item {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 1px 16px 1px 37px; /* matches .sessions .line's 1px border + 36px padding */
+  padding: 1px 16px 1px 27px; /* matches .sessions .line's 1px border + 26px padding */
 }
 
 .item .label {
@@ -597,10 +597,10 @@ span.name {
   color: var(--branch);
 }
 
-/* A pull request row is a button: the same box as the plain rows (1px border + 36px padding). */
+/* A pull request row is a button: the same box as the plain rows (1px border + 26px padding). */
 button.item {
   width: 100%;
-  padding: 0 15px 0 36px;
+  padding: 0 15px 0 26px;
 }
 
 .item[aria-current="true"] {
