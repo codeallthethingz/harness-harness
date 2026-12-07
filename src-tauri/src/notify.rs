@@ -1,7 +1,8 @@
 //! Tells the user, on this Mac and on subscribed phones (push.rs), when a project's Orchestrator asks a question, and
-//! when a pull request they wrote or review is opened (or newly asks for their review) or its checks fail or pass: the
-//! project's name as the title, the question or the pull request's number, event and title as the body. State is kept in memory only: the first pass after the
-//! app starts, a session seen for the first time and a repository's first read only record.
+//! when a pull request they wrote or review becomes ready to merge (`ready_to_merge`, the rule the page's "(1)" count
+//! uses): the project's name as the title, the question or the pull request's number and title as the body. State is
+//! kept in memory only: the first pass after the app starts, a session seen for the first time and a repository's
+//! first read only record.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -71,16 +72,17 @@ fn one_line(text: &str) -> String {
     format!("{}…", flat.chars().take(199).collect::<String>().trim_end())
 }
 
-/// The event for an involved pull request whose check state went from `old` to `new`. `old` is None when it was not
-/// in the repository's last list as involved; `first` is the repository's first read, which only records.
-fn pull_request_event(first: bool, old: Option<&str>, new: &str) -> Option<&'static str> {
-    match (first, old, new) {
-        (true, ..) => None,
-        (false, None, _) => Some("opened"),
-        (false, Some(o), "failed") if o != "failed" => Some("checks failed"),
-        (false, Some("pending" | "failed"), "passed") => Some("checks passed"),
-        _ => None,
-    }
+/// As App.tsx's `readyToMerge`: checks passed (or the repository has none), not a draft, no conflict with the default
+/// branch, and no sub-agent working in a linked working tree (`trees`) that has its branch checked out. `busy` is the
+/// folders working sub-agents last named, as App.tsx's `agentsOn` reads them.
+fn ready_to_merge(pr: &serde_json::Value, trees: &[git::Worktree], busy: &[String]) -> bool {
+    let branch = pr["headRefName"].as_str();
+    matches!(pr["checks"]["state"].as_str(), Some("passed" | "none"))
+        && pr["isDraft"] != true
+        && pr["mergeable"] != "CONFLICTING"
+        && !trees.iter().any(|w| {
+            w.branch.as_deref() == branch && busy.iter().any(|a| *a == w.path || a.starts_with(&format!("{}/", w.path)))
+        })
 }
 
 /// Compares each project's Orchestrator with `seen` (by project id and process id) and returns what it saw now.
@@ -104,15 +106,17 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), bool>) -> HashM
     now
 }
 
-/// One pass, taking `PR_PASS`: compares each pull request marked `involved` in each project folder's GitHub
-/// repository with `seen` (by `origin` URL, then number: its check state), and records the new state there. A
+/// One pass, taking `PR_PASS`: compares each pull request in each project folder's GitHub repository that is marked
+/// `involved` or has its branch checked out in a linked working tree (as App.tsx's count) with `seen` (by `origin`
+/// URL, then number: whether it was ready to merge), records the new state there, and notifies when it became ready. A
 /// repository missing from `seen` has not been read yet. Each repository is read once, the reads spread across the
 /// pass. A repository whose list cannot be read keeps its old entries; when GitHub reports its rate limit, the rest of
 /// the pass reads nothing.
 // shortcut: entries for closed pull requests stay in `seen` until the app quits; prune them if that ever matters.
-fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, String>>) {
+fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, bool>>) {
     let start = Instant::now();
     let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false)).unwrap_or_default();
+    let claude = crate::home(app).ok().map(|h| h.join(".claude"));
     // (origin, a folder of it, its project); folders sharing a repository (worktrees, clones) count once.
     let mut repos: Vec<(String, &str, &db::Project)> = Vec::new();
     for p in &projects {
@@ -132,13 +136,21 @@ fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, 
             Ok(prs) => {
                 let first = !seen.contains_key(repo);
                 let known = seen.entry(repo.clone()).or_default();
-                for pr in prs.as_array().into_iter().flatten().filter(|pr| pr["involved"] == true) {
-                    let (Some(n), Some(state)) = (pr["number"].as_u64(), pr["checks"]["state"].as_str()) else { continue };
-                    let old = known.insert(n, state.to_string());
-                    if let Some(what) = pull_request_event(first, old.as_deref(), state) {
+                let trees = git::repo(Path::new(folder)).map(|r| r.worktrees).unwrap_or_default();
+                // Read per repository, not per pass: the pass spreads over `PR_PASS`.
+                let busy: Vec<String> = claude
+                    .as_deref()
+                    .map(|c| sessions::list(c).iter().flat_map(|s| s.agent_worktrees().map(String::from).collect::<Vec<_>>()).collect())
+                    .unwrap_or_default();
+                let checked_out = |pr: &serde_json::Value| trees.iter().any(|w| w.branch.is_some() && w.branch.as_deref() == pr["headRefName"].as_str());
+                for pr in prs.as_array().into_iter().flatten().filter(|pr| pr["involved"] == true || checked_out(pr)) {
+                    let Some(n) = pr["number"].as_u64() else { continue };
+                    let ready = ready_to_merge(pr, &trees, &busy);
+                    let was = known.insert(n, ready);
+                    if !first && ready && was != Some(true) {
                         let text = match pr["title"].as_str() {
-                            Some(t) if !t.trim().is_empty() => format!("#{n} {what}: {t}"),
-                            _ => format!("#{n} {what}"),
+                            Some(t) if !t.trim().is_empty() => format!("#{n} ready to merge: {t}"),
+                            _ => format!("#{n} ready to merge"),
                         };
                         let open = serde_json::json!({ "project": project.id, "pr": n, "repo": git::owner_name(repo) });
                         send(app, &project.name, &one_line(&text), open);

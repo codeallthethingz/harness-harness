@@ -86,6 +86,13 @@ pub struct Agent {
     intent: Option<String>,
 }
 
+impl Session {
+    /// The folders its working, unclosed sub-agents last named (`Agent::worktree`).
+    pub fn agent_worktrees(&self) -> impl Iterator<Item = &str> {
+        self.agents.iter().filter(|a| a.working && !a.closed).filter_map(|a| a.worktree.as_deref())
+    }
+}
+
 /// How long a closed agent is still listed.
 const RECENT: Duration = Duration::from_secs(60 * 60);
 
