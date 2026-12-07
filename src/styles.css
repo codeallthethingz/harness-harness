@@ -1844,31 +1844,7 @@ li.muted,
   font-size: 14px;
 }
 
-.update-check {
-  padding: 2px 4px;
-  line-height: 1;
-  color: inherit;
-}
-
-.update-check:disabled {
-  cursor: default;
-  background: none;
-}
-
-/* No left padding, so the box's centre is the drawing's centre; block, so it centres in the wider phone button. */
-.update-check .icon {
-  display: block;
-  margin: 0 auto;
-  padding: 0;
-}
-
-/* The svg lost its 4px left padding: same button width, same distance from the version text. */
-.update-check {
-  margin-left: 2px;
-  padding: 2px 6px;
-}
-
-/* While checking or installing an update, a light band sweeps across "Harness <version>". */
+/* While an update installs, a light band sweeps across "Harness <version>". */
 .about-open.busy {
   color: transparent;
   background: linear-gradient(90deg, var(--muted) 40%, var(--fg) 50%, var(--muted) 60%) 0 0 / 300% 100%;
@@ -2175,7 +2151,6 @@ li.muted,
   .more,
   .remove,
   .add-image,
-  .update-check,
   .nav-open-button {
     min-width: 44px;
   }

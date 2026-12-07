@@ -83,7 +83,6 @@ const REMOTE: &[&str] = &[
     "save_settings",
     "update_status",
     "health",
-    "check_for_updates",
     "release_history",
     "restart_to_update",
     "get_project_settings",

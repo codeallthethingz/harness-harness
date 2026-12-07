@@ -76,8 +76,7 @@ An installed Harness keeps itself up to date. A few seconds after it starts, and
 it asks GitHub for this repository's latest release. When that is newer than itself, the version
 line at the bottom of the sidebar shows a button with the new version number, and a "?" that lists
 what is new. Nothing is downloaded yet. It keeps asking while that button shows: when an even newer
-release comes out, the button shows the newer number. "Check for updates" on the same line asks
-GitHub straight away.
+release comes out, the button shows the newer number.
 
 Clicking the button, on the Mac or on your phone, downloads the newest release's `.dmg`, checks it,
 puts the app inside in place of the installed one, and restarts Harness into it. If any step

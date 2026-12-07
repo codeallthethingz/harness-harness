@@ -4153,16 +4153,13 @@ function SlackToken() {
 type UpdateReport = {
   // The running version.
   version: string;
-  // A check started by a click is running, in any state.
-  checking: boolean;
   status:
-    | { state: "unchecked" | "checking" | "up_to_date" | "dev" }
+    | { state: "unchecked" | "up_to_date" | "dev" }
     // Not downloaded yet. notes: what is new in each version after the running one, newest first; empty when the
-    // releases say nothing. failed: why the last click or check could not finish.
+    // releases say nothing. failed: why the last click could not finish.
     | { state: "available"; version: string; notes: ReleaseNotes[]; failed: string | null }
     // After a click on the upgrade button.
-    | { state: "updating" | "restarting"; version: string }
-    | { state: "failed"; reason: string };
+    | { state: "updating" | "restarting"; version: string };
 };
 
 // published: an ISO date, only in the About dialog's list. items is empty for releases before 0.4.0, which the dialog leaves out.
@@ -4376,7 +4373,6 @@ function StatusDialog({ warnings, onClose }: { warnings: Warning[] | string | un
 // version is found; checks go on after that, and a newer one replaces it. Nothing is downloaded before a click.
 function Updates() {
   const [report, setReport] = useState<UpdateReport | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [about, setAbout] = useState(false);
   useEffect(() => {
     // Not while hidden, so a phone in a pocket does not wake its radio.
@@ -4388,23 +4384,21 @@ function Updates() {
   }, []);
   const s = report?.status;
   if (!report || !s) return null;
-  const busy = report.checking || s.state === "updating" || s.state === "restarting";
-  const reason = s.state === "failed" ? s.reason : s.state === "available" ? s.failed : null;
-  const failure = error ?? (reason ? `Could not update: ${reason}` : null);
+  const busy = s.state === "updating" || s.state === "restarting";
+  const reason = s.state === "available" ? s.failed : null;
+  const failure = reason ? `Could not update: ${reason}` : null;
   // Shown only when it is a failure; otherwise read out by screen readers alone.
   const text =
     failure ??
-    (report.checking
-      ? "Checking…"
-      : s.state === "up_to_date"
-        ? "Up to date"
-        : s.state === "updating"
-          ? `Downloading ${s.version}…`
-          : s.state === "restarting"
-            ? `Restarting into ${s.version}…`
-            : s.state === "available"
-              ? `Version ${s.version} is available${isRemote ? " for your Mac" : ""}`
-              : "");
+    (s.state === "up_to_date"
+      ? "Up to date"
+      : s.state === "updating"
+        ? `Downloading ${s.version}…`
+        : s.state === "restarting"
+          ? `Restarting into ${s.version}…`
+          : s.state === "available"
+            ? `Version ${s.version} is available${isRemote ? " for your Mac" : ""}`
+            : "");
   return (
     <div className="muted version" aria-busy={busy}>
       <StatusOrb />
@@ -4412,23 +4406,6 @@ function Updates() {
         Harness {report.version}
       </button>
       {about && <AboutDialog version={report.version} onClose={() => setAbout(false)} />}
-      <button
-        className={`update-check${busy ? " busy" : ""}`}
-        aria-label="Check for updates"
-        title="Check for updates"
-        disabled={busy}
-        onClick={() =>
-          invoke<UpdateReport>("check_for_updates").then(
-            (r) => (setReport(r), setError(null)),
-            (e) => setError(String(e)),
-          )
-        }
-      >
-        <Icon>
-          <path d="M10 6a4 4 0 0 1-6.8 2.8M2 6a4 4 0 0 1 6.8-2.8" />
-          <path d="M3.2 11V8.8h2.2M8.8 1v2.2H6.6" />
-        </Icon>
-      </button>
       {(s.state === "available" || s.state === "updating" || s.state === "restarting") && (
         <>
           <RestartToUpdate key={s.version} version={s.version} state={s.state} notes={s.state === "available" ? s.notes : []} />
