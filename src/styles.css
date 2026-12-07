@@ -106,7 +106,7 @@ input[aria-invalid="true"] {
 }
 
 .sidebar {
-  width: 240px;
+  width: 260px;
   flex: none;
   display: flex;
   flex-direction: column;
