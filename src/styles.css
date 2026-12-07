@@ -1855,7 +1855,7 @@ li.muted,
   background: none;
 }
 
-/* No left padding, so the box's centre is the drawing's centre and the spin does not wobble; block, so it centres in the wider phone button. */
+/* No left padding, so the box's centre is the drawing's centre; block, so it centres in the wider phone button. */
 .update-check .icon {
   display: block;
   margin: 0 auto;
@@ -1868,13 +1868,29 @@ li.muted,
   padding: 2px 6px;
 }
 
-.update-check.busy .icon {
-  animation: spin 1s linear infinite;
+/* While checking or installing an update, a light band sweeps across "Harness <version>". */
+.about-open.busy {
+  color: transparent;
+  background: linear-gradient(90deg, var(--muted) 40%, var(--fg) 50%, var(--muted) 60%) 0 0 / 300% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: shimmer 1.5s linear infinite;
+}
+
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .update-check.busy .icon {
+  .about-open.busy {
     animation: none;
+    color: inherit;
+    background: none;
     opacity: 0.4;
   }
 }
