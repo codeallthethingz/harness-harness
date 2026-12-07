@@ -703,7 +703,11 @@ async function pair(token) {
   message.textContent = "";
   try {
     const res = await fetch("/pair", { method: "POST", body: token });
-    if (res.ok) return location.reload();
+    if (res.ok) {
+      // A new pairing (not the empty cookie check) shows the welcome steps again; the key is read by PhoneWelcome in src/App.tsx.
+      if (token) localStorage.removeItem("phoneWelcomeDone");
+      return location.reload();
+    }
     if (!token) return;
     message.textContent = res.status === 401
       ? "The Mac refused this token. Check it against Pair phone in Harness on the Mac."
