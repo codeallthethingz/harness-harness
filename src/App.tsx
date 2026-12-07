@@ -2208,17 +2208,16 @@ function SessionPanel({
             </ul>
           </Group>
         )}
-        {repoList.length === 0 ? (
-          <p className="muted">{repoErrors.length ? repoErrors.join(" ") : "Loading…"}</p>
-        ) : (
-          <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsInFlight > 0} count={shownPrs?.length}>
+        {/* Always rendered, so collapsing it also hides a folder's error or the loading note. */}
+        <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsInFlight > 0} count={shownPrs?.length}>
+            {repoList.length === 0 && !repoErrors.length && <p className="muted">Loading…</p>}
             {repoErrors.map((e) => (
               <p key={e} className="muted">{e}</p>
             ))}
-            {Object.entries(prsErrors).map(([cwd, e]) => (
+            {repoList.length > 0 && Object.entries(prsErrors).map(([cwd, e]) => (
               <p key={cwd} className="muted">{`${pre(cwd)}${e}`}</p>
             ))}
-            {shownPrs && visiblePrs && (
+            {repoList.length > 0 && shownPrs && visiblePrs && (
               <ul>
                 {visiblePrs.flatMap((p, i) => [
                   ...(shared(p) && visiblePrs[i - 1]?.headRefName !== p.headRefName
@@ -2285,8 +2284,7 @@ function SessionPanel({
                 )}
               </ul>
             )}
-          </Group>
-        )}
+        </Group>
         {files.length > 0 && (
           <Group text="Important files" icon={<FileIcon />} fetches={filesFetches} busy={filesBusy} count={filesKnown ? files.length : undefined}>
             <ul>
