@@ -17,9 +17,11 @@ use crate::{db, git, sessions, with_db, Db};
 pub const MAC: &str = "notify_mac";
 
 /// Hands one notification to every sender: `title` the project's name, `body` from `one_line`. Phones get every
-/// one, even while this Mac's window is focused or its own notifications are off.
-pub fn send(app: &AppHandle, title: &str, body: &str) {
-    crate::push::send(app, title, body);
+/// one, even while this Mac's window is focused or its own notifications are off. `open` is what a tap on a phone
+/// opens (public/sw.js, then App.tsx): `{ project }` for its Orchestrator, plus `pr` and `repo` (`owner/name`) for a
+/// pull request. Identifiers only: the page checks them against what it has loaded.
+pub fn send(app: &AppHandle, title: &str, body: &str, open: serde_json::Value) {
+    crate::push::send(app, title, body, &open);
     mac(app, title, body);
 }
 
@@ -93,7 +95,8 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), bool>) -> HashM
         let key = (p.id.clone(), s.pid);
         if starts_asking(seen.get(&key).copied(), s.asking) {
             let question = one_line(s.question.as_deref().unwrap_or(""));
-            send(app, &p.name, if question.is_empty() { "Needs an answer" } else { question.as_str() });
+            let body = if question.is_empty() { "Needs an answer" } else { question.as_str() };
+            send(app, &p.name, body, serde_json::json!({ "project": p.id }));
         }
         now.insert(key, s.asking);
     }
@@ -109,18 +112,18 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), bool>) -> HashM
 fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, String>>) {
     let start = Instant::now();
     let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false)).unwrap_or_default();
-    // (origin, a folder of it, its project's name); folders sharing a repository (worktrees, clones) count once.
-    let mut repos: Vec<(String, &str, &str)> = Vec::new();
+    // (origin, a folder of it, its project); folders sharing a repository (worktrees, clones) count once.
+    let mut repos: Vec<(String, &str, &db::Project)> = Vec::new();
     for p in &projects {
         for f in &p.folders {
             let Some(repo) = origin(&f.path).filter(|r| r.contains("github.com")) else { continue };
             if !repos.iter().any(|r| r.0 == repo) {
-                repos.push((repo, f.path.as_str(), p.name.as_str()));
+                repos.push((repo, f.path.as_str(), p));
             }
         }
     }
     let gap = PR_PASS / repos.len().max(1) as u32;
-    for (repo, folder, name) in &repos {
+    for (repo, folder, project) in &repos {
         match pull_requests(folder) {
             // git.rs's sentence while GitHub's limit for this login is used up.
             Err(e) if e.contains("hourly limit") => break,
@@ -136,7 +139,8 @@ fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, 
                             Some(t) if !t.trim().is_empty() => format!("#{n} {what}: {t}"),
                             _ => format!("#{n} {what}"),
                         };
-                        send(app, name, &one_line(&text));
+                        let open = serde_json::json!({ "project": project.id, "pr": n, "repo": git::owner_name(repo) });
+                        send(app, &project.name, &one_line(&text), open);
                     }
                 }
             }

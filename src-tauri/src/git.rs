@@ -740,11 +740,16 @@ pub fn repo_name(repo: &str) -> Result<&str, String> {
 /// in https, git@ or ssh form, with or without `.git`.
 pub fn origin_is(cwd: &Path, repo: &str) -> bool {
     let Ok(url) = run("git", cwd, &["remote", "get-url", "origin"]) else { return false };
+    owner_name(&url).eq_ignore_ascii_case(repo)
+}
+
+/// `owner/name` of a GitHub remote URL in https, git@ or ssh form, with or without `.git`.
+pub fn owner_name(url: &str) -> String {
     let url = url.trim().trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
     let mut parts = url.rsplit(['/', ':']);
     let (name, owner) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    format!("{owner}/{name}").eq_ignore_ascii_case(repo)
+    format!("{owner}/{name}")
 }
 
 /// Clones `repo` into `dest` with `gh repo clone`, never waiting for input: no stdin, no gh or git

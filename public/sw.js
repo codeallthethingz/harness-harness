@@ -108,19 +108,27 @@ self.addEventListener("fetch", (e) => {
   e.respondWith(fetch(e.request).then((res) => (res.status >= 500 ? offline() : res), offline));
 });
 
-// A notification from Harness on the Mac (src-tauri/src/push.rs): the project's name as title, one line as body.
+// A notification from Harness on the Mac (src-tauri/src/push.rs): the project's name as title, one line as body, and
+// what a tap opens: { project } for its Orchestrator, plus { pr, repo } for a pull request.
 self.addEventListener("push", (e) => {
   let m = {};
   try {
     m = e.data.json();
   } catch {}
-  e.waitUntil(self.registration.showNotification(m.title || "Harness", { body: m.body || "", icon: "/icon-192.png" }));
+  const open = m.open && typeof m.open === "object" ? new URLSearchParams(m.open).toString() : "";
+  e.waitUntil(self.registration.showNotification(m.title || "Harness", { body: m.body || "", icon: "/icon-192.png", data: { open } }));
 });
 
-// A tap on it brings an open Harness page forward, or opens one.
+// A tap on it brings an open Harness page forward, or opens one; either way the page is told what to open (App.tsx
+// checks it against what it has loaded). Notifications shown by an older version of this script carry nothing.
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
+  const open = typeof e.notification.data?.open === "string" ? e.notification.data.open : "";
   e.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((open) => (open.length ? open[0].focus() : self.clients.openWindow("/"))),
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((all) => {
+      if (!all.length) return self.clients.openWindow(open ? "/#" + open : "/");
+      if (open) all[0].postMessage({ open });
+      return all[0].focus();
+    }),
   );
 });
