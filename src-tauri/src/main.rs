@@ -341,6 +341,13 @@ fn push_phones(db: State<Db>) -> Result<Vec<db::PushPhone>, String> {
     with_db(&db, db::push_phones)
 }
 
+/// The Mac window had a mouse move, click or key press, so phones skip notifications for a minute (push::send).
+/// Mac window only: not in remote::REMOTE, so a phone cannot silence itself.
+#[tauri::command]
+fn mac_in_use() {
+    push::in_use();
+}
+
 /// Mac window only: not in remote::REMOTE.
 #[tauri::command]
 fn remove_push_phone(db: State<Db>, id: i64) -> Result<(), String> {
@@ -1437,6 +1444,7 @@ fn main() {
             push_unsubscribe,
             push_phones,
             remove_push_phone,
+            mac_in_use,
             app_version,
             update_status,
             health,

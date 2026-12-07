@@ -3669,6 +3669,18 @@ function PhoneNotifications() {
   );
 }
 
+// Tells the Mac app the user is at this window, so it holds phone notifications back (push.rs). Capture phase, so a
+// terminal or input that stops an event still counts; at most once every 5 seconds. Never on the phone.
+if (!isRemote) {
+  let last = 0;
+  const using = () => {
+    if (Date.now() - last < 5000) return;
+    last = Date.now();
+    invoke("mac_in_use").catch(() => {});
+  };
+  for (const type of ["mousemove", "mousedown", "keydown", "wheel"]) addEventListener(type, using, { capture: true, passive: true });
+}
+
 // Chrome on Android offers installing the page through this event, which can fire before the app has drawn; kept
 // for the welcome dialog's Install button. Cancelled only while that dialog may still show, so it holds Chrome's own
 // install banner back only then.

@@ -8,6 +8,7 @@
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ct_codecs::{Base64UrlSafeNoPadding, Encoder};
 use rusqlite::Connection;
@@ -22,6 +23,20 @@ const KEY: &str = "push_vapid_key";
 const CONTACT: &str = "https://github.com/codeallthethingz/harness-harness";
 /// A notification the phone has not received within a day is dropped by the push service.
 const TTL: u32 = 24 * 60 * 60;
+/// Someone who moved the mouse, clicked or typed in Harness's Mac window this recently is at the Mac, so their phone stays quiet.
+const IN_USE: u64 = 60;
+
+/// Seconds since 1970 of the last input in the Mac window (see `in_use`); 0 until there is one.
+static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Records that the user just used Harness's Mac window.
+pub fn in_use() {
+    LAST_INPUT.store(now(), Ordering::Relaxed);
+}
 
 /// What the phone page needs to subscribe: the public key, and whether this Mac still has its subscription.
 #[derive(serde::Serialize)]
@@ -79,8 +94,11 @@ pub fn subscribe(c: &Connection, endpoint: &str, p256dh: &str, auth: &str, label
 }
 
 /// Sends `title`, `body` and `open` (what a tap opens, see notify::send) to every subscribed phone, on a thread of its
-/// own so the caller never waits.
+/// own so the caller never waits. Nothing is sent, and nothing kept for later, while the user is at the Mac (`IN_USE`).
 pub fn send(app: &AppHandle, title: &str, body: &str, open: &serde_json::Value) {
+    if now().saturating_sub(LAST_INPUT.load(Ordering::Relaxed)) < IN_USE {
+        return;
+    }
     let read = with_db(&app.state::<Db>(), |c| Ok((db::get_setting(c, KEY)?, db::push_subscriptions(c)?)));
     let Ok((Some(key), subs)) = read else { return };
     if subs.is_empty() {
