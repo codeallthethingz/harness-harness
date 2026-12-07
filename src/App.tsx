@@ -97,7 +97,8 @@ type Agent = {
 // any; one an older version of the app started in one of its folders (`old`), while it runs; a
 // running cloud session (`cloud`), or a hand-linked session. `tmux` is the tmux session its terminal
 // attaches to, if one is running. `cwds` are the folders whose pull requests stand for the row.
-type Row = { key: string; orchestrator?: true; old?: Folder; cloud?: Folder; session?: Session; tmux: string | null; cwds: string[] };
+// `adopted`: the Orchestrator row shows a hand-linked session, as Harness's own Orchestrator is not running.
+type Row = { key: string; orchestrator?: true; adopted?: boolean; old?: Folder; cloud?: Folder; session?: Session; tmux: string | null; cwds: string[] };
 
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
 // the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
@@ -4350,8 +4351,12 @@ function ProjectRow({
   const [starting, setStarting] = useState(false);
   // The linked session whose "Make … the Orchestrator" confirmation is open.
   const [making, setMaking] = useState<Session | null>(null);
-  // Linked sessions in tmux on this Mac, offered as the Orchestrator while the project's own is not running.
-  const makeable = rows.some((r) => r.orchestrator && r.tmux)
+  // Linked sessions in tmux on this Mac, offered as the Orchestrator while the project's own is not running; a linked
+  // session the Orchestrator row shows still is, as that gives it the Orchestrator's name and rules.
+  const adoptedRow = rows.find((r) => r.adopted);
+  const makeable = adoptedRow?.session
+    ? [adoptedRow.session]
+    : rows.some((r) => r.orchestrator && r.tmux)
     ? []
     : rows.flatMap((r) => (!r.orchestrator && !r.old && !r.cloud && r.session?.tmuxPane && r.session.tmuxSession && !r.session.tmuxSession.startsWith("harness-cloud-") ? [r.session] : []));
   // The view whose session panel the user hid; any new view (a later click) shows it again.
@@ -5234,15 +5239,24 @@ export default function App() {
       });
     // With none of its own running, the first old one is the project's Orchestrator, so no second one is started beside it.
     const adopted = live(p.tmux_session) ? undefined : old.shift();
-    const alive = live(p.tmux_session) ?? adopted?.tmux ?? null;
+    // With neither running, the first linked session in tmux on this Mac, outside Harness's own tmux sessions, as
+    // `running_orchestrator` in main.rs finds it.
+    const linkedOrch = live(p.tmux_session) || adopted
+      ? undefined
+      : p.session_ids
+          .map((id) => sessions.find((s) => s.bridgeSessionId === id))
+          .find((s) => s?.tmuxPane && live(s.tmuxSession) && !s.tmuxSession!.startsWith("harness-") && !projects.some((q) => q.id !== p.id && q.tmux_session === s.tmuxSession));
+    if (linkedOrch) claimed.add(linkedOrch);
+    const alive = live(p.tmux_session) ?? adopted?.tmux ?? linkedOrch?.tmuxSession ?? null;
     // In a tmux session the user started, the Orchestrator is the session named `-orchestrator` by its restart.
     const session = adopted
       ? adopted.session
-      : alive
-        ? claim((s) => s.tmuxSession === alive && !!s.name?.endsWith("-orchestrator")) ?? claim((s) => s.tmuxSession === alive)
-        : claim((s) => s.cwd === p.folders[0]?.path);
+      : linkedOrch ??
+        (alive
+          ? claim((s) => s.tmuxSession === alive && !!s.name?.endsWith("-orchestrator")) ?? claim((s) => s.tmuxSession === alive)
+          : claim((s) => s.cwd === p.folders[0]?.path));
     const cwds = p.folders.length ? p.folders.map((f) => f.path) : session ? [session.cwd] : [];
-    const own: Row = { key: "orchestrator", orchestrator: true, session, tmux: alive ?? session?.tmuxSession ?? null, cwds };
+    const own: Row = { key: "orchestrator", orchestrator: true, adopted: !!linkedOrch, session, tmux: alive ?? session?.tmuxSession ?? null, cwds };
     const linked = sessions
       .flatMap((s): Row[] =>
         !claimed.has(s) && s.bridgeSessionId && p.session_ids.includes(s.bridgeSessionId)
