@@ -847,7 +847,7 @@ fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(
     if tmux::prompting(pane)? {
         return Err("Not sent: the Orchestrator is asking a question or for permission in its terminal. Answer it there, then send again.".into());
     }
-    tmux::send(pane, &[], &message)
+    send_message(&app, pane, &message)
 }
 
 /// Makes the running Claude session `session_id`, started by the user in tmux on this computer, the project's
@@ -1172,8 +1172,14 @@ async fn save_attachment(app: AppHandle, request: tauri::ipc::Request<'_>) -> Re
 /// Types `text` into a session's own tmux pane (`%<number>`) and presses Enter.
 #[tauri::command]
 async fn send_to_pane(app: AppHandle, pane: String, text: String) -> Result<(), String> {
-    let (images, text) = attachments::split(&app, &text)?;
-    tauri::async_runtime::spawn_blocking(move || tmux::send(&pane, &images, &text)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || send_message(&app, &pane, &text)).await.map_err(|e| e.to_string())?
+}
+
+/// Every message typed into a session's pane goes through here: the saved images it carries are pasted on their own,
+/// so Claude Code attaches them (attachments::split, tmux::send).
+fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
+    let (images, text) = attachments::split(app, text)?;
+    tmux::send(pane, &images, &text)
 }
 
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
