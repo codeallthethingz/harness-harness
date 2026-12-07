@@ -108,15 +108,15 @@ self.addEventListener("fetch", (e) => {
   e.respondWith(fetch(e.request).then((res) => (res.status >= 500 ? offline() : res), offline));
 });
 
-// A notification from Harness on the Mac (src-tauri/src/push.rs): the project's name as title, one line as body, and
-// what a tap opens: { project } for its Orchestrator, plus { pr, repo } for a pull request.
+// A notification from Harness on the Mac (src-tauri/src/push.rs): one line as body, shown alone as the notification's
+// title, and what a tap opens: { project } for its Orchestrator, plus { pr, repo } for a pull request.
 self.addEventListener("push", (e) => {
   let m = {};
   try {
     m = e.data.json();
   } catch {}
   const open = m.open && typeof m.open === "object" ? new URLSearchParams(m.open).toString() : "";
-  e.waitUntil(self.registration.showNotification(m.title || "Harness", { body: m.body || "", icon: "/icon-192.png", data: { open } }));
+  e.waitUntil(self.registration.showNotification(m.body || "Harness", { icon: "/icon-192.png", data: { open } }));
 });
 
 // A tap on it brings an open Harness page forward, or opens one; either way the page is told what to open (App.tsx
