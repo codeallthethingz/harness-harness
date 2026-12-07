@@ -25,6 +25,8 @@ pub struct Project {
     pub account: Option<String>,
     /// Its Orchestrator starts with the Production rules (tmux::PRODUCTION_RULES).
     pub production: bool,
+    /// Its Orchestrator is not running and an earlier conversation of it can be resumed; set by the `list_projects` command only.
+    pub reconnect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -397,6 +399,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         cloud_sessions: Vec::new(),
         account: None,
         production: false,
+        reconnect: false,
     })
 }
 

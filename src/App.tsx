@@ -30,6 +30,8 @@ type Project = {
   account: string | null;
   // Its Orchestrator starts with the Production rules; the 💪 on the project heading.
   production: boolean;
+  // Its Orchestrator is not running and an earlier conversation of it can be resumed, so Start reads Reconnect.
+  reconnect: boolean;
 };
 
 // A project on Automatic whose Orchestrator runs (see account_states): its account ("@main" for the main login), when
@@ -5270,7 +5272,7 @@ function ProjectRow({
                   setError(await onStart());
                 }}
               >
-                Start Orchestrator
+                {project.reconnect ? "Reconnect Orchestrator" : "Start Orchestrator"}
               </button>
             )}
             {makeable.map((s) => (
@@ -5353,8 +5355,13 @@ function ProjectRow({
                     onSelect={() => (open && selected && !phoneLayout.matches ? setHidden(view) : onView({ session: r.key }))}
                   />
                   {r.orchestrator && !r.tmux && (
-                    <button className="start" aria-label="Start the Orchestrator" disabled={starting} onClick={start}>
-                      start
+                    <button
+                      className="start"
+                      aria-label={project.reconnect ? "Reconnect the Orchestrator to its earlier conversation" : "Start the Orchestrator"}
+                      disabled={starting}
+                      onClick={start}
+                    >
+                      {project.reconnect ? "reconnect" : "start"}
                     </button>
                   )}
                 </div>

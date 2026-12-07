@@ -38,9 +38,21 @@ fn home(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().home_dir().map_err(|e| e.to_string())
 }
 
+/// Off the main thread: it asks tmux, and reads the start of Claude Code's records, for each project.
 #[tauri::command]
-fn list_projects(db: State<Db>, include_archived: bool) -> Result<Vec<Project>, String> {
-    with_db(&db, |c| db::list_projects(c, include_archived))
+async fn list_projects(app: AppHandle, include_archived: bool) -> Result<Vec<Project>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, include_archived))?;
+        let home = home(&app)?;
+        let reconnect: Vec<bool> = projects
+            .iter()
+            .map(|p| !p.archived && running_orchestrator(&projects, p).is_none() && earlier_orchestrator(&home, p).is_some())
+            .collect();
+        projects.iter_mut().zip(reconnect).for_each(|(p, r)| p.reconnect = r);
+        Ok(projects)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -691,6 +703,24 @@ fn orchestrator_record<'a>(records: &'a [sessions::Session], project: &Project, 
         .or_else(|| linked_record(records, project, |t| t == session))
 }
 
+/// The newest earlier conversation of the project's Orchestrator, in its first folder or its own one, whose folder
+/// still exists: its id and that folder.
+fn earlier_orchestrator(home: &Path, project: &Project) -> Option<(String, String)> {
+    let claude = home.join(".claude");
+    let name = format!("{}-orchestrator", tmux::slug(&project.name));
+    let own = workspace::root(home).join(&project.id).to_string_lossy().into_owned();
+    project
+        .folders
+        .first()
+        .map(|f| f.path.clone())
+        .into_iter()
+        .chain([own])
+        .filter(|dir| Path::new(dir).is_dir())
+        .filter_map(|dir| sessions::named_conversation(&claude, &dir, &name).map(|(time, id)| (time, id, dir)))
+        .max_by_key(|(time, ..)| *time)
+        .map(|(_, id, dir)| (id, dir))
+}
+
 /// Writes the project's rules file as an Orchestrator starts with it: the rules from Settings, the project's
 /// instructions, the Production rules when it is set to production quality, then its folders and `started_in`, the folder it runs in when
 /// that is not the first. None when there are no rules.
@@ -719,7 +749,8 @@ static STARTING: Mutex<()> = Mutex::new(());
 
 /// Starts the project's Orchestrator in a new tmux session, remembers it, and returns its name. It
 /// runs in the project's first folder with the others as extra working directories, or in the
-/// project's own folder when it has none.
+/// project's own folder when it has none; with an earlier conversation (see `earlier_orchestrator`) it
+/// resumes that one, in the folder it started in.
 #[tauri::command]
 fn start_orchestrator(app: AppHandle, id: String) -> Result<String, String> {
     let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -743,13 +774,16 @@ fn launch_orchestrator(app: &AppHandle, id: &str, prompt: Option<&str>) -> Resul
     let account = with_db(&db, |c| accounts::pick(c, project.account.as_deref(), &usage))?;
     let token = accounts::token_for(&account)?;
     let settings = with_db(&db, read_settings)?;
-    let rules_file = write_project_rules(app, &project, None)?;
-    let paths: Vec<String> = project.folders.into_iter().map(|f| f.path).collect();
+    let earlier = earlier_orchestrator(&home(app)?, &project);
+    let paths: Vec<String> = project.folders.iter().map(|f| f.path.clone()).collect();
     let model = Some(settings.model.as_str()).filter(|m| !m.is_empty());
-    let (dir, add_dirs) = match paths.split_first() {
-        Some((first, rest)) => (first.clone(), rest.to_vec()),
-        None => (workspace::ensure(&home(app)?, id)?.to_string_lossy().into_owned(), Vec::new()),
+    let (dir, add_dirs) = match (&earlier, paths.split_first()) {
+        // `--resume` finds a conversation only from the folder it started in.
+        (Some((_, d)), Some((first, _))) if d != first => (d.clone(), paths.clone()),
+        (_, Some((first, rest))) => (first.clone(), rest.to_vec()),
+        (_, None) => (workspace::ensure(&home(app)?, id)?.to_string_lossy().into_owned(), Vec::new()),
     };
+    let rules_file = write_project_rules(app, &project, Some(dir.as_str()).filter(|_| !paths.is_empty()))?;
     let settings = usage::settings(&usage)?;
     let launch = tmux::Launch {
         slug: &tmux::slug(&project.name),
@@ -760,7 +794,7 @@ fn launch_orchestrator(app: &AppHandle, id: &str, prompt: Option<&str>) -> Resul
         account: &account,
         token: token.as_deref(),
         settings: Some(&settings),
-        resume: None,
+        resume: earlier.as_ref().map(|(conversation, _)| Some(conversation.as_str())),
         prompt,
     };
     let name = tmux::start(&dir, &launch)?;
