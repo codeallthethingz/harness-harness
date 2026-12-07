@@ -5,6 +5,7 @@ mod accounts;
 mod db;
 mod files;
 mod git;
+mod notify;
 mod remote;
 mod sessions;
 mod setup;
@@ -212,6 +213,7 @@ struct Settings {
     model: String,
     relevant_prs_only: bool,
     folders_location: String,
+    notify_mac: bool,
     default_rules: &'static str,
     production_rules: &'static str,
 }
@@ -224,6 +226,8 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         // Never saved: on.
         relevant_prs_only: db::get_setting(c, "relevant_prs_only")?.as_deref() != Some("false"),
         folders_location: folders_location(c)?,
+        // Never saved: on.
+        notify_mac: db::get_setting(c, notify::MAC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
         production_rules: tmux::PRODUCTION_RULES,
     })
@@ -242,6 +246,7 @@ fn save_settings(
     model: String,
     relevant_prs_only: bool,
     folders_location: String,
+    notify_mac: bool,
 ) -> Result<(), String> {
     if !model.is_empty() && !tmux::MODELS.contains(&model.as_str()) {
         return Err(format!("Unknown model {model}."));
@@ -251,7 +256,8 @@ fn save_settings(
         db::set_setting(c, "rules", &rules)?;
         db::set_setting(c, "model", &model)?;
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
-        db::set_setting(c, "folders_location", &folders_location)
+        db::set_setting(c, "folders_location", &folders_location)?;
+        db::set_setting(c, notify::MAC, &notify_mac.to_string())
     })
 }
 
@@ -690,14 +696,8 @@ fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(
     let Some(session) = running_orchestrator(&projects, project) else {
         return launch_orchestrator(&app, &id, Some(message.as_str())).map(drop);
     };
-    // As the page finds it: the session's `-orchestrator`, else any Claude in that tmux session.
     let records = sessions::list(&home(&app)?.join(".claude"));
-    let in_session = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(session.as_str());
-    let record = records
-        .iter()
-        .filter(in_session)
-        .find(|s| s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
-        .or_else(|| records.iter().find(in_session));
+    let record = orchestrator_record(&records, &session);
     let Some(pane) = record.and_then(|r| r.tmux_pane.as_deref()) else {
         return Err("Claude Code is not running in this project's Orchestrator's terminal yet. Try again in a moment.".into());
     };
@@ -705,6 +705,17 @@ fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(
         return Err("Not sent: the Orchestrator is asking a question or for permission in its terminal. Answer it there, then send again.".into());
     }
     tmux::send(pane, &message)
+}
+
+/// The Orchestrator's Claude session in its tmux session `tmux`, as the page finds it: the one named `-orchestrator`,
+/// else any Claude in that tmux session.
+fn orchestrator_record<'a>(records: &'a [sessions::Session], tmux: &str) -> Option<&'a sessions::Session> {
+    let in_session = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(tmux);
+    records
+        .iter()
+        .filter(in_session)
+        .find(|s| s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
+        .or_else(|| records.iter().find(in_session))
 }
 
 /// Makes the running Claude session `session_id`, started by the user in tmux on this computer, the project's
@@ -1119,6 +1130,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -1142,6 +1154,7 @@ fn main() {
             app.manage(update::Updates::default());
             update::start(app.handle().clone());
             watch_accounts(app.handle().clone());
+            notify::watch(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
