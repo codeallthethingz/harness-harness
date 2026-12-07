@@ -1140,9 +1140,11 @@ async fn pull_requests(cwd: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || git::pull_requests(Path::new(&cwd))).await.map_err(|e| e.to_string())?
 }
 
+// For the sidebar's sweep of every project: one answer per repository shared for 5 minutes by the Mac and the phone.
 #[tauri::command]
-async fn dependabot_open(cwd: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || git::dependabot_open(Path::new(&cwd))).await.map_err(|e| e.to_string())?
+async fn swept_pull_requests(cwd: String) -> Result<serde_json::Value, String> {
+    let age = std::time::Duration::from_secs(300);
+    tauri::async_runtime::spawn_blocking(move || git::pull_requests_within(Path::new(&cwd), age)).await.map_err(|e| e.to_string())?
 }
 
 // `number` is a u32, so anything but a whole number is refused before `gh` sees it.
@@ -1505,7 +1507,7 @@ fn main() {
             session_artifacts,
             git_repo,
             pull_requests,
-            dependabot_open,
+            swept_pull_requests,
             commented_pull_requests,
             pull_request_diff,
             pull_request_image,

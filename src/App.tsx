@@ -106,6 +106,8 @@ type Agent = {
   cold?: Cold | null;
   // What the Orchestrator last gave it to do, in a few words.
   intent?: string | null;
+  // Waiting on the user, as a session's `asking`.
+  asking?: boolean;
 };
 
 // A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
@@ -1851,6 +1853,9 @@ type PullRequest = {
   involved?: boolean;
   // Whether a review is asked of me or I have reviewed it; missing like `involved`, then no icon shows.
   reviewer?: boolean;
+  // Both missing from lists stored by an older version of the app. mergeable: MERGEABLE, CONFLICTING or UNKNOWN.
+  isDraft?: boolean;
+  mergeable?: string;
 };
 
 // The state of a pull request's CI checks, in the agent marks' column; a blank of the same width
@@ -2367,6 +2372,13 @@ function sendMergeNotices(sessions: Session[], asked: number) {
 }
 
 const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
+
+// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent working on it.
+const readyToMerge = (p: PullRequest, agents: Agent[], cwd: string, worktrees: Repo["worktrees"]) =>
+  (p.checks.state === "passed" || p.checks.state === "none") &&
+  !p.isDraft &&
+  p.mergeable !== "CONFLICTING" &&
+  agentsOn(agents, cwd, worktrees, p.headRefName).length === 0;
 
 // A pull request with the folder of the repository it belongs to; numbers repeat across repositories.
 type FolderPr = PullRequest & { cwd: string };
@@ -5306,11 +5318,21 @@ function MakeOrchestratorDialog({ name, onConfirm, onClose }: { name: string; on
   );
 }
 
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
+  `${plural(questions + prs, "thing", "things")} waiting for you: ${[
+    questions && plural(questions, "question", "questions"),
+    prs && plural(prs, "pull request ready to merge", "pull requests ready to merge"),
+  ]
+    .filter(Boolean)
+    .join(", ")}`;
+
 function ProjectRow({
   project,
   selected,
   rows,
   dependabot,
+  waiting,
   onSelect,
   onRename,
   onArchive,
@@ -5342,6 +5364,8 @@ function ProjectRow({
   rows: Row[];
   // A folder of the project has an open Dependabot pull request.
   dependabot: boolean;
+  // Open questions and pull requests ready to merge.
+  waiting: { questions: number; prs: number };
   onSelect: () => void;
   onRename: Submit;
   onArchive: () => Promise<string | null>;
@@ -5507,6 +5531,11 @@ function ProjectRow({
               rows.some((r) => r.session) && <Orb state="connected" />
             )}
             {project.name}
+            {waiting.questions + waiting.prs > 0 && (
+              <span className="waiting" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)}>
+                {waiting.questions + waiting.prs}
+              </span>
+            )}
             {productionQuality && (
               <span className="fable" role="img" aria-label="Production quality">
                 💪
@@ -5825,8 +5854,8 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   // The project whose Research request is waiting for its sub-agent, and the names listed when it was sent; see sendAsk.
   const researchWatch = useRef<{ project: string; known: Set<string>; until: number } | null>(null);
-  // Folders found by the sweep below to have an open Dependabot pull request.
-  const [dependabotCwds, setDependabotCwds] = useState<Set<string>>(new Set());
+  // Each folder's open pull requests and working trees, as the sweep below last found them.
+  const [swept, setSwept] = useState<Record<string, { prs: PullRequest[]; worktrees: Repo["worktrees"] }>>({});
   const [saved] = useState(readSelection);
   const [selectedId, setSelectedId] = useState<string | null>(saved.project);
   const [creating, setCreating] = useState(false);
@@ -6343,6 +6372,19 @@ export default function App() {
   }
   // Always the first row.
   const orchestrator = (p: Project) => projectRows(p)[0];
+  const waiting = (p: Project) => {
+    const sessions = projectRows(p).flatMap((r) => (r.session ? [r.session] : []));
+    const agents = sessions.flatMap((s) => s.agents);
+    const cwds = [...new Set(projectRows(p).flatMap((r) => r.cwds))];
+    const prs = cwds.flatMap((c) => {
+      const list = (p.id === selectedId ? prCache.get(c) : undefined) ?? swept[c]?.prs ?? prCache.get(c) ?? [];
+      const trees = worktreesOf[c] ?? swept[c]?.worktrees ?? [];
+      // As SessionPanel's `relevant`, less "commented on", which the sweep does not fetch.
+      const involved = (pr: PullRequest) => pr.involved !== false || trees.some((w) => w.branch === pr.headRefName);
+      return list.filter((pr) => involved(pr) && readyToMerge(pr, agents, c, trees));
+    });
+    return { questions: sessions.filter((s) => s.asking).length + agents.filter((a) => a.asking && !a.closed).length, prs: prs.length };
+  };
   // The rows the sidebar lists: an Orchestrator that is not running is left out beside a running
   // cloud session, and is started from the project's menu instead.
   const shownRows = (p: Project) => {
@@ -6350,8 +6392,8 @@ export default function App() {
     return !own.tmux && !own.session && rest.some((r) => r.cloud) ? rest : [own, ...rest];
   };
   // Every sidebar project's folders, checked one after another every 5 minutes, from when the
-  // projects have loaded, for an open Dependabot pull request; only the answer is kept, in memory.
-  // The orb also reads an open session panel's own list, which it refreshes every 5 s.
+  // projects have loaded, for open pull requests (a Dependabot one, and those ready to merge); kept in memory.
+  // The open project reads its session panel's own list instead, which it refreshes every 5 s.
   const sweepCwds = useRef<string[]>([]);
   sweepCwds.current = [...new Set(active.flatMap((p) => projectRows(p).flatMap((r) => r.cwds)))];
   const projectsLoaded = projects.length > 0;
@@ -6363,8 +6405,10 @@ export default function App() {
       for (const cwd of sweepCwds.current) {
         if (stopped) return;
         // A folder that is not a GitHub repository, or a failed call, counts as none.
-        const open = await shown().then(() => invoke<boolean>("dependabot_open", { cwd })).catch(() => false);
-        setDependabotCwds((s) => (s.has(cwd) === open ? s : open ? new Set(s).add(cwd) : new Set([...s].filter((c) => c !== cwd))));
+        const found = await shown()
+          .then(() => Promise.all([invoke<PullRequest[]>("swept_pull_requests", { cwd }), invoke<Repo>("git_repo", { cwd })]))
+          .catch(() => null);
+        setSwept(({ [cwd]: _, ...s }) => (found ? { ...s, [cwd]: { prs: found[0], worktrees: found[1].worktrees } } : s));
       }
       if (!stopped) timer = setTimeout(sweep, 5 * 60_000);
     };
@@ -6629,7 +6673,8 @@ export default function App() {
               project={p}
               selected={p.id === (navProject ?? selectedId)}
               rows={shownRows(p)}
-              dependabot={projectRows(p).some((r) => r.cwds.some((c) => dependabotCwds.has(c) || !!prCache.get(c)?.some(isDependabot)))}
+              dependabot={projectRows(p).some((r) => r.cwds.some((c) => !!swept[c]?.prs.some(isDependabot) || !!prCache.get(c)?.some(isDependabot)))}
+              waiting={waiting(p)}
               onSelect={() => {
                 // On the phone a tap only opens the project in the drawer; choosing one of its rows selects it.
                 if (navOpen) return setNavProject(p.id);

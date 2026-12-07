@@ -68,6 +68,8 @@ pub struct Agent {
     pub name: String,
     pub working: bool,
     closed: bool,
+    /// Waiting on the user, as `Session::asking`; only a teammate can be, as an in-process sub-agent answers its session.
+    asking: bool,
     /// Whether its last assistant turn ran on Fable.
     fable: bool,
     /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
@@ -772,6 +774,7 @@ fn teammates(
             name: n.clone(),
             working: false,
             closed: true,
+            asking: false,
             fable: dir.is_some_and(|d| runs_fable(d, &transcripts[n])),
             transcript: Some(transcripts[n].clone()),
             worktree: None,
@@ -799,9 +802,10 @@ fn teammates(
                     .filter(|id| m["backendType"] == "tmux" && panes.is_some_and(|p| p.contains(*id)))
                     .map(String::from);
                 let read = transcript.as_deref().zip(dir).and_then(|(t, d)| read_transcript(d, t));
-                let (fable, cold) = read.map_or((false, None), |(model, .., cold, _)| (is_fable(model.as_deref()), cold));
-                let cold = cold.filter(|_| !closed);
-                Some(Agent { name: name.to_string(), working, closed, fable, transcript, worktree, pane, cold, intent: None })
+                let (fable, asking, cold) =
+                    read.map_or((false, false, None), |(model, _, asking, _, cold, _)| (is_fable(model.as_deref()), asking, cold));
+                let (asking, cold) = (asking && !closed, cold.filter(|_| !closed));
+                Some(Agent { name: name.to_string(), working, closed, asking, fable, transcript, worktree, pane, cold, intent: None })
             })
             .chain(gone)
             .collect(),
@@ -866,6 +870,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     name: name.to_string(),
                     working: !closed,
                     closed,
+                    asking: false,
                     fable: runs_fable(dir, &transcript),
                     transcript: Some(transcript),
                     worktree: if closed { None } else { worktree_in(&log) },
