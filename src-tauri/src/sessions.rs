@@ -138,7 +138,7 @@ pub fn assistant(claude: &Path) -> Option<Assistant> {
     let pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
     let id = s.session_id?;
     let dir = project_dir(claude, &id);
-    let working = dir.as_deref().and_then(|d| read_transcript(d, &id)).is_some_and(|(_, working, _)| working);
+    let working = dir.as_deref().and_then(|d| read_transcript(d, &id)).is_some_and(|(_, working, ..)| working);
     Some(Assistant { pane, transcript: dir.map(|_| id), working })
 }
 
