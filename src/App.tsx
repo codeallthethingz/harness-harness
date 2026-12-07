@@ -3382,21 +3382,9 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
     >
       {(settings, setSettings) => (
         <>
-          <h3 id="rules-title">Rules for agents</h3>
-          <p id="rules-help" className="muted">
-            These instructions are given to every Claude Code session this app starts. Sessions that are already
-            running keep the rules they started with.
-          </p>
-          <textarea
-            aria-labelledby="rules-title"
-            aria-describedby="rules-help"
-            spellCheck={false}
-            // Read-only, not disabled, while loading, so showModal still puts focus here.
-            readOnly={!settings}
-            value={settings?.rules ?? ""}
-            onChange={(e) => settings && setSettings({ ...settings, rules: e.target.value })}
-          />
-          <div className="settings-row">
+          {/* Reset is disabled while loading, so showModal still puts focus on the box below. */}
+          <div className="settings-row rules-head">
+            <h3 id="rules-title">Rules for agents</h3>
             <button
               className="close"
               disabled={!settings}
@@ -3405,6 +3393,20 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
               Reset to default
             </button>
           </div>
+          <p id="rules-help" className="muted">
+            These instructions are given to every Claude Code session this app starts. Sessions that are already
+            running keep the rules they started with.
+          </p>
+          <textarea
+            className="rules"
+            aria-labelledby="rules-title"
+            aria-describedby="rules-help"
+            spellCheck={false}
+            // Read-only, not disabled, while loading, so showModal still puts focus here.
+            readOnly={!settings}
+            value={settings?.rules ?? ""}
+            onChange={(e) => settings && setSettings({ ...settings, rules: e.target.value })}
+          />
           <div className="settings-row">
             <label>
               Starting model{" "}
@@ -3790,21 +3792,21 @@ function ClaudeAccounts() {
   return (
     <div className="accounts">
       <h3>Multiple Claude accounts</h3>
-      <p className="muted">
-        Each project's sessions run on the account chosen in its settings. To add another Claude account (Pro, Max, Team or
-        Enterprise):
-      </p>
-      <ol className="muted">
-        <li>In your web browser, sign in to claude.ai with that account.</li>
-        <li>
-          In Terminal, run <code>claude setup-token</code>. It opens the browser: approve access there with that account.
-        </li>
-        <li>Copy the token it prints and paste it below with a short name.</li>
-      </ol>
-      <p className="muted">
-        The token lasts one year and is stored only in this Mac's Keychain. The account signed in on this Mac stays as it is.
-        Sessions on an added account cannot use Remote Control or the claude.ai connectors.
-      </p>
+      <p className="muted">Each project's sessions run on the account chosen in its settings.</p>
+      <details className="muted">
+        <summary>How to add another Claude account (Pro, Max, Team or Enterprise)</summary>
+        <ol>
+          <li>In your web browser, sign in to claude.ai with that account.</li>
+          <li>
+            In Terminal, run <code>claude setup-token</code>. It opens the browser: approve access there with that account.
+          </li>
+          <li>Copy the token it prints and paste it below with a short name.</li>
+        </ol>
+        <p>
+          The token lasts one year and is stored only in this Mac's Keychain. The account signed in on this Mac stays as it
+          is. Sessions on an added account cannot use Remote Control or the claude.ai connectors.
+        </p>
+      </details>
       <ul className="list accounts-list">
         <li className="settings-row">
           <span>Main login (the account signed in on this Mac)</span>
