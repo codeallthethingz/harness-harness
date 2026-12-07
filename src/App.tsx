@@ -4132,53 +4132,6 @@ function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
   );
 }
 
-// The "?" next to the upgrade button: shows the notes while hovered or focused from the keyboard, and toggles on a
-// click or tap, since a phone has no hover. Escape, a tap outside or focus leaving closes it.
-function WhatsNew({ version, notes }: { version: string; notes: ReleaseNotes[] }) {
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const outside = (e: PointerEvent) => box.current?.contains(e.target as Node) || setOpen(false);
-    // Also while only hovered, when focus is elsewhere.
-    const escape = (e: globalThis.KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("keydown", escape);
-    return () => (document.removeEventListener("pointerdown", outside), document.removeEventListener("keydown", escape));
-  }, [open]);
-  const label = `What's new in ${version}`;
-  return (
-    <span
-      ref={box}
-      className="whats-new-box"
-      onPointerEnter={(e) => e.pointerType === "mouse" && setOpen(true)}
-      onPointerLeave={(e) => e.pointerType === "mouse" && setOpen(false)}
-      onKeyDown={(e) => {
-        // Prevented, so the phone's sidebar drawer stays open (see closeNav).
-        if (open && e.key === "Escape") (e.preventDefault(), setOpen(false));
-      }}
-      onBlur={(e) => box.current?.contains(e.relatedTarget as Node) || setOpen(false)}
-    >
-      <button
-        className="update-notes"
-        aria-label={label}
-        aria-expanded={open}
-        aria-controls="whats-new"
-        onFocus={(e) => e.currentTarget.matches(":focus-visible") && setOpen(true)}
-        onClick={() => setOpen((o) => !o)}
-      >
-        ?
-      </button>
-      {open && (
-        // Focusable so a click or a scroll inside does not count as focus leaving.
-        <div id="whats-new" className="whats-new-popover" role="region" aria-label={label} tabIndex={-1}>
-          <WhatsNewList notes={notes} />
-        </div>
-      )}
-    </span>
-  );
-}
-
 // The page people are sent to; it always shows the newest release and its download.
 const SHARE_LINK = "https://github.com/codeallthethingz/harness-harness/releases/latest";
 
@@ -4236,25 +4189,57 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
 
 // Downloading and restarting are left to the user, who may be typing in a terminal.
 // The sidebar's upgrade button, labelled with the new version number; a failure shows on the version line.
-function RestartToUpdate({ className, version, state }: { className: string; version: string; state: string }) {
+// notes, when given, show while the button is hovered or focused from the keyboard; a phone has no hover, so there a
+// tap only updates. Escape or focus leaving closes them.
+function RestartToUpdate({ version, state, notes }: { version: string; state: string; notes: ReleaseNotes[] }) {
   const [clicked, setClicked] = useState(false);
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLSpanElement>(null);
   const busy = clicked || state !== "available";
+  const hasNotes = !busy && notes.length > 0;
+  useEffect(() => {
+    if (!open) return;
+    // Also while only hovered, when focus is elsewhere.
+    const escape = (e: globalThis.KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("keydown", escape);
+    return () => document.removeEventListener("keydown", escape);
+  }, [open]);
   return (
-    <button
-      className={className}
-      disabled={busy}
-      aria-label={!busy ? `Update${isRemote ? " Harness on your Mac" : ""} to ${version} and restart` : undefined}
-      onClick={() => {
-        setClicked(true);
-        invoke("restart_to_update").catch(async () => {
-          // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
-          if (isRemote && (await checkConnection("update button"), !connection.reachable())) return;
-          setClicked(false);
-        });
+    <span
+      ref={box}
+      onPointerEnter={(e) => e.pointerType === "mouse" && setOpen(true)}
+      onPointerLeave={(e) => e.pointerType === "mouse" && setOpen(false)}
+      onKeyDown={(e) => {
+        // Prevented, so the phone's sidebar drawer stays open (see closeNav).
+        if (open && hasNotes && e.key === "Escape") (e.preventDefault(), setOpen(false));
       }}
+      onBlur={(e) => box.current?.contains(e.relatedTarget as Node) || setOpen(false)}
     >
-      {state === "restarting" ? "Restarting…" : busy ? "Downloading…" : `↑ ${version}`}
-    </button>
+      <button
+        className="update-restart"
+        disabled={busy}
+        aria-label={!busy ? `Update${isRemote ? " Harness on your Mac" : ""} to ${version} and restart` : undefined}
+        aria-describedby={hasNotes ? "whats-new" : undefined}
+        onFocus={(e) => e.currentTarget.matches(":focus-visible") && setOpen(true)}
+        onClick={() => {
+          setClicked(true);
+          invoke("restart_to_update").catch(async () => {
+            // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
+            if (isRemote && (await checkConnection("update button"), !connection.reachable())) return;
+            setClicked(false);
+          });
+        }}
+      >
+        {state === "restarting" ? "Restarting…" : busy ? "Downloading…" : `↑ ${version}`}
+      </button>
+      {hasNotes && (
+        // Always in the page, hidden while closed, so screen readers read it as the button's description.
+        // Focusable so a click or a scroll inside does not count as focus leaving.
+        <div id="whats-new" className="whats-new-popover" role="region" aria-label={`What's new in ${version}`} tabIndex={-1} hidden={!open}>
+          <WhatsNewList notes={notes} />
+        </div>
+      )}
+    </span>
   );
 }
 
@@ -4389,8 +4374,7 @@ function Updates() {
       </button>
       {(s.state === "available" || s.state === "updating" || s.state === "restarting") && (
         <>
-          <RestartToUpdate key={s.version} className="update-restart" version={s.version} state={s.state} />
-          {s.state === "available" && s.notes.length > 0 && <WhatsNew version={s.version} notes={s.notes} />}
+          <RestartToUpdate key={s.version} version={s.version} state={s.state} notes={s.state === "available" ? s.notes : []} />
         </>
       )}
       <span role="status" className={failure ? "update-failed" : "sr-only"}>
@@ -5978,8 +5962,8 @@ export default function App() {
     const back = (e: PopStateEvent) => {
       const s = e.state;
       if (undoing.current) return void (undoing.current = false);
-      // Back with a dialog, a menu or What's new open closes it as Escape would and steps forward again, so the page behind stays.
-      const shut = document.querySelector("dialog[open]") ?? document.querySelector('[role="menu"], #whats-new');
+      // Back with a dialog or a menu open closes it as Escape would and steps forward again, so the page behind stays.
+      const shut = document.querySelector("dialog[open]") ?? document.querySelector('[role="menu"]');
       if (shut && typeof s?.i === "number" && s.i !== entry.current) {
         undoing.current = true;
         history.go(entry.current - s.i);
