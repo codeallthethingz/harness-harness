@@ -6128,7 +6128,10 @@ export default function App() {
     const cwds = [...new Set(projectRows(p).flatMap((r) => r.cwds))];
     const prs = cwds.flatMap((c) => {
       const list = (p.id === selectedId ? prCache.get(c) : undefined) ?? swept[c]?.prs ?? prCache.get(c) ?? [];
-      return list.filter((pr) => readyToMerge(pr, agents, c, worktreesOf[c] ?? swept[c]?.worktrees ?? []));
+      const trees = worktreesOf[c] ?? swept[c]?.worktrees ?? [];
+      // As SessionPanel's `relevant`, less "commented on", which the sweep does not fetch.
+      const involved = (pr: PullRequest) => pr.involved !== false || trees.some((w) => w.branch === pr.headRefName);
+      return list.filter((pr) => involved(pr) && readyToMerge(pr, agents, c, trees));
     });
     return { questions: sessions.filter((s) => s.asking).length + agents.filter((a) => a.asking && !a.closed).length, prs: prs.length };
   };
