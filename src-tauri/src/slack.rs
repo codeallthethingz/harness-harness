@@ -257,41 +257,81 @@ fn by_person(m: &Value) -> bool {
 
 // ---- Finding channels ----
 
+/// A project name shorter than this is not looked for: so short a word matches too much.
+const MIN_NAME: usize = 4;
+/// A project name that would add more channels than this on its own is a common word in the workspace, and is dropped.
+const MAX_NAME_CHANNELS: usize = 10;
+
 /// Looks for `project`'s channels: those where at least 3 messages of the last 30 days name one of `repos`
-/// (`owner/name`), and those whose name, topic or purpose holds a repository's name. Only channels the user is a member
-/// of. A channel already in the table, removed or not, stays as it is.
-fn discover(app: &AppHandle, token: &str, project: &str, repos: &[String]) -> Result<(), String> {
+/// (`owner/name`) or the project's `name`, and those whose name, topic or purpose holds a repository's name or the
+/// project's. Only channels the user is a member of. A channel already in the table, removed or not, stays as it is.
+fn discover(app: &AppHandle, token: &str, project: &str, name: &str, repos: &[String]) -> Result<(), String> {
     let members = member_channels(token)?;
-    let cutoff = (now() - 30 * DAY) as f64;
     let mut found: Vec<(String, String, String)> = Vec::new();
     for repo in repos {
-        let name = repo.rsplit('/').next().unwrap_or(repo).to_lowercase();
-        // Messages by channel and timestamp, so one found by both searches counts once.
-        let mut seen: HashMap<String, Vec<String>> = HashMap::new();
-        for query in [format!("github.com/{repo}"), repo.clone()] {
-            // shortcut: the newest 100 matches of each search only; page through them if channels are missed.
-            let v = call(token, "search.messages", &[("query", &query), ("sort", "timestamp"), ("sort_dir", "desc"), ("count", "100")])?;
-            for m in v["messages"]["matches"].as_array().into_iter().flatten() {
-                let (Some(ch), Some(ts)) = (m["channel"]["id"].as_str(), m["ts"].as_str()) else { continue };
-                if ts_num(ts) < cutoff || !members.contains_key(ch) {
-                    continue;
-                }
-                let list = seen.entry(ch.to_string()).or_default();
-                if !list.iter().any(|t| t == ts) {
-                    list.push(ts.to_string());
-                }
-            }
+        let short = repo.rsplit('/').next().unwrap_or(repo).to_lowercase();
+        for (ch, n) in mentions(token, &members, &[format!("github.com/{repo}"), repo.clone()])? {
+            found.push((ch.clone(), members[&ch].0.clone(), format!("{n} messages of the last 30 days mention {repo}")));
         }
-        for (ch, list) in seen.into_iter().filter(|(_, l)| l.len() >= 3) {
-            found.push((ch.clone(), members[&ch].0.clone(), format!("{} messages of the last 30 days mention {repo}", list.len())));
+        for ch in titled(&members, &short) {
+            found.push((ch.clone(), members[ch].0.clone(), format!("Its name, topic or purpose mentions {short}")));
         }
-        for (ch, (cname, about)) in &members {
-            if cname.to_lowercase().contains(&name) || about.to_lowercase().contains(&name) {
-                found.push((ch.clone(), cname.clone(), format!("Its name, topic or purpose mentions {name}")));
-            }
+    }
+    let lower = name.trim().to_lowercase();
+    let checked = repos.iter().any(|r| r.rsplit('/').next().unwrap_or(r).to_lowercase() == lower);
+    if lower.chars().count() >= MIN_NAME && !checked {
+        let name = name.trim();
+        let mut by_name: Vec<(String, String, String)> = Vec::new();
+        for (ch, n) in mentions(token, &members, &[format!("\"{name}\"")])? {
+            by_name.push((ch.clone(), members[&ch].0.clone(), format!("{n} messages of the last 30 days mention {name}")));
+        }
+        for ch in titled(&members, &lower) {
+            by_name.push((ch.clone(), members[ch].0.clone(), format!("Its name, topic or purpose mentions {name}")));
+        }
+        let mut added: Vec<&String> = by_name.iter().map(|f| &f.0).filter(|ch| !found.iter().any(|f| &f.0 == *ch)).collect();
+        added.sort();
+        added.dedup();
+        if added.len() <= MAX_NAME_CHANNELS {
+            found.extend(by_name);
         }
     }
     with_db(&app.state::<Db>(), |c| found.iter().try_for_each(|(id, name, why)| db::add_slack_channel(c, project, id, name, why)))
+}
+
+/// Channels the user is a member of with at least 3 messages of the last 30 days found by `queries`, and how many.
+fn mentions(token: &str, members: &HashMap<String, (String, String)>, queries: &[String]) -> Result<Vec<(String, usize)>, String> {
+    let cutoff = (now() - 30 * DAY) as f64;
+    // Messages by channel and timestamp, so one found by two searches counts once.
+    let mut seen: HashMap<String, Vec<String>> = HashMap::new();
+    for query in queries {
+        // shortcut: the newest 100 matches of each search only; page through them if channels are missed.
+        let v = call(token, "search.messages", &[("query", query), ("sort", "timestamp"), ("sort_dir", "desc"), ("count", "100")])?;
+        for m in v["messages"]["matches"].as_array().into_iter().flatten() {
+            let (Some(ch), Some(ts)) = (m["channel"]["id"].as_str(), m["ts"].as_str()) else { continue };
+            if ts_num(ts) < cutoff || !members.contains_key(ch) {
+                continue;
+            }
+            let list = seen.entry(ch.to_string()).or_default();
+            if !list.iter().any(|t| t == ts) {
+                list.push(ts.to_string());
+            }
+        }
+    }
+    Ok(seen.into_iter().filter(|(_, l)| l.len() >= 3).map(|(ch, l)| (ch, l.len())).collect())
+}
+
+/// Channels whose name, topic or purpose holds `word` (lower case); in the name also with its spaces as dashes, as
+/// Slack channel names have no spaces.
+fn titled<'a>(members: &'a HashMap<String, (String, String)>, word: &str) -> Vec<&'a String> {
+    let dashed = word.replace(' ', "-");
+    members
+        .iter()
+        .filter(|(_, (cname, about))| {
+            let cname = cname.to_lowercase();
+            cname.contains(word) || cname.contains(&dashed) || about.to_lowercase().contains(word)
+        })
+        .map(|(ch, _)| ch)
+        .collect()
 }
 
 // ---- Reading ----
@@ -331,9 +371,7 @@ fn pass(app: &AppHandle, token: &str) -> Result<(), String> {
                 repos.push(repo);
             }
         }
-        if !repos.is_empty() {
-            discover(app, token, &p.id, &repos)?;
-        }
+        discover(app, token, &p.id, &p.name, &repos)?;
         with_db(&db, |c| db::set_setting(c, &key, &now().to_string()))?;
     }
     let channels = with_db(&db, db::monitored_slack_channels)?;
