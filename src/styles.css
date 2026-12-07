@@ -1386,6 +1386,22 @@ li.muted,
   font-weight: 600;
 }
 
+.welcome-step {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: normal;
+  color: var(--muted);
+}
+
+.welcome h2:focus {
+  outline: none;
+}
+
+.welcome ol {
+  padding-left: 20px;
+}
+
 .connect .list {
   padding: 0;
   margin-bottom: 12px;

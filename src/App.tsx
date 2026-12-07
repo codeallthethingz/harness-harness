@@ -3481,6 +3481,30 @@ function phoneLabel() {
 
 type PushState = "loading" | "unsupported" | "insecure" | "home-screen" | "blocked" | "off" | "on";
 
+// On iPhone and iPad, Web Push works only in a page added to the Home Screen; there the page runs standalone.
+const ios = /iPhone|iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as { standalone?: boolean }).standalone === true;
+
+async function pushState(): Promise<PushState> {
+  if (!isSecureContext) return "insecure";
+  if (ios && !standalone) return "home-screen";
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return "unsupported";
+  if (Notification.permission === "denied") return "blocked";
+  const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+  const status = sub && (await invoke<{ subscribed: boolean }>("push_status", { endpoint: sub.endpoint }));
+  return Notification.permission === "granted" && status?.subscribed ? "on" : "off";
+}
+
+// Call straight from a tap: Safari refuses a permission request that is not.
+async function turnOnPush() {
+  if ((await Notification.requestPermission()) !== "granted") return;
+  const { key } = await invoke<{ key: number[] }>("push_status", { endpoint: null });
+  const push = (await navigator.serviceWorker.ready).pushManager;
+  const sub = (await push.getSubscription()) ?? (await push.subscribe({ userVisibleOnly: true, applicationServerKey: new Uint8Array(key) }));
+  const { endpoint, keys } = sub.toJSON();
+  await invoke("push_subscribe", { endpoint, p256dh: keys?.p256dh, auth: keys?.auth, label: phoneLabel() });
+}
+
 // The phone's own notifications (src-tauri/src/push.rs), saved at once. Asking for permission must come from a tap,
 // so nothing is asked until Turn on notifications is pressed.
 function PhoneNotifications() {
@@ -3488,18 +3512,7 @@ function PhoneNotifications() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function check() {
-    // On iPhone and iPad, Web Push works only in a page added to the Home Screen; there the page runs standalone.
-    const ios = /iPhone|iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
-    const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as { standalone?: boolean }).standalone;
-    if (!isSecureContext) return setState("insecure");
-    if (ios && !standalone) return setState("home-screen");
-    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return setState("unsupported");
-    if (Notification.permission === "denied") return setState("blocked");
-    const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
-    const status = sub && (await invoke<{ subscribed: boolean }>("push_status", { endpoint: sub.endpoint }));
-    setState(Notification.permission === "granted" && status?.subscribed ? "on" : "off");
-  }
+  const check = async () => setState(await pushState());
   useEffect(() => void check().catch((e) => (setError(String(e)), setState("off"))), []);
 
   async function run(call: () => Promise<unknown>) {
@@ -3514,16 +3527,7 @@ function PhoneNotifications() {
     setBusy(false);
   }
 
-  const turnOn = () =>
-    run(async () => {
-      // First, straight from the tap: Safari refuses a permission request that is not.
-      if ((await Notification.requestPermission()) !== "granted") return;
-      const { key } = await invoke<{ key: number[] }>("push_status", { endpoint: null });
-      const push = (await navigator.serviceWorker.ready).pushManager;
-      const sub = (await push.getSubscription()) ?? (await push.subscribe({ userVisibleOnly: true, applicationServerKey: new Uint8Array(key) }));
-      const { endpoint, keys } = sub.toJSON();
-      await invoke("push_subscribe", { endpoint, p256dh: keys?.p256dh, auth: keys?.auth, label: phoneLabel() });
-    });
+  const turnOn = () => run(turnOnPush);
 
   const turnOff = () =>
     run(async () => {
@@ -3561,6 +3565,175 @@ function PhoneNotifications() {
       )}
       {error && <p className="error">{error}</p>}
     </div>
+  );
+}
+
+// Chrome on Android offers installing the page through this event, which can fire before the app has drawn; kept
+// for the welcome dialog's Install button. Cancelled only while that dialog may still show, so it holds Chrome's own
+// install banner back only then.
+type InstallPrompt = Event & { prompt: () => Promise<{ outcome: string }> };
+const WELCOME_KEY = "phoneWelcomeDone";
+let installPrompt: InstallPrompt | null = null;
+const installListeners = new Set<() => void>();
+if (isRemote)
+  addEventListener("beforeinstallprompt", (e) => {
+    if (localStorage.getItem(WELCOME_KEY)) return;
+    e.preventDefault();
+    installPrompt = e as InstallPrompt;
+    installListeners.forEach((l) => l());
+  });
+
+// Shown once per phone (and once more in an iPhone's Home Screen app, which has its own storage): add Harness to the
+// home screen, then turn on notifications. Closing it at any step, Escape included, skips the rest for good. Gone
+// while "Can't connect" covers the app, and back at the step it was on once the Mac answers.
+function PhoneWelcome() {
+  const reachable = useSyncExternalStore(connection.subscribe, connection.reachable);
+  const [done, setDone] = useState(() => !!localStorage.getItem(WELCOME_KEY));
+  const [push, setPush] = useState<PushState>("loading");
+  const [step, setStep] = useState<"home" | "notify">(standalone ? "notify" : "home");
+  const [prompt, setPrompt] = useState(installPrompt);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  const first = useRef(true);
+  const finish = () => (localStorage.setItem(WELCOME_KEY, "1"), setDone(true));
+
+  useEffect(() => {
+    if (done) return;
+    const l = () => setPrompt(installPrompt);
+    installListeners.add(l);
+    pushState().then(setPush, () => setPush("off"));
+    return () => void installListeners.delete(l);
+  }, [done]);
+  // Installed already and notifications on (or impossible here): nothing to offer.
+  const skipNotify = push === "on" || push === "unsupported";
+  useEffect(() => {
+    if (!done && push !== "loading" && standalone && skipNotify) finish();
+  }, [done, push]);
+  const show = !done && reachable && isSecureContext && push !== "loading" && !(standalone && skipNotify);
+  useEffect(() => {
+    if (show) dialog.current?.showModal();
+  }, [show]);
+  // A new step's title takes focus, so a screen reader reads the step and its title.
+  useEffect(() => {
+    if (first.current) first.current = false;
+    else title.current?.focus();
+  }, [step]);
+  if (!show) return null;
+
+  const steps = (standalone ? 0 : 1) + (skipNotify ? 0 : 1);
+  const n = step === "home" ? 1 : steps;
+  const next = () => (skipNotify ? dialog.current?.close() : setStep("notify"));
+  const install = async () => {
+    const p = prompt!;
+    installPrompt = null;
+    setPrompt(null);
+    if ((await p.prompt()).outcome === "accepted") next();
+  };
+  const turnOn = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await turnOnPush();
+      const s = await pushState();
+      if (s === "on") return dialog.current?.close();
+      setPush(s);
+    } catch (e) {
+      setError(String(e));
+    }
+    setBusy(false);
+  };
+
+  return (
+    <dialog ref={dialog} className="connect welcome" aria-labelledby="welcome-title" onClose={finish}>
+      <h2 id="welcome-title" ref={title} tabIndex={-1}>
+        {steps > 1 && <span className="welcome-step">{`Step ${n} of ${steps}`}</span>}
+        {step === "home" ? "Add Harness to your home screen" : "Notifications"}
+      </h2>
+      {step === "home" && ios && (
+        <>
+          <p>Harness then opens from an icon on your Home Screen, like an app, without the browser around it.</p>
+          <ol>
+            <li>
+              Tap the Share button: a square with an arrow pointing up. If you don't see it, tap the button with three
+              dots first.
+            </li>
+            <li>Tap Add to Home Screen. You may need to scroll down, or tap View More, to find it.</li>
+            <li>Tap Add, then open Harness from its new icon on your Home Screen.</li>
+          </ol>
+          <p>
+            The Home Screen app keeps its data apart from this browser, so it may ask you to pair again. Enter the
+            pairing token shown under Pair phone in Harness on your Mac.
+          </p>
+        </>
+      )}
+      {step === "home" && !ios && prompt && (
+        <p>Install Harness on this phone so it opens from an icon on your home screen, like an app.</p>
+      )}
+      {step === "home" && !ios && !prompt && (
+        <p>To open Harness from an icon on your home screen, choose Install app or Add to Home Screen in this browser's menu.</p>
+      )}
+      {step === "notify" && (
+        <>
+          <p>
+            Harness can tell you on this phone when a project's Orchestrator asks you a question, and when a pull request
+            you wrote or review opens or its checks fail or pass.
+          </p>
+          <p>Nothing else sends one, so routine work in your projects stays quiet.</p>
+          {push === "home-screen" ? (
+            <p>On an iPhone, notifications work only in Harness opened from the Home Screen. Add it there first, then turn them on in the Home Screen app.</p>
+          ) : push === "blocked" ? (
+            <p>Notifications are blocked for this page. Allow them in the phone's settings, then turn them on in Settings in Harness.</p>
+          ) : (
+            <p>You can turn them on or off later in Settings.</p>
+          )}
+        </>
+      )}
+      {error && <p className="error">{error}</p>}
+      <div className="settings-row settings-actions">
+        {step === "home" && (
+          <>
+            <button type="button" className="close" onClick={() => dialog.current?.close()}>
+              Skip
+            </button>
+            {!ios && prompt && (
+              <button type="button" className="close" onClick={install}>
+                Install
+              </button>
+            )}
+            <button type="button" className="close" onClick={next}>
+              {skipNotify ? "Done" : "Next"}
+            </button>
+          </>
+        )}
+        {step === "notify" && push === "home-screen" && (
+          <>
+            <button type="button" className="close" onClick={() => setStep("home")}>
+              Back
+            </button>
+            <button type="button" className="close" onClick={() => dialog.current?.close()}>
+              Done
+            </button>
+          </>
+        )}
+        {step === "notify" && push === "off" && (
+          <>
+            <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
+              Not now
+            </button>
+            <button type="button" className="close" disabled={busy} onClick={turnOn}>
+              Turn on notifications
+            </button>
+          </>
+        )}
+        {step === "notify" && push === "blocked" && (
+          <button type="button" className="close" onClick={() => dialog.current?.close()}>
+            Done
+          </button>
+        )}
+      </div>
+    </dialog>
   );
 }
 
@@ -6171,6 +6344,7 @@ export default function App() {
           />
         )}
         <ColdDialog />
+        {isRemote && <PhoneWelcome />}
         {ask && askProject && !setupLocked && (
           <AskDialog
             key={`${ask.project}:${ask.kind}`}
