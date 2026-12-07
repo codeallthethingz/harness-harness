@@ -160,6 +160,7 @@ with "Add repository…" are cloned into the project folder.
 **Settings** (Cmd+, or Ctrl+, from anywhere, or the button at the bottom of the sidebar)
 - Rules for agents: instructions added to every Claude Code session the app starts.
 - Starting model for those sessions.
+- Notifications on this Mac: a checkbox, on by default, for the Mac's own notifications when an Orchestrator asks a question or a pull request opens or its checks fail or pass. Phones get theirs either way.
 - Multiple Claude accounts: add another Claude account by pasting a token from `claude setup-token`, or remove
   one. Adding and removing work only in the window on the Mac.
 - Project settings…: instructions for one project's sessions, and "Move to CLAUDE.md", which asks
@@ -178,11 +179,14 @@ with "Add repository…" are cloned into the project folder.
   feature request for Harness. Archiving, creating a GitHub repository and filing a request ask you first, in its
   terminal, which "Show terminal" opens.
 
-![The Assistant's conversation page: asked to make a Billing project with a new billing-api folder and have its Orchestrator add a Copy link button, it answers in a sentence and runs create_project, add_repository and send_task, and Billing appears in the sidebar](docs/screenshots/assistant.png)
+![The Assistant's conversation page: the request to make a Billing project with a new billing-api folder and have its Orchestrator add a Copy link button, the Assistant's one-sentence answer, its send_task call in progress, and Billing in the sidebar](docs/screenshots/assistant.png)
 
 **Phone** ("Pair phone" at the bottom of the sidebar)
 - Shows a QR code for opening Harness on a phone signed in to the same Tailscale network. The phone gets the same
   projects, terminals, sub-agents and pull requests, with a row of keys under the terminal.
+- Notifications: on the phone, open Settings in Harness and tap "Turn on notifications"; on an iPhone, first add Harness
+  to the Home Screen (Share, then Add to Home Screen) and open it from there. The Pair phone dialog on the Mac lists the
+  phones getting notifications and has a Remove button for each; making a new pairing token removes all of them.
 
 <p>
   <img src="docs/screenshots/phone-sidebar.png" width="300" alt="Harness on a phone: the project list open, with the Checkout service project's sub-agents and pull requests">
