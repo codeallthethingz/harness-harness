@@ -125,19 +125,44 @@ pub fn teleport_repo(name: &str) -> Result<Option<(String, String)>, String> {
     }))
 }
 
+/// The session option naming the Orchestrator's pane in a tmux session Harness did not start; see `watch_width`.
+const ORCHESTRATOR_PANE: &str = "@harness-orchestrator-pane";
+
 /// Sets a hook on the tmux session `name`: whenever one of its windows becomes narrower than `narrow_columns!()`,
 /// every pane in it but the Orchestrator's moves to a detached window of its own and keeps running. Setting it
 /// again replaces it; a session already gone is not an error.
 pub fn watch_width(name: &str) {
-    // The Orchestrator's pane is the window's lowest pane id: tmux ids only grow, and the session started with it.
+    let panes = "tmux -S '#{socket_path}' list-panes -t '#{window_id}' -F '##{pane_id}'";
+    let keep = tmux(&["show-options", "-qv", "-t", &format!("={name}:"), ORCHESTRATOR_PANE])
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    // The hook is the window's: a target pane sets it on that pane's window, a session on its current window.
+    let (target, others) = if check_pane(&keep).is_ok() {
+        // Only `%<digits>`, so safe inside the quotes. Checked again, as the pane can be moved to another window.
+        (keep.clone(), format!("{panes} | grep -qx '{keep}' && {panes} | grep -vx '{keep}'"))
+    } else {
+        // The Orchestrator's pane is the window's lowest pane id: tmux ids only grow, and the session started with it.
+        (format!("={name}:"), format!("{panes} | sort -k1.2n | tail -n +2"))
+    };
     // `e|<` compares numbers; plain `<` compares strings. break-pane fires layout hooks only, so this cannot loop.
-    let hook = concat!(
+    let hook = [
         "if-shell -F '#{&&:#{e|<:#{window_width},",
         narrow_columns!(),
-        "},#{e|>:#{window_panes},1}}' { run-shell \"tmux -S '#{socket_path}' list-panes -t '#{window_id}' -F '##{pane_id}'",
-        " | sort -k1.2n | tail -n +2 | xargs -n1 tmux -S '#{socket_path}' break-pane -d -s\" }"
-    );
-    let _ = tmux(&["set-hook", "-t", &format!("={name}:"), "window-resized", hook]);
+        "},#{e|>:#{window_panes},1}}' { run-shell \"",
+        others.as_str(),
+        " | xargs -n1 tmux -S '#{socket_path}' break-pane -d -s\" }",
+    ]
+    .concat();
+    let _ = tmux(&["set-hook", "-t", &target, "window-resized", &hook]);
+}
+
+/// Names `pane` as the Orchestrator's pane of the tmux session `session`, which Harness did not start, and sets the
+/// hook of `watch_width` on it.
+pub fn set_orchestrator_pane(session: &str, pane: &str) {
+    if check_pane(pane).is_ok() {
+        let _ = tmux(&["set-option", "-t", &format!("={session}:"), ORCHESTRATOR_PANE, pane]);
+        watch_width(session);
+    }
 }
 
 /// Ends the tmux session `name`; one already gone is not an error.
@@ -375,14 +400,74 @@ fn orchestrator_pane(session: &str) -> Result<String, String> {
         .ok_or_else(|| "The Orchestrator's tmux session has ended.".into())
 }
 
-/// Ends the Orchestrator in the running session `session` and starts it again as `l` says, in the same pane. The
-/// session's other panes (teammates) keep running, on the account they started with; panes opened later get the new one.
-pub fn restart(session: &str, l: &Launch) -> Result<(), String> {
+/// Where Claude runs, from its session record: its pane (`%<number>`), its process and its working folder.
+pub struct Claude<'a> {
+    pub pane: &'a str,
+    pub pid: u32,
+    pub cwd: &'a str,
+}
+
+/// Whether the pane `pane` is in the tmux session `session` and runs the process `pid`, itself or under its shell.
+fn runs_in(session: &str, pane: &str, pid: u32) -> Result<bool, String> {
+    check_pane(pane)?;
+    let out = tmux(&["list-panes", "-s", "-t", &format!("={session}"), "-F", "#{pane_id} #{pane_pid}"])?;
+    let listed = String::from_utf8_lossy(&out.stdout);
+    let Some(top) = listed.lines().find_map(|l| l.strip_prefix(pane)?.strip_prefix(' ')?.trim().parse::<u32>().ok()) else {
+        return Ok(false);
+    };
+    let ps = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let parents: std::collections::HashMap<u32, u32> = String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut n = l.split_whitespace().map(|n| n.parse::<u32>().ok());
+            Some((n.next()??, n.next()??))
+        })
+        .collect();
+    let mut p = pid;
+    // Bounded, so a cycle in a changing process table cannot hang the app.
+    for _ in 0..64 {
+        if p == top {
+            return Ok(true);
+        }
+        match parents.get(&p) {
+            Some(&parent) if parent > 1 => p = parent,
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// The shell tmux starts in a new pane.
+fn default_shell() -> String {
+    tmux(&["show-options", "-gv", "default-shell"])
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// Ends the Orchestrator in the running session `session` and starts it again as `l` says, in the same pane: `claude`'s
+/// pane when given, else the session's lowest pane id, which only a session Harness started may use. The session's
+/// other panes (teammates) keep running, on the account they started with; panes opened later get the new one.
+pub fn restart(session: &str, claude: Option<Claude>, l: &Launch) -> Result<(), String> {
     let command = command(l)?;
-    let pane = orchestrator_pane(session)?;
+    let mut respawn = vec!["respawn-pane".to_string(), "-k".into(), "-t".into()];
+    match claude {
+        Some(c) => {
+            if !runs_in(session, c.pane, c.pid)? {
+                return Err("Harness could not tell which terminal of the tmux session Claude runs in, so it left the session alone.".into());
+            }
+            // A pane the user opened may have started on a program, such as `claude`, that a plain respawn would run
+            // again; its own folder is where Claude finds the conversation to resume.
+            respawn.extend([c.pane.to_string(), "-c".into(), c.cwd.to_string(), default_shell(), "-l".into()]);
+        }
+        None if session.starts_with("harness-") => respawn.push(orchestrator_pane(session)?),
+        None => return Err("Claude is not running in this Orchestrator's tmux session, so Harness cannot tell which terminal to restart.".into()),
+    }
+    let pane = respawn[3].clone();
     set_account(session, l.account, l.token)?;
     // -k ends what runs there; the new shell gets the session's environment as just set.
-    tmux_ok(&["respawn-pane", "-k", "-t", &pane])?;
+    tmux_ok(&respawn.iter().map(String::as_str).collect::<Vec<_>>())?;
     tmux_ok(&["send-keys", "-t", &pane, &command, "Enter"])
 }
 

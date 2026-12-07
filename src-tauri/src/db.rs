@@ -228,7 +228,7 @@ pub fn remove_folder(conn: &Connection, id: &str, path: &str) -> Result<bool, St
 }
 
 /// Remembers the project's Orchestrator. Leaves `updated_at` alone.
-pub fn set_project_tmux(conn: &Connection, id: &str, tmux_session: &str) -> Result<(), String> {
+pub fn set_project_tmux(conn: &Connection, id: &str, tmux_session: Option<&str>) -> Result<(), String> {
     conn.execute(
         "UPDATE projects SET tmux_session = ?2 WHERE id = ?1",
         params![id, tmux_session],

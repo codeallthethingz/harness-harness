@@ -4174,6 +4174,43 @@ function DeleteDialog({ project, onDelete, onClose }: { project: Project; onDele
   );
 }
 
+// Confirms making a session the user started the project's Orchestrator. Cancel comes first, so Enter on opening
+// does not restart it.
+function MakeOrchestratorDialog({ name, onConfirm, onClose }: { name: string; onConfirm: () => Promise<void>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => dialog.current?.showModal(), []);
+
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="make-orchestrator-title" onClose={onClose} onCancel={(e) => busy && e.preventDefault()}>
+      <h2 id="make-orchestrator-title">Make “{name}” the Orchestrator?</h2>
+      <p>
+        Claude in this session is restarted in the same terminal and carries on with the same conversation, now with
+        the Orchestrator's rules. Anything it is doing right now is cut off.
+      </p>
+      <p>Its row becomes this project's Orchestrator row.</p>
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="close"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            await onConfirm();
+            dialog.current?.close();
+          }}
+        >
+          {busy ? "Restarting…" : "Make it the Orchestrator"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 function ProjectRow({
   project,
   selected,
@@ -4190,6 +4227,7 @@ function ProjectRow({
   onAddCloud,
   onSettings,
   onStart,
+  onMakeOrchestrator,
   showClosed,
   worktreePrsOnly,
   sessionsFetches,
@@ -4220,6 +4258,7 @@ function ProjectRow({
   onAddCloud: () => void;
   onSettings: () => void;
   onStart: () => Promise<string | null>;
+  onMakeOrchestrator: (s: Session) => Promise<string | null>;
   showClosed: boolean;
   worktreePrsOnly: boolean;
   sessionsFetches: number;
@@ -4234,6 +4273,12 @@ function ProjectRow({
   const [error, setError] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  // The linked session whose "Make … the Orchestrator" confirmation is open.
+  const [making, setMaking] = useState<Session | null>(null);
+  // Linked sessions in tmux on this Mac, offered as the Orchestrator while the project's own is not running.
+  const makeable = rows.some((r) => r.orchestrator && r.tmux)
+    ? []
+    : rows.flatMap((r) => (!r.orchestrator && !r.old && !r.cloud && r.session?.tmuxPane && r.session.tmuxSession && !r.session.tmuxSession.startsWith("harness-cloud-") ? [r.session] : []));
   // The view whose session panel the user hid; any new view (a later click) shows it again.
   const [hidden, setHidden] = useState<View | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -4460,6 +4505,19 @@ function ProjectRow({
                 Start Orchestrator
               </button>
             )}
+            {makeable.map((s) => (
+              <button
+                key={s.pid}
+                role="menuitem"
+                tabIndex={-1}
+                onClick={() => {
+                  setMenuOpen(false);
+                  setMaking(s);
+                }}
+              >
+                Make “{s.name ?? "Untitled session"}” the Orchestrator…
+              </button>
+            ))}
             <button
               role="menuitem"
               tabIndex={-1}
@@ -4561,6 +4619,16 @@ function ProjectRow({
         </p>
       )}
       {note && <p className={note.error ? "error" : "muted"}>{note.message}</p>}
+      {making && (
+        <MakeOrchestratorDialog
+          name={making.name ?? "Untitled session"}
+          onConfirm={async () => setError(await onMakeOrchestrator(making))}
+          onClose={() => {
+            setMaking(null);
+            trigger.current?.focus();
+          }}
+        />
+      )}
     </li>
   );
 }
@@ -4868,6 +4936,19 @@ export default function App() {
     setCreating(false);
   }
 
+  // Restarts a linked session as the project's Orchestrator, then shows it in the Orchestrator row.
+  async function makeOrchestrator(p: Project, s: Session): Promise<string | null> {
+    try {
+      await invoke("make_orchestrator", { id: p.id, sessionId: s.sessionId, production: productionQuality.includes(p.id) });
+      await Promise.all([load(), loadTmux(), loadSessions()]);
+      setSelectedId(p.id);
+      setView({ session: "orchestrator" });
+      return null;
+    } catch (e) {
+      return String(e);
+    }
+  }
+
   // Starts the project's Orchestrator, then shows its terminal straight away, before Claude Code has
   // written the session record that sessions are otherwise found by.
   async function startOrchestrator(p: Project): Promise<string | null> {
@@ -5052,7 +5133,12 @@ export default function App() {
     // With none of its own running, the first old one is the project's Orchestrator, so no second one is started beside it.
     const adopted = live(p.tmux_session) ? undefined : old.shift();
     const alive = live(p.tmux_session) ?? adopted?.tmux ?? null;
-    const session = adopted ? adopted.session : claim((s) => (alive ? s.tmuxSession === alive : s.cwd === p.folders[0]?.path));
+    // In a tmux session the user started, the Orchestrator is the session named `-orchestrator` by its restart.
+    const session = adopted
+      ? adopted.session
+      : alive
+        ? claim((s) => s.tmuxSession === alive && !!s.name?.endsWith("-orchestrator")) ?? claim((s) => s.tmuxSession === alive)
+        : claim((s) => s.cwd === p.folders[0]?.path);
     const cwds = p.folders.length ? p.folders.map((f) => f.path) : session ? [session.cwd] : [];
     const own: Row = { key: "orchestrator", orchestrator: true, session, tmux: alive ?? session?.tmuxSession ?? null, cwds };
     const linked = sessions
@@ -5307,6 +5393,7 @@ export default function App() {
               onRemoveFolder={(path) => removePath(p, path)}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
               onStart={() => startOrchestrator(p)}
+              onMakeOrchestrator={(s) => makeOrchestrator(p, s)}
               showClosed={showClosed.includes(p.id)}
               worktreePrsOnly={relevantPrsOnly}
               sessionsFetches={sessionsFetches}
