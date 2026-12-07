@@ -544,17 +544,27 @@ async fn send_slack_reply(channel: String, ts: String, text: String) -> Result<S
     tauri::async_runtime::spawn_blocking(move || slack::reply(&channel, &ts, &text)).await.map_err(|e| e.to_string())?
 }
 
-/// Puts the project on the main login (`account` empty) or a saved account, the one it uses while Automatic is off for
-/// it. True when its Orchestrator restarted (see `apply_account`).
+/// Puts the project on Automatic (`account` is `accounts::AUTO`), or turns Automatic off for it and puts it on the main
+/// login (`account` empty) or a saved account, saving both in one step. True when its Orchestrator restarted (see
+/// `apply_account`).
 #[tauri::command]
 fn set_project_account(app: AppHandle, db: State<Db>, id: String, account: String) -> Result<bool, String> {
-    if !account.is_empty() && !with_db(&db, accounts::names)?.contains(&account) {
+    let auto = account == accounts::AUTO;
+    if !auto && !account.is_empty() && !with_db(&db, accounts::names)?.contains(&account) {
         return Err(format!("There is no saved account named {account}."));
     }
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
     let mut project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
-    project.account = Some(account.clone()).filter(|a| !a.is_empty());
-    apply_account(&app, &projects, &project, |c| db::set_setting(c, &db::account_key(&id), &account))
+    project.automatic = auto;
+    if !auto {
+        project.account = Some(account.clone()).filter(|a| !a.is_empty());
+    }
+    apply_account(&app, &projects, &project, |c| {
+        if !auto {
+            db::set_setting(c, &db::account_key(&id), &account)?;
+        }
+        db::set_setting(c, &db::automatic_key(&id), if auto { "1" } else { "0" })
+    })
 }
 
 /// Turns Automatic on or off for this project alone, over the app-wide switch. True when its Orchestrator restarted.
