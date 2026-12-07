@@ -305,6 +305,87 @@ fn update_status(app: AppHandle) -> update::Report {
     update::report(&app)
 }
 
+/// A problem the sidebar's status orb shows. It goes to the phone too: never a token, address or host name.
+#[derive(serde::Serialize)]
+struct Warning {
+    title: String,
+    description: String,
+    /// When it clears by itself (Unix seconds), which the page adds in local time.
+    resets_at: Option<u64>,
+}
+
+/// Free space below this on the home folder's disk is a warning: macOS has quit the VPN app the phone connects
+/// through to free space at a few GB free.
+const LOW_DISK: u64 = 10_000_000_000;
+/// Share of a usage limit at which an account in use is a warning.
+const NEAR_LIMIT: f64 = 90.0;
+
+/// The status orb's list; empty when all is well.
+#[tauri::command]
+fn health(app: AppHandle) -> Result<Vec<Warning>, String> {
+    let mut out = Vec::new();
+    let warn = |title: String, description: String, resets_at| Warning { title, description, resets_at };
+    if let Some(free) = free_space(&home(&app)?).filter(|&f| f < LOW_DISK) {
+        out.push(warn(
+            "The Mac's disk is nearly full".into(),
+            format!(
+                "{:.1} GB free on the Mac's disk. When it gets close to full, macOS quits apps to make room, the VPN app \
+                 the phone connects through among them. Empty the Trash and delete large files you no longer need.",
+                free as f64 / 1e9
+            ),
+            None,
+        ));
+    }
+    if remote::phone_cut_off(&app) {
+        out.push(warn(
+            "The phone cannot connect".into(),
+            "Phone access is switched on, but Harness is not listening for the phone. Open Pair phone to see why; \
+             most often Tailscale is not running on the Mac."
+                .into(),
+            None,
+        ));
+    }
+    // The accounts in use: those of the running tmux sessions, the main login for a session started without one.
+    let mut in_use: Vec<String> = tmux::sessions().iter().map(|s| tmux::account(s).unwrap_or_else(|| accounts::MAIN.into())).collect();
+    in_use.sort();
+    in_use.dedup();
+    let usage = usage_dir(&app)?;
+    let now = usage::now();
+    for account in in_use {
+        let name = if account == accounts::MAIN { "Main login" } else { account.as_str() };
+        if let Some(until) = usage::limited_until(&usage, &account, now) {
+            out.push(warn(
+                format!("{name} has reached its Claude usage limit"),
+                format!(
+                    "Sessions on {name} get no answers from Claude until the limit resets. Projects set to Automatic \
+                     move to another account; for the others, choose another account in the project's settings."
+                ),
+                Some(until),
+            ));
+            continue;
+        }
+        for (used, resets, window) in usage::windows(&usage, &account) {
+            if used >= NEAR_LIMIT && resets > now {
+                out.push(warn(
+                    format!("{name} has used {used:.0}% of its {window} Claude limit"),
+                    format!("At 100%, sessions on {name} get no answers from Claude until the limit resets."),
+                    Some(resets),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Bytes free to an ordinary user on the disk holding `path`.
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a NUL-terminated path, and a zeroed struct that statvfs fills.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0).then(|| u64::from(s.f_bavail) * u64::from(s.f_frsize))
+}
+
 /// Starts a check unless one is running; the sidebar's version line follows it with `update_status`.
 #[tauri::command]
 fn check_for_updates(app: AppHandle) -> update::Report {
@@ -1184,6 +1265,7 @@ fn main() {
             new_remote_token,
             app_version,
             update_status,
+            health,
             check_for_updates,
             release_history,
             restart_to_update,
