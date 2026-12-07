@@ -491,6 +491,7 @@ fn message(text: &str) -> Option<Kind> {
 
 /// `text` without the `<pasted_content id="X">` … `</pasted_content id="X">` wrapper Claude Code puts
 /// around pasted input, which is how Harness sends messages. Other angle-bracket text is kept.
+/// shortcut: an empty paste (`>\n</…`) is left wrapped; Harness never sends an empty message.
 fn unwrap_pastes(text: &str) -> String {
     const OPEN: &str = "<pasted_content id=\"";
     let mut out = String::new();
@@ -500,11 +501,11 @@ fn unwrap_pastes(text: &str) -> String {
             if id.is_empty() || id.contains(['"', '<', '>', '\n']) {
                 return None;
             }
-            let close = format!("</pasted_content id=\"{id}\">");
+            // Claude Code puts the pasted text on lines of its own; tags quoted inline in a message are text.
+            let body = body.strip_prefix('\n')?;
+            let close = format!("\n</pasted_content id=\"{id}\">");
             let end = body.find(&close)?;
-            let inner = &body[..end];
-            let inner = inner.strip_prefix('\n').unwrap_or(inner);
-            Some((inner.strip_suffix('\n').unwrap_or(inner), &body[end + close.len()..]))
+            Some((&body[..end], &body[end + close.len()..]))
         });
         match block {
             Some((inner, after)) => {
