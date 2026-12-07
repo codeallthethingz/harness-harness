@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE } from "./transport";
+import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE, WELCOME_KEY } from "./transport";
 import { copyText } from "./clipboard";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -3580,7 +3580,6 @@ function PhoneNotifications() {
 // for the welcome dialog's Install button. Cancelled only while that dialog may still show, so it holds Chrome's own
 // install banner back only then.
 type InstallPrompt = Event & { prompt: () => Promise<{ outcome: string }> };
-const WELCOME_KEY = "phoneWelcomeDone";
 let installPrompt: InstallPrompt | null = null;
 const installListeners = new Set<() => void>();
 if (isRemote)
@@ -3591,8 +3590,9 @@ if (isRemote)
     installListeners.forEach((l) => l());
   });
 
-// Shown once per phone (and once more in an iPhone's Home Screen app, which has its own storage): add Harness to the
-// home screen, then turn on notifications. Closing it at any step, Escape included, skips the rest for good. Gone
+// Shown once per phone (and once more in an iPhone's Home Screen app, which has its own storage), and again after each
+// new pairing: add Harness to the home screen, then turn on notifications. Closing it at any step, Escape included,
+// skips the rest until the next pairing. Gone
 // while "Can't connect" covers the app, and back at the step it was on once the Mac answers.
 function PhoneWelcome() {
   const reachable = useSyncExternalStore(connection.subscribe, connection.reachable);
