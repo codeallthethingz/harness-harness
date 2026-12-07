@@ -2,6 +2,7 @@
   color-scheme: dark;
   --bg: #1c1c1e;
   --sidebar-bg: #1a2030; /* blue-tinted near-black; the tones drawn on it are tinted in .sidebar */
+  --version-bg: #0a0a0c; /* the version row at the sidebar's foot; --muted is 7.8:1 on it, --error 7.2:1 */
   --fg: #e7e5e4;
   --muted: #a8a29e;
   --border: #3a3a3c;
@@ -740,6 +741,7 @@ li.muted,
 
 .version {
   font-size: 11px;
+  background: var(--version-bg);
 }
 
 .main {
@@ -2075,7 +2077,7 @@ li.muted,
     transition: transform 200ms ease;
   }
 
-  /* The whole drawer scrolls, so its footer (version, Archived, Settings) comes after the project list
+  /* The whole drawer scrolls, so its footer (Archived, Settings, version) comes after the project list
      instead of staying pinned below it. The list keeps flex: 1, so a short list still leaves the footer
      at the bottom. */
   .sidebar {
