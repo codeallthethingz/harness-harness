@@ -210,6 +210,23 @@ fn read_head(path: &Path) -> Option<impl Iterator<Item = Value>> {
     Some(lines.filter_map(|l| serde_json::from_slice(&l).ok()))
 }
 
+/// The id of the newest conversation started in `folder` with `claude --name <name>`, and when it was last written.
+pub fn named_conversation(claude: &Path, folder: &str, name: &str) -> Option<(SystemTime, String)> {
+    // Claude Code keeps a folder's records in a folder named by its path with each character other than a letter or digit as `-`.
+    let dir: String = folder.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let mut paths: Vec<_> = std::fs::read_dir(claude.join("projects").join(dir))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|p| Some((std::fs::metadata(&p).and_then(|m| m.modified()).ok()?, p)))
+        .collect();
+    paths.sort_by(|a, b| b.0.cmp(&a.0));
+    // `--name` is written as the `customTitle` on the second line; teammates get an `agentName`, never a `customTitle`.
+    let (time, path) = paths.into_iter().find(|(_, p)| read_head(p).is_some_and(|l| l.take(10).any(|v| v["customTitle"] == name)))?;
+    Some((time, path.file_stem()?.to_str()?.to_string()))
+}
+
 /// One piece of an agent's log, keyed by its transcript record so a refresh keeps it stable.
 #[derive(Serialize)]
 pub struct Entry {
