@@ -222,6 +222,7 @@ You are the one Orchestrator for the whole project, and the project may hold sev
 - Never commit directly to the default branch, and never push to it. Make every change on a branch named for the task, created before the first edit.
 - A task that touches several repositories uses the same branch name in each of them, so the Harness app shows its pull requests together. Open one pull request per repository.
 - After the first commit, push the branch and open a pull request for it with `gh`. Tell the user the pull request's number.
+- Title each pull request as a Conventional Commit: `type: summary` or `type(scope): summary`, with a type of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci` or `chore`, and `!` after the type for a breaking change (`feat!: …`). A sub-agent opens its own pull request, so its brief must say this.
 - Keep committing and pushing to the same branch as the work continues, so the pull request always shows the current state. Say when you consider the work done.
 - Do not merge the pull request; the user merges.
 - When starting new work, or when the user mentions merging, check the state of your open pull requests (`gh pr view <number> --json state,headRefOid`).
@@ -378,11 +379,22 @@ fn command(l: &Launch) -> Result<String, String> {
     Ok(command)
 }
 
+/// Claude Code compacts a conversation once its context reaches this many tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
+/// which beats the user's settings and `--autocompact`).
+const AUTO_COMPACT_WINDOW: &str = "150000";
+/// Above this many tokens Claude Code compacts a conversation left idle for about an hour, before its prompt cache
+/// expires, so the next message does not re-send the whole context (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`; 100000 is
+/// the lowest it takes).
+const IDLE_COMPACT_MIN_TOKENS: &str = "100000";
+
 /// Sets the session's own environment (never the global one, so other sessions do not get it): `HARNESS_ACCOUNT`,
-/// and `CLAUDE_CODE_OAUTH_TOKEN` for a saved account or none for the main login. Sent on tmux's stdin, so the token
-/// is never on a command line. accounts.rs allows no `'` in a name or token.
+/// `CLAUDE_CODE_OAUTH_TOKEN` for a saved account or none for the main login, and the compaction thresholds above.
+/// Teammates get them too: Claude Code starts each in a new pane of the session, which tmux gives this environment.
+/// Sent on tmux's stdin, so the token is never on a command line. accounts.rs allows no `'` in a name or token.
 fn set_account(session: &str, account: &str, token: Option<&str>) -> Result<(), String> {
     let mut commands = format!("set-environment -t '={session}' HARNESS_ACCOUNT '{account}'\n");
+    commands += &format!("set-environment -t '={session}' CLAUDE_CODE_AUTO_COMPACT_WINDOW {AUTO_COMPACT_WINDOW}\n");
+    commands += &format!("set-environment -t '={session}' CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS {IDLE_COMPACT_MIN_TOKENS}\n");
     commands += &match token {
         Some(t) => format!("set-environment -t '={session}' CLAUDE_CODE_OAUTH_TOKEN '{t}'\n"),
         None => format!("set-environment -u -t '={session}' CLAUDE_CODE_OAUTH_TOKEN\n"),

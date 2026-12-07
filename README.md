@@ -5,8 +5,54 @@ project has folders; the app starts one Claude Code session per project (the "Or
 tmux, in the project's first folder with the others as extra working directories, and shows its
 terminal, its sub-agents, and the repositories' pull requests, branches and files.
 
+![The Harness window: four projects in the sidebar, the Checkout service project's Orchestrator working in its terminal, its four sub-agents, and its pull requests with checks running, passed and failed](docs/screenshots/hero.png)
+
 It is built with [Tauri 2](https://v2.tauri.app/): a React + TypeScript front end in `src/` and a
 Rust back end in `src-tauri/`.
+
+## Harness and Claude Code
+
+Every session Harness shows is a Claude Code session. These tables list only what Harness adds to Claude Code.
+
+### On the Mac
+
+| Feature | Harness | Claude Code |
+| --- | :---: | :---: |
+| One list of every open pull request in a project's repositories, other people's included, with CI state and marks for your reviews and comments | ✅ | 🟡 |
+| Dependabot pull requests marked on the project | ✅ | — |
+| Merge, Update and merge, Update branch and Ready for review on any pull request in that list | ✅ | 🟡 |
+| LGTM: approve a pull request on GitHub, adding yourself as a reviewer first if needed | ✅ | — |
+| A Resolve conflicts button that asks the Orchestrator to fix a pull request's conflicts | ✅ | 🟡 |
+| After a merge, including one made on GitHub, the branch deleted on GitHub and locally, its working tree removed and the local default branch brought up to date | ✅ | 🟡 |
+| After a merge, a message to the project's Orchestrator saying which pull request merged | ✅ | 🟡 |
+| The local branches and linked working trees of all of a project's repositories in one list | ✅ | — |
+| The Markdown and `CLAUDE.md` files of each folder in one list, shown rendered | ✅ | 🟡 |
+| Bug, Feature and Research buttons that hand a task to the project's Orchestrator, with the draft kept through a reload | ✅ | 🟡 |
+| A research agent's page as a conversation: its question, its answers and your messages, with a message field | ✅ | 🟡 |
+| A Production switch per project that sends code review rules to its running sessions and adds them to new ones | ✅ | 🟡 |
+| Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
+| Mac notifications when a project's Orchestrator asks a question, with the question's text, and when a pull request you wrote or review opens, asks for your review, or its checks fail or pass | ✅ | 🟡 |
+| An Assistant that creates projects, adds repositories, switches Production and hands an Orchestrator a task from one typed instruction | ✅ | 🟡 |
+
+### On the phone
+
+Compared with Claude Code on a phone: Remote Control and the Claude mobile app.
+
+| Feature | Harness | Claude Code |
+| --- | :---: | :---: |
+| Connects straight to your Mac over your own Tailscale network, with no Claude sign-in on the phone | ✅ | — |
+| Each session's terminal itself, with Esc, Tab, Shift+Tab, arrow and Ctrl+C keys under it | ✅ | — |
+| Every open pull request of each project's repositories, with CI state | ✅ | 🟡 |
+| Merge, Update and merge, and LGTM on a pull request | ✅ | — |
+| Bug, Feature and Research buttons, with the draft kept on the phone while the Mac cannot be reached | ✅ | 🟡 |
+| A research agent's page as a conversation you can reply to | ✅ | — |
+| A connection log, and a "restarting to update" page while Harness updates on the Mac | ✅ | — |
+| Installing an update of Harness on the Mac | ✅ | — |
+
+✅ has it · 🟡 has part of it · — does not have it
+
+Harness runs Claude Code and needs it installed. The Claude Code column was checked against
+[Claude Code's documentation](https://code.claude.com/docs) on 6 December 2026.
 
 ## Install
 
@@ -120,10 +166,34 @@ with "Add repository…" are cloned into the project folder.
   project's Claude account: Main login, an added account, or Automatic, which moves the Orchestrator
   to the next account (Main login first, then the order in Settings) when one reaches its usage
   limit, continuing the same conversation, and back once the earlier account has usage again.
+  On Automatic, the line under the project's name says which account it is on and when it moves back.
+
+![Project settings with the Claude account set to Automatic; in the sidebar, the Event pipeline project is on the account work-2 and moves back to Main login at 10:00 PM](docs/screenshots/accounts.png)
+
+**Assistant** (the button at the top of the sidebar)
+- Opens a Claude Code session that runs Harness from what you type: it can list, create, rename, archive and
+  unarchive projects, add or create repositories, switch Production on or off, start an Orchestrator and hand it a
+  task, and file a feature request for Harness. Archiving, creating a repository and filing a request ask you first.
+
+![The Assistant: asked to make a Billing project with a repository and a feature request, it calls Harness's create_project, add_repository and send_task tools, and Billing appears in the sidebar](docs/screenshots/assistant.png)
+
+**Phone** ("Pair phone" at the bottom of the sidebar)
+- Shows a QR code for opening Harness on a phone signed in to the same Tailscale network. The phone gets the same
+  projects, terminals, sub-agents and pull requests, with a row of keys under the terminal.
+
+<p>
+  <img src="docs/screenshots/phone-sidebar.png" width="300" alt="Harness on a phone: the project list open, with the Checkout service project's sub-agents and pull requests">
+  <img src="docs/screenshots/phone-terminal.png" width="300" alt="Harness on a phone: the Orchestrator's terminal, with Esc, Tab, arrow and Ctrl+C keys below it">
+</p>
 
 **Session panel** (opens under the selected session)
 - The session's live terminal in the main area; you can type into it.
-- Sub-agents and teammates, each showing its transcript read-only.
+- Sub-agents and teammates, each showing its transcript. A teammate running in its own tmux pane has a message
+  field under its transcript, and a research agent's page (its name starts with `research-`) shows only its question,
+  its answers and your messages, as a conversation.
+- Bug, Feature and Research buttons above the Orchestrator's terminal: each opens a box whose text is sent to the
+  Orchestrator, starting with "Bug:", "Feature:" or "Research:". After a Research task, the new research agent's page
+  opens by itself.
 - Folders: the project's folders, under the Orchestrator.
 - Open pull requests with their CI state and marks for your reviews and comments.
 - Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered.
@@ -133,9 +203,15 @@ with "Add repository…" are cloned into the project folder.
   together under the branch name.
 - Click a heading to hide that group under every session.
 
+![The page of a research agent: its question, an answer with a table of card decline codes, a follow-up message and its answer, and a message field at the bottom](docs/screenshots/research-agent.png)
+
+![The Research task box over the Orchestrator's terminal, with a question typed in and Cancel and Send buttons](docs/screenshots/research-task.png)
+
 **Pull request view**
 - The diff with syntax colouring, the description, and an "Open on GitHub" button.
 - Merge pull request, Update and merge, Update branch, Ready for review, LGTM, and Request changes.
+
+![A pull request in Harness: its title, branch, author and reviewers, a note that a sub-agent is working on it, its description, and the diff with syntax colouring](docs/screenshots/pull-request.png)
 
 ## What it changes outside the app
 
