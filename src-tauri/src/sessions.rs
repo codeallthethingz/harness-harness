@@ -210,11 +210,15 @@ fn read_head(path: &Path) -> Option<impl Iterator<Item = Value>> {
     Some(lines.filter_map(|l| serde_json::from_slice(&l).ok()))
 }
 
+/// Where Claude Code keeps the transcripts of conversations run in `folder`: a folder named by its path with each
+/// character other than a letter or digit as `-`.
+pub fn records_dir(claude: &Path, folder: &str) -> PathBuf {
+    claude.join("projects").join(folder.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>())
+}
+
 /// The id of the newest conversation started in `folder` with `claude --name <name>`, and when it was last written.
 pub fn named_conversation(claude: &Path, folder: &str, name: &str) -> Option<(SystemTime, String)> {
-    // Claude Code keeps a folder's records in a folder named by its path with each character other than a letter or digit as `-`.
-    let dir: String = folder.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let mut paths: Vec<_> = std::fs::read_dir(claude.join("projects").join(dir))
+    let mut paths: Vec<_> = std::fs::read_dir(records_dir(claude, folder))
         .ok()?
         .flatten()
         .map(|e| e.path())
