@@ -257,13 +257,19 @@ You are the one Orchestrator for the whole project, and the project may hold sev
 - Say what was changed, what was checked and how, and what was not checked.
 "#);
 
-/// The end of the rules: the project's folders at start time, the first being where the Orchestrator starts.
-pub fn folders_rules(paths: &[String]) -> String {
+/// The end of the rules: the project's folders at start time, and where the Orchestrator starts: `started_in` when given
+/// and not the first folder, else the first, else the project's own folder.
+pub fn folders_rules(paths: &[String], started_in: Option<&str>) -> String {
+    let start = match started_in {
+        Some(d) if paths.first().is_none_or(|p| p != d) => format!("You were started in {d}."),
+        _ if paths.is_empty() => "You were started in the project's own folder.".to_string(),
+        _ => "You were started in the first one.".to_string(),
+    };
     if paths.is_empty() {
-        return "## This project's folders\nThe project has no folders yet. You were started in the project's own folder.".into();
+        return format!("## This project's folders\nThe project has no folders yet. {start}");
     }
     let list: Vec<String> = paths.iter().map(|p| format!("- {p}")).collect();
-    format!("## This project's folders\nYou were started in the first one.\n{}", list.join("\n"))
+    format!("## This project's folders\n{start}\n{}", list.join("\n"))
 }
 
 /// Writes `rules` to `file` in `dir`, replacing it, and returns its path; None when `rules` is
