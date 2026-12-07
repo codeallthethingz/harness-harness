@@ -1659,13 +1659,14 @@ function AgentLine({
   working,
   fable,
   closed,
+  intent,
   waiting,
   selected,
   expanded,
   onSelect,
   icon,
   mark,
-}: Pick<Agent, "name" | "working" | "closed" | "fable"> & {
+}: Pick<Agent, "name" | "working" | "closed" | "fable" | "intent"> & {
   waiting?: boolean;
   selected: boolean;
   // Whether the panel under a session line is open; left out for sub-agent lines.
@@ -1693,7 +1694,15 @@ function AgentLine({
       ) : (
         <span className="orb" role="img" aria-label="Ready" />
       ))}
-      <span className="label">{name}</span>
+      <span className="label">
+        {name}
+        {/* A closed sub-agent's intent is stale, and its dimmed row would make the grey line unreadable. */}
+        {intent && !closed && (
+          <span className="intent" title={intent}>
+            {intent}
+          </span>
+        )}
+      </span>
       {fable && (
         <span className="fable" role="img" aria-label="Fable">
           🧠

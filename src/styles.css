@@ -355,6 +355,15 @@ span.name {
   white-space: nowrap;
 }
 
+/* A sub-agent's intent, on its own line under the name. */
+.line .intent {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 /* Read by screen readers, not shown. */
 .sr-only {
   position: absolute;
