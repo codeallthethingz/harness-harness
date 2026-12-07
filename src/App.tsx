@@ -5439,6 +5439,32 @@ function readSelection(): { project: string | null; view: View | null } {
 // The phone layout (see styles.css) shows the main area full-screen, with the sidebar as a drawer over it.
 const phoneLayout = matchMedia("(max-width: 700px)");
 
+// What a tapped phone notification is about (public/sw.js): "project=…", plus "pr=…&repo=owner/name" for a pull
+// request; in the address of a page it opened, or in a message to a page already open. Kept in this tab's session
+// storage until App applies it, so the reload the phone does on coming back from the background does not lose it.
+// Input from outside the page: App only compares it with what it has loaded.
+const TARGET_KEY = "notification-target";
+const TARGET_EVENT = "harness-notification-target";
+function keepTarget(open: string) {
+  try {
+    sessionStorage.setItem(TARGET_KEY, open);
+  } catch {}
+  dispatchEvent(new Event(TARGET_EVENT));
+}
+const readTarget = () => {
+  try {
+    return sessionStorage.getItem(TARGET_KEY);
+  } catch {
+    return null;
+  }
+};
+if (new URLSearchParams(location.hash.slice(1)).has("project")) {
+  keepTarget(location.hash.slice(1));
+  history.replaceState(history.state, "", location.pathname + location.search);
+}
+// At module load, before the page finishes loading, so a message sent while it reloads is not missed.
+navigator.serviceWorker?.addEventListener("message", (e) => typeof e.data?.open === "string" && keepTarget(e.data.open));
+
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   // The project whose Research request is waiting for its sub-agent, and the names listed when it was sent; see sendAsk.
@@ -5992,6 +6018,38 @@ export default function App() {
       clearTimeout(timer);
     };
   }, [projectsLoaded]);
+  // A tapped notification's target, once the projects have loaded: its project's Orchestrator, or the pull request
+  // in the project's checkout of its repository; only the project when that is not found, nothing when the project is not.
+  const [target, setTarget] = useState(readTarget);
+  useEffect(() => {
+    const changed = () => setTarget(readTarget());
+    addEventListener(TARGET_EVENT, changed);
+    return () => removeEventListener(TARGET_EVENT, changed);
+  }, []);
+  useEffect(() => {
+    if (!target || !projectsLoaded) return;
+    setTarget(null);
+    const t = new URLSearchParams(target);
+    const p = active.find((p) => p.id === t.get("project"));
+    const pr = Number(t.get("pr"));
+    const repo = t.get("repo") ?? "";
+    (async () => {
+      if (p) {
+        const cwd =
+          Number.isSafeInteger(pr) && pr > 0 && /^[\w.-]+\/[\w.-]+$/.test(repo)
+            ? await invoke<string | null>("checkout_folder", { paths: p.folders.map((f) => f.path), repo }).catch(() => null)
+            : null;
+        setSelectedId(p.id);
+        setView(cwd ? { session: "orchestrator", pr, cwd } : { session: "orchestrator" });
+        setAssistantShown(false);
+        if (navNow.current) history.back();
+      }
+      // Not one that came in meanwhile.
+      try {
+        if (readTarget() === target) sessionStorage.removeItem(TARGET_KEY);
+      } catch {}
+    })();
+  }, [target, projectsLoaded]);
   // One terminal per tmux session behind a row, opened as soon as it appears.
   const terminals = [...new Set(active.flatMap((p) => projectRows(p).flatMap((r) => (r.tmux ? [r.tmux] : []))))];
   const viewRow = selected && view ? projectRows(selected).find((r) => r.key === view.session) : undefined;

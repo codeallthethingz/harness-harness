@@ -77,14 +77,15 @@ pub fn subscribe(c: &Connection, endpoint: &str, p256dh: &str, auth: &str, label
     db::add_push_subscription(c, endpoint, p256dh, auth, label)
 }
 
-/// Sends `title` and `body` to every subscribed phone, on a thread of its own so the caller never waits.
-pub fn send(app: &AppHandle, title: &str, body: &str) {
+/// Sends `title`, `body` and `open` (what a tap opens, see notify::send) to every subscribed phone, on a thread of its
+/// own so the caller never waits.
+pub fn send(app: &AppHandle, title: &str, body: &str, open: &serde_json::Value) {
     let read = with_db(&app.state::<Db>(), |c| Ok((db::get_setting(c, KEY)?, db::push_subscriptions(c)?)));
     let Ok((Some(key), subs)) = read else { return };
     if subs.is_empty() {
         return;
     }
-    let (app, payload) = (app.clone(), serde_json::json!({ "title": title, "body": body }).to_string());
+    let (app, payload) = (app.clone(), serde_json::json!({ "title": title, "body": body, "open": open }).to_string());
     std::thread::spawn(move || {
         for (endpoint, p256dh, auth, label) in subs {
             match post(&key, SubscriptionInfo::new(endpoint.clone(), p256dh, auth), &payload) {
