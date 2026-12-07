@@ -1890,10 +1890,9 @@ li.muted,
   filter: brightness(1.1);
 }
 
+/* Still the pill while it downloads and restarts, so the progress shows on the button itself. */
 .update-restart:disabled {
-  color: inherit;
-  background: none;
-  font-weight: normal;
+  filter: none;
   cursor: default;
 }
 
