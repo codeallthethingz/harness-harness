@@ -4228,9 +4228,9 @@ function Updates() {
               ? `Version ${s.version} is available${isRemote ? " for your Mac" : ""}`
               : "");
   return (
-    <div className="muted version">
+    <div className="muted version" aria-busy={busy}>
       <StatusOrb />
-      <button className="about-open" aria-label={`About Harness ${report.version}`} onClick={() => setAbout(true)}>
+      <button className={`about-open${busy ? " busy" : ""}`} aria-label={`About Harness ${report.version}`} onClick={() => setAbout(true)}>
         Harness {report.version}
       </button>
       {about && <AboutDialog version={report.version} onClose={() => setAbout(false)} />}
