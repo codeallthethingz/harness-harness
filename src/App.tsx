@@ -1839,6 +1839,10 @@ type PullRequest = {
   number: number;
   title: string;
   headRefName: string;
+  // Both missing from lists stored by an older version of the app.
+  headRefOid?: string;
+  // Whether I opened it.
+  mine?: boolean;
   url: string;
   // `running` names every check still running, even when `state` is "failed"; missing from lists
   // stored by an older version of the app.
@@ -2030,6 +2034,18 @@ const prCache = new Map<string, PullRequest[]>(
     }
   })(),
 );
+
+// Folder and pull request number -> the head commit whose failed checks the Orchestrator was told
+// about, so the 5 s poll tells it once per push. Entries go once their pull request leaves the list.
+const CHECKS_TOLD_KEY = "checksTold";
+const checksTold: Record<string, string> = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(CHECKS_TOLD_KEY) ?? "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+})();
 
 // Notices to type into the pane of a project's Orchestrator: that a pull request was merged, so it
 // shuts down the sub-agent it kept and updates its other pull requests, that its project's
@@ -2488,6 +2504,22 @@ function SessionPanel({
                   (e) => !stopped && setError(cwd, String(e)),
                 );
               }
+              // Failed checks on a pull request I opened: the Orchestrator is asked to look at the failed runs.
+              // shortcut: only while a panel for the folder is fetching, like the merge clean-up above.
+              const key = (n: number) => `${cwd}\n${n}`;
+              for (const k of Object.keys(checksTold)) if (k.startsWith(`${cwd}\n`) && !r.some((p) => key(p.number) === k)) delete checksTold[k];
+              for (const p of r) {
+                if (!p.mine || p.checks.state !== "failed" || !p.headRefOid || checksTold[key(p.number)] === p.headRefOid) continue;
+                checksTold[key(p.number)] = p.headRefOid;
+                const where = list.length > 1 ? `${baseName(cwd)} ` : "";
+                queueTextNotice(
+                  session,
+                  `Pull request ${where}#${p.number} (${p.title}, branch ${p.headRefName}) has failed checks: ${p.checks.failing.join(", ")}. Look at the failed GitHub Actions runs, find the cause and fix it on that branch.`,
+                );
+              }
+              try {
+                localStorage.setItem(CHECKS_TOLD_KEY, JSON.stringify(checksTold));
+              } catch {}
               prCache.set(cwd, r);
               try {
                 localStorage.setItem(PR_CACHE_KEY, JSON.stringify(Object.fromEntries(prCache)));
