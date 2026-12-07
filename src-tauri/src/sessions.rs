@@ -5,7 +5,7 @@
 //! shortcut: sub-agents come from Claude Code's private `teams/` and `projects/` files too;
 //! replace together with the session records.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -93,6 +93,10 @@ const RECENT: Duration = Duration::from_secs(60 * 60);
 // until the transcript is written again; upgrade if Claude Code ever records a stop or heartbeat.
 const STALE: Duration = Duration::from_secs(15 * 60);
 
+/// Each listed session's sub-agent intents seen so far, by session id, so a label outlives the
+/// transcript tail it was read from.
+static INTENTS: Mutex<BTreeMap<String, HashMap<String, String>>> = Mutex::new(BTreeMap::new());
+
 /// Running sessions with Remote Control on, and the app's cloud sessions (`claude --teleport` runs
 /// without Remote Control) and Orchestrators on a saved account, read from `claude` (the `~/.claude` directory).
 /// A missing or unreadable directory gives none.
@@ -101,7 +105,8 @@ pub fn list(claude: &Path) -> Vec<Session> {
         return Vec::new();
     };
     let panes = live_panes();
-    entries
+    let mut known = INTENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let sessions: Vec<Session> = entries
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
@@ -120,7 +125,7 @@ pub fn list(claude: &Path) -> Vec<Session> {
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working, asking, question, cold, intents) =
+                let (model, working, asking, question, cold, intents_in) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
                 s.cold = cold;
                 s.working = working;
@@ -130,12 +135,16 @@ pub fn list(claude: &Path) -> Vec<Session> {
                 s.agents = teammates(claude, dir.as_deref(), id, s.pid, panes.as_ref()).unwrap_or_default();
                 let subagents = dir.and_then(|d| subagents(&d, id));
                 s.agents.extend(subagents.unwrap_or_default());
+                let intents = known.entry(id.clone()).or_default();
+                intents.extend(intents_in);
                 s.agents.iter_mut().for_each(|a| a.intent = intents.get(&a.name).cloned());
                 s.agents.sort_by_key(|a| a.closed);
             }
             s
         })
-        .collect()
+        .collect();
+    known.retain(|id, _| sessions.iter().any(|s| s.session_id.as_ref() == Some(id)));
+    sessions
 }
 
 /// The assistant's Claude Code session (see `tmux::assistant`), for its conversation page.
@@ -677,8 +686,8 @@ fn read_transcript(
 /// What the session last gave each sub-agent to do, by its name: the `summary` of the newest
 /// `SendMessage` to it with a written message, or else the `description` of the `Agent` call that
 /// started it. `lines` are newest first.
-// shortcut: only the transcript's tail is read, so a sub-agent started and last messaged long ago
-// has none; scan the whole file if long-running sub-agents show no intent.
+// shortcut: only the transcript's tail is read and `INTENTS` lives in memory, so after Harness restarts
+// a label older than the tail is not shown until new work is handed over; scan the whole file if that matters.
 fn intents(lines: &[Value]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let calls = lines
