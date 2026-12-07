@@ -3179,6 +3179,8 @@ function ClaudeAccounts() {
 type UpdateReport = {
   // The running version.
   version: string;
+  // A check started by a click is running, in any state.
+  checking: boolean;
   status:
     | { state: "unchecked" | "checking" | "up_to_date" | "dev" }
     // Not downloaded yet. notes: what is new in each version after the running one, newest first; empty when the
@@ -3355,13 +3357,13 @@ function Updates() {
   }, []);
   const s = report?.status;
   if (!report || !s) return null;
-  const busy = s.state === "checking" || s.state === "updating" || s.state === "restarting";
+  const busy = report.checking || s.state === "updating" || s.state === "restarting";
   const reason = s.state === "failed" ? s.reason : s.state === "available" ? s.failed : null;
   const failure = error ?? (reason ? `Could not update: ${reason}` : null);
   // Shown only when it is a failure; otherwise read out by screen readers alone.
   const text =
     failure ??
-    (s.state === "checking"
+    (report.checking
       ? "Checking…"
       : s.state === "up_to_date"
         ? "Up to date"
