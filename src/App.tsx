@@ -3987,6 +3987,12 @@ function SlackToken() {
         channels:read, groups:read, chat:write, users:read and search:read. It is stored only in this Mac's Keychain, and
         replies sent from Harness are posted as you.
       </p>
+      <p className="muted">
+        Bot token scopes, for posting merged pull requests later (not used yet): chat:write and chat:write.public. With
+        chat:write.public the bot can post in a public channel without being invited; a private channel needs the bot
+        invited. Add them when you create the app so it need not be installed again. Harness asks only for the user token
+        today.
+      </p>
       {saved ? (
         <div className="settings-row">
           <span>A Slack token is saved.</span>
