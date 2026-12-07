@@ -75,9 +75,18 @@ fn rename_project(db: State<Db>, id: String, name: String) -> Result<Project, St
     with_db(&db, |c| db::rename_project(c, &id, &name))
 }
 
+/// Archives the project, then ends the tmux sessions Harness started for it: its Orchestrator (with the sub-agents in
+/// its panes), any an older version started per folder, and its cloud sessions. A terminal attached to one exits with it.
+/// Archived first so a failure ends nothing; ending a session cannot fail.
 #[tauri::command]
 fn archive_project(db: State<Db>, id: String) -> Result<Project, String> {
-    with_db(&db, |c| db::archive_project(c, &id))
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let project = with_db(&db, |c| db::archive_project(c, &id))?;
+    // Skip a name another project's Orchestrator has since taken, as `running_orchestrator` does.
+    let others = |t: &String| projects.iter().any(|q| q.id != id && q.tmux_session.as_ref() == Some(t));
+    let owned = project.tmux_session.iter().chain(project.folders.iter().filter_map(|f| f.tmux_session.as_ref()));
+    owned.filter(|t| !others(t)).chain(project.cloud_sessions.iter().filter_map(|f| f.tmux_session.as_ref())).for_each(|t| tmux::kill(t));
+    Ok(project)
 }
 
 #[tauri::command]

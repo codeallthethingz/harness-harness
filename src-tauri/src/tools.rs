@@ -59,7 +59,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "start_orchestrator", ask: false, description: "Starts a project's Orchestrator. Add the project's folders first.", args: &[ID] },
     Tool { name: "send_task", ask: false, description: "Gives a project's Orchestrator a task, starting it if it is not running.", args: &[ID, ("kind", "string", "bug, feature or research."), ("text", "string", "The task, in the user's words.")] },
     Tool { name: "unarchive_project", ask: false, description: "Brings an archived project back to the project list.", args: &[ID] },
-    Tool { name: "archive_project", ask: true, description: "Archives a project: it leaves the project list; nothing on disk changes.", args: &[ID] },
+    Tool { name: "archive_project", ask: true, description: "Archives a project: it leaves the project list and its Orchestrator, sub-agents and cloud sessions are stopped; nothing on disk changes.", args: &[ID] },
     Tool { name: "create_repository", ask: true, description: "Creates a new private GitHub repository, clones it into the project's folder and adds it to the project.", args: &[ID, ("repository", "string", "owner/name of the new repository.")] },
     Tool { name: "request_feature", ask: true, description: "Files a feature request for the Harness app itself as a GitHub issue.", args: &[("title", "string", "A short title."), ("body", "string", "What the user wants, in plain words.")] },
 ];
