@@ -1,6 +1,6 @@
-//! Tells the user when a project's Orchestrator asks a question or finishes a turn, and when the checks of a pull
-//! request they wrote or review fail or pass. State is kept in memory only: the first pass after the app starts, and
-//! a session or pull request seen for the first time, only record.
+//! Tells the user when a project's Orchestrator asks a question, and when a pull request they wrote or review is
+//! opened (or newly asks for their review) or its checks fail or pass. State is kept in memory only: the first pass
+//! after the app starts, a session seen for the first time and a repository's first read only record.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -49,32 +49,25 @@ pub fn watch(app: AppHandle) {
     });
 }
 
-/// (working, asking)
-type Turn = (bool, bool);
-
-/// The event for an Orchestrator whose state went from `old` (None: not seen before) to `new`.
-fn session_event(old: Option<Turn>, new: Turn) -> Option<&'static str> {
-    let ((was_working, was_asking), (working, asking)) = (old?, new);
-    if asking && !was_asking {
-        Some("needs an answer")
-    } else if was_working && !working && !asking {
-        Some("finished")
-    } else {
-        None
-    }
+/// The event for an Orchestrator whose `asking` went from `old` (None: not seen before) to `asking`.
+fn session_event(old: Option<bool>, asking: bool) -> Option<&'static str> {
+    (!old? && asking).then_some("needs an answer")
 }
 
-/// The event for a pull request whose check state went from `old` (None: not seen before) to `new`.
-fn checks_event(old: Option<&str>, new: &str) -> Option<&'static str> {
-    match (old?, new) {
-        (o, "failed") if o != "failed" => Some("checks failed"),
-        ("pending" | "failed", "passed") => Some("checks passed"),
+/// The event for an involved pull request whose check state went from `old` to `new`. `old` is None when it was not
+/// in the repository's last list as involved; `first` is the repository's first read, which only records.
+fn pull_request_event(first: bool, old: Option<&str>, new: &str) -> Option<&'static str> {
+    match (first, old, new) {
+        (true, ..) => None,
+        (false, None, _) => Some("opened"),
+        (false, Some(o), "failed") if o != "failed" => Some("checks failed"),
+        (false, Some("pending" | "failed"), "passed") => Some("checks passed"),
         _ => None,
     }
 }
 
 /// Compares each project's Orchestrator with `seen` (by project id and process id) and returns what it saw now.
-fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), Turn>) -> HashMap<(String, u32), Turn> {
+fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), bool>) -> HashMap<(String, u32), bool> {
     let mut now = HashMap::new();
     let (Ok(projects), Ok(home)) = (with_db(&app.state::<Db>(), |c| db::list_projects(c, true)), crate::home(app)) else {
         return seen.clone();
@@ -84,21 +77,21 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), Turn>) -> HashM
         let Some(tmux) = crate::running_orchestrator(&projects, p) else { continue };
         let Some(s) = crate::orchestrator_record(&records, p, &tmux) else { continue };
         let key = (p.id.clone(), s.pid);
-        let turn = (s.working, s.asking);
-        if let Some(what) = session_event(seen.get(&key).copied(), turn) {
+        if let Some(what) = session_event(seen.get(&key).copied(), s.asking) {
             send(app, &format!("{}: {what}", p.name));
         }
-        now.insert(key, turn);
+        now.insert(key, s.asking);
     }
     now
 }
 
-/// One pass, taking `PR_PASS`: compares the check state of each pull request marked `involved` in each project
-/// folder's GitHub repository with `seen` (by `origin` URL and number), and records the new state there. Each
-/// repository is read once, the reads spread across the pass. A repository whose list cannot be read keeps its old
-/// entries; when GitHub reports its rate limit, the rest of the pass reads nothing.
+/// One pass, taking `PR_PASS`: compares each pull request marked `involved` in each project folder's GitHub
+/// repository with `seen` (by `origin` URL, then number: its check state), and records the new state there. A
+/// repository missing from `seen` has not been read yet. Each repository is read once, the reads spread across the
+/// pass. A repository whose list cannot be read keeps its old entries; when GitHub reports its rate limit, the rest of
+/// the pass reads nothing.
 // shortcut: entries for closed pull requests stay in `seen` until the app quits; prune them if that ever matters.
-fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<(String, u64), String>) {
+fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, String>>) {
     let start = Instant::now();
     let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false)).unwrap_or_default();
     // (origin, a folder of it, its project's name); folders sharing a repository (worktrees, clones) count once.
@@ -118,10 +111,12 @@ fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<(String, u64), String
             Err(e) if e.contains("hourly limit") => break,
             Err(_) => {}
             Ok(prs) => {
+                let first = !seen.contains_key(repo);
+                let known = seen.entry(repo.clone()).or_default();
                 for pr in prs.as_array().into_iter().flatten().filter(|pr| pr["involved"] == true) {
                     let (Some(n), Some(state)) = (pr["number"].as_u64(), pr["checks"]["state"].as_str()) else { continue };
-                    let old = seen.insert((repo.clone(), n), state.to_string());
-                    if let Some(what) = checks_event(old.as_deref(), state) {
+                    let old = known.insert(n, state.to_string());
+                    if let Some(what) = pull_request_event(first, old.as_deref(), state) {
                         send(app, &format!("{name}: #{n} {what}"));
                     }
                 }
