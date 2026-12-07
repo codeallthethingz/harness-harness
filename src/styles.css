@@ -1597,13 +1597,15 @@ li.muted,
   gap: 4px;
 }
 
-/* Beside the version: its orb (red with the warning count) opens the status dialog. */
+/* Before the version: its orb (red with the warning count) opens the status dialog. The orb sits at the line's text
+   edge; the 24px click target reaches into the line's padding instead of adding space around the orb. */
 .status-open {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
   gap: 4px;
-  padding: 2px 4px;
+  min-height: 24px;
+  margin: -3px 0 -3px -16px;
+  padding: 0 1px 0 16px;
   line-height: 1;
   color: inherit;
 }
@@ -1977,7 +1979,6 @@ li.muted,
   .more,
   .remove,
   .update-check,
-  .status-open,
   .update-notes,
   .nav-open-button {
     min-width: 44px;
