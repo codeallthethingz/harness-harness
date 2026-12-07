@@ -10,6 +10,25 @@ import "./styles.css";
 // The promise never settles, so Vite waits and never applies the swap before the page unloads.
 if (import.meta.hot) import.meta.hot.on("vite:beforeUpdate", () => (location.reload(), new Promise<void>(() => {})));
 
+// A click or tap on the dimmed area outside an open dialog closes it as Escape does, so a dialog that blocks
+// Escape (by cancelling its `cancel` event) blocks this too. The press must start there as well as end there,
+// so a text selection dragged out of a field does not close the dialog. The `closedby="any"` attribute would do
+// this, but Safari, and so the Mac app's window, does not support it.
+const backdrop = (e: MouseEvent) => {
+  const d = e.target;
+  if (!(d instanceof HTMLDialogElement) || !d.open) return null;
+  const r = d.getBoundingClientRect();
+  const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+  return inside ? null : d;
+};
+let pressed: HTMLDialogElement | null = null;
+document.addEventListener("pointerdown", (e) => (pressed = backdrop(e)));
+document.addEventListener("click", (e) => {
+  const d = backdrop(e);
+  if (d && d === pressed && d.dispatchEvent(new Event("cancel", { cancelable: true }))) d.close();
+  pressed = null;
+});
+
 // On a phone, in place of the app while the Mac's first-start setup is not finished: the Mac refuses the phone until then.
 function Root() {
   const settingUp = useSyncExternalStore(connection.subscribe, connection.settingUp);
