@@ -31,7 +31,7 @@ Every session Harness shows is a Claude Code session. These tables list only wha
 | A research agent's page as a conversation: its question, its answers and your messages, with a message field | ✅ | 🟡 |
 | A Production switch per project that sends code review rules to its running sessions and adds them to new ones | ✅ | 🟡 |
 | Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
-| Mac notifications when a pull request you wrote or review opens, asks for your review, or its checks fail or pass | ✅ | 🟡 |
+| Mac notifications when a project's Orchestrator asks a question, with the question's text, and when a pull request you wrote or review opens, asks for your review, or its checks fail or pass | ✅ | 🟡 |
 | An Assistant that creates projects, adds repositories, switches Production and hands an Orchestrator a task from one typed instruction | ✅ | 🟡 |
 
 ### On the phone
