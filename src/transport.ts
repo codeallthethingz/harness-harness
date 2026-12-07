@@ -117,7 +117,15 @@ function hide() {
   if (!show) visible = new Promise((r) => (show = r));
 }
 if (document.hidden) hide();
-export const shown = () => (isRemote ? visible : Promise.resolve());
+// On the Mac it resolves once the window is visible: a hidden window does not poll GitHub.
+export const shown = () => (isRemote ? visible : macShown());
+function macShown() {
+  return new Promise<void>((resolve) => {
+    if (!document.hidden) return resolve();
+    const seen = () => document.hidden || (document.removeEventListener("visibilitychange", seen), resolve());
+    document.addEventListener("visibilitychange", seen);
+  });
+}
 // trigger: what asked for the check, for the connection log.
 export function checkConnection(trigger = "other"): Promise<void> {
   return (checking ??= (async () => {

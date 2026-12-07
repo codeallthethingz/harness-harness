@@ -1,9 +1,11 @@
 //! Working trees, branches and open pull requests of the git repository at a folder. No Tauri.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -65,7 +67,19 @@ fn default_branch(cwd: &Path) -> Option<String> {
 /// Open pull requests as `gh` returns them (number, title, headRefName, url), with `checks` in place
 /// of gh's statusCheckRollup, `reviewer`: whether the `gh` user is asked to review it or has reviewed it,
 /// and `involved`: whether they are a reviewer or wrote it (both false for all if the login can't be read).
+/// At most 30 s old, for the page; see `pull_requests_within`.
 pub fn pull_requests(cwd: &Path) -> Result<Value, String> {
+    pull_requests_within(cwd, Duration::from_secs(30))
+}
+
+/// `pull_requests`, answered without a call if the repository's last answer is younger than `max_age`.
+/// Every caller (the Mac window, the phone page, a loop on the Mac) and every folder of the repository
+/// share that answer. A call costs 4 of GitHub's 5,000 GraphQL points an hour.
+pub fn pull_requests_within(cwd: &Path, max_age: Duration) -> Result<Value, String> {
+    cached(cwd, "prs", max_age, || fetch_pull_requests(cwd))
+}
+
+fn fetch_pull_requests(cwd: &Path) -> Result<Value, String> {
     let fields = "number,title,headRefName,url,statusCheckRollup,author,reviewRequests,latestReviews";
     // shortcut: at most 200 open pull requests (35 take about 3 s and 120 KB); page if a repository has more.
     let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", fields])?;
@@ -122,6 +136,125 @@ fn checks(rollup: &[Value]) -> Value {
     serde_json::json!({ "state": state, "failing": failing, "running": running })
 }
 
+/// The last answer of each polled `gh` read, under `"{kind} {repository}"`. Each entry has its own lock,
+/// held while `gh` runs, so callers that arrive during a call wait for its answer instead of calling again.
+type Slot = Arc<Mutex<Option<(Instant, Result<Value, String>)>>>;
+static CACHE: LazyLock<Mutex<HashMap<String, Slot>>> = LazyLock::new(Mutex::default);
+
+/// One name for every folder of the same GitHub repository: its remotes' URLs and the remote `gh` was told
+/// to use, as git's config lists them (shared by a repository's working trees, equal in two clones of it).
+/// A folder without remotes is its own repository.
+fn repo_key(cwd: &Path) -> String {
+    match run("git", cwd, &["config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$"]) {
+        Ok(out) => {
+            let mut lines: Vec<String> = out.lines().map(str::to_lowercase).collect();
+            lines.sort();
+            lines.join("\n")
+        }
+        Err(_) => cwd.to_string_lossy().into_owned(),
+    }
+}
+
+fn slot(cwd: &Path, kind: &str) -> Slot {
+    let key = format!("{kind} {}", repo_key(cwd));
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone()
+}
+
+/// `fetch`'s answer for the repository at `cwd`, or the last one if it is younger than `max_age`.
+/// Errors are kept too (a folder that is not on GitHub stays that way), except GitHub's hourly limit:
+/// while it lasts, `limit` answers and nothing is fetched.
+fn cached(cwd: &Path, kind: &str, max_age: Duration, fetch: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+    limited()?;
+    let slot = slot(cwd, kind);
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = slot.as_ref() {
+        if at.elapsed() < max_age {
+            return value.clone();
+        }
+    }
+    // A caller that waited for the lock while the limit was reached does not try again.
+    limited()?;
+    let value = limit(cwd, fetch());
+    if limited().is_ok() {
+        *slot = Some((Instant::now(), value.clone()));
+    }
+    value
+}
+
+/// The last answer of `kind` for the repository at `cwd` if it is younger than `max_age`; never calls `gh`
+/// and never waits for a call in progress.
+fn peek(cwd: &Path, kind: &str, max_age: Duration) -> Option<Value> {
+    let slot = slot(cwd, kind);
+    let slot = slot.try_lock().ok()?;
+    match slot.as_ref()? {
+        (at, Ok(v)) if at.elapsed() < max_age => Some(v.clone()),
+        _ => None,
+    }
+}
+
+/// Drops the repository's cached pull request list, after the user changed a pull request, so the next
+/// poll shows the change.
+fn forget(cwd: &Path) {
+    let key = format!("prs {}", repo_key(cwd));
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+}
+
+/// Calls `forget` when dropped: at the end of an action that changed a pull request, however it ended.
+struct Forget<'a>(&'a Path);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        forget(self.0)
+    }
+}
+
+/// Until when (seconds since 1970) GitHub refuses this login's GraphQL calls; 0 when it does not.
+static LIMITED_UNTIL: Mutex<u64> = Mutex::new(0);
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Err with the sentence the page shows while GitHub's hourly limit is used up.
+fn limited() -> Result<(), String> {
+    let until = *LIMITED_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if now() >= until {
+        return Ok(());
+    }
+    // `date -r` is the macOS form; the app runs only there.
+    let at = run("date", Path::new("/"), &["-r", &until.to_string(), "+%H:%M"]).map(|t| t.trim().to_string());
+    let at = at.unwrap_or_else(|_| format!("in {} minutes", (until - now()).div_ceil(60)));
+    Err(format!("GitHub's hourly limit for this login is used up; pull requests refresh again at {at}."))
+}
+
+/// `result`, except that GitHub's rate-limit refusal stops the polled reads until the limit resets
+/// (`limited` then gives the reason).
+fn limit<T>(cwd: &Path, result: Result<T, String>) -> Result<T, String> {
+    match result {
+        Err(e) if e.to_lowercase().contains("rate limit") => {
+            let until = limit_reset(cwd).filter(|&t| t > now()).unwrap_or(now() + 60);
+            *LIMITED_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = until;
+            Err(limited().err().unwrap_or(e))
+        }
+        r => r,
+    }
+}
+
+/// When GitHub's GraphQL limit for this login resets, from the headers of a refused request (free while
+/// refused); None if the limit is not used up (another limit, such as too many requests a minute).
+fn limit_reset(cwd: &Path) -> Option<u64> {
+    let out = Command::new("gh")
+        .args(["api", "-i", "graphql", "-f", "query={viewer{login}}"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .ok()?;
+    let head = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    let header = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)).and_then(|v| v.trim().parse::<u64>().ok());
+    (header("x-ratelimit-remaining:")? == 0).then(|| header("x-ratelimit-reset:")).flatten()
+}
+
 fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
     run_bytes(program, cwd, args).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
@@ -163,7 +296,8 @@ fn run_bytes(program: &str, cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String
 pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     let n = number.to_string();
     let fields = "number,title,body,headRefName,headRefOid,baseRefName,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author,autoMergeRequest,createdAt";
-    let out = run("gh", cwd, &["pr", "view", &n, "--json", fields])?;
+    limited()?;
+    let out = limit(cwd, run("gh", cwd, &["pr", "view", &n, "--json", fields]))?;
     let mut pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let rollup = pr.as_object_mut().and_then(|o| o.remove("statusCheckRollup"));
     // If the login can't be read, `mine` is false and GitHub's refusal shows instead.
@@ -171,14 +305,15 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     pr["reviewers"] = reviewers(cwd, &n).unwrap_or(Value::Null);
     pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
     // Fetched after headRefOid, so the diff may be newer than it; then the merge is refused, which is safe.
-    pr["diff"] = run("gh", cwd, &["pr", "diff", &n, "--color", "never"])?.into();
+    // The REST form of `gh pr diff`, which first looks the pull request up with a GraphQL call.
+    pr["diff"] = run("gh", cwd, &["api", "-H", "Accept: application/vnd.github.diff", &format!("repos/{{owner}}/{{repo}}/pulls/{n}")])?.into();
     // review-requested also matches a team the user is on; GitHub drops the request once they review.
-    let requested = run("gh", cwd, &["pr", "list", "--search", "review-requested:@me", "--state", "open", "--json", "number", "--limit", "100"]);
-    pr["reviewRequested"] = requested
-        .ok()
-        .and_then(|out| serde_json::from_str::<Vec<Value>>(&out).ok())
-        .is_some_and(|prs| prs.iter().any(|p| p["number"] == number))
-        .into();
+    // A search for the repository, not this pull request, so a minute's answer serves every one opened.
+    let requested = cached(cwd, "requested", Duration::from_secs(60), || {
+        let out = run("gh", cwd, &["pr", "list", "--search", "review-requested:@me", "--state", "open", "--json", "number", "--limit", "100"])?;
+        serde_json::from_str(&out).map_err(|e| e.to_string())
+    });
+    pr["reviewRequested"] = requested.ok().and_then(|v| v.as_array().map(|prs| prs.iter().any(|p| p["number"] == number))).unwrap_or(false).into();
     Ok(pr)
 }
 
@@ -275,6 +410,7 @@ fn reviewers(cwd: &Path, n: &str) -> Result<Value, String> {
 /// Merges the base branch into the pull request's branch on GitHub, for a base branch whose rules
 /// require pull requests to be up to date before they merge.
 pub fn update_pull_request_branch(cwd: &Path, number: u32) -> Result<(), String> {
+    let _forget = Forget(cwd);
     run("gh", cwd, &["pr", "update-branch", &number.to_string()]).map(|_| ())
 }
 
@@ -286,6 +422,7 @@ pub fn update_pull_request_branch(cwd: &Path, number: u32) -> Result<(), String>
 pub fn update_and_merge(cwd: &Path, number: u32, head: &str) -> Result<Value, String> {
     let n = number.to_string();
     update_pull_request_branch(cwd, number)?;
+    let _forget = Forget(cwd);
     let not_scheduled = |e: String| format!("The branch was updated but the merge was not scheduled: {e}");
     // GitHub may take a moment to show the commit the update made.
     let mut new_head = String::new();
@@ -316,24 +453,31 @@ pub fn update_and_merge(cwd: &Path, number: u32, head: &str) -> Result<Value, St
 
 /// Marks a draft pull request as ready for review.
 pub fn ready_pull_request(cwd: &Path, number: u32) -> Result<(), String> {
+    let _forget = Forget(cwd);
     run("gh", cwd, &["pr", "ready", &number.to_string()]).map(|_| ())
 }
 
 /// Turns off GitHub's auto-merge for the pull request.
 pub fn disable_auto_merge(cwd: &Path, number: u32) -> Result<(), String> {
+    let _forget = Forget(cwd);
     run("gh", cwd, &["pr", "merge", &number.to_string(), "--disable-auto"]).map(|_| ())
 }
 
 /// Approves the pull request on GitHub with the body "LGTM".
 pub fn approve_pull_request(cwd: &Path, number: u32) -> Result<(), String> {
+    let _forget = Forget(cwd);
     run("gh", cwd, &["pr", "review", &number.to_string(), "--approve", "--body", "LGTM"]).map(|_| ())
 }
 
 /// Numbers of the open pull requests the `gh` user has commented on, in the conversation or in a submitted review.
-/// One GraphQL search (1 point of the 5,000 an hour; not the REST search API's 30 a minute), about 1 s.
+/// One GraphQL search (1 point of the 5,000 an hour; not the REST search API's 30 a minute), about 1 s,
+/// shared by every caller for a minute.
 pub fn commented_pull_requests(cwd: &Path) -> Result<Vec<u64>, String> {
-    let out = run("gh", cwd, &["pr", "list", "--state", "open", "--search", "commenter:@me", "--limit", "200", "--json", "number", "--jq", "[.[].number]"])?;
-    serde_json::from_str(&out).map_err(|e| e.to_string())
+    let numbers = cached(cwd, "commented", Duration::from_secs(60), || {
+        let out = run("gh", cwd, &["pr", "list", "--state", "open", "--search", "commenter:@me", "--limit", "200", "--json", "number", "--jq", "[.[].number]"])?;
+        serde_json::from_str(&out).map_err(|e| e.to_string())
+    })?;
+    serde_json::from_value(numbers).map_err(|e| e.to_string())
 }
 
 /// The login `gh` is signed in as, looked up once per app run (again after a failure).
@@ -388,6 +532,7 @@ pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<Value, 
         return Err("Invalid head commit.".into());
     }
     let n = number.to_string();
+    let _forget = Forget(cwd);
     // A failure here does not stop the merge; it is reported beside it.
     let reviewer = add_me_as_reviewer(cwd, &n);
     run("gh", cwd, &["pr", "merge", &n, "--squash", "--match-head-commit", head]).map_err(|e| {
@@ -629,10 +774,17 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
 
 /// Whether the repository has an open pull request from a `dependabot/` branch. For the sidebar's
 /// sweep of every project: lighter than `pull_requests`, which also asks for checks and reviews.
+/// A full list fetched in the last 5 minutes answers without a call; otherwise the answer is shared for 5 minutes.
 pub fn dependabot_open(cwd: &Path) -> Result<bool, String> {
-    let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", "headRefName"])?;
-    let prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-    Ok(prs.iter().any(|p| p["headRefName"].as_str().is_some_and(|b| b.starts_with("dependabot/"))))
+    let age = Duration::from_secs(300);
+    let prs = match peek(cwd, "prs", age) {
+        Some(prs) => prs,
+        None => cached(cwd, "dependabot", age, || {
+            let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", "headRefName"])?;
+            serde_json::from_str(&out).map_err(|e| e.to_string())
+        })?,
+    };
+    Ok(prs.as_array().is_some_and(|a| a.iter().any(|p| p["headRefName"].as_str().is_some_and(|b| b.starts_with("dependabot/")))))
 }
 
 #[cfg(test)]
