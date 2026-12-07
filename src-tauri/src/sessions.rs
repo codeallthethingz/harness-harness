@@ -481,12 +481,46 @@ fn diff(call: &Value, result: Option<&Value>) -> Option<Value> {
 /// slash-command records, other text in angle brackets and team protocol messages in JSON.
 fn message(text: &str) -> Option<Kind> {
     let Some(rest) = text.strip_prefix("<teammate-message teammate_id=\"") else {
-        return (!text.starts_with('<')).then(|| Kind::Message { from: None, text: text.trim().to_string() });
+        return (!text.starts_with('<')).then(|| Kind::Message { from: None, text: unwrap_pastes(text).trim().to_string() });
     };
     let (from, rest) = rest.split_once('"')?;
     let body = rest.split_once('>')?.1;
     let body = body.split("</teammate-message>").next()?.trim();
     (!body.starts_with('{')).then(|| Kind::Message { from: Some(from.to_string()), text: body.to_string() })
+}
+
+/// `text` without the `<pasted_content id="X">` … `</pasted_content id="X">` wrapper Claude Code puts
+/// around pasted input, which is how Harness sends messages. Other angle-bracket text is kept.
+fn unwrap_pastes(text: &str) -> String {
+    const OPEN: &str = "<pasted_content id=\"";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(OPEN) {
+        let block = rest[i + OPEN.len()..].split_once("\">").and_then(|(id, body)| {
+            if id.is_empty() || id.contains(['"', '<', '>', '\n']) {
+                return None;
+            }
+            let close = format!("</pasted_content id=\"{id}\">");
+            let end = body.find(&close)?;
+            let inner = &body[..end];
+            let inner = inner.strip_prefix('\n').unwrap_or(inner);
+            Some((inner.strip_suffix('\n').unwrap_or(inner), &body[end + close.len()..]))
+        });
+        match block {
+            Some((inner, after)) => {
+                out.push_str(&rest[..i]);
+                out.push_str(inner);
+                rest = after;
+            }
+            // Not a whole block: keep the `<` and look on from after it.
+            None => {
+                out.push_str(&rest[..=i]);
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Model of the last assistant turn, and whether the session is mid-task, from the transcript.
