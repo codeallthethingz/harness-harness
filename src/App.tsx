@@ -2984,6 +2984,7 @@ type Settings = {
   model: string;
   relevant_prs_only: boolean;
   folders_location: string;
+  notify_mac: boolean;
   default_rules: string;
   production_rules: string;
 };
@@ -3077,6 +3078,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           model: s.model,
           relevantPrsOnly: s.relevant_prs_only,
           foldersLocation: s.folders_location,
+          notifyMac: s.notify_mac,
         }).then(() => onSaved(s))
       }
       onClose={onClose}
@@ -3139,6 +3141,19 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
             whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
           </p>
+          {!isRemote && (
+            <div className="settings-row">
+              <label>
+                <input
+                  type="checkbox"
+                  disabled={!settings}
+                  checked={settings?.notify_mac ?? true}
+                  onChange={(e) => settings && setSettings({ ...settings, notify_mac: e.target.checked })}
+                />{" "}
+                Notifications on this Mac
+              </label>
+            </div>
+          )}
           <div className="settings-row">
             <label className="folders-location">
               Folders location{" "}
@@ -3535,11 +3550,11 @@ function Updates() {
               : "");
   return (
     <div className="muted version">
+      <StatusOrb />
       <button className="about-open" aria-label={`About Harness ${report.version}`} onClick={() => setAbout(true)}>
         Harness {report.version}
       </button>
       {about && <AboutDialog version={report.version} onClose={() => setAbout(false)} />}
-      <StatusOrb />
       <button
         className={`update-check${busy ? " busy" : ""}`}
         aria-label="Check for updates"

@@ -38,6 +38,9 @@ pub struct Session {
     /// Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
     #[serde(skip_deserializing)]
     pub asking: bool,
+    /// While `asking`: the AskUserQuestion's first question, else the last line of the reply. Not sent to the page.
+    #[serde(skip)]
+    pub question: Option<String>,
     #[serde(skip_deserializing)]
     fable: bool,
     /// Live teammates, then unfinished in-process sub-agents, then those closed within the hour.
@@ -115,11 +118,12 @@ pub fn list(claude: &Path) -> Vec<Session> {
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working, asking, cold) =
+                let (model, working, asking, question, cold) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
                 s.cold = cold;
                 s.working = working;
                 s.asking = asking;
+                s.question = question;
                 s.fable = is_fable(model.as_deref());
                 s.agents = teammates(claude, dir.as_deref(), id, s.pid, panes.as_ref()).unwrap_or_default();
                 let subagents = dir.and_then(|d| subagents(&d, id));
@@ -499,7 +503,7 @@ fn diff(call: &Value, result: Option<&Value>) -> Option<Value> {
 /// slash-command records, other text in angle brackets and team protocol messages in JSON.
 fn message(text: &str) -> Option<Kind> {
     let Some(rest) = text.strip_prefix("<teammate-message teammate_id=\"") else {
-        return (!text.starts_with('<')).then(|| Kind::Message { from: None, text: text.trim().to_string() });
+        return (!text.starts_with('<')).then(|| Kind::Message { from: None, text: unwrap_pastes(text).trim().to_string() });
     };
     let (from, rest) = rest.split_once('"')?;
     let body = rest.split_once('>')?.1;
@@ -507,9 +511,45 @@ fn message(text: &str) -> Option<Kind> {
     (!body.starts_with('{')).then(|| Kind::Message { from: Some(from.to_string()), text: body.to_string() })
 }
 
-/// Model of the last assistant turn, whether the session is mid-task or asking, and whether it is `Cold`, from the
-/// transcript. The session record's own `status` goes stale, so it is not used.
-fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, Option<Cold>)> {
+/// `text` without the `<pasted_content id="X">` … `</pasted_content id="X">` wrapper Claude Code puts
+/// around pasted input, which is how Harness sends messages. Other angle-bracket text is kept.
+/// shortcut: an empty paste (`>\n</…`) is left wrapped; Harness never sends an empty message.
+fn unwrap_pastes(text: &str) -> String {
+    const OPEN: &str = "<pasted_content id=\"";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(OPEN) {
+        let block = rest[i + OPEN.len()..].split_once("\">").and_then(|(id, body)| {
+            if id.is_empty() || id.contains(['"', '<', '>', '\n']) {
+                return None;
+            }
+            // Claude Code puts the pasted text on lines of its own; tags quoted inline in a message are text.
+            let body = body.strip_prefix('\n')?;
+            let close = format!("\n</pasted_content id=\"{id}\">");
+            let end = body.find(&close)?;
+            Some((&body[..end], &body[end + close.len()..]))
+        });
+        match block {
+            Some((inner, after)) => {
+                out.push_str(&rest[..i]);
+                out.push_str(inner);
+                rest = after;
+            }
+            // Not a whole block: keep the `<` and look on from after it.
+            None => {
+                out.push_str(&rest[..=i]);
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Model of the last assistant turn, whether the session is mid-task, whether it is asking, the question's text
+/// (see `Session::question`), and whether it is `Cold`, from the transcript. The session record's own `status` goes
+/// stale, so it is not used.
+fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, Option<String>, Option<Cold>)> {
     let path = dir.join(format!("{id}.jsonl"));
     let recent = is_recent(&path, STALE);
     let idle = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -553,6 +593,17 @@ fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, 
             && (blocks.any(|b| b["type"] == "tool_use" && b["name"] == "AskUserQuestion")
                 || !working && last_text.is_some_and(ends_in_question))
     });
+    let question = last_turn.filter(|_| asking).and_then(|v| {
+        let blocks = v["message"]["content"].as_array().into_iter().flatten();
+        let asked = blocks.clone().find(|b| b["type"] == "tool_use" && b["name"] == "AskUserQuestion");
+        asked
+            .and_then(|b| b["input"]["questions"][0]["question"].as_str())
+            .or_else(|| {
+                let text = blocks.filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).last()?;
+                text.lines().rev().find(|l| !l.trim().is_empty())
+            })
+            .map(String::from)
+    });
     // What the next message re-sends: the newest request's whole context, or the summary of a newer compaction.
     let context = lines.iter().filter(|v| v["isSidechain"] != true).find_map(|v| {
         if v["subtype"] == "compact_boundary" {
@@ -568,7 +619,7 @@ fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, 
         .filter(|age| *age >= CACHE_LIFE)
         .zip(context.filter(|t| *t > COLD_TOKENS))
         .map(|(age, tokens)| Cold { minutes: age.as_secs() / 60, tokens });
-    Some((model, working, asking, cold))
+    Some((model, working, asking, question, cold))
 }
 
 /// Teammates whose pane is alive, plus those whose pane is gone and who closed within the hour.
