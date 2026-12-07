@@ -2611,7 +2611,7 @@ function SessionPanel({
                         </li>,
                       ]
                     : []),
-                  <li key={prKey(p)} title={p.title}>
+                  <li key={prKey(p)} className={i % 2 ? "stripe" : undefined} title={p.title}>
                     <button
                       className={relevant(p) ? "item pr relevant" : "item pr"}
                       aria-current={isOpen(p) ? "true" : undefined}

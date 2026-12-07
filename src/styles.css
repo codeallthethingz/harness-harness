@@ -561,6 +561,12 @@ button.item {
   background: var(--selected);
 }
 
+/* Every other pull request is a shade lighter, so adjacent rows are easy to tell apart. On the li, so the
+   button's own hover and selected backgrounds paint over it. */
+.stripe {
+  background: color-mix(in srgb, var(--hover) 45%, transparent);
+}
+
 /* A pull request's checks mark, as wide as the spinner (8px plus its borders); .item's gap spaces it. */
 .item .spinner {
   flex: none;
