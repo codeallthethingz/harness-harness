@@ -2,10 +2,10 @@
 //! request they wrote or review fail or pass. State is kept in memory only: the first pass after the app starts, and
 //! a session or pull request seen for the first time, only record.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
@@ -28,7 +28,10 @@ fn mac(app: &AppHandle, text: &str) {
     }
 }
 
-/// Starts the two loops, each on its own thread: sessions every 5 seconds, pull requests every 60.
+/// How often each repository's pull requests are read: one `gh pr list` costs 4 of GitHub's 5,000 GraphQL points an hour.
+const PR_PASS: Duration = Duration::from_secs(5 * 60);
+
+/// Starts the two loops, each on its own thread: sessions every 5 seconds, pull requests every `PR_PASS`.
 pub fn watch(app: AppHandle) {
     let a = app.clone();
     std::thread::spawn(move || {
@@ -42,7 +45,6 @@ pub fn watch(app: AppHandle) {
         let mut seen = HashMap::new();
         loop {
             check_pull_requests(&app, &mut seen);
-            std::thread::sleep(Duration::from_secs(60));
         }
     });
 }
@@ -103,34 +105,48 @@ fn orchestrator_record<'a>(records: &'a [sessions::Session], tmux: &str) -> Opti
         .or_else(|| records.iter().find(in_session))
 }
 
-/// Compares the check state of each pull request marked `involved` in each project folder's repository with `seen`
-/// (by `origin` URL and number), and records the new state there. A repository whose list cannot be read keeps its
-/// old entries.
+/// One pass, taking `PR_PASS`: compares the check state of each pull request marked `involved` in each project
+/// folder's GitHub repository with `seen` (by `origin` URL and number), and records the new state there. Each
+/// repository is read once, the reads spread across the pass. A repository whose list cannot be read keeps its old
+/// entries; when GitHub reports its rate limit, the rest of the pass reads nothing.
 // shortcut: entries for closed pull requests stay in `seen` until the app quits; prune them if that ever matters.
 fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<(String, u64), String>) {
-    let Ok(projects) = with_db(&app.state::<Db>(), |c| db::list_projects(c, false)) else { return };
-    let mut done = HashSet::new();
+    let start = Instant::now();
+    let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false)).unwrap_or_default();
+    // (origin, a folder of it, its project's name); folders sharing a repository (worktrees, clones) count once.
+    let mut repos: Vec<(String, &str, &str)> = Vec::new();
     for p in &projects {
         for f in &p.folders {
-            // No origin: not a repository, or nothing to ask GitHub about. Folders sharing a repository read it once.
-            let Some(repo) = origin(&f.path).filter(|r| done.insert(r.clone())) else { continue };
-            let Some(prs) = pull_requests(&f.path) else { continue };
-            for pr in prs.as_array().into_iter().flatten().filter(|pr| pr["involved"] == true) {
-                let (Some(n), Some(state)) = (pr["number"].as_u64(), pr["checks"]["state"].as_str()) else { continue };
-                let old = seen.insert((repo.clone(), n), state.to_string());
-                if let Some(what) = checks_event(old.as_deref(), state) {
-                    send(app, &format!("{}: #{n} {what}", p.name));
-                }
+            let Some(repo) = origin(&f.path).filter(|r| r.contains("github.com")) else { continue };
+            if !repos.iter().any(|r| r.0 == repo) {
+                repos.push((repo, f.path.as_str(), p.name.as_str()));
             }
         }
     }
+    let gap = PR_PASS / repos.len().max(1) as u32;
+    for (repo, folder, name) in &repos {
+        match pull_requests(folder) {
+            Err(e) if e.to_lowercase().contains("rate limit") => break,
+            Err(_) => {}
+            Ok(prs) => {
+                for pr in prs.as_array().into_iter().flatten().filter(|pr| pr["involved"] == true) {
+                    let (Some(n), Some(state)) = (pr["number"].as_u64(), pr["checks"]["state"].as_str()) else { continue };
+                    let old = seen.insert((repo.clone(), n), state.to_string());
+                    if let Some(what) = checks_event(old.as_deref(), state) {
+                        send(app, &format!("{name}: #{n} {what}"));
+                    }
+                }
+            }
+        }
+        std::thread::sleep(gap);
+    }
+    std::thread::sleep(PR_PASS.saturating_sub(start.elapsed()));
 }
 
-/// The repository's open pull requests, as `git::pull_requests` gives them; None when gh fails (a remote that is not
-/// GitHub, no network).
+/// The repository's open pull requests, as `git::pull_requests` gives them.
 // shortcut: one gh call per repository per pass; read the shared per-repository cache instead once it is on main.
-fn pull_requests(folder: &str) -> Option<serde_json::Value> {
-    git::pull_requests(Path::new(folder)).ok()
+fn pull_requests(folder: &str) -> Result<serde_json::Value, String> {
+    git::pull_requests(Path::new(folder))
 }
 
 /// The folder's `origin` remote URL; None when it is not a git repository or has no `origin`.
