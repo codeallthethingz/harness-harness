@@ -77,7 +77,12 @@ type Session = {
   tmuxPane: string | null;
   fable: boolean;
   agents: Agent[];
+  cold?: Cold | null;
 };
+
+// Set when a session has been idle longer than its prompt cache lasts (an hour) with more than 100,000 tokens of
+// context: its next message re-sends all of them at the price of writing the cache again.
+type Cold = { minutes: number; tokens: number };
 
 type Agent = {
   name: string;
@@ -91,6 +96,7 @@ type Agent = {
   worktree?: string | null;
   // A teammate's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
   pane?: string | null;
+  cold?: Cold | null;
 };
 
 // A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
@@ -702,7 +708,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
       // Typed text and Enter would answer the prompt instead.
       if (await invoke<boolean>("pane_prompting", { pane }))
         setSendError(`Not sent: ${who} is asking a question or for permission in its terminal. Answer it there, then send again. Your text is kept.`);
-      else {
+      else if (await confirmCold(pane)) {
         await invoke("send_to_pane", { pane, text });
         setText("");
       }
@@ -767,6 +773,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
       {assistant?.notice}
       {agent.pane || assistant ? (
         <div className="log-send">
+          {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
           {sendError && (
             <p id="log-send-error" className="error" role="alert">
               {sendError}
@@ -1284,10 +1291,12 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
                       const head = pr.headRefOid;
                       setResolveAsked(head);
                       setMergeError(null);
-                      invoke("send_to_pane", { pane, text: `${context}: Resolve conflicts.` }).catch((e) => {
-                        setMergeError(String(e));
-                        setResolveAsked("");
-                      });
+                      confirmCold(pane)
+                        .then((send) => (send ? invoke("send_to_pane", { pane, text: `${context}: Resolve conflicts.` }) : setResolveAsked("")))
+                        .catch((e) => {
+                          setMergeError(String(e));
+                          setResolveAsked("");
+                        });
                     }}
                   >
                     Resolve conflicts
@@ -1972,6 +1981,77 @@ const cancelHeld = (h: Held) => {
 };
 // The held messages being sent now, so a poll that comes while a send is answering does not send it again.
 const delivering = new Set<number>();
+// The idle sessions and teammates of the last sessions poll, by pane, so every send button can warn without new props.
+let coldPanes = new Map<string, Cold>();
+function noteCold(sessions: Session[]) {
+  coldPanes = new Map(
+    sessions.flatMap((s) => [s, ...s.agents].flatMap((a) => {
+      const pane = "tmuxPane" in a ? a.tmuxPane : a.pane;
+      return pane && a.cold ? [[pane, a.cold] as const] : [];
+    })),
+  );
+}
+function coldNote({ minutes, tokens }: Cold) {
+  const idle = minutes < 48 * 60 ? `${Math.floor(minutes / 60)} h` : `${Math.floor(minutes / (24 * 60))} days`;
+  return `Idle ${idle}; the next message re-sends about ${(Math.round(tokens / 10000) * 10000).toLocaleString("en-US")} tokens.`;
+}
+// The warning before a send to an idle session with a large context, shown by ColdDialog; one at a time.
+let coldAsk: { id: number; cold: Cold; answer: (send: boolean) => void } | null = null;
+let coldAsks = 0;
+const coldListeners = new Set<() => void>();
+// Resolves true to send: at once when the pane is not idle, else once the user chooses.
+function confirmCold(pane: string | null | undefined): Promise<boolean> {
+  const cold = pane ? coldPanes.get(pane) : undefined;
+  if (!cold) return Promise.resolve(true);
+  coldAsk?.answer(false);
+  return new Promise((resolve) => {
+    coldAsk = {
+      id: ++coldAsks,
+      cold,
+      answer: (send) => {
+        coldAsk = null;
+        coldListeners.forEach((l) => l());
+        resolve(send);
+      },
+    };
+    coldListeners.forEach((l) => l());
+  });
+}
+// Cancel comes first, so Enter on opening does not send.
+function ColdDialog() {
+  const [, render] = useState(0);
+  useEffect(() => {
+    const l = () => render((n) => n + 1);
+    coldListeners.add(l);
+    return () => void coldListeners.delete(l);
+  }, []);
+  const ask = coldAsk;
+  return ask && <ColdWarning key={ask.id} cold={ask.cold} answer={ask.answer} />;
+}
+function ColdWarning({ cold, answer }: { cold: Cold; answer: (send: boolean) => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const send = useRef(false);
+  useEffect(() => dialog.current?.showModal(), []);
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="cold-title" aria-describedby="cold-text" onClose={() => answer(send.current)}>
+      <h2 id="cold-title">Send to an idle session?</h2>
+      <p id="cold-text">
+        {coldNote(cold)} Claude keeps a session's context ready for one hour; after that the whole context is sent and
+        paid for again.
+      </p>
+      <p>Send anyway, or cancel and keep your text.</p>
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button type="button" className="close" onClick={() => ((send.current = true), dialog.current?.close())}>
+          Send anyway
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // Run with each sessions poll that answered: per pane, the oldest held message is sent once the prompt is gone.
 function deliverHeld(sessions: Session[]) {
   const panes = new Set<string>();
@@ -2283,6 +2363,7 @@ function SessionPanel({
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
+        {session.cold && <p className="muted">{coldNote(session.cold)}</p>}
         <Group text="Sub-agents" icon={<AgentIcon />} fetches={sessionsFetches} busy={sessionsBusy} count={agents.length}>
           <ul>
             {agents.map((a, i) => (
@@ -3793,6 +3874,7 @@ function ProjectSettingsDialog({
     setMoveError(null);
     setMoved(false);
     try {
+      if (!(await confirmCold(target.pane))) return setMoving(false);
       await invoke("send_to_pane", { pane: target.pane, text: moveToClaudeMdPrompt(target.path, settings.instructions) });
     } catch (e) {
       setMoveError(String(e));
@@ -4013,6 +4095,7 @@ function RequestDialog({
     if (!instruction || sending) return;
     setSending(true);
     try {
+      if (!(await confirmCold(pane))) return setSending(false);
       await invoke("send_to_pane", { pane, text: `${context}: ${instruction}` });
       onSent();
       dialog.current?.close();
@@ -5068,6 +5151,7 @@ export default function App() {
       return invoke<Session[]>("list_remote_sessions")
         .then((s) => {
           setSessions(s);
+          noteCold(s);
           sendMergeNotices(s, asked);
           deliverHeld(s);
         }, () => {})
@@ -5460,6 +5544,7 @@ export default function App() {
   async function sendAsk(p: Project, kind: Ask, text: string) {
     const pane = orchestratorPane(p);
     if (!pane) throw "The Orchestrator of this project is not running in tmux.";
+    if (!(await confirmCold(pane))) throw "you chose Cancel.";
     // Behind a message already waiting for the same Orchestrator, so the two arrive in order.
     if (heldMessages.some((h) => h.pane === pane && !h.gone) || (await invoke<boolean>("pane_prompting", { pane })))
       saveHeld([...heldMessages, { project: p.id, kind, pane, text, at: Date.now() }]);
@@ -5768,6 +5853,7 @@ export default function App() {
             onClose={closeDialog}
           />
         )}
+        <ColdDialog />
         {ask && askProject && !setupLocked && (
           <AskDialog
             key={`${ask.project}:${ask.kind}`}
