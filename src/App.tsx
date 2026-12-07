@@ -5166,6 +5166,9 @@ export default function App() {
   // The phone layout's drawer. Opening it pushes a history entry, so the phone's Back pops it and closing pops it too.
   // It starts open when there is no session to show, so the phone does not open on an empty screen.
   const [navOpen, setNavOpen] = useState(() => phoneLayout.matches && !saved.view);
+  // The project a tap opened in the drawer, without selecting anything; the selected project's once it closes.
+  const [navProject, setNavProject] = useState<string | null>(null);
+  useEffect(() => setNavProject(null), [navOpen]);
   const sidebarRef = useRef<HTMLElement>(null);
   const navButtonRef = useRef<HTMLButtonElement>(null);
   const navWasOpen = useRef(false);
@@ -5839,10 +5842,12 @@ export default function App() {
             <ProjectRow
               key={p.id}
               project={p}
-              selected={p.id === selectedId}
+              selected={p.id === (navProject ?? selectedId)}
               rows={shownRows(p)}
               dependabot={projectRows(p).some((r) => r.cwds.some((c) => dependabotCwds.has(c) || !!prCache.get(c)?.some(isDependabot)))}
               onSelect={() => {
+                // On the phone a tap only opens the project in the drawer; choosing one of its rows selects it.
+                if (navOpen) return setNavProject(p.id);
                 if (p.id === selectedId) return;
                 const first = shownRows(p)[0];
                 setSelectedId(p.id);
@@ -6052,7 +6057,8 @@ export default function App() {
             </p>
           </div>
         )}
-        <div className="panes">
+        {/* Inert under the phone's open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
+        <div className="panes" inert={navOpen && phoneLayout.matches}>
           {assistant && (
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
