@@ -1304,7 +1304,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
     invoke<{ reviewer: string; note: string }>("merge_pull_request", { cwd, number, head }).then(
       ({ reviewer, note }) => {
         // The session is told only about the clean-up; the reviewer step is the user's.
-        if (pr !== null && typeof pr === "object") queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, note);
+        if (pr !== null && typeof pr === "object" && (pr.mine || pr.reviewRequested)) queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, note);
         setMergeNote([reviewer, note].filter(Boolean).join(" "));
         setMerge("merged");
       },
@@ -1372,7 +1372,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
     invoke<{ state: "merged" | "scheduled" | "wait"; note?: string }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
       (r) => {
         if (r.state === "merged") {
-          queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, r.note ?? "");
+          if (pr.mine || pr.reviewRequested) queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, r.note ?? "");
           setMergeNote(r.note ?? "");
           setMerge("merged");
         } else if (r.state === "wait") {
@@ -2489,9 +2489,10 @@ function SessionPanel({
               // Merge button does. The cached list survives a restart, so a merge while the app was closed
               // is cleaned up on the folder's first fetch. shortcut: only for pull requests in the last list
               // stored for the folder, and only once a panel for it is fetching; a merge from the app's own
-              // button also comes through here once and finds nothing left.
+              // button also comes through here once and finds nothing left. Only pull requests I am involved in, as the
+              // list's filter decides: a colleague's merge is no news to the Orchestrator and its branches are not mine to delete.
               for (const old of prCache.get(cwd) ?? []) {
-                if (r.some((p) => p.number === old.number)) continue;
+                if (r.some((p) => p.number === old.number) || !relevantRef.current({ ...old, cwd })) continue;
                 // null: not merged (closed), so no notice.
                 invoke<string | null>("clean_up_merged", { cwd, number: old.number }).then(
                   (note) => {
@@ -2578,6 +2579,9 @@ function SessionPanel({
   const trees = repoList.flatMap((r) => r.worktrees.map((w) => at(r.cwd, w.branch)));
   // Also with the option off, a relevant pull request's title wraps instead of being cut off.
   const relevant = (p: FolderPr) => p.involved !== false || commentedOn(p) || trees.includes(at(p.cwd, p.headRefName));
+  // The pull request poll above outlives this render; it reads the latest test through the ref.
+  const relevantRef = useRef(relevant);
+  relevantRef.current = relevant;
   const involvedPrs = prs && worktreePrsOnly && repoList.length ? prs.filter((p) => relevant(p) || isOpen(p)) : prs;
   const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
   const shownPrs = prsAll && involvedPrs ? [...involvedPrs, ...otherPrs] : involvedPrs;
