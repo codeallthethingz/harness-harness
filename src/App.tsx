@@ -771,9 +771,9 @@ function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   };
 }
 
-// The "Add image" button and the added images, above a message field.
+// The images added to a message, above its field; AddImageButton adds them.
 function ImageField({ state, disabled }: { state: ReturnType<typeof useImages>; disabled?: boolean }) {
-  const input = useRef<HTMLInputElement>(null);
+  if (!state.images.length && !state.note) return null;
   return (
     <div className="images">
       {state.images.map((i, n) => (
@@ -792,6 +792,15 @@ function ImageField({ state, disabled }: { state: ReturnType<typeof useImages>; 
           {state.note}
         </p>
       )}
+    </div>
+  );
+}
+
+// A picture icon: below a multi-line box, or at the left of a one-row field.
+function AddImageButton({ state, disabled }: { state: ReturnType<typeof useImages>; disabled?: boolean }) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <>
       <input
         ref={input}
         type="file"
@@ -803,10 +812,17 @@ function ImageField({ state, disabled }: { state: ReturnType<typeof useImages>; 
           e.target.value = "";
         }}
       />
-      <button type="button" className="close add-image" disabled={disabled || state.images.length >= MAX_IMAGES} onClick={() => input.current?.click()}>
-        Add image
+      <button
+        type="button"
+        className="close add-image"
+        aria-label="Add image"
+        title="Add image"
+        disabled={disabled || state.images.length >= MAX_IMAGES}
+        onClick={() => input.current?.click()}
+      >
+        <ImageIcon />
       </button>
-    </div>
+    </>
   );
 }
 
@@ -963,6 +979,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
           )}
           <ImageField state={pictures} disabled={sending} />
           <div className="log-send-row">
+            <AddImageButton state={pictures} disabled={sending} />
             <textarea
               ref={box}
               rows={1}
@@ -4799,8 +4816,6 @@ function AskDialog({
     // After a reload the box gets the focus back only if it had it, so a phone's keyboard does not pop up uninvited.
     d.autofocus = !!restore && !restore.focused;
     d.showModal();
-    // showModal would focus the first control, the "Add image" button above the box.
-    if (!d.autofocus) t.focus();
     t.setSelectionRange(restore?.start ?? t.value.length, restore?.end ?? t.value.length);
     t.scrollTop = restore?.scroll ?? t.scrollHeight;
     remember(restore ? restore.focused : true);
@@ -4864,6 +4879,7 @@ function AskDialog({
         onFocus={() => remember()}
         onBlur={() => remember()}
       />
+      <AddImageButton state={pictures} disabled={sending} />
       {error && (
         <p id="ask-error" className="error" role="alert">
           {error}

@@ -834,6 +834,31 @@ li.muted,
   overflow-wrap: anywhere;
 }
 
+/* AddImageButton: a picture icon at the left of LogView's one-row message field, or below the Ask dialog's box. */
+.add-image {
+  flex: none;
+  padding: 4px 6px;
+  line-height: 0;
+}
+
+.add-image .icon {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+}
+
+/* At the image limit. */
+.add-image:disabled {
+  opacity: 0.5;
+  cursor: default;
+  background: none;
+}
+
+.ask .add-image {
+  margin-top: 6px;
+}
+
 /* A pull request's description sits outside .log, so its code is listed beside the log's. */
 .log code,
 .log pre,
@@ -2099,6 +2124,7 @@ li.muted,
 
   .more,
   .remove,
+  .add-image,
   .update-check,
   .update-notes,
   .nav-open-button {
