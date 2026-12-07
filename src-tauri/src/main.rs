@@ -305,6 +305,87 @@ fn update_status(app: AppHandle) -> update::Report {
     update::report(&app)
 }
 
+/// A problem the sidebar's status orb shows. It goes to the phone too: never a token, address or host name.
+#[derive(serde::Serialize)]
+struct Warning {
+    title: String,
+    description: String,
+    /// When it clears by itself (Unix seconds), which the page adds in local time.
+    resets_at: Option<u64>,
+}
+
+/// Free space below this on the home folder's disk is a warning: macOS has quit the VPN app the phone connects
+/// through to free space at a few GB free.
+const LOW_DISK: u64 = 10_000_000_000;
+/// Share of a usage limit at which an account in use is a warning.
+const NEAR_LIMIT: f64 = 90.0;
+
+/// The status orb's list; empty when all is well.
+#[tauri::command]
+fn health(app: AppHandle) -> Result<Vec<Warning>, String> {
+    let mut out = Vec::new();
+    let warn = |title: String, description: String, resets_at| Warning { title, description, resets_at };
+    if let Some(free) = free_space(&home(&app)?).filter(|&f| f < LOW_DISK) {
+        out.push(warn(
+            "The Mac's disk is nearly full".into(),
+            format!(
+                "{:.1} GB free on the Mac's disk. When it gets close to full, macOS quits apps to make room, the VPN app \
+                 the phone connects through among them. Empty the Trash and delete large files you no longer need.",
+                free as f64 / 1e9
+            ),
+            None,
+        ));
+    }
+    if remote::phone_cut_off(&app) {
+        out.push(warn(
+            "The phone cannot connect".into(),
+            "Phone access is switched on, but Harness is not listening for the phone. Open Pair phone to see why; \
+             most often Tailscale is not running on the Mac."
+                .into(),
+            None,
+        ));
+    }
+    // The accounts in use: those of the running tmux sessions, the main login for a session started without one.
+    let mut in_use: Vec<String> = tmux::sessions().iter().map(|s| tmux::account(s).unwrap_or_else(|| accounts::MAIN.into())).collect();
+    in_use.sort();
+    in_use.dedup();
+    let usage = usage_dir(&app)?;
+    let now = usage::now();
+    for account in in_use {
+        let name = if account == accounts::MAIN { "Main login" } else { account.as_str() };
+        if let Some(until) = usage::limited_until(&usage, &account, now) {
+            out.push(warn(
+                format!("{name} has reached its Claude usage limit"),
+                format!(
+                    "Sessions on {name} get no answers from Claude until the limit resets. Projects set to Automatic \
+                     move to another account; for the others, choose another account in the project's settings."
+                ),
+                Some(until),
+            ));
+            continue;
+        }
+        for (used, resets, window) in usage::windows(&usage, &account) {
+            if used >= NEAR_LIMIT && resets > now {
+                out.push(warn(
+                    format!("{name} has used {used:.0}% of its {window} Claude limit"),
+                    format!("At 100%, sessions on {name} get no answers from Claude until the limit resets."),
+                    Some(resets),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Bytes free to an ordinary user on the disk holding `path`.
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a NUL-terminated path, and a zeroed struct that statvfs fills.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0).then(|| u64::from(s.f_bavail) * u64::from(s.f_frsize))
+}
+
 /// Starts a check unless one is running; the sidebar's version line follows it with `update_status`.
 #[tauri::command]
 fn check_for_updates(app: AppHandle) -> update::Report {
@@ -384,8 +465,9 @@ fn usage_dir(app: &AppHandle) -> Result<PathBuf, String> {
 const SWITCHED_PROMPT: &str = "Harness restarted you on another Claude account because the previous one reached its usage limit. Carry on with what you were doing.";
 
 /// Starts the project's Orchestrator, running in tmux session `session`, again in the same pane on `account`, resuming
-/// its conversation (found by `record`, else by the session's record named `-orchestrator`, else the folder's latest),
-/// then sends `prompt` if given. Its rules file is reused as the last start wrote it.
+/// its conversation (found by `record`, else by `orchestrator_record`, else the folder's latest), then sends `prompt`
+/// if given. Its rules file is reused as the last start wrote it. A session the user started is then remembered as the
+/// project's Orchestrator, as its restart can give it a new Remote Control link.
 fn restart_orchestrator(
     app: &AppHandle,
     project: &Project,
@@ -399,10 +481,8 @@ fn restart_orchestrator(
     let record = match record {
         Some(r) => Some(r),
         None => {
-            found = sessions::list(&home(app)?.join(".claude"))
-                .into_iter()
-                .find(|s| s.tmux_session.as_deref() == Some(session) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")));
-            found.as_ref()
+            found = sessions::list(&home(app)?.join(".claude"));
+            orchestrator_record(&found, project, session)
         }
     };
     let rules_file = data_dir(app)?.join(format!("rules-{}.md", project.id));
@@ -417,6 +497,7 @@ fn restart_orchestrator(
         ),
         _ => (folders.skip(1).collect(), None),
     };
+    let pane = claude.as_ref().map(|c| c.pane.to_string());
     let settings = usage::settings(&usage_dir(app)?)?;
     tmux::restart(
         session,
@@ -433,7 +514,12 @@ fn restart_orchestrator(
             resume: Some(record.and_then(|r| r.session_id.as_deref())),
             prompt,
         },
-    )
+    )?;
+    if let Some(pane) = pane.filter(|_| project.tmux_session.as_deref() != Some(session)) {
+        with_db(&app.state::<Db>(), |c| db::set_project_tmux(c, &project.id, Some(session)))?;
+        tmux::set_orchestrator_pane(session, &pane);
+    }
+    Ok(())
 }
 
 /// Every 20 seconds, for each project on Automatic whose Orchestrator runs: moves it to the first account in the
@@ -465,10 +551,7 @@ fn check_accounts(app: &AppHandle) -> Result<(), String> {
         let limited = order.contains(&current) && !free(&current);
         if !limited {
             let records = records.get_or_insert_with(|| home(app).map(|h| sessions::list(&h.join(".claude"))).unwrap_or_default());
-            let busy = records
-                .iter()
-                .find(|s| s.tmux_session.as_deref() == Some(session.as_str()) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
-                .map_or(true, |s| s.working || s.asking);
+            let busy = orchestrator_record(&records[..], p, &session).map_or(true, |s| s.working || s.asking);
             if busy {
                 continue;
             }
@@ -536,12 +619,39 @@ fn save_collapsed_groups(db: State<Db>, groups: Vec<String>) -> Result<(), Strin
 }
 
 /// The tmux session of the project's Orchestrator if it runs: its own, or one an older version started in a folder,
-/// unless another project's Orchestrator has that name since.
+/// unless another project's Orchestrator has that name since; with neither running, that of the first session linked
+/// to the project that runs in tmux on this computer (see `linked_record`), as the page's Orchestrator row shows it.
 fn running_orchestrator(projects: &[Project], project: &Project) -> Option<String> {
     let live = tmux::sessions();
     let others = |t: &String| projects.iter().any(|q| q.id != project.id && q.tmux_session.as_ref() == Some(t));
     let mut running = project.tmux_session.iter().chain(project.folders.iter().filter_map(|f| f.tmux_session.as_ref()));
-    running.find(|t| live.contains(t) && !others(t)).cloned()
+    running.find(|t| live.contains(t) && !others(t)).cloned().or_else(|| {
+        if project.session_ids.is_empty() {
+            return None;
+        }
+        let records = sessions::list(&PathBuf::from(std::env::var_os("HOME")?).join(".claude"));
+        linked_record(&records, project, |t| live.iter().any(|l| l == t) && !others(&t.to_string()))?.tmux_session.clone()
+    })
+}
+
+/// The first session linked to the project, in the order linked, that runs in tmux on this computer, in a tmux session
+/// Harness did not start for which `keep` holds; `harness-` ones are other Orchestrators' and cloud sessions'.
+fn linked_record<'a>(records: &'a [sessions::Session], project: &Project, keep: impl Fn(&str) -> bool) -> Option<&'a sessions::Session> {
+    project.session_ids.iter().find_map(|id| {
+        records.iter().find(|s| {
+            let in_tmux = s.tmux_session.as_deref().is_some_and(|t| !t.starts_with("harness-") && keep(t));
+            s.bridge_session_id.as_ref() == Some(id) && s.tmux_pane.is_some() && in_tmux
+        })
+    })
+}
+
+/// The record of the project's Orchestrator in its tmux session `session`: the one named `-orchestrator`, else a
+/// session linked to the project that `running_orchestrator` took as its Orchestrator.
+fn orchestrator_record<'a>(records: &'a [sessions::Session], project: &Project, session: &str) -> Option<&'a sessions::Session> {
+    records
+        .iter()
+        .find(|s| s.tmux_session.as_deref() == Some(session) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
+        .or_else(|| linked_record(records, project, |t| t == session))
 }
 
 /// Writes the project's rules file as an Orchestrator starts with it: the rules from Settings, the project's
@@ -690,14 +800,10 @@ fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(
     let Some(session) = running_orchestrator(&projects, project) else {
         return launch_orchestrator(&app, &id, Some(message.as_str())).map(drop);
     };
-    // As the page finds it: the session's `-orchestrator`, else any Claude in that tmux session.
+    // As the page finds it: the session's `-orchestrator` or the linked session taken as it, else any Claude in that tmux session.
     let records = sessions::list(&home(&app)?.join(".claude"));
-    let in_session = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(session.as_str());
-    let record = records
-        .iter()
-        .filter(in_session)
-        .find(|s| s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
-        .or_else(|| records.iter().find(in_session));
+    let record = orchestrator_record(&records, project, &session)
+        .or_else(|| records.iter().find(|s| s.tmux_session.as_deref() == Some(session.as_str())));
     let Some(pane) = record.and_then(|r| r.tmux_pane.as_deref()) else {
         return Err("Claude Code is not running in this project's Orchestrator's terminal yet. Try again in a moment.".into());
     };
@@ -718,14 +824,16 @@ fn make_orchestrator(app: AppHandle, db: State<Db>, id: String, session_id: Stri
     uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
     let project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
-    if running_orchestrator(&projects, &project).is_some() {
-        return Err("This project's Orchestrator is already running, so another session cannot become it.".into());
-    }
+    let running = running_orchestrator(&projects, &project);
     let records = sessions::list(&home(&app)?.join(".claude"));
     let record = records.iter().find(|s| s.session_id.as_deref() == Some(session_id.as_str())).ok_or("This session is no longer running.")?;
     let (Some(session), Some(_)) = (record.tmux_session.clone(), record.tmux_pane.as_ref()) else {
         return Err("This session is not running in tmux on this computer.".into());
     };
+    // A linked session already shown as the Orchestrator may still become it, to get its name and rules.
+    if running.is_some_and(|t| t != session) {
+        return Err("This project's Orchestrator is already running, so another session cannot become it.".into());
+    }
     // Its tmux session would then be two things at once: running_orchestrator skips a name another project holds.
     let taken = projects.iter().any(|q| {
         let folders = q.folders.iter().chain(&q.cloud_sessions).filter_map(|f| f.tmux_session.as_ref());
@@ -745,15 +853,8 @@ fn make_orchestrator(app: AppHandle, db: State<Db>, id: String, session_id: Stri
     let account = with_db(&db, |c| accounts::pick(c, project.account.as_deref(), &usage_dir(&app)?))?;
     let token = accounts::token_for(&account)?;
     write_project_rules(&app, &project, Some(record.cwd.as_str()))?;
-    with_db(&db, |c| db::set_project_tmux(c, &id, Some(session.as_str())))?;
-    if let Err(e) = restart_orchestrator(&app, &project, &session, Some(record), &account, token.as_deref(), None) {
-        let _ = with_db(&db, |c| db::set_project_tmux(c, &id, project.tmux_session.as_deref()));
-        return Err(e);
-    }
-    if let Some(pane) = &record.tmux_pane {
-        tmux::set_orchestrator_pane(&session, pane);
-    }
-    Ok(())
+    // restart_orchestrator remembers it as the project's Orchestrator once restarted.
+    restart_orchestrator(&app, &project, &session, Some(record), &account, token.as_deref(), None)
 }
 
 #[derive(serde::Serialize)]
@@ -1184,6 +1285,7 @@ fn main() {
             new_remote_token,
             app_version,
             update_status,
+            health,
             check_for_updates,
             release_history,
             restart_to_update,
