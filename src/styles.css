@@ -777,7 +777,14 @@ li.muted,
   resize: none;
 }
 
-/* Pictures added to a message (ImageField), above its field. */
+/* What happened to an image added to a terminal, above its key bar. */
+.term-note {
+  flex: none;
+  margin: 0;
+  padding: 4px 8px;
+}
+
+/* Images added to a message (ImageField), above its field. */
 .images {
   display: flex;
   flex-wrap: wrap;
@@ -2196,13 +2203,20 @@ li.muted,
     border-top: 1px solid var(--border);
   }
 
+  /* 38px wide, still 44px tall: nine keys fit across a 390px phone without scrolling the bar. */
   .keybar button {
-    flex: 1 0 44px;
+    flex: 1 0 38px;
     padding: 0;
     white-space: nowrap;
     text-align: center;
     border-color: var(--border);
     font-family: ui-monospace, Menlo, monospace;
+  }
+
+  .keybar .icon {
+    width: 18px;
+    height: 18px;
+    vertical-align: middle;
   }
 
   .keybar .arrow {

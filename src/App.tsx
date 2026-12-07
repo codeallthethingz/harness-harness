@@ -283,6 +283,27 @@ function SessionTerminal({
   link.current = onLink;
   const term = useRef<Terminal | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [imageNote, setImageNote] = useState<{ text: string; error?: true } | null>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+
+  // Images from "Add image" or pasted at the Mac: each is saved on the Mac and its path pasted into the terminal,
+  // followed by a space and no Enter, so the user goes on typing and sends it.
+  async function addImages(files: File[]) {
+    for (const [n, file] of files.entries()) {
+      const name = file.name || "the pasted image";
+      setImageNote({ text: `Uploading ${name}${files.length > 1 ? ` (${n + 1} of ${files.length})` : ""}…` });
+      try {
+        const path = await saveImage(await sendableImage(file));
+        term.current?.paste(path);
+        term.current?.input(" ");
+        setImageNote({ text: `Added ${name}; send your message to include it.` });
+      } catch (e) {
+        return setImageNote({ text: `Not added: ${name}: ${String(e)}`, error: true });
+      }
+    }
+  }
+  const addRef = useRef(addImages);
+  addRef.current = addImages;
 
   useEffect(() => {
     const { term: t, dispose } = mountTerminal(el.current!, (url) => link.current(url));
@@ -313,7 +334,18 @@ function SessionTerminal({
     );
     const data = t.onData((d) => invoke("write_terminal", { id, data: d }).catch(fail));
     const resize = t.onResize(({ rows, cols }) => invoke("resize_terminal", { id, rows, cols }).catch(() => {}));
+    // Before xterm's own paste handler, which would paste only the clipboard's text.
+    const onPaste = (e: globalThis.ClipboardEvent) => {
+      const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith("image/"));
+      if (!files.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      addRef.current(files);
+    };
+    el.current!.addEventListener("paste", onPaste, true);
+    const host = el.current!;
     return () => {
+      host.removeEventListener("paste", onPaste, true);
       live = false;
       data.dispose();
       resize.dispose();
@@ -337,13 +369,35 @@ function SessionTerminal({
     <div className="pane" hidden={!shown}>
       {error && <p className="error">{error}</p>}
       <div ref={el} className="term" />
+      {imageNote && (
+        <p className={`term-note ${imageNote.error ? "error" : "muted"}`} role={imageNote.error ? "alert" : "status"}>
+          {imageNote.text}
+        </p>
+      )}
       <div className="keybar" role="toolbar" aria-label="Terminal keys">
-        {KEY_BAR.map(([label, name, bytes, kind]) => (
+        {KEY_BAR.map(([label, name, bytes, kind], i) => [
+          // Away from Esc and Ctrl+C, so a missed tap cannot interrupt Claude.
+          i === 3 && (
+            <button key="image" aria-label="Add image" title="Add image" onClick={() => imageInput.current?.click()}>
+              <ImageIcon />
+            </button>
+          ),
           // Mousedown would move focus off the terminal and close the on-screen keyboard.
           <button key={name} className={kind} aria-label={name} onMouseDown={(e) => e.preventDefault()} onClick={() => press(bytes)}>
             {label}
-          </button>
-        ))}
+          </button>,
+        ])}
+        <input
+          ref={imageInput}
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+          onChange={(e) => {
+            addImages([...(e.target.files ?? [])].slice(0, MAX_IMAGES));
+            e.target.value = "";
+          }}
+        />
       </div>
     </div>
   );
@@ -630,29 +684,31 @@ const touch = matchMedia("(pointer: coarse)").matches;
 // `assistant`: the Assistant's page (see AssistantView), a conversation with these parts; the field stays while it has no pane.
 type AssistantParts = { intro: ReactNode; notice: ReactNode; bar: ReactNode };
 
-// Pictures added to a message (ImageField): each is saved on the Mac as soon as it is added (attachments.rs), and
+// Images added to a message (ImageField): each is saved on the Mac as soon as it is added (attachments.rs), and
 // the message ends with the saved files' paths, one per line, which Claude Code reads as images.
 const MAX_IMAGE = 10 * 1024 * 1024;
 const MAX_IMAGES = 6;
 // What Claude Code reads; anything else that the browser can show (HEIC from an iPhone) is redrawn as JPEG.
 const SENDABLE = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-// A redrawn picture's longest side; Claude scales larger pictures down to about this anyway.
+// A redrawn image's longest side; Claude scales larger images down to about this anyway.
 const MAX_SIDE = 2048;
-type Picture = { id: number; name: string; url?: string; path?: string; error?: string };
+type Image = { id: number; name: string; url?: string; path?: string; error?: string };
 let imageIds = 0;
 
-const withImages = (text: string, images: Picture[]) =>
+const withImages = (text: string, images: Image[]) =>
   [text, ...images.flatMap((i) => (i.path ? [i.path] : []))].filter(Boolean).join("\n\n");
+
+const saveImage = async (blob: Blob) => invoke<string>("save_attachment", new Uint8Array(await blob.arrayBuffer()));
 
 async function sendableImage(file: File): Promise<Blob> {
   if (SENDABLE.includes(file.type) && file.size <= MAX_IMAGE) return file;
-  if (file.type && !file.type.startsWith("image/")) throw "This file is not a picture. Add a PNG, JPEG, GIF, WebP or HEIC picture.";
+  if (file.type && !file.type.startsWith("image/")) throw "This file is not an image. Add a PNG, JPEG, GIF, WebP or HEIC image.";
   const url = URL.createObjectURL(file);
   try {
     const img = new Image();
     img.src = url;
     await img.decode().catch(() => {
-      throw file.size > MAX_IMAGE ? "This picture is larger than 10 MB." : "This picture's format cannot be read here. Add a PNG, JPEG, GIF or WebP picture.";
+      throw file.size > MAX_IMAGE ? "This image is larger than 10 MB." : "This image's format cannot be read here. Add a PNG, JPEG, GIF or WebP image.";
     });
     const scale = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
     const canvas = document.createElement("canvas");
@@ -660,7 +716,7 @@ async function sendableImage(file: File): Promise<Blob> {
     canvas.height = Math.round(img.naturalHeight * scale);
     canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
     const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.85));
-    if (!blob || blob.size > MAX_IMAGE) throw "This picture is larger than 10 MB.";
+    if (!blob || blob.size > MAX_IMAGE) throw "This image is larger than 10 MB.";
     return blob;
   } finally {
     URL.revokeObjectURL(url);
@@ -668,19 +724,19 @@ async function sendableImage(file: File): Promise<Blob> {
 }
 
 function useImages() {
-  const [images, setImages] = useState<Picture[]>([]);
+  const [images, setImages] = useState<Image[]>([]);
   const [note, setNote] = useState<string | null>(null);
-  const update = (id: number, change: Partial<Picture>) => setImages((list) => list.map((i) => (i.id === id ? { ...i, ...change } : i)));
+  const update = (id: number, change: Partial<Image>) => setImages((list) => list.map((i) => (i.id === id ? { ...i, ...change } : i)));
   function add(files: File[]) {
     const room = MAX_IMAGES - images.length;
-    setNote(files.length > room ? `A message can carry at most ${MAX_IMAGES} pictures${room > 0 ? `; only the first ${room} were added` : ""}.` : null);
+    setNote(files.length > room ? `A message can carry at most ${MAX_IMAGES} images${room > 0 ? `; only the first ${room} were added` : ""}.` : null);
     for (const file of files.slice(0, Math.max(room, 0))) {
       const id = ++imageIds;
-      setImages((list) => [...list, { id, name: file.name || "Pasted picture" }]);
+      setImages((list) => [...list, { id, name: file.name || "Pasted image" }]);
       sendableImage(file)
         .then(async (blob) => {
           update(id, { url: URL.createObjectURL(blob) });
-          update(id, { path: await invoke<string>("save_attachment", new Uint8Array(await blob.arrayBuffer())) });
+          update(id, { path: await saveImage(blob) });
         })
         .catch((e) => update(id, { error: String(e) }));
     }
@@ -691,7 +747,7 @@ function useImages() {
     setImages((list) => list.filter((i) => i.id !== id));
     setNote(null);
   }
-  // Pictures pasted from the clipboard; text pastes as usual.
+  // Images pasted from the clipboard; text pastes as usual.
   function onPaste(e: ClipboardEvent) {
     const files = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
     if (!files.length) return;
@@ -710,18 +766,18 @@ function useImages() {
   };
 }
 
-// The "Add picture" button and the added pictures, above a message field.
+// The "Add image" button and the added images, above a message field.
 function ImageField({ state, disabled }: { state: ReturnType<typeof useImages>; disabled?: boolean }) {
   const input = useRef<HTMLInputElement>(null);
   return (
     <div className="images">
       {state.images.map((i, n) => (
         <div key={i.id} className="image">
-          {i.url && !i.error ? <img src={i.url} alt={`Picture ${n + 1}: ${i.name}`} /> : <span className="image-empty" role="img" aria-label={`Picture ${n + 1}: ${i.name}`} />}
+          {i.url && !i.error ? <img src={i.url} alt={`Image ${n + 1}: ${i.name}`} /> : <span className="image-empty" role="img" aria-label={`Image ${n + 1}: ${i.name}`} />}
           <span className={i.error ? "error" : "muted"} role={i.error ? "alert" : undefined}>
             {i.error ? `Not added: ${i.error}` : i.path ? "Ready" : "Uploading…"}
           </span>
-          <button type="button" aria-label={`Remove picture ${n + 1}`} disabled={disabled} onClick={() => state.remove(i.id)}>
+          <button type="button" aria-label={`Remove image ${n + 1}`} disabled={disabled} onClick={() => state.remove(i.id)}>
             Remove
           </button>
         </div>
@@ -743,7 +799,7 @@ function ImageField({ state, disabled }: { state: ReturnType<typeof useImages>; 
         }}
       />
       <button type="button" className="close add-image" disabled={disabled || state.images.length >= MAX_IMAGES} onClick={() => input.current?.click()}>
-        Add picture
+        Add image
       </button>
     </div>
   );
@@ -1692,6 +1748,14 @@ const ArtifactIcon = () => (
 const ExternalIcon = () => (
   <Icon>
     <path d="M5 2H2v8h8V7M7 2h3v3M10 2 5.5 6.5" />
+  </Icon>
+);
+
+const ImageIcon = () => (
+  <Icon>
+    <rect x="1.5" y="2" width="9" height="8" rx="1" />
+    <circle cx="4.2" cy="4.7" r="0.9" />
+    <path d="m1.5 9 3-3 2 2 1.5-1.5 2.5 2.5" />
   </Icon>
 );
 
@@ -4594,7 +4658,7 @@ function AskDialog({
     >
       <h2 id="ask-title">{a.title}</h2>
       <p id="ask-note" className="muted">
-        Sent to the Orchestrator of {name}. What you type is saved on this device as you go; added pictures are kept only while this window is open.
+        Sent to the Orchestrator of {name}. What you type is saved on this device as you go; added images are kept only while this window is open.
       </p>
       <ImageField state={pictures} disabled={sending} />
       <textarea

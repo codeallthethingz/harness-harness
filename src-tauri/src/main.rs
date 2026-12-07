@@ -1160,11 +1160,11 @@ async fn read_markdown(app: AppHandle, cwd: String, path: String) -> Result<file
     tauri::async_runtime::spawn_blocking(move || files::read(Path::new(&cwd), &home, &path)).await.map_err(|e| e.to_string())?
 }
 
-/// Saves a picture added to a message at the Mac; the page sends its bytes as the raw body. The phone's comes
+/// Saves an image added to a message at the Mac; the page sends its bytes as the raw body. The phone's comes
 /// through remote.rs `attach`.
 #[tauri::command]
 async fn save_attachment(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("No picture was sent.".into()) };
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("No image was sent.".into()) };
     let bytes = bytes.clone();
     tauri::async_runtime::spawn_blocking(move || attachments::save(&app, &bytes)).await.map_err(|e| e.to_string())?
 }

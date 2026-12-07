@@ -528,7 +528,7 @@ async fn call(State(s): State<Server>, Path(cmd): Path<String>, body: Bytes) -> 
     }
 }
 
-/// `save_attachment` for the phone: the body is the picture's bytes, read only up to `attachments::MAX`, so an
+/// `save_attachment` for the phone: the body is the image's bytes, read only up to `attachments::MAX`, so an
 /// oversized upload is cut off at that size and never held whole in memory or written to disk.
 async fn attach(State(s): State<Server>, body: Result<Bytes, BytesRejection>) -> Response {
     let body = match body {
