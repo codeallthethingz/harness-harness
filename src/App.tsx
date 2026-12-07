@@ -441,7 +441,7 @@ function Setup({ check }: { check: SetupCheck }) {
 type Entry = { key: string; time: string | null } & (
   | { kind: "task" | "message"; from: string | null; text: string }
   | { kind: "text"; text: string }
-  | { kind: "tool"; name: string; arg: string; diff?: Hunk[] }
+  | { kind: "tool"; name: string; arg: string; diff?: Hunk[]; result?: string }
   | { kind: "gap" }
 );
 
@@ -585,6 +585,23 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
   }
 }, (a, b) => a.e.key === b.e.key);
 
+// A research agent's task: the user's question, which the Orchestrator puts first, then the rest of its brief.
+const Question = memo(function Question({ text }: { text: string }) {
+  const m = /\n\s*\n/.exec(text);
+  const brief = m ? text.slice(m.index + m[0].length) : "";
+  return (
+    <div className="log-message">
+      <Markdown text={m ? text.slice(0, m.index) : text} />
+      {brief && (
+        <details>
+          <summary>Full brief</summary>
+          <Markdown text={brief} />
+        </details>
+      )}
+    </div>
+  );
+});
+
 function Time({ iso }: { iso: string }) {
   const d = new Date(iso);
   return (
@@ -629,6 +646,16 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
       clearInterval(timer);
     };
   }, [sessionId, transcript]);
+
+  // A research agent's page is a conversation: its question, its text and the user's messages, and while it
+  // works its latest tool call since then.
+  const research = agent.name.startsWith("research-");
+  let rows = log;
+  let live: Extract<Entry, { kind: "tool" }> | undefined;
+  if (research && log) {
+    rows = log.filter((e, i) => (i === 0 && (e.kind === "task" || e.kind === "message")) || e.kind === "text" || (e.kind === "message" && !e.from));
+    for (const e of log.slice(log.indexOf(rows[rows.length - 1]) + 1)) if (e.kind === "tool") live = e;
+  }
 
   // Follow new lines unless the reader has scrolled up.
   const atBottom = useRef(true);
@@ -699,14 +726,27 @@ function LogView({ sessionId, transcript, agent }: { sessionId: string; transcri
           atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
         }}
       >
-        {log?.length
-          ? log.map((e) => (
+        {rows?.length
+          ? rows.map((e, i) => (
               <div key={e.key} className="log-row">
                 {times && e.time && <Time iso={e.time} />}
-                <LogEntry e={e} />
+                {research && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
               </div>
             ))
           : "No messages yet."}
+        {research && agent.working && (
+          <div className="log-row" aria-live="off">
+            <div className="log-live">
+              <span className="spinner" role="img" aria-label="Working" />
+              {live && (
+                <div className="log-tool">
+                  <span className={`tool-name ${TOOL_FAMILY[live.name] ?? ""}`}>{live.name}</span> {live.arg}
+                  {live.result && <pre>{live.result}</pre>}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
       {agent.pane ? (
         <div className="log-send">
