@@ -82,7 +82,7 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), Turn>) -> HashM
     let records = sessions::list(&home.join(".claude"));
     for p in projects.iter().filter(|p| !p.archived) {
         let Some(tmux) = crate::running_orchestrator(&projects, p) else { continue };
-        let Some(s) = orchestrator_record(&records, &tmux) else { continue };
+        let Some(s) = crate::orchestrator_record(&records, p, &tmux) else { continue };
         let key = (p.id.clone(), s.pid);
         let turn = (s.working, s.asking);
         if let Some(what) = session_event(seen.get(&key).copied(), turn) {
@@ -91,18 +91,6 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), Turn>) -> HashM
         now.insert(key, turn);
     }
     now
-}
-
-// shortcut: a copy of send_task's lookup; call main.rs's shared `orchestrator_record` once it is on main.
-/// The Orchestrator's Claude session in its tmux session `tmux`, as the page finds it: the one named `-orchestrator`,
-/// else any Claude in that tmux session.
-fn orchestrator_record<'a>(records: &'a [sessions::Session], tmux: &str) -> Option<&'a sessions::Session> {
-    let in_session = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(tmux);
-    records
-        .iter()
-        .filter(in_session)
-        .find(|s| s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
-        .or_else(|| records.iter().find(in_session))
 }
 
 /// One pass, taking `PR_PASS`: compares the check state of each pull request marked `involved` in each project
