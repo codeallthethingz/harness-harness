@@ -249,7 +249,11 @@ fn listen(addr: (Ipv4Addr, u16)) -> std::io::Result<std::net::TcpListener> {
 
 /// Runs the Tailscale command-line tool: from the PATH, else from the Tailscale app.
 fn tailscale(args: &[&str]) -> Result<String, String> {
-    let run = |program| std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output();
+    // The Tailscale app's binary starts its GUI instead of answering unless it sees a terminal variable, and an app
+    // started by macOS has none.
+    let run = |program| {
+        std::process::Command::new(program).args(args).env("TERM", "dumb").stdin(std::process::Stdio::null()).output()
+    };
     let out = match run("tailscale") {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => run(TAILSCALE_APP),
         r => r,
