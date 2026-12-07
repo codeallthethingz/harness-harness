@@ -80,6 +80,7 @@ const REMOTE: &[&str] = &[
     "get_settings",
     "save_settings",
     "update_status",
+    "health",
     "check_for_updates",
     "release_history",
     "restart_to_update",
@@ -163,6 +164,11 @@ pub struct Status {
 
 fn read(c: &Connection) -> Result<(bool, String), String> {
     Ok((db::get_setting(c, ON)?.as_deref() == Some("true"), db::get_setting(c, TOKEN)?.unwrap_or_default()))
+}
+
+/// Phone access is switched on but the server is not listening, so the phone cannot connect (the status orb).
+pub fn phone_cut_off(app: &AppHandle) -> bool {
+    with_db(&app.state::<Db>(), read).is_ok_and(|(on, _)| on) && app.state::<Remote>().server.lock().is_ok_and(|s| s.ip.is_none())
 }
 
 /// 128 bits from the OS random source, as hex.
