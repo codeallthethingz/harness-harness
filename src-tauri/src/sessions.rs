@@ -139,7 +139,8 @@ pub fn list(claude: &Path) -> Vec<Session> {
                 s.agents.extend(subagents.unwrap_or_default());
                 let intents = known.entry(id.clone()).or_default();
                 intents.extend(intents_in);
-                s.agents.iter_mut().for_each(|a| a.intent = intents.get(&a.name).cloned());
+                // An in-process sub-agent starts with its meta's description, kept when the transcript tail no longer has its start.
+                s.agents.iter_mut().for_each(|a| a.intent = intents.get(&a.name).cloned().or(a.intent.take()));
                 s.agents.sort_by_key(|a| a.closed);
             }
             s
@@ -459,16 +460,18 @@ fn scan_artifacts(path: &Path, scan: &mut ArtifactScan) {
     }
 }
 
-/// A transcript record as log entries: messages to the agent, its own text and its tool calls.
+/// A transcript record as log entries: messages to the agent (sent or queued), its own text and its tool calls.
 /// Tool results, system reminders and other records give none.
 /// shortcut: relies on Claude Code's private transcript records and tool argument names.
 fn log_lines(v: &Value, results: &HashMap<&str, &Value>) -> Vec<Entry> {
     let uuid = v["uuid"].as_str().unwrap_or_default();
     let time = v["timestamp"].as_str().map(String::from);
     let entry = |key: String, kind: Kind| Entry { key, time: time.clone(), kind };
-    let content = &v["message"]["content"];
+    // A message typed while the agent is working is saved only as a queued_command attachment, never as a user record.
+    let queued = v["type"] == "attachment" && v["attachment"]["type"] == "queued_command";
+    let content = if queued { &v["attachment"]["prompt"] } else { &v["message"]["content"] };
     let blocks = content.as_array().into_iter().flatten();
-    if v["type"] == "user" {
+    if v["type"] == "user" || queued {
         let texts = content.as_str().into_iter().chain(
             blocks.filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()),
         );
@@ -864,7 +867,10 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                 if closed && !is_recent(p, RECENT) && !is_recent(&log, RECENT) {
                     return None;
                 }
-                let name = m["description"].as_str().or(m["agentType"].as_str())?;
+                // Named like the Agent call's `name`, which SendMessage and the intents map use; the description is then its intent.
+                let named = m["name"].as_str().filter(|n| !n.is_empty());
+                let name = named.or(m["description"].as_str()).or(m["agentType"].as_str())?;
+                let intent = named.and(m["description"].as_str()).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
                 let transcript = format!("{id}/subagents/{stem}");
                 Some(Agent {
                     name: name.to_string(),
@@ -876,7 +882,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     worktree: if closed { None } else { worktree_in(&log) },
                     pane: None,
                     cold: None,
-                    intent: None,
+                    intent,
                 })
             })
             .collect(),

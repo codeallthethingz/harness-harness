@@ -97,6 +97,8 @@ const REMOTE: &[&str] = &[
     "dismiss_slack_thread",
     "remove_slack_channel",
     "set_project_account",
+    "set_project_automatic",
+    "set_automatic",
     "set_project_production",
     "account_states",
     "get_collapsed_groups",

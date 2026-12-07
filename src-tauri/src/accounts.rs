@@ -16,8 +16,15 @@ const SECURITY: &str = "/usr/bin/security";
 const NAMES: &str = "claude_accounts";
 /// The main login where an account name is expected (`tmux::Launch`, usage.rs); a name cannot hold `@`.
 pub const MAIN: &str = "@main";
-/// A project's choice that means: the first account in `order` with usage left (see `pick`).
+/// The choice that means: the first account in `order` with usage left (see `pick`).
 pub const AUTO: &str = "@auto";
+
+impl db::Project {
+    /// What `pick` starts its sessions on: Automatic when it is on for the project, else its saved account.
+    pub fn choice(&self) -> Option<&str> {
+        if self.automatic { Some(AUTO) } else { self.account.as_deref() }
+    }
+}
 
 /// Automatic's order: the main login, then the saved accounts as Settings lists them.
 pub fn order(c: &Connection) -> Result<Vec<String>, String> {

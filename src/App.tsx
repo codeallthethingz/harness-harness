@@ -26,8 +26,10 @@ type Project = {
   folders: Folder[];
   // Cloud sessions the app started, each with its folder and tmux session (they may have ended).
   cloud_sessions: Folder[];
-  // The saved Claude account its sessions start under, "@auto" for Automatic; null for the main login.
+  // The saved Claude account its sessions start under while Automatic is off; null for the main login.
   account: string | null;
+  // On Automatic: its own switch in the project menu if flipped, else the one in Settings.
+  automatic: boolean;
   // Its Orchestrator starts with the Production rules; the 💪 on the project heading.
   production: boolean;
   // Its Orchestrator is not running and an earlier conversation of it can be resumed, so Start reads Reconnect.
@@ -48,7 +50,7 @@ const clock = (secs: number) => new Date(secs * 1000).toLocaleTimeString([], { h
 // The faded line under a project's name, short, and the full sentence for its tooltip: its saved account, or on
 // Automatic, the account now and when it moves back.
 function accountTag(project: Project, state: AccountState | undefined): [string, string] | null {
-  if (project.account !== "@auto") return project.account ? [project.account, `On the Claude account ${project.account}`] : null;
+  if (!project.automatic) return project.account ? [project.account, `On the Claude account ${project.account}`] : null;
   if (!state) return null;
   const now = accountLabel(state.current);
   if (state.back_to) {
@@ -3454,6 +3456,8 @@ type Settings = {
   relevant_prs_only: boolean;
   folders_location: string;
   notify_mac: boolean;
+  // Saved at once by set_automatic, not with Save.
+  automatic: boolean;
   default_rules: string;
   production_rules: string;
 };
@@ -3751,6 +3755,18 @@ function PhoneNotifications() {
   );
 }
 
+// Tells the Mac app the user is at this window, so it holds phone notifications back (push.rs). Capture phase, so a
+// terminal or input that stops an event still counts; at most once every 5 seconds. Never on the phone.
+if (!isRemote) {
+  let last = 0;
+  const using = () => {
+    if (Date.now() - last < 5000) return;
+    last = Date.now();
+    invoke("mac_in_use").catch(() => {});
+  };
+  for (const type of ["mousemove", "mousedown", "keydown", "wheel"]) addEventListener(type, using, { capture: true, passive: true });
+}
+
 // Chrome on Android offers installing the page through this event, which can fire before the app has drawn; kept
 // for the welcome dialog's Install button. Cancelled only while that dialog may still show, so it holds Chrome's own
 // install banner back only then.
@@ -3930,8 +3946,34 @@ function ClaudeAccounts() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [automatic, setAutomatic] = useState<boolean | null>(null);
   const reload = () => invoke<string[]>("list_claude_accounts").then(setNames, (e) => setError(String(e)));
   useEffect(() => void (!isRemote && reload()), []);
+  useEffect(() => void invoke<Settings>("get_settings").then((s) => setAutomatic(s.automatic), (e) => setError(String(e))), []);
+
+  const automaticSwitch = (
+    <>
+      <div className="settings-row">
+        <label>
+          <input
+            type="checkbox"
+            aria-describedby="automatic-help"
+            disabled={automatic === null || busy}
+            checked={automatic ?? true}
+            onChange={(e) => {
+              const on = e.target.checked;
+              run(() => invoke("set_automatic", { on }).then(() => setAutomatic(on)));
+            }}
+          />{" "}
+          Automatic
+        </label>
+      </div>
+      <p id="automatic-help" className="muted">
+        Projects run on Main login, then move to the next account below when one reaches its usage limit, and back once
+        it has usage again. A project's menu can turn this on or off for that project alone.
+      </p>
+    </>
+  );
 
   async function run(call: () => Promise<unknown>) {
     setBusy(true);
@@ -3958,6 +4000,8 @@ function ClaudeAccounts() {
     return (
       <div className="accounts">
         <h3>Multiple Claude accounts</h3>
+        {automaticSwitch}
+        {error && <p className="error">{error}</p>}
         <p className="muted">For security reasons, you can only add or remove Claude accounts in Harness on your Mac.</p>
       </div>
     );
@@ -3965,7 +4009,8 @@ function ClaudeAccounts() {
   return (
     <div className="accounts">
       <h3>Multiple Claude accounts</h3>
-      <p className="muted">Each project's sessions run on the account chosen in its settings.</p>
+      {automaticSwitch}
+      <p className="muted">With Automatic off, a project's sessions run on the account chosen in its settings.</p>
       <details className="muted">
         <summary>How to add another Claude account (Pro, Max, Team or Enterprise)</summary>
         <ol>
@@ -4349,9 +4394,9 @@ function Updates() {
               ? `Version ${s.version} is available${isRemote ? " for your Mac" : ""}`
               : "");
   return (
-    <div className="muted version">
+    <div className="muted version" aria-busy={busy}>
       <StatusOrb />
-      <button className="about-open" aria-label={`About Harness ${report.version}`} onClick={() => setAbout(true)}>
+      <button className={`about-open${busy ? " busy" : ""}`} aria-label={`About Harness ${report.version}`} onClick={() => setAbout(true)}>
         Harness {report.version}
       </button>
       {about && <AboutDialog version={report.version} onClose={() => setAbout(false)} />}
@@ -4548,7 +4593,7 @@ function PairingCode({ link }: { link: string }) {
   );
 }
 
-// `account` is "" for the main login, "@auto" for Automatic; `accounts` are the saved names to choose from.
+// `account` is "" for the main login; `accounts` are the saved names to choose from.
 type ProjectSettings = { instructions: string; account: string; accounts: string[] };
 
 // The prompt that asks an Orchestrator to move a project's instructions into its repository's CLAUDE.md.
@@ -4677,7 +4722,6 @@ function ProjectSettingsDialog({
                 value={settings?.account ?? ""}
                 onChange={(e) => settings && setSettings({ ...settings, account: e.target.value })}
               >
-                <option value="@auto">Automatic</option>
                 <option value="">Main login</option>
                 {settings?.accounts.map((a) => (
                   <option key={a} value={a}>
@@ -4688,9 +4732,7 @@ function ProjectSettingsDialog({
             </label>
           </div>
           <p id="account-help" className="muted">
-            Automatic uses Main login, then the accounts added in Settings in the order listed there: when the account in
-            use reaches its usage limit, the Orchestrator moves to the next one and carries on, and it moves back once the
-            earlier account has usage again. When saving changes the account a running Orchestrator is on, it restarts on
+            Used while Automatic is off for this project (switch it in the project's menu). When saving changes the account a running Orchestrator is on, it restarts on
             the new one in the same conversation; other sessions of the project pick it up when they next start. Sessions on an added account
             cannot use Remote Control or the claude.ai connectors.
           </p>
@@ -5343,6 +5385,7 @@ function ProjectRow({
   sessionsFetches,
   sessionsBusy,
   onToggleClosed,
+  onToggleAutomatic,
   productionQuality,
   accountTag,
   view,
@@ -5376,6 +5419,7 @@ function ProjectRow({
   sessionsFetches: number;
   sessionsBusy: boolean;
   onToggleClosed: () => void;
+  onToggleAutomatic: () => void;
   productionQuality: boolean;
   // Short text and tooltip; see accountTag.
   accountTag: [string, string] | null;
@@ -5680,6 +5724,19 @@ function ProjectRow({
               }}
             >
               Show recently closed agents
+              <span className="switch" aria-hidden="true" />
+            </button>
+            <button
+              role="menuitemcheckbox"
+              aria-checked={project.automatic}
+              tabIndex={-1}
+              title="Move to the next Claude account when one reaches its usage limit"
+              onClick={(e) => {
+                onToggleAutomatic();
+                e.currentTarget.focus();
+              }}
+            >
+              Automatic
               <span className="switch" aria-hidden="true" />
             </button>
           </div>
@@ -6700,6 +6757,12 @@ export default function App() {
               sessionsFetches={sessionsFetches}
               sessionsBusy={sessionsBusy}
               onToggleClosed={() => toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, p.id)}
+              onToggleAutomatic={() =>
+                invoke("set_project_automatic", { id: p.id, on: !p.automatic }).then(
+                  () => Promise.all([load(), loadTmux()]),
+                  (e) => setLoadError(String(e)),
+                )
+              }
               productionQuality={p.production}
               accountTag={accountTag(p, accountStates.find((a) => a.id === p.id))}
             />
