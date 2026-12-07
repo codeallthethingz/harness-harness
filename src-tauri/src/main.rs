@@ -12,6 +12,7 @@ mod remote;
 mod sessions;
 mod setup;
 mod shell_path;
+mod slack;
 mod terminal;
 mod tmux;
 mod tools;
@@ -482,6 +483,54 @@ fn add_claude_account(db: State<Db>, name: String, token: String) -> Result<(), 
 #[tauri::command]
 fn remove_claude_account(db: State<Db>, name: String) -> Result<(), String> {
     with_db(&db, |c| accounts::remove(c, &name))
+}
+
+/// Whether a Slack token is saved; never the token. Desktop window only: not in remote.rs's `REMOTE`.
+#[tauri::command]
+fn slack_token_status() -> bool {
+    slack::has_token()
+}
+
+/// Saves the Slack token in the Keychain. Desktop window only: not in remote.rs's `REMOTE`.
+#[tauri::command]
+fn save_slack_token(db: State<Db>, token: String) -> Result<(), String> {
+    with_db(&db, |c| slack::save_token(c, &token))
+}
+
+/// Desktop window only: not in remote.rs's `REMOTE`.
+#[tauri::command]
+fn remove_slack_token() -> Result<(), String> {
+    slack::remove_token()
+}
+
+/// The project's Slack threads and channels, from memory: asks Slack nothing.
+#[tauri::command]
+fn slack_threads(db: State<Db>, project: String) -> Result<slack::List, String> {
+    with_db(&db, |c| slack::list(c, &project))
+}
+
+/// One Slack thread, read from Slack now; off the main thread.
+#[tauri::command]
+async fn slack_thread(channel: String, ts: String) -> Result<slack::Thread, String> {
+    tauri::async_runtime::spawn_blocking(move || slack::thread(&channel, &ts)).await.map_err(|e| e.to_string())?
+}
+
+/// `after`: a reply just sent, so the thread stays hidden until a reply newer than it.
+#[tauri::command]
+fn dismiss_slack_thread(db: State<Db>, channel: String, ts: String, after: Option<String>) -> Result<(), String> {
+    with_db(&db, |c| slack::dismiss(c, &channel, &ts, after.as_deref()))
+}
+
+#[tauri::command]
+fn remove_slack_channel(db: State<Db>, project: String, channel: String) -> Result<(), String> {
+    with_db(&db, |c| db::remove_slack_channel(c, &project, &channel))
+}
+
+/// Posts a reply as the user; returns its timestamp. Desktop window only: not in remote.rs's `REMOTE`, and not a tool
+/// in tools.rs, so neither the phone nor a Claude session can post to Slack.
+#[tauri::command]
+async fn send_slack_reply(channel: String, ts: String, text: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || slack::reply(&channel, &ts, &text)).await.map_err(|e| e.to_string())?
 }
 
 /// Puts the project on the main login (`account` empty), Automatic (`accounts::AUTO`) or a saved account, and if its
@@ -1421,6 +1470,14 @@ fn main() {
             list_claude_accounts,
             add_claude_account,
             remove_claude_account,
+            slack_token_status,
+            save_slack_token,
+            remove_slack_token,
+            slack_threads,
+            slack_thread,
+            dismiss_slack_thread,
+            remove_slack_channel,
+            send_slack_reply,
             set_project_account,
             set_project_production,
             send_task,

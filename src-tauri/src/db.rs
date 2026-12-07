@@ -1,6 +1,7 @@
 //! All database access. Plain functions over a `rusqlite::Connection`, no Tauri,
 //! so a later daemon can use this module directly.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -90,6 +91,21 @@ const MIGRATIONS: &[&str] = &[
     );",
     // A random id the phone's browser keeps, so a phone that subscribes again replaces its own row.
     "ALTER TABLE push_subscriptions ADD COLUMN device TEXT;",
+    // The Slack channels watched for a project; a removed one stays, so it is never added again.
+    "CREATE TABLE slack_channels (
+        project_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        removed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project_id, channel_id)
+    );
+    CREATE TABLE slack_dismissed (
+        channel_id TEXT NOT NULL,
+        thread_ts TEXT NOT NULL,
+        latest_reply TEXT NOT NULL,
+        PRIMARY KEY (channel_id, thread_ts)
+    );",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
@@ -191,10 +207,10 @@ pub fn production_key(id: &str) -> String {
 pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
     // Unchecked because the shared connection is only ever borrowed immutably.
     let tx = conn.unchecked_transaction().map_err(err)?;
-    for table in ["project_sessions", "project_folders", "project_cloud_sessions"] {
+    for table in ["project_sessions", "project_folders", "project_cloud_sessions", "slack_channels"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id]).map_err(err)?;
     }
-    for key in [instructions_key(id), account_key(id), production_key(id)] {
+    for key in [instructions_key(id), account_key(id), production_key(id), slack_discovered_key(id)] {
         tx.execute("DELETE FROM settings WHERE key = ?1", [key]).map_err(err)?;
     }
     if tx.execute("DELETE FROM projects WHERE id = ?1", [id]).map_err(err)? == 0 {
@@ -410,6 +426,75 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         reconnect: false,
         usage: None,
     })
+}
+
+/// The settings key holding when a project's Slack channels were last looked for, in Unix seconds.
+pub fn slack_discovered_key(id: &str) -> String {
+    format!("slack_discovered:{id}")
+}
+
+/// Makes every project's Slack channels be looked for again on the next pass.
+pub fn clear_slack_discovered(conn: &Connection) -> Result<(), String> {
+    conn.execute("DELETE FROM settings WHERE key LIKE 'slack_discovered:%'", []).map(drop).map_err(err)
+}
+
+#[derive(Serialize)]
+pub struct SlackChannel {
+    pub id: String,
+    pub name: String,
+    pub reason: String,
+    pub removed: bool,
+}
+
+/// A project's Slack channels, removed ones included.
+pub fn slack_channels(conn: &Connection, project: &str) -> Result<Vec<SlackChannel>, String> {
+    let mut stmt = conn
+        .prepare("SELECT channel_id, name, reason, removed FROM slack_channels WHERE project_id = ?1 ORDER BY name")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([project], |r| Ok(SlackChannel { id: r.get(0)?, name: r.get(1)?, reason: r.get(2)?, removed: r.get(3)? }))
+        .map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
+}
+
+/// Adds a channel to a project's; one already there, removed or not, is left as it is.
+pub fn add_slack_channel(conn: &Connection, project: &str, channel: &str, name: &str, reason: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO slack_channels (project_id, channel_id, name, reason) VALUES (?1, ?2, ?3, ?4)",
+        params![project, channel, name, reason],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
+pub fn remove_slack_channel(conn: &Connection, project: &str, channel: &str) -> Result<(), String> {
+    conn.execute("UPDATE slack_channels SET removed = 1 WHERE project_id = ?1 AND channel_id = ?2", params![project, channel])
+        .map(drop)
+        .map_err(err)
+}
+
+/// The channels any project watches and has not removed.
+pub fn monitored_slack_channels(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare("SELECT DISTINCT channel_id FROM slack_channels WHERE removed = 0").map_err(err)?;
+    let rows = stmt.query_map([], |r| r.get(0)).map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
+}
+
+/// Dismissed threads: (channel, thread ts) → the newest reply seen when dismissed.
+pub fn slack_dismissed(conn: &Connection) -> Result<HashMap<(String, String), String>, String> {
+    let mut stmt = conn.prepare("SELECT channel_id, thread_ts, latest_reply FROM slack_dismissed").map_err(err)?;
+    let rows = stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?))).map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
+}
+
+pub fn dismiss_slack_thread(conn: &Connection, channel: &str, ts: &str, latest: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO slack_dismissed (channel_id, thread_ts, latest_reply) VALUES (?1, ?2, ?3)
+         ON CONFLICT (channel_id, thread_ts) DO UPDATE SET latest_reply = ?3",
+        params![channel, ts, latest],
+    )
+    .map(drop)
+    .map_err(err)
 }
 
 fn err(e: rusqlite::Error) -> String {

@@ -36,8 +36,9 @@ fn mac(app: &AppHandle, title: &str, body: &str) {
 /// How often each repository's pull requests are read: one `gh pr list` costs 4 of GitHub's 5,000 GraphQL points an hour.
 const PR_PASS: Duration = Duration::from_secs(5 * 60);
 
-/// Starts the two loops, each on its own thread: sessions every 5 seconds, pull requests every `PR_PASS`.
+/// Starts the loops, each on its own thread: sessions every 5 seconds, pull requests every `PR_PASS`, and Slack's.
 pub fn watch(app: AppHandle) {
+    crate::slack::watch(app.clone());
     let a = app.clone();
     std::thread::spawn(move || {
         let mut seen = HashMap::new();
@@ -156,7 +157,7 @@ fn pull_requests(folder: &str) -> Result<serde_json::Value, String> {
 }
 
 /// The folder's `origin` remote URL; None when it is not a git repository or has no `origin`.
-fn origin(folder: &str) -> Option<String> {
+pub(crate) fn origin(folder: &str) -> Option<String> {
     let out = Command::new("git").args(["remote", "get-url", "origin"]).current_dir(folder).stdin(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
