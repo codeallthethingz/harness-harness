@@ -1688,8 +1688,8 @@ function AgentLine({
       ))}
       <span className="label">
         {name}
-        {/* A closed sub-agent's intent is stale, and its dimmed row would make the grey line unreadable. */}
-        {intent && !closed && (
+        {/* An idle or closed sub-agent's intent is stale, so the grey line shows only while it works. */}
+        {intent && working && !closed && (
           <span className="intent" title={intent}>
             {intent}
           </span>
