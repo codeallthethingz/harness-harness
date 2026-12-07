@@ -934,7 +934,7 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
   );
 });
 
-// A pull request's diff, one column, refreshed every 15 seconds (5 while waiting to merge), with a
+// A pull request's diff, one column, refreshed every 30 seconds (5 while waiting to merge), with a
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 // `cwd` is its repository's folder; `to` is the session that gets requests and the merge notice;
 // `multi` names the repository wherever the number is shown, for a project with several folders.
@@ -944,7 +944,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
   // Bumped to reload the pull request at once.
   const [reload, setReload] = useState(0);
-  const [pr] = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 15000, number, undefined, reload);
+  const [pr] = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 30000, number, undefined, reload);
   const diff = pr !== null && typeof pr === "object" ? pr.diff : "";
   // Keyed on the text, so a refresh that changed nothing keeps the same files and draws nothing new.
   const files = useMemo(() => parseDiff(diff), [diff]);
@@ -2020,10 +2020,9 @@ function SessionPanel({
     const r = repos[cwd];
     return typeof r === "string" ? [`${pre(cwd)}${r}`] : [];
   });
-  // shortcut: one GitHub API call per folder of an open panel every 5 s (~720/hour each of gh's
-  // 5000/hour limit); if that ever matters, use a longer interval or webhooks. The checks rollup makes
-  // each answer larger (every check of every open pull request) and slower in busy repositories, not
-  // more calls. The cached lists show at once; fresh fetches start on every opening and then every 5 s.
+  // Asked of the Mac every 5 s per folder; the Mac calls GitHub at most every 30 s per repository and
+  // shares that answer with the phone, so the list can be up to 30 s old. The cached lists show at
+  // once; fetches start on every opening and then every 5 s.
   const loaded = cwds.filter((cwd) => prCache.has(cwd));
   // shortcut: one folder's pull requests after another's, in folder order; sort by date if the first five should mix them.
   const prs: FolderPr[] | undefined = loaded.length ? loaded.flatMap((cwd) => prCache.get(cwd)!.map((p) => ({ ...p, cwd }))) : undefined;
@@ -2214,9 +2213,13 @@ function SessionPanel({
             {repoErrors.map((e) => (
               <p key={e} className="muted">{e}</p>
             ))}
-            {repoList.length > 0 && Object.entries(prsErrors).map(([cwd, e]) => (
-              <p key={cwd} className="muted">{`${pre(cwd)}${e}`}</p>
-            ))}
+            {/* A message every folder gives (GitHub's hourly limit) shows once, without a folder name. */}
+            {repoList.length > 0 &&
+              Object.entries(prsErrors)
+                .filter(([cwd, e]) => Object.entries(prsErrors).find(([, f]) => f === e)![0] === cwd)
+                .map(([cwd, e]) => (
+                  <p key={cwd} className="muted">{`${Object.values(prsErrors).filter((f) => f === e).length > 1 ? "" : pre(cwd)}${e}`}</p>
+                ))}
             {repoList.length > 0 && shownPrs && visiblePrs && (
               <ul>
                 {visiblePrs.flatMap((p, i) => [
