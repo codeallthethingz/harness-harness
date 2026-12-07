@@ -1577,6 +1577,10 @@ li.muted,
   min-height: 28px;
 }
 
+.settings-row .orb {
+  vertical-align: middle;
+}
+
 .accounts-confirm {
   display: flex;
   gap: 8px;
