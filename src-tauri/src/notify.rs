@@ -114,7 +114,8 @@ fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<(String, u64), String
     let gap = PR_PASS / repos.len().max(1) as u32;
     for (repo, folder, name) in &repos {
         match pull_requests(folder) {
-            Err(e) if e.to_lowercase().contains("rate limit") => break,
+            // git.rs's sentence while GitHub's limit for this login is used up.
+            Err(e) if e.contains("hourly limit") => break,
             Err(_) => {}
             Ok(prs) => {
                 for pr in prs.as_array().into_iter().flatten().filter(|pr| pr["involved"] == true) {
@@ -131,10 +132,9 @@ fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<(String, u64), String
     std::thread::sleep(PR_PASS.saturating_sub(start.elapsed()));
 }
 
-/// The repository's open pull requests, as `git::pull_requests` gives them.
-// shortcut: one gh call per repository per pass; read the shared per-repository cache instead once it is on main.
+/// The repository's open pull requests from the shared cache, at most one pass old.
 fn pull_requests(folder: &str) -> Result<serde_json::Value, String> {
-    git::pull_requests(Path::new(folder))
+    git::pull_requests_within(Path::new(folder), PR_PASS)
 }
 
 /// The folder's `origin` remote URL; None when it is not a git repository or has no `origin`.
