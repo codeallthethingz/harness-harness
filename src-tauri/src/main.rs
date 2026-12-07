@@ -5,6 +5,7 @@ mod accounts;
 mod db;
 mod files;
 mod git;
+mod notify;
 mod remote;
 mod sessions;
 mod setup;
@@ -208,6 +209,7 @@ struct Settings {
     model: String,
     relevant_prs_only: bool,
     folders_location: String,
+    notify_mac: bool,
     default_rules: &'static str,
     production_rules: &'static str,
 }
@@ -220,6 +222,8 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         // Never saved: on.
         relevant_prs_only: db::get_setting(c, "relevant_prs_only")?.as_deref() != Some("false"),
         folders_location: folders_location(c)?,
+        // Never saved: on.
+        notify_mac: db::get_setting(c, notify::MAC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
         production_rules: tmux::PRODUCTION_RULES,
     })
@@ -238,6 +242,7 @@ fn save_settings(
     model: String,
     relevant_prs_only: bool,
     folders_location: String,
+    notify_mac: bool,
 ) -> Result<(), String> {
     if !model.is_empty() && !tmux::MODELS.contains(&model.as_str()) {
         return Err(format!("Unknown model {model}."));
@@ -247,7 +252,8 @@ fn save_settings(
         db::set_setting(c, "rules", &rules)?;
         db::set_setting(c, "model", &model)?;
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
-        db::set_setting(c, "folders_location", &folders_location)
+        db::set_setting(c, "folders_location", &folders_location)?;
+        db::set_setting(c, notify::MAC, &notify_mac.to_string())
     })
 }
 
@@ -1232,6 +1238,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -1255,6 +1262,7 @@ fn main() {
             app.manage(update::Updates::default());
             update::start(app.handle().clone());
             watch_accounts(app.handle().clone());
+            notify::watch(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
