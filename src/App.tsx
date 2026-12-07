@@ -4179,10 +4179,7 @@ function PairPhoneDialog({ onClose }: { onClose: () => void }) {
   return (
     <dialog ref={dialog} className="connect pair" aria-labelledby="pair-title" onClose={onClose}>
       <h2 id="pair-title">Pair phone</h2>
-      <p>
-        Use Harness from your phone. The phone and this Mac must both be signed in to the same Tailscale network, with
-        Tailscale switched on.
-      </p>
+      <p>Use Harness from your phone. Both need Tailscale on, signed in to the same network.</p>
       {status && !status.on && (
         <div className="pair-main">
           <button className="primary" onClick={() => run(invoke<RemoteStatus>("set_remote_access", { on: true }))}>
@@ -4193,26 +4190,29 @@ function PairPhoneDialog({ onClose }: { onClose: () => void }) {
       {status?.on &&
         (url ? (
           <div className="pair-main">
-            <p>Scan this code with the phone's camera.</p>
             <PairingCode link={`${url}#${status.token}`} />
-            <p>
-              Or open <strong>{url}</strong> on the phone and enter the pairing token below.
-            </p>
-            {status.https_url ? (
-              <p className="muted">
-                To keep Harness on an Android phone's home screen, open this address in Chrome on the phone, then choose
-                Install app from Chrome's menu.
+            <div>
+              <p>Scan with the phone's camera, or open this on the phone:</p>
+              <p>
+                <strong>{url}</strong>
               </p>
-            ) : (
-              <p className="muted" role="status">
-                This address cannot be installed as an app on the phone, because it is not HTTPS. {status.https_error}
+              <p>
+                and enter the pairing token: <code>{status.token}</code>
               </p>
-            )}
+              {status.https_url ? (
+                <p className="muted">
+                  Android: to keep it on the home screen, open the address in Chrome and choose Install app from the menu.
+                </p>
+              ) : (
+                <p className="muted" role="status">
+                  Not HTTPS, so it cannot be installed as an app on the phone. {status.https_error}
+                </p>
+              )}
+            </div>
           </div>
         ) : (
           <p className="error" role="status">
-            {status.error ??
-              "Tailscale is not running on this Mac, so your phone cannot connect. Start Tailscale; this updates within a few seconds."}
+            {status.error ?? "Tailscale is not running on this Mac, so the phone cannot connect. Start it; this updates within seconds."}
           </p>
         ))}
       {error && <p className="error">{error}</p>}
@@ -4233,21 +4233,18 @@ function PairPhoneDialog({ onClose }: { onClose: () => void }) {
           </div>
         )}
         <p id="phone-help" className="muted">
-          Your phone's browser can then do everything this window does, including typing into terminals. Only devices
-          on your Tailscale network can reach it, and only after entering the pairing token. This applies at once.
+          The phone's browser can then do all this window does, including typing into terminals. Only devices on your
+          Tailscale network that enter the pairing token can reach it. Applies at once.
         </p>
         {status?.on && url && (
           <>
-            <p className="muted">
-              Pairing token: <code>{status.token}</code>
-            </p>
             <div className="settings-row">
               <button className="close" onClick={() => run(invoke<RemoteStatus>("new_remote_token"))}>
                 Make a new token
               </button>
               <span className="muted">
-                Anyone who sees or photographs this code or token can pair a phone. A new token cuts off phones paired
-                with the old one and stops their notifications.
+                Anyone who sees or photographs the code or token can pair a phone. A new token unpairs phones using the old
+                one and stops their notifications.
               </span>
             </div>
             <h3>Phones getting notifications</h3>
@@ -4269,7 +4266,7 @@ function PairPhoneDialog({ onClose }: { onClose: () => void }) {
                 ))}
               </ul>
             ) : (
-              <p className="muted">None. On the phone, open Settings in Harness and tap Turn on notifications.</p>
+              <p className="muted">None. On the phone, in Harness: Settings, then Turn on notifications.</p>
             )}
             {import.meta.env.DEV && (
               <p className="muted">
@@ -4301,8 +4298,8 @@ function PairingCode({ link }: { link: string }) {
     for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) path += `M${c + 4} ${r + 4}h1v1h-1z`;
     return { size: n + 8, path }; // 4 modules of quiet zone on each side
   }, [link]);
-  // A whole number of CSS pixels per module keeps the edges sharp: about 240 to 290 px for this link's length.
-  const px = size * Math.ceil(240 / size);
+  // A whole number of CSS pixels per module keeps the edges sharp: about 160 to 200 px for this link's length.
+  const px = size * Math.max(3, Math.round(170 / size));
   return (
     <svg className="pairing-code" role="img" aria-label="QR code for pairing your phone" width={px} height={px} viewBox={`0 0 ${size} ${size}`} shapeRendering="crispEdges">
       <rect width={size} height={size} fill="#fff" />
