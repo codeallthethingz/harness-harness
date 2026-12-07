@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE } from "./transport";
 import { copyText } from "./clipboard";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
@@ -283,6 +283,27 @@ function SessionTerminal({
   link.current = onLink;
   const term = useRef<Terminal | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [imageNote, setImageNote] = useState<{ text: string; error?: true } | null>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+
+  // Images from "Add image" or pasted at the Mac: each is saved on the Mac and its path pasted into the terminal,
+  // followed by a space and no Enter, so the user goes on typing and sends it.
+  async function addImages(files: File[]) {
+    for (const [n, file] of files.entries()) {
+      const name = file.name || "the pasted image";
+      setImageNote({ text: `Uploading ${name}${files.length > 1 ? ` (${n + 1} of ${files.length})` : ""}…` });
+      try {
+        const path = await saveImage(await sendableImage(file));
+        term.current?.paste(path);
+        term.current?.input(" ");
+        setImageNote({ text: `Added ${name}; send your message to include it.` });
+      } catch (e) {
+        return setImageNote({ text: `Not added: ${name}: ${String(e)}`, error: true });
+      }
+    }
+  }
+  const addRef = useRef(addImages);
+  addRef.current = addImages;
 
   useEffect(() => {
     const { term: t, dispose } = mountTerminal(el.current!, (url) => link.current(url));
@@ -313,7 +334,18 @@ function SessionTerminal({
     );
     const data = t.onData((d) => invoke("write_terminal", { id, data: d }).catch(fail));
     const resize = t.onResize(({ rows, cols }) => invoke("resize_terminal", { id, rows, cols }).catch(() => {}));
+    // Before xterm's own paste handler, which would paste only the clipboard's text.
+    const onPaste = (e: globalThis.ClipboardEvent) => {
+      const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith("image/"));
+      if (!files.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      addRef.current(files);
+    };
+    el.current!.addEventListener("paste", onPaste, true);
+    const host = el.current!;
     return () => {
+      host.removeEventListener("paste", onPaste, true);
       live = false;
       data.dispose();
       resize.dispose();
@@ -337,13 +369,35 @@ function SessionTerminal({
     <div className="pane" hidden={!shown}>
       {error && <p className="error">{error}</p>}
       <div ref={el} className="term" />
+      {imageNote && (
+        <p className={`term-note ${imageNote.error ? "error" : "muted"}`} role={imageNote.error ? "alert" : "status"}>
+          {imageNote.text}
+        </p>
+      )}
       <div className="keybar" role="toolbar" aria-label="Terminal keys">
-        {KEY_BAR.map(([label, name, bytes, kind]) => (
+        {KEY_BAR.map(([label, name, bytes, kind], i) => [
+          // Away from Esc and Ctrl+C, so a missed tap cannot interrupt Claude.
+          i === 3 && (
+            <button key="image" aria-label="Add image" title="Add image" onClick={() => imageInput.current?.click()}>
+              <ImageIcon />
+            </button>
+          ),
           // Mousedown would move focus off the terminal and close the on-screen keyboard.
           <button key={name} className={kind} aria-label={name} onMouseDown={(e) => e.preventDefault()} onClick={() => press(bytes)}>
             {label}
-          </button>
-        ))}
+          </button>,
+        ])}
+        <input
+          ref={imageInput}
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+          onChange={(e) => {
+            addImages([...(e.target.files ?? [])].slice(0, MAX_IMAGES));
+            e.target.value = "";
+          }}
+        />
       </div>
     </div>
   );
@@ -630,12 +684,134 @@ const touch = matchMedia("(pointer: coarse)").matches;
 // `assistant`: the Assistant's page (see AssistantView), a conversation with these parts; the field stays while it has no pane.
 type AssistantParts = { intro: ReactNode; notice: ReactNode; bar: ReactNode };
 
+// Images added to a message (ImageField): each is saved on the Mac as soon as it is added (attachments.rs), and
+// the message ends with the saved files' paths, one per line, which Claude Code reads as images.
+const MAX_IMAGE = 10 * 1024 * 1024;
+const MAX_IMAGES = 6;
+// What Claude Code reads; anything else that the browser can show (HEIC from an iPhone) is redrawn as JPEG.
+const SENDABLE = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+// A redrawn image's longest side; Claude scales larger images down to about this anyway.
+const MAX_SIDE = 2048;
+type Image = { id: number; name: string; url?: string; path?: string; error?: string };
+let imageIds = 0;
+
+const withImages = (text: string, images: Image[]) =>
+  [text, ...images.flatMap((i) => (i.path ? [i.path] : []))].filter(Boolean).join("\n\n");
+
+const saveImage = async (blob: Blob) => invoke<string>("save_attachment", new Uint8Array(await blob.arrayBuffer()));
+
+async function sendableImage(file: File): Promise<Blob> {
+  if (SENDABLE.includes(file.type) && file.size <= MAX_IMAGE) return file;
+  if (file.type && !file.type.startsWith("image/")) throw "This file is not an image. Add a PNG, JPEG, GIF, WebP or HEIC image.";
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode().catch(() => {
+      throw file.size > MAX_IMAGE ? "This image is larger than 10 MB." : "This image's format cannot be read here. Add a PNG, JPEG, GIF or WebP image.";
+    });
+    const scale = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.85));
+    if (!blob || blob.size > MAX_IMAGE) throw "This image is larger than 10 MB.";
+    return blob;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function useImages() {
+  const [images, setImages] = useState<Image[]>([]);
+  const [note, setNote] = useState<string | null>(null);
+  const update = (id: number, change: Partial<Image>) => setImages((list) => list.map((i) => (i.id === id ? { ...i, ...change } : i)));
+  function add(files: File[]) {
+    const room = MAX_IMAGES - images.length;
+    setNote(files.length > room ? `A message can carry at most ${MAX_IMAGES} images${room > 0 ? `; only the first ${room} were added` : ""}.` : null);
+    for (const file of files.slice(0, Math.max(room, 0))) {
+      const id = ++imageIds;
+      setImages((list) => [...list, { id, name: file.name || "Pasted image" }]);
+      sendableImage(file)
+        .then(async (blob) => {
+          update(id, { url: URL.createObjectURL(blob) });
+          update(id, { path: await saveImage(blob) });
+        })
+        .catch((e) => update(id, { error: String(e) }));
+    }
+  }
+  function remove(id: number) {
+    const url = images.find((i) => i.id === id)?.url;
+    if (url) URL.revokeObjectURL(url);
+    setImages((list) => list.filter((i) => i.id !== id));
+    setNote(null);
+  }
+  // Images pasted from the clipboard; text pastes as usual.
+  function onPaste(e: ClipboardEvent) {
+    const files = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
+    if (!files.length) return;
+    e.preventDefault();
+    add(files);
+  }
+  return {
+    images,
+    note,
+    add,
+    remove,
+    onPaste,
+    uploading: images.some((i) => !i.path && !i.error),
+    ready: images.some((i) => i.path),
+    clear: () => (images.forEach((i) => i.url && URL.revokeObjectURL(i.url)), setImages([]), setNote(null)),
+  };
+}
+
+// The "Add image" button and the added images, above a message field.
+function ImageField({ state, disabled }: { state: ReturnType<typeof useImages>; disabled?: boolean }) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <div className="images">
+      {state.images.map((i, n) => (
+        <div key={i.id} className="image">
+          {i.url && !i.error ? <img src={i.url} alt={`Image ${n + 1}: ${i.name}`} /> : <span className="image-empty" role="img" aria-label={`Image ${n + 1}: ${i.name}`} />}
+          <span className={i.error ? "error" : "muted"} role={i.error ? "alert" : undefined}>
+            {i.error ? `Not added: ${i.error}` : i.path ? "Ready" : "Uploading…"}
+          </span>
+          <button type="button" aria-label={`Remove image ${n + 1}`} disabled={disabled} onClick={() => state.remove(i.id)}>
+            Remove
+          </button>
+        </div>
+      ))}
+      {state.note && (
+        <p className="error" role="alert">
+          {state.note}
+        </p>
+      )}
+      <input
+        ref={input}
+        type="file"
+        accept="image/*"
+        multiple
+        hidden
+        onChange={(e) => {
+          state.add([...(e.target.files ?? [])]);
+          e.target.value = "";
+        }}
+      />
+      <button type="button" className="close add-image" disabled={disabled || state.images.length >= MAX_IMAGES} onClick={() => input.current?.click()}>
+        Add image
+      </button>
+    </div>
+  );
+}
+
 function LogView({ sessionId, transcript, agent, assistant }: { sessionId: string; transcript: string; agent: Agent; assistant?: AssistantParts }) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const pictures = useImages();
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // shortcut: same localStorage store as showClosed.
@@ -701,7 +877,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
 
   async function send() {
     const pane = agent.pane;
-    if (!pane || !text.trim() || sending) return;
+    if (!pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending) return;
     setSending(true);
     setSendError(null);
     try {
@@ -709,8 +885,9 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
       if (await invoke<boolean>("pane_prompting", { pane }))
         setSendError(`Not sent: ${who} is asking a question or for permission in its terminal. Answer it there, then send again. Your text is kept.`);
       else if (await confirmCold(pane)) {
-        await invoke("send_to_pane", { pane, text });
+        await invoke("send_to_pane", { pane, text: withImages(text, pictures.images) });
         setText("");
+        pictures.clear();
       }
     } catch (e) {
       setSendError(`Not sent: ${String(e)} Your text is kept.`);
@@ -779,6 +956,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
               {sendError}
             </p>
           )}
+          <ImageField state={pictures} disabled={sending} />
           <div className="log-send-row">
             <textarea
               ref={box}
@@ -793,6 +971,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
               autoCorrect="on"
               autoCapitalize="sentences"
               onChange={(e) => setText(e.target.value)}
+              onPaste={pictures.onPaste}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
@@ -800,8 +979,8 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
                 }
               }}
             />
-            <button className="close" disabled={!agent.pane || !text.trim() || sending} onClick={send}>
-              {sending ? "Sending…" : "Send"}
+            <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
+              {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
             </button>
           </div>
         </div>
@@ -1569,6 +1748,14 @@ const ArtifactIcon = () => (
 const ExternalIcon = () => (
   <Icon>
     <path d="M5 2H2v8h8V7M7 2h3v3M10 2 5.5 6.5" />
+  </Icon>
+);
+
+const ImageIcon = () => (
+  <Icon>
+    <rect x="1.5" y="2" width="9" height="8" rx="1" />
+    <circle cx="4.2" cy="4.7" r="0.9" />
+    <path d="m1.5 9 3-3 2 2 1.5-1.5 2.5 2.5" />
   </Icon>
 );
 
@@ -4587,6 +4774,8 @@ function AskDialog({
   const busy = useRef(false);
   const a = ASKS[kind];
   const message = text.trim();
+  const pictures = useImages();
+  const canSend = (!!message || pictures.ready) && !pictures.uploading;
 
   // While the phone's "Can't connect" screen covers the app it takes the focus; the box had it before.
   const remember = (focused = document.activeElement === box.current || !connection.reachable() && !!readAskOpen()?.focused) => {
@@ -4611,12 +4800,12 @@ function AskDialog({
   const onSelection = () => document.activeElement === box.current && remember();
 
   async function send() {
-    if (!message || busy.current) return;
+    if (!canSend || busy.current) return;
     busy.current = true;
     setSending(true);
     setError(null);
     try {
-      await onSend(message);
+      await onSend(withImages(message, pictures.images));
       dialog.current?.close();
     } catch (e) {
       setError(`Not sent: ${String(e)} Your text is kept.`);
@@ -4642,8 +4831,9 @@ function AskDialog({
     >
       <h2 id="ask-title">{a.title}</h2>
       <p id="ask-note" className="muted">
-        Sent to the Orchestrator of {name}. What you type is saved on this device as you go.
+        Sent to the Orchestrator of {name}. What you type is saved on this device as you go; added images are kept only while this window is open.
       </p>
+      <ImageField state={pictures} disabled={sending} />
       <textarea
         ref={box}
         aria-labelledby="ask-title"
@@ -4659,6 +4849,7 @@ function AskDialog({
           saveDraft(project, kind, e.target.value);
           remember();
         }}
+        onPaste={pictures.onPaste}
         onScroll={() => remember()}
         onFocus={() => remember()}
         onBlur={() => remember()}
@@ -4685,8 +4876,8 @@ function AskDialog({
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button className="close" disabled={!message || sending} onClick={send}>
-          {sending ? "Sending…" : "Send"}
+        <button className="close" disabled={!canSend || sending} onClick={send}>
+          {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
         </button>
       </div>
     </dialog>
@@ -5339,6 +5530,9 @@ export default function App() {
   // The phone layout's drawer. Opening it pushes a history entry, so the phone's Back pops it and closing pops it too.
   // It starts open when there is no session to show, so the phone does not open on an empty screen.
   const [navOpen, setNavOpen] = useState(() => phoneLayout.matches && !saved.view);
+  // The project a tap opened in the drawer, without selecting anything; the selected project's once it closes.
+  const [navProject, setNavProject] = useState<string | null>(null);
+  useEffect(() => setNavProject(null), [navOpen]);
   const sidebarRef = useRef<HTMLElement>(null);
   const navButtonRef = useRef<HTMLButtonElement>(null);
   const navWasOpen = useRef(false);
@@ -6012,10 +6206,12 @@ export default function App() {
             <ProjectRow
               key={p.id}
               project={p}
-              selected={p.id === selectedId}
+              selected={p.id === (navProject ?? selectedId)}
               rows={shownRows(p)}
               dependabot={projectRows(p).some((r) => r.cwds.some((c) => dependabotCwds.has(c) || !!prCache.get(c)?.some(isDependabot)))}
               onSelect={() => {
+                // On the phone a tap only opens the project in the drawer; choosing one of its rows selects it.
+                if (navOpen) return setNavProject(p.id);
                 if (p.id === selectedId) return;
                 const first = shownRows(p)[0];
                 setSelectedId(p.id);
@@ -6226,7 +6422,8 @@ export default function App() {
             </p>
           </div>
         )}
-        <div className="panes">
+        {/* Inert under the phone's open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
+        <div className="panes" inert={navOpen && phoneLayout.matches}>
           {assistant && (
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}

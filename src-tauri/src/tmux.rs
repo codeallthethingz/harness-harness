@@ -52,15 +52,26 @@ fn tmux_ok(args: &[&str]) -> Result<(), String> {
 }
 
 /// Types `text` into the tmux pane `pane` (`%<number>`) as one bracketed paste, so several lines
-/// arrive as one prompt, then presses Enter. Changes no other tmux state: no pane is selected,
-/// resized or zoomed.
-pub fn send(pane: &str, text: &str) -> Result<(), String> {
+/// arrive as one prompt, then presses Enter. Each of `images` (saved image paths) goes first, as a paste of
+/// its own followed by a space: Claude Code attaches an image only when a paste is nothing but its path.
+/// Changes no other tmux state: no pane is selected, resized or zoomed.
+pub fn send(pane: &str, images: &[String], text: &str) -> Result<(), String> {
     check_pane(pane)?;
+    for path in images {
+        paste(pane, path)?;
+        tmux_ok(&["send-keys", "-t", pane, "-l", " "])?;
+    }
+    if !text.is_empty() {
+        paste(pane, text)?;
+    }
+    tmux_ok(&["send-keys", "-t", pane, "Enter"])
+}
+
+fn paste(pane: &str, text: &str) -> Result<(), String> {
     let buffer = "harness-send";
     tmux_ok(&["set-buffer", "-b", buffer, "--", text])?;
     // -d deletes the buffer once pasted; -p pastes it bracketed.
-    tmux_ok(&["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane])?;
-    tmux_ok(&["send-keys", "-t", pane, "Enter"])
+    tmux_ok(&["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane])
 }
 
 fn check_pane(pane: &str) -> Result<(), String> {

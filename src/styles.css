@@ -777,6 +777,57 @@ li.muted,
   resize: none;
 }
 
+/* What happened to an image added to a terminal, above its key bar. */
+.term-note {
+  flex: none;
+  margin: 0;
+  padding: 4px 8px;
+}
+
+/* Images added to a message (ImageField), above its field. */
+.images {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+}
+
+.image {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.image img,
+.image-empty {
+  width: 48px;
+  height: 48px;
+  flex: none;
+  object-fit: cover;
+  border-radius: 3px;
+  background: var(--hover);
+}
+
+.image > span {
+  min-width: 0;
+}
+
+.image button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.image .error,
+.images > .error {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 /* A pull request's description sits outside .log, so its code is listed beside the log's. */
 .log code,
 .log pre,
@@ -2168,13 +2219,20 @@ li.muted,
     border-top: 1px solid var(--border);
   }
 
+  /* 38px wide, still 44px tall: nine keys fit across a 390px phone without scrolling the bar. */
   .keybar button {
-    flex: 1 0 44px;
+    flex: 1 0 38px;
     padding: 0;
     white-space: nowrap;
     text-align: center;
     border-color: var(--border);
     font-family: ui-monospace, Menlo, monospace;
+  }
+
+  .keybar .icon {
+    width: 18px;
+    height: 18px;
+    vertical-align: middle;
   }
 
   .keybar .arrow {
