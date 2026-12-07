@@ -46,7 +46,22 @@ pub struct Session {
     /// Live teammates, then unfinished in-process sub-agents, then those closed within the hour.
     #[serde(skip_deserializing)]
     agents: Vec<Agent>,
+    #[serde(skip_deserializing)]
+    cold: Option<Cold>,
 }
+
+/// Set when a conversation has been idle past its prompt cache's life with a context above `COLD_TOKENS`: the next
+/// message re-sends the whole context at the price of writing the cache again.
+#[derive(Debug, Serialize)]
+pub struct Cold {
+    minutes: u64,
+    tokens: u64,
+}
+
+/// How long Claude Code's prompt cache lasts.
+const CACHE_LIFE: Duration = Duration::from_secs(60 * 60);
+/// A context above this many tokens is costly enough to re-send that the page warns before sending.
+const COLD_TOKENS: u64 = 100_000;
 
 #[derive(Debug, Serialize)]
 pub struct Agent {
@@ -63,6 +78,8 @@ pub struct Agent {
     /// A teammate's own tmux pane (`%<number>`), only while tmux lists it; None for an in-process
     /// sub-agent, a closed teammate, or when tmux could not be asked.
     pane: Option<String>,
+    /// For a live teammate; see `Cold`.
+    cold: Option<Cold>,
 }
 
 /// How long a closed agent is still listed.
@@ -101,8 +118,9 @@ pub fn list(claude: &Path) -> Vec<Session> {
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working, asking, question) =
+                let (model, working, asking, question, cold) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
+                s.cold = cold;
                 s.working = working;
                 s.asking = asking;
                 s.question = question;
@@ -528,11 +546,13 @@ fn unwrap_pastes(text: &str) -> String {
     out
 }
 
-/// Model of the last assistant turn, whether the session is mid-task, whether it is asking, and the question's text
-/// (see `Session::question`), from the transcript. The session record's own `status` goes stale, so it is not used.
-fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, Option<String>)> {
+/// Model of the last assistant turn, whether the session is mid-task, whether it is asking, the question's text
+/// (see `Session::question`), and whether it is `Cold`, from the transcript. The session record's own `status` goes
+/// stale, so it is not used.
+fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, Option<String>, Option<Cold>)> {
     let path = dir.join(format!("{id}.jsonl"));
     let recent = is_recent(&path, STALE);
+    let idle = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
     let mut lines = read_tail(&path)?;
     lines.reverse();
     let model = lines
@@ -584,7 +604,22 @@ fn read_transcript(dir: &Path, id: &str) -> Option<(Option<String>, bool, bool, 
             })
             .map(String::from)
     });
-    Some((model, working, asking, question))
+    // What the next message re-sends: the newest request's whole context, or the summary of a newer compaction.
+    let context = lines.iter().filter(|v| v["isSidechain"] != true).find_map(|v| {
+        if v["subtype"] == "compact_boundary" {
+            return Some(v["compactMetadata"]["postTokens"].as_u64().unwrap_or(0));
+        }
+        let usage = &v["message"]["usage"];
+        let synthetic = v["message"]["model"].as_str().is_some_and(|m| m.starts_with('<'));
+        (v["type"] == "assistant" && !synthetic && usage.is_object()).then(|| {
+            ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().filter_map(|k| usage[k].as_u64()).sum::<u64>()
+        })
+    });
+    let cold = idle
+        .filter(|age| *age >= CACHE_LIFE)
+        .zip(context.filter(|t| *t > COLD_TOKENS))
+        .map(|(age, tokens)| Cold { minutes: age.as_secs() / 60, tokens });
+    Some((model, working, asking, question, cold))
 }
 
 /// Teammates whose pane is alive, plus those whose pane is gone and who closed within the hour.
@@ -650,6 +685,7 @@ fn teammates(
             transcript: Some(transcripts[n].clone()),
             worktree: None,
             pane: None,
+            cold: None,
         })
         .collect();
     Some(
@@ -670,8 +706,10 @@ fn teammates(
                     .as_str()
                     .filter(|id| m["backendType"] == "tmux" && panes.is_some_and(|p| p.contains(*id)))
                     .map(String::from);
-                let fable = transcript.as_deref().zip(dir).is_some_and(|(t, d)| runs_fable(d, t));
-                Some(Agent { name: name.to_string(), working, closed, fable, transcript, worktree, pane })
+                let read = transcript.as_deref().zip(dir).and_then(|(t, d)| read_transcript(d, t));
+                let (fable, cold) = read.map_or((false, None), |(model, .., cold)| (is_fable(model.as_deref()), cold));
+                let cold = cold.filter(|_| !closed);
+                Some(Agent { name: name.to_string(), working, closed, fable, transcript, worktree, pane, cold })
             })
             .chain(gone)
             .collect(),
@@ -740,6 +778,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     transcript: Some(transcript),
                     worktree: if closed { None } else { worktree_in(&log) },
                     pane: None,
+                    cold: None,
                 })
             })
             .collect(),

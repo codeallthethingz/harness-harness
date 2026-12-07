@@ -378,11 +378,22 @@ fn command(l: &Launch) -> Result<String, String> {
     Ok(command)
 }
 
+/// Claude Code compacts a conversation once its context reaches this many tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
+/// which beats the user's settings and `--autocompact`).
+const AUTO_COMPACT_WINDOW: &str = "150000";
+/// Above this many tokens Claude Code compacts a conversation left idle for about an hour, before its prompt cache
+/// expires, so the next message does not re-send the whole context (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`; 100000 is
+/// the lowest it takes).
+const IDLE_COMPACT_MIN_TOKENS: &str = "100000";
+
 /// Sets the session's own environment (never the global one, so other sessions do not get it): `HARNESS_ACCOUNT`,
-/// and `CLAUDE_CODE_OAUTH_TOKEN` for a saved account or none for the main login. Sent on tmux's stdin, so the token
-/// is never on a command line. accounts.rs allows no `'` in a name or token.
+/// `CLAUDE_CODE_OAUTH_TOKEN` for a saved account or none for the main login, and the compaction thresholds above.
+/// Teammates get them too: Claude Code starts each in a new pane of the session, which tmux gives this environment.
+/// Sent on tmux's stdin, so the token is never on a command line. accounts.rs allows no `'` in a name or token.
 fn set_account(session: &str, account: &str, token: Option<&str>) -> Result<(), String> {
     let mut commands = format!("set-environment -t '={session}' HARNESS_ACCOUNT '{account}'\n");
+    commands += &format!("set-environment -t '={session}' CLAUDE_CODE_AUTO_COMPACT_WINDOW {AUTO_COMPACT_WINDOW}\n");
+    commands += &format!("set-environment -t '={session}' CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS {IDLE_COMPACT_MIN_TOKENS}\n");
     commands += &match token {
         Some(t) => format!("set-environment -t '={session}' CLAUDE_CODE_OAUTH_TOKEN '{t}'\n"),
         None => format!("set-environment -u -t '={session}' CLAUDE_CODE_OAUTH_TOKEN\n"),
