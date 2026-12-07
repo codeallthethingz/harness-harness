@@ -24,18 +24,14 @@ pub fn location(home: &Path, saved: &str) -> PathBuf {
     }
 }
 
-/// The folder `given` names, an absolute path or a plain name inside `saved` (the folders location saved in Settings,
-/// None when never saved). An existing folder anywhere is returned as it is. A missing one is created, one level only,
-/// and only when its parent, with links and `..` resolved, is the location or inside it: the assistant writes nowhere
-/// else.
-pub fn folder(home: &Path, saved: Option<&str>, given: &str) -> Result<PathBuf, String> {
-    let saved = saved.map(str::trim).filter(|s| !s.is_empty());
-    let unset = "No folders location is saved in Harness's Settings. Open Settings and save one; new folders are created only inside it.";
-    let path = if given.starts_with('/') { PathBuf::from(given) } else { location(home, saved.ok_or(unset)?).join(given) };
+/// The folder `given` names, an absolute path or a plain name inside `saved` (the folders location as Settings shows
+/// it). An existing folder anywhere is returned as it is. A missing one is created, one level only, and only when its
+/// parent, with links and `..` resolved, is the location or inside it: the assistant writes nowhere else.
+pub fn folder(home: &Path, saved: &str, given: &str) -> Result<PathBuf, String> {
+    let path = if given.starts_with('/') { PathBuf::from(given) } else { location(home, saved).join(given) };
     if path.is_dir() {
         return Ok(path);
     }
-    let saved = saved.ok_or(unset)?;
     let root = location(home, saved)
         .canonicalize()
         .map_err(|e| format!("The folders location set in Settings, {saved}, could not be read: {e}."))?;

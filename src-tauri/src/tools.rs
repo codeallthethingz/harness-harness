@@ -283,8 +283,9 @@ async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<String, String
             let path = if given.starts_with('/') || !given.contains('/') {
                 let given = given.to_string();
                 let home = app.path().home_dir().map_err(|e| e.to_string())?;
-                let saved = with_db(&app.state::<Db>(), |c| db::get_setting(c, "folders_location"))?;
-                let path = blocking(move || crate::workspace::folder(&home, saved.as_deref(), &given)).await?;
+                // As Settings shows it, the default included.
+                let saved = with_db(&app.state::<Db>(), crate::folders_location)?;
+                let path = blocking(move || crate::workspace::folder(&home, &saved, &given)).await?;
                 path.to_string_lossy().into_owned()
             } else {
                 let repo = github_repo(args)?;
