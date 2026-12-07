@@ -1290,7 +1290,8 @@ li.muted,
   animation: pulse 1.5s ease-in-out infinite;
 }
 
-.orb.dependabot {
+.orb.dependabot,
+.orb.warning {
   --pulse: var(--error-light);
   background: var(--error);
   animation: pulse 1.5s ease-in-out infinite;
@@ -1305,7 +1306,8 @@ li.muted,
 /* Here rather than in the reduced-motion block above, which this file order would override. */
 @media (prefers-reduced-motion: reduce) {
   .orb.asking,
-  .orb.dependabot {
+  .orb.dependabot,
+  .orb.warning {
     animation: none;
     background: var(--pulse);
   }
@@ -1593,6 +1595,25 @@ li.muted,
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+}
+
+/* Beside the version: its orb (red with the warning count) opens the status dialog. */
+.status-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 2px 4px;
+  line-height: 1;
+  color: inherit;
+}
+
+.status-open .orb {
+  margin: 0;
+}
+
+.orb.unknown {
+  background: var(--muted);
 }
 
 /* The version text opens About: no box, like the text it replaces. */
@@ -1956,6 +1977,7 @@ li.muted,
   .more,
   .remove,
   .update-check,
+  .status-open,
   .update-notes,
   .nav-open-button {
     min-width: 44px;

@@ -108,14 +108,14 @@ fn users_status_line(data: &Value, input: &[u8]) -> i32 {
     child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
 }
 
-/// The account's windows as last reported: (percent used, reset time).
-fn windows(dir: &Path, account: &str) -> Vec<(f64, u64)> {
+/// The account's windows as last reported: (percent used, reset time, the window's name for the user).
+pub fn windows(dir: &Path, account: &str) -> Vec<(f64, u64, &'static str)> {
     let usage: Value = std::fs::read(file(dir, account, "json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    ["five_hour", "seven_day"]
+    [("five_hour", "five-hour"), ("seven_day", "weekly")]
         .iter()
-        .filter_map(|w| {
+        .filter_map(|&(w, name)| {
             let w = usage.get(w)?;
-            Some((w.get("used_percentage")?.as_f64()?, w.get("resets_at")?.as_u64()?))
+            Some((w.get("used_percentage")?.as_f64()?, w.get("resets_at")?.as_u64()?, name))
         })
         .collect()
 }

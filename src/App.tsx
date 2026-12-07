@@ -3343,6 +3343,78 @@ function RestartToUpdate({ className, version, state }: { className: string; ver
   );
 }
 
+// A problem with the Mac, from health in main.rs; resets_at is when it clears by itself.
+type Warning = { title: string; description: string; resets_at: number | null };
+
+// The orb beside the version: green with no warnings, flashing red with some, grey when the Mac could not be asked
+// (the phone has lost it). A click lists the warnings.
+function StatusOrb() {
+  // undefined until the first answer; a string when the last check failed.
+  const [warnings, setWarnings] = useState<Warning[] | string>();
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const load = () => document.hidden || poll<Warning[]>("health").then(setWarnings, (e) => setWarnings(String(e)));
+    load();
+    const timer = setInterval(load, 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  const n = Array.isArray(warnings) ? warnings.length : 0;
+  const label = Array.isArray(warnings)
+    ? n
+      ? `Status: ${n} warning${n === 1 ? "" : "s"}`
+      : "Status: all good"
+    : warnings === undefined
+      ? "Status: checking"
+      : "Status: could not be checked";
+  return (
+    <>
+      <button className="status-open" aria-label={label} title={label} onClick={() => setOpen(true)}>
+        <span className={`orb${!Array.isArray(warnings) ? " unknown" : n ? " warning" : ""}`} />
+        {n > 0 && <span aria-hidden="true">{n}</span>}
+      </button>
+      {open && <StatusDialog warnings={warnings} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+function StatusDialog({ warnings, onClose }: { warnings: Warning[] | string | undefined; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  // Focus goes back here on close, as in SettingsForm.
+  const [before] = useState(() => document.activeElement as HTMLElement | null);
+  useEffect(() => {
+    dialog.current?.showModal();
+    return () => before?.focus();
+  }, [before]);
+  const when = (secs: number) => new Date(secs * 1000).toLocaleString([], { weekday: "long", hour: "2-digit", minute: "2-digit" });
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="status-title" onClose={onClose}>
+      <h2 id="status-title">Status</h2>
+      {typeof warnings === "string" ? (
+        <p className="error">Could not check the Mac: {warnings}</p>
+      ) : warnings === undefined ? (
+        <p className="muted">Checking…</p>
+      ) : warnings.length === 0 ? (
+        <p>Everything is fine: no problems found.</p>
+      ) : (
+        warnings.map((w) => (
+          <section key={w.title}>
+            <h3>{w.title}</h3>
+            <p>
+              {w.description}
+              {w.resets_at ? ` It resets ${when(w.resets_at)}.` : null}
+            </p>
+          </section>
+        ))
+      )}
+      <div className="settings-row settings-actions">
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Close
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // The sidebar's version line, which follows the update check (see update.rs), with an upgrade button once a newer
 // version is found; checks go on after that, and a newer one replaces it. Nothing is downloaded before a click.
 function Updates() {
@@ -3382,6 +3454,7 @@ function Updates() {
         Harness {report.version}
       </button>
       {about && <AboutDialog version={report.version} onClose={() => setAbout(false)} />}
+      <StatusOrb />
       <button
         className={`update-check${busy ? " busy" : ""}`}
         aria-label="Check for updates"
