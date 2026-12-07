@@ -8,6 +8,7 @@ import { checkConnection, connection } from "./transport";
 // reloads when the Mac answers again.
 export default function Offline() {
   const reachable = useSyncExternalStore(connection.subscribe, connection.reachable);
+  const restarting = useSyncExternalStore(connection.subscribe, connection.restarting);
   const dialog = useRef<HTMLDialogElement>(null);
   const [trying, setTrying] = useState(false);
 
@@ -20,6 +21,21 @@ export default function Offline() {
     setTrying(true);
     checkConnection("Try now").finally(() => setTrying(false));
   };
+  if (restarting)
+    return (
+      <dialog
+        ref={dialog}
+        className="offline"
+        role="alertdialog"
+        aria-labelledby="offline-title"
+        aria-describedby="offline-text"
+        onCancel={(e) => e.preventDefault()}
+        onClose={(e) => e.currentTarget.showModal()}
+      >
+        <h1 id="offline-title">Harness is restarting on the Mac to update</h1>
+        <p id="offline-text">This page opens again by itself when it is back.</p>
+      </dialog>
+    );
   // Same text as the offline page in public/sw.js, which cannot import it: change both.
   return (
     <dialog
