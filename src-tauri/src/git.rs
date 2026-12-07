@@ -64,7 +64,7 @@ fn default_branch(cwd: &Path) -> Option<String> {
         .and_then(|r| r.trim().strip_prefix("origin/").map(String::from))
 }
 
-/// Open pull requests as `gh` returns them (number, title, headRefName, headRefOid, url), with `checks` in
+/// Open pull requests as `gh` returns them (number, title, headRefName, headRefOid, url, isDraft, mergeable), with `checks` in
 /// place of gh's statusCheckRollup, `reviewer`: whether the `gh` user is asked to review it or has reviewed it,
 /// `mine`: whether they wrote it, and `involved`: either (all false if the login can't be read).
 /// At most 30 s old, for the page; see `pull_requests_within`.
@@ -80,7 +80,7 @@ pub fn pull_requests_within(cwd: &Path, max_age: Duration) -> Result<Value, Stri
 }
 
 fn fetch_pull_requests(cwd: &Path) -> Result<Value, String> {
-    let fields = "number,title,headRefName,headRefOid,url,statusCheckRollup,author,reviewRequests,latestReviews";
+    let fields = "number,title,headRefName,headRefOid,url,isDraft,mergeable,statusCheckRollup,author,reviewRequests,latestReviews";
     // shortcut: at most 200 open pull requests (35 take about 3 s and 120 KB); page if a repository has more.
     let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", fields])?;
     let mut prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
@@ -180,17 +180,6 @@ fn cached(cwd: &Path, kind: &str, max_age: Duration, fetch: impl FnOnce() -> Res
         *slot = Some((Instant::now(), value.clone()));
     }
     value
-}
-
-/// The last answer of `kind` for the repository at `cwd` if it is younger than `max_age`; never calls `gh`
-/// and never waits for a call in progress.
-fn peek(cwd: &Path, kind: &str, max_age: Duration) -> Option<Value> {
-    let slot = slot(cwd, kind);
-    let slot = slot.try_lock().ok()?;
-    match slot.as_ref()? {
-        (at, Ok(v)) if at.elapsed() < max_age => Some(v.clone()),
-        _ => None,
-    }
 }
 
 /// Drops the repository's cached pull request list, after the user changed a pull request, so the next
@@ -776,21 +765,6 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
     }
     let err = String::from_utf8_lossy(&out.stderr);
     Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Cloning failed.").trim().to_string())
-}
-
-/// Whether the repository has an open pull request from a `dependabot/` branch. For the sidebar's
-/// sweep of every project: lighter than `pull_requests`, which also asks for checks and reviews.
-/// A full list fetched in the last 5 minutes answers without a call; otherwise the answer is shared for 5 minutes.
-pub fn dependabot_open(cwd: &Path) -> Result<bool, String> {
-    let age = Duration::from_secs(300);
-    let prs = match peek(cwd, "prs", age) {
-        Some(prs) => prs,
-        None => cached(cwd, "dependabot", age, || {
-            let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", "headRefName"])?;
-            serde_json::from_str(&out).map_err(|e| e.to_string())
-        })?,
-    };
-    Ok(prs.as_array().is_some_and(|a| a.iter().any(|p| p["headRefName"].as_str().is_some_and(|b| b.starts_with("dependabot/")))))
 }
 
 #[cfg(test)]
