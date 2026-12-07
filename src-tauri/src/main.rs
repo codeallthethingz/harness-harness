@@ -496,7 +496,7 @@ fn remove_claude_account(db: State<Db>, name: String) -> Result<(), String> {
     with_db(&db, |c| accounts::remove(c, &name))
 }
 
-/// Whether a Slack token is saved; never the token. Desktop window only: not in remote.rs's `REMOTE`.
+/// Whether a Slack token is saved; never the token. The phone may call it too.
 #[tauri::command]
 fn slack_token_status() -> bool {
     slack::has_token()
