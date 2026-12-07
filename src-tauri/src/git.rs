@@ -67,13 +67,17 @@ fn default_branch(cwd: &Path) -> Option<String> {
 /// Open pull requests as `gh` returns them (number, title, headRefName, url), with `checks` in place
 /// of gh's statusCheckRollup, `reviewer`: whether the `gh` user is asked to review it or has reviewed it,
 /// and `involved`: whether they are a reviewer or wrote it (both false for all if the login can't be read).
-/// At most `PRS_AGE` old: every caller (the Mac window, the phone page, any loop on the Mac) shares one
-/// `gh` call per repository in that time. The call costs 4 of GitHub's 5,000 GraphQL points an hour.
+/// At most 30 s old, for the page; see `pull_requests_within`.
 pub fn pull_requests(cwd: &Path) -> Result<Value, String> {
-    cached(cwd, "prs", PRS_AGE, || fetch_pull_requests(cwd))
+    pull_requests_within(cwd, Duration::from_secs(30))
 }
 
-const PRS_AGE: Duration = Duration::from_secs(30);
+/// `pull_requests`, answered without a call if the repository's last answer is younger than `max_age`.
+/// Every caller (the Mac window, the phone page, a loop on the Mac) and every folder of the repository
+/// share that answer. A call costs 4 of GitHub's 5,000 GraphQL points an hour.
+pub fn pull_requests_within(cwd: &Path, max_age: Duration) -> Result<Value, String> {
+    cached(cwd, "prs", max_age, || fetch_pull_requests(cwd))
+}
 
 fn fetch_pull_requests(cwd: &Path) -> Result<Value, String> {
     let fields = "number,title,headRefName,url,statusCheckRollup,author,reviewRequests,latestReviews";
