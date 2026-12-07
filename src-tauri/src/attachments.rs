@@ -6,7 +6,7 @@
 use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use tauri::AppHandle;
@@ -55,6 +55,19 @@ pub fn save(app: &AppHandle, bytes: &[u8]) -> Result<String, String> {
         return Err(fail(e));
     }
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Splits a message into the saved images it carries, each a line that is exactly the path of a file in the
+/// attachments folder (src/App.tsx `withImages` adds them), and the rest of its text, for `tmux::send` to paste the
+/// images on their own.
+pub fn split(app: &AppHandle, text: &str) -> Result<(Vec<String>, String), String> {
+    let dir = dir(app)?;
+    // `parent` is lexical, so a line with `..` in it never counts.
+    let (images, rest): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| {
+        let p = Path::new(l);
+        p.parent() == Some(dir.as_path()) && p.is_file()
+    });
+    Ok((images.into_iter().map(String::from).collect(), rest.join("\n").trim_end().to_string()))
 }
 
 /// Deletes saved images older than `KEEP`; best effort.

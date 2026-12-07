@@ -847,7 +847,7 @@ fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(
     if tmux::prompting(pane)? {
         return Err("Not sent: the Orchestrator is asking a question or for permission in its terminal. Answer it there, then send again.".into());
     }
-    tmux::send(pane, &message)
+    tmux::send(pane, &[], &message)
 }
 
 /// Makes the running Claude session `session_id`, started by the user in tmux on this computer, the project's
@@ -1171,8 +1171,9 @@ async fn save_attachment(app: AppHandle, request: tauri::ipc::Request<'_>) -> Re
 
 /// Types `text` into a session's own tmux pane (`%<number>`) and presses Enter.
 #[tauri::command]
-async fn send_to_pane(pane: String, text: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || tmux::send(&pane, &text)).await.map_err(|e| e.to_string())?
+async fn send_to_pane(app: AppHandle, pane: String, text: String) -> Result<(), String> {
+    let (images, text) = attachments::split(&app, &text)?;
+    tauri::async_runtime::spawn_blocking(move || tmux::send(&pane, &images, &text)).await.map_err(|e| e.to_string())?
 }
 
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
