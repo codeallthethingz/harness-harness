@@ -3574,11 +3574,11 @@ function Updates() {
               : "");
   return (
     <div className="muted version">
+      <StatusOrb />
       <button className="about-open" aria-label={`About Harness ${report.version}`} onClick={() => setAbout(true)}>
         Harness {report.version}
       </button>
       {about && <AboutDialog version={report.version} onClose={() => setAbout(false)} />}
-      <StatusOrb />
       <button
         className={`update-check${busy ? " busy" : ""}`}
         aria-label="Check for updates"
