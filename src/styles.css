@@ -1776,7 +1776,7 @@ li.muted,
   justify-content: space-between;
 }
 
-/* The sidebar's version line: the check button, then, once a new version is installed, the upgrade button and the "?" with its notes. */
+/* The sidebar's version line: the check button, then, once a new version is installed, the upgrade button, whose notes show on hover. */
 .version {
   position: relative;
   display: flex;
@@ -1842,8 +1842,7 @@ li.muted,
   font-size: 14px;
 }
 
-.update-check,
-.update-notes {
+.update-check {
   padding: 2px 4px;
   line-height: 1;
   color: inherit;
@@ -1896,15 +1895,6 @@ li.muted,
   background: none;
   font-weight: normal;
   cursor: default;
-}
-
-.update-notes {
-  width: 18px;
-  height: 18px;
-  border: 1px solid var(--border);
-  border-radius: 50%;
-  text-align: center;
-  font-weight: 600;
 }
 
 /* Opens upward: the line sits at the bottom of the sidebar. Wider than the sidebar, so it overlaps the main area. */
@@ -2169,7 +2159,6 @@ li.muted,
   .remove,
   .add-image,
   .update-check,
-  .update-notes,
   .nav-open-button {
     min-width: 44px;
   }
