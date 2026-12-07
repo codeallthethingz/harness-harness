@@ -3948,7 +3948,7 @@ function ClaudeAccounts() {
 
   const [automatic, setAutomatic] = useState<boolean | null>(null);
   const reload = () => invoke<string[]>("list_claude_accounts").then(setNames, (e) => setError(String(e)));
-  useEffect(() => void (!isRemote && reload()), []);
+  useEffect(() => void reload(), []);
   useEffect(() => void invoke<Settings>("get_settings").then((s) => setAutomatic(s.automatic), (e) => setError(String(e))), []);
 
   const automaticSwitch = (
@@ -4001,6 +4001,16 @@ function ClaudeAccounts() {
       <div className="accounts">
         <h3>Multiple Claude accounts</h3>
         {automaticSwitch}
+        <ul className="list accounts-list">
+          <li className="settings-row">
+            <span>Main login (the account signed in on this Mac)</span>
+          </li>
+          {names.map((n) => (
+            <li key={n} className="settings-row">
+              <span>{n}</span>
+            </li>
+          ))}
+        </ul>
         {error && <p className="error">{error}</p>}
         <p className="muted">For security reasons, you can only add or remove Claude accounts in Harness on your Mac.</p>
       </div>
@@ -4073,7 +4083,7 @@ function SlackToken() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const reload = () => invoke<boolean>("slack_token_status").then(setSaved, (e) => setError(String(e)));
-  useEffect(() => void (!isRemote && reload()), []);
+  useEffect(() => void reload(), []);
 
   async function run(call: () => Promise<unknown>) {
     setBusy(true);
@@ -4091,6 +4101,8 @@ function SlackToken() {
     return (
       <div className="accounts">
         <h3>Slack token</h3>
+        {saved !== null && <p className="settings-row">{saved ? "A Slack token is saved." : "No Slack token is saved."}</p>}
+        {error && <p className="error">{error}</p>}
         <p className="muted">For security reasons, you can only add or remove the Slack token in Harness on your Mac.</p>
       </div>
     );
@@ -5326,6 +5338,47 @@ function DeleteDialog({ project, onDelete, onClose }: { project: Project; onDele
   );
 }
 
+function ArchiveDialog({ project, onArchive, onClose }: { project: Project; onArchive: () => Promise<string | null>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [archiving, setArchiving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => dialog.current?.showModal(), []);
+
+  // On success the parent closes the dialog by unmounting it.
+  async function archive() {
+    setArchiving(true);
+    setError(await onArchive());
+    setArchiving(false);
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      className="connect"
+      aria-labelledby="archive-title"
+      onClose={onClose}
+      onCancel={(e) => archiving && e.preventDefault()}
+    >
+      <h2 id="archive-title">Archive {project.name}?</h2>
+      <p>
+        This stops the project's Orchestrator, its sub-agents and its cloud sessions. Any work they are doing is
+        interrupted.
+      </p>
+      <p>Unarchiving brings the project back. Starting its Orchestrator then continues the conversation it was having.</p>
+      {error && <p className="error">{error}</p>}
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" disabled={archiving} onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button type="button" className="close" disabled={archiving} onClick={archive}>
+          {archiving ? "Archiving…" : "Archive"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // Confirms making a session the user started the project's Orchestrator. Cancel comes first, so Enter on opening
 // does not restart it.
 function MakeOrchestratorDialog({ name, onConfirm, onClose }: { name: string; onConfirm: () => Promise<void>; onClose: () => void }) {
@@ -5933,7 +5986,7 @@ export default function App() {
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
   const [accountStates, setAccountStates] = useState<AccountState[]>([]);
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
-  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "connect" | "cloud" | "settings" | "delete"; id: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // First-start setup, Mac window only: the last check while something Harness needs is missing, and `done` once all
   // of it is found. Null when nothing was missing at start. Until it is done, the rest of the window is disabled.
@@ -6751,11 +6804,10 @@ export default function App() {
                 closeNav();
               }}
               onRename={(name) => mutate("rename_project", { id: p.id, name })}
-              onArchive={() =>
-                mutate("archive_project", { id: p.id }, () =>
-                  setSelectedId((s) => (s === p.id ? null : s)),
-                )
-              }
+              onArchive={async () => {
+                setDialog({ kind: "archive", id: p.id });
+                return null;
+              }}
               onDelete={() => setDialog({ kind: "delete", id: p.id })}
               {...adds(p)}
               onRemoveFolder={(path) => removePath(p, path)}
@@ -6915,6 +6967,18 @@ export default function App() {
         )}
         {dialog?.kind === "delete" && dialogProject && (
           <DeleteDialog project={dialogProject} onDelete={() => deleteProject(dialogProject.id)} onClose={closeDialog} />
+        )}
+        {dialog?.kind === "archive" && dialogProject && (
+          <ArchiveDialog
+            project={dialogProject}
+            onArchive={() =>
+              mutate("archive_project", { id: dialogProject.id }, () => {
+                setDialog(null);
+                setSelectedId((s) => (s === dialogProject.id ? null : s));
+              })
+            }
+            onClose={closeDialog}
+          />
         )}
         {dialog?.kind === "settings" && dialogProject && (
           <ProjectSettingsDialog
