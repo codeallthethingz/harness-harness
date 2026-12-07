@@ -12,26 +12,44 @@ Rust back end in `src-tauri/`.
 
 ## Harness and Claude Code
 
-Harness does not replace Claude Code: every session it shows is a Claude Code session. This is what Harness adds,
-and what Claude Code's own apps already do.
+Every session Harness shows is a Claude Code session. These tables list only what Harness adds to Claude Code.
 
-| Feature | Harness | Claude Code on its own |
-| --- | --- | --- |
-| Several sessions at once, each in its own project | ✅ | ✅ The desktop app's sidebar runs several sessions; in the terminal, `claude agents` lists background sessions |
-| Each session's sub-agents and teammates listed, with each one's transcript | ✅ | ✅ The agent teams panel in the terminal, the desktop app's tasks pane, and the VS Code extension's agent map |
-| Hooks, skills, MCP servers and `CLAUDE.md` | ✅ (its sessions are Claude Code) | ✅ |
-| Use from a phone | ✅ The same page, over Tailscale, installable as an app | ✅ Remote Control and cloud sessions in the Claude mobile app |
-| Updates itself | ✅ | ✅ The native installer and the desktop app |
-| Every open pull request of a project's repositories in one list, with each one's checks | ✅ | Partly: the desktop app shows the pull request of the session you are in, with its checks |
-| Diff, merge and review (LGTM, Request changes) of a pull request in the app | ✅ | Partly: the desktop app shows a session's diff with line comments and can turn on GitHub's auto-merge |
-| Bug, Feature and Research buttons that hand a task to the project's Orchestrator | ✅ | Partly: in a Project, you paste a bug report or task into its conversation and Claude starts a thread for it |
-| A research agent's page shown as a conversation you can reply to | ✅ | Partly: the terminal's agent teams panel opens a teammate's transcript and lets you message it |
-| Several Claude accounts, moving to the next one when one reaches its usage limit, and back | ✅ | Partly: one account per configuration directory (`CLAUDE_CONFIG_DIR`), chosen when you start `claude`; at a limit, the session can wait and continue after the reset |
-| A Production switch per project that adds code review rules to its sessions | ✅ | Partly: rules written by hand in `CLAUDE.md` or a Project's instructions |
-| An assistant that runs the app from a typed instruction | ✅ | Partly: in the desktop app, Claude can list, read, message, rename and archive your other sessions |
-| Warnings about the computer and accounts (disk nearly full, a weekly limit nearly used) | ✅ | Partly: `/usage` shows plan limits and when they reset |
-| Work that keeps going while your computer is off | Partly: it can start a Claude cloud session | ✅ Cloud sessions and Projects |
-| Windows | — | ✅ |
+### On the Mac
+
+| Feature | Harness | Claude Code |
+| --- | :---: | :---: |
+| One list of every open pull request in a project's repositories, other people's included, with CI state and marks for your reviews and comments | ✅ | 🟡 |
+| Dependabot pull requests marked on the project | ✅ | — |
+| Merge, Update and merge, Update branch and Ready for review on any pull request in that list | ✅ | 🟡 |
+| LGTM: approve a pull request on GitHub, adding yourself as a reviewer first if needed | ✅ | — |
+| A Resolve conflicts button that asks the Orchestrator to fix a pull request's conflicts | ✅ | 🟡 |
+| After a merge, including one made on GitHub, the branch deleted on GitHub and locally, its working tree removed and the local default branch brought up to date | ✅ | 🟡 |
+| After a merge, a message to the project's Orchestrator saying which pull request merged | ✅ | 🟡 |
+| The local branches and linked working trees of all of a project's repositories in one list | ✅ | — |
+| The Markdown and `CLAUDE.md` files of each folder in one list, shown rendered | ✅ | 🟡 |
+| Bug, Feature and Research buttons that hand a task to the project's Orchestrator, with the draft kept through a reload | ✅ | 🟡 |
+| A research agent's page as a conversation: its question, its answers and your messages, with a message field | ✅ | 🟡 |
+| A Production switch per project that sends code review rules to its running sessions and adds them to new ones | ✅ | 🟡 |
+| Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
+| Mac notifications when a pull request you wrote or review opens, asks for your review, or its checks fail or pass | ✅ | 🟡 |
+| An Assistant that creates projects, adds repositories, switches Production and hands an Orchestrator a task from one typed instruction | ✅ | 🟡 |
+
+### On the phone
+
+Compared with Claude Code on a phone: Remote Control and the Claude mobile app.
+
+| Feature | Harness | Claude Code |
+| --- | :---: | :---: |
+| Connects straight to your Mac over your own Tailscale network, with no Claude sign-in on the phone | ✅ | — |
+| Each session's terminal itself, with Esc, Tab, Shift+Tab, arrow and Ctrl+C keys under it | ✅ | — |
+| Every open pull request of each project's repositories, with CI state | ✅ | 🟡 |
+| Merge, Update and merge, and LGTM on a pull request | ✅ | — |
+| Bug, Feature and Research buttons, with the draft kept on the phone while the Mac cannot be reached | ✅ | 🟡 |
+| A research agent's page as a conversation you can reply to | ✅ | — |
+| A connection log, and a "restarting to update" page while Harness updates on the Mac | ✅ | — |
+| Installing an update of Harness on the Mac | ✅ | — |
+
+✅ has it · 🟡 has part of it · — does not have it
 
 Harness runs Claude Code and needs it installed. The Claude Code column was checked against
 [Claude Code's documentation](https://code.claude.com/docs) on 6 December 2026.
