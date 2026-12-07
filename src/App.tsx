@@ -2666,7 +2666,12 @@ function SessionPanel({
                 <AgentLine
                   {...a}
                   selected={view?.session === rowKey && view.agent === a.name}
-                  onSelect={() => onView({ session: rowKey, agent: a.name })}
+                  onSelect={() => {
+                    onView({ session: rowKey, agent: a.name });
+                    // On the desktop, type to the sub-agent at once; a phone would open its keyboard.
+                    if (!isRemote && !phoneLayout.matches)
+                      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".log-send textarea")?.focus());
+                  }}
                 />
               </li>
             ))}
