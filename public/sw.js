@@ -3,6 +3,7 @@
 // Nothing else is touched or cached: the app's pages, scripts, commands and terminals always come from the Mac.
 // The page lives in this script, which the browser keeps with the worker, so a changed page arrives with a changed
 // script and needs no cache of its own. Registered from src/transport.ts.
+// It also shows the notifications the Mac sends (at the end).
 
 // Same text as src/Offline.tsx, which this static file cannot import: change both.
 // Its check is checkConnection's in src/transport.ts: 200 or 401 means Harness answered (401 opens the pairing page).
@@ -105,4 +106,21 @@ self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener("fetch", (e) => {
   if (e.request.mode !== "navigate") return;
   e.respondWith(fetch(e.request).then((res) => (res.status >= 500 ? offline() : res), offline));
+});
+
+// A notification from Harness on the Mac (src-tauri/src/push.rs): the project's name as title, one line as body.
+self.addEventListener("push", (e) => {
+  let m = {};
+  try {
+    m = e.data.json();
+  } catch {}
+  e.waitUntil(self.registration.showNotification(m.title || "Harness", { body: m.body || "", icon: "/icon-192.png" }));
+});
+
+// A tap on it brings an open Harness page forward, or opens one.
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((open) => (open.length ? open[0].focus() : self.clients.openWindow("/"))),
+  );
 });

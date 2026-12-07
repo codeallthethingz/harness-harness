@@ -1,6 +1,6 @@
-//! Tells the user when a project's Orchestrator asks a question, and when a pull request they wrote or review is
-//! opened (or newly asks for their review) or its checks fail or pass: the project's name as the title, the question
-//! or the pull request's number, event and title as the body. State is kept in memory only: the first pass after the
+//! Tells the user, on this Mac and on subscribed phones (push.rs), when a project's Orchestrator asks a question, and
+//! when a pull request they wrote or review is opened (or newly asks for their review) or its checks fail or pass: the
+//! project's name as the title, the question or the pull request's number, event and title as the body. State is kept in memory only: the first pass after the
 //! app starts, a session seen for the first time and a repository's first read only record.
 
 use std::collections::HashMap;
@@ -16,8 +16,10 @@ use crate::{db, git, sessions, with_db, Db};
 /// The setting for notifications on this Mac; on unless saved as "false".
 pub const MAC: &str = "notify_mac";
 
-/// Hands one notification to every sender: `title` the project's name, `body` from `one_line`.
+/// Hands one notification to every sender: `title` the project's name, `body` from `one_line`. Phones get every
+/// one, even while this Mac's window is focused or its own notifications are off.
 pub fn send(app: &AppHandle, title: &str, body: &str) {
+    crate::push::send(app, title, body);
     mac(app, title, body);
 }
 

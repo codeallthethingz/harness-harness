@@ -3141,7 +3141,9 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
             whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
           </p>
-          {!isRemote && (
+          {isRemote ? (
+            <PhoneNotifications />
+          ) : (
             <div className="settings-row">
               <label>
                 <input
@@ -3174,6 +3176,99 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
         </>
       )}
     </SettingsForm>
+  );
+}
+
+// What this phone is, for the Mac's list of phones getting notifications: "iPhone (Safari)".
+function phoneLabel() {
+  const ua = navigator.userAgent;
+  const device = /iPhone/.test(ua) ? "iPhone" : /Android/.test(ua) ? "Android" : /iPad/.test(ua) || navigator.maxTouchPoints > 1 ? "iPad" : "Phone";
+  const browser = /CriOS|Chrome/.test(ua) ? "Chrome" : /FxiOS|Firefox/.test(ua) ? "Firefox" : /Safari/.test(ua) ? "Safari" : "browser";
+  return `${device} (${browser})`;
+}
+
+type PushState = "loading" | "unsupported" | "insecure" | "home-screen" | "blocked" | "off" | "on";
+
+// The phone's own notifications (src-tauri/src/push.rs), saved at once. Asking for permission must come from a tap,
+// so nothing is asked until Turn on notifications is pressed.
+function PhoneNotifications() {
+  const [state, setState] = useState<PushState>("loading");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function check() {
+    // On iPhone and iPad, Web Push works only in a page added to the Home Screen; there the page runs standalone.
+    const ios = /iPhone|iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+    const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as { standalone?: boolean }).standalone;
+    if (!isSecureContext) return setState("insecure");
+    if (ios && !standalone) return setState("home-screen");
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return setState("unsupported");
+    if (Notification.permission === "denied") return setState("blocked");
+    const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+    const status = sub && (await invoke<{ subscribed: boolean }>("push_status", { endpoint: sub.endpoint }));
+    setState(Notification.permission === "granted" && status?.subscribed ? "on" : "off");
+  }
+  useEffect(() => void check().catch((e) => (setError(String(e)), setState("off"))), []);
+
+  async function run(call: () => Promise<unknown>) {
+    setBusy(true);
+    setError(null);
+    try {
+      await call();
+      await check();
+    } catch (e) {
+      setError(String(e));
+    }
+    setBusy(false);
+  }
+
+  const turnOn = () =>
+    run(async () => {
+      // First, straight from the tap: Safari refuses a permission request that is not.
+      if ((await Notification.requestPermission()) !== "granted") return;
+      const { key } = await invoke<{ key: number[] }>("push_status", { endpoint: null });
+      const push = (await navigator.serviceWorker.ready).pushManager;
+      const sub = (await push.getSubscription()) ?? (await push.subscribe({ userVisibleOnly: true, applicationServerKey: new Uint8Array(key) }));
+      const { endpoint, keys } = sub.toJSON();
+      await invoke("push_subscribe", { endpoint, p256dh: keys?.p256dh, auth: keys?.auth, label: phoneLabel() });
+    });
+
+  const turnOff = () =>
+    run(async () => {
+      const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+      if (!sub) return;
+      await invoke("push_unsubscribe", { endpoint: sub.endpoint });
+      await sub.unsubscribe();
+    });
+
+  const text: Record<PushState, string> = {
+    loading: "",
+    unsupported: "This browser cannot show notifications from Harness.",
+    insecure: "Notifications need Harness's https:// address, shown under Pair phone on the Mac. Open that address instead.",
+    "home-screen":
+      "To get notifications on an iPhone, first add Harness to the Home Screen: tap Share, then Add to Home Screen, and open it from there.",
+    blocked: "Notifications are blocked for this page. Allow them in the phone's settings, then come back here.",
+    off: "Get a notification on this phone when an Orchestrator asks a question, and when a pull request opens or its checks fail or pass.",
+    on: "Notifications are on for this phone.",
+  };
+  return (
+    <div className="accounts">
+      <h3>Notifications</h3>
+      <p className="muted" role="status">
+        {text[state]}
+      </p>
+      {state === "off" && (
+        <button className="close" disabled={busy} onClick={turnOn}>
+          Turn on notifications
+        </button>
+      )}
+      {state === "on" && (
+        <button className="close" disabled={busy} onClick={turnOff}>
+          Turn off
+        </button>
+      )}
+      {error && <p className="error">{error}</p>}
+    </div>
   );
 }
 
@@ -3585,6 +3680,9 @@ function Updates() {
   );
 }
 
+// A phone getting notifications (push.rs); its push address and keys stay on the Mac.
+type PushPhone = { id: number; label: string; added_at: string };
+
 type RemoteStatus = {
   on: boolean;
   url: string | null;
@@ -3599,9 +3697,11 @@ type RemoteStatus = {
 function PairPhoneDialog({ onClose }: { onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [status, setStatus] = useState<RemoteStatus | null>(null);
+  const [phones, setPhones] = useState<PushPhone[]>([]);
   const [error, setError] = useState<string | null>(null);
   const url = status?.https_url ?? status?.url;
-  const run = (call: Promise<RemoteStatus>) => call.then((s) => (setStatus(s), setError(null)), (e) => setError(String(e)));
+  const run = (call: Promise<RemoteStatus>) =>
+    call.then((s) => (setStatus(s), setError(null)), (e) => setError(String(e))).then(() => invoke<PushPhone[]>("push_phones").then(setPhones, () => {}));
   // Focus goes back here on close, as in SettingsForm.
   const [before] = useState(() => document.activeElement as HTMLElement | null);
   useEffect(() => {
@@ -3682,9 +3782,30 @@ function PairPhoneDialog({ onClose }: { onClose: () => void }) {
               </button>
               <span className="muted">
                 Anyone who sees or photographs this code or token can pair a phone. A new token cuts off phones paired
-                with the old one.
+                with the old one and stops their notifications.
               </span>
             </div>
+            <h3>Phones getting notifications</h3>
+            {phones.length ? (
+              <ul className="list accounts-list">
+                {phones.map((p) => (
+                  <li key={p.id} className="settings-row">
+                    <span>
+                      {p.label}, added {new Date(p.added_at).toLocaleDateString()}
+                    </span>
+                    <button
+                      className="close"
+                      aria-label={`Remove ${p.label}`}
+                      onClick={() => run(invoke("remove_push_phone", { id: p.id }).then(() => invoke<RemoteStatus>("remote_access")))}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="muted">None. On the phone, open Settings in Harness and tap Turn on notifications.</p>
+            )}
             {import.meta.env.DEV && (
               <p className="muted">
                 This is a development build, so the phone gets the page in <code>dist/</code>, which{" "}

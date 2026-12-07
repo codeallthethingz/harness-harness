@@ -19,3 +19,9 @@ tauri-plugin-notification = "2.8.1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws", "query"] }
 tokio = { version = "1", features = ["net", "macros", "sync"] }
 libc = "0.2"
+# Encrypts and signs notifications for phones; push.rs sends them with curl, so no HTTP client.
+web-push = { version = "0.11.0", default-features = false }
+# Base64url for the VAPID key; already a dependency of web-push.
+ct-codecs = "1"
+# web-push encrypts with OpenSSL (through `ece`): built into the app, as a Mac has no OpenSSL library to link to.
+openssl = { version = "0.10", features = ["vendored"] }

@@ -6,6 +6,7 @@ mod db;
 mod files;
 mod git;
 mod notify;
+mod push;
 mod remote;
 mod sessions;
 mod setup;
@@ -291,13 +292,46 @@ fn set_remote_access(app: AppHandle, db: State<Db>, on: bool) -> Result<remote::
     remote::refresh(&app)
 }
 
-/// Replaces the pairing token and closes the terminals of devices paired with the old one; their other requests
-/// are refused from now on, as each is checked against the saved token.
+/// Replaces the pairing token, closes the terminals of devices paired with the old one and forgets their
+/// notification subscriptions; their other requests are refused from now on, as each is checked against the saved token.
 #[tauri::command]
 fn new_remote_token(app: AppHandle, db: State<Db>) -> Result<remote::Status, String> {
-    with_db(&db, |c| db::set_setting(c, remote::TOKEN, &remote::new_token()?))?;
+    // Phones paired with the old token stop getting notifications too.
+    with_db(&db, |c| {
+        db::set_setting(c, remote::TOKEN, &remote::new_token()?)?;
+        db::clear_push_subscriptions(c)
+    })?;
     app.state::<remote::Remote>().cut_off();
     remote::refresh(&app)
+}
+
+/// For the phone's Turn on notifications: the key to subscribe with, and whether the subscription with `endpoint`
+/// (the phone's own, if it has one) is still saved here.
+#[tauri::command]
+fn push_status(db: State<Db>, endpoint: Option<String>) -> Result<push::Status, String> {
+    with_db(&db, |c| push::status(c, endpoint.as_deref()))
+}
+
+#[tauri::command]
+fn push_subscribe(db: State<Db>, endpoint: String, p256dh: String, auth: String, label: String) -> Result<(), String> {
+    with_db(&db, |c| push::subscribe(c, &endpoint, &p256dh, &auth, &label))
+}
+
+#[tauri::command]
+fn push_unsubscribe(db: State<Db>, endpoint: String) -> Result<(), String> {
+    with_db(&db, |c| db::remove_push_subscription(c, &endpoint))
+}
+
+/// The phones getting notifications, for the Pair phone dialog. Mac window only: not in remote::REMOTE.
+#[tauri::command]
+fn push_phones(db: State<Db>) -> Result<Vec<db::PushPhone>, String> {
+    with_db(&db, db::push_phones)
+}
+
+/// Mac window only: not in remote::REMOTE.
+#[tauri::command]
+fn remove_push_phone(db: State<Db>, id: i64) -> Result<(), String> {
+    with_db(&db, |c| db::remove_push_phone(c, id))
 }
 
 /// The running version. The page no longer calls it: `update_status` carries the version too, on the phone as well.
@@ -1291,6 +1325,11 @@ fn main() {
             remote_access,
             set_remote_access,
             new_remote_token,
+            push_status,
+            push_subscribe,
+            push_unsubscribe,
+            push_phones,
+            remove_push_phone,
             app_version,
             update_status,
             health,
