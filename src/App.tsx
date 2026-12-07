@@ -3970,7 +3970,7 @@ function ClaudeAccounts() {
       </div>
       <p id="automatic-help" className="muted">
         Projects run on Main login, then move to the next account below when one reaches its usage limit, and back once
-        it has usage again. A project's menu can turn this on or off for that project alone.
+        it has usage again. A project's settings or its menu can turn this on or off for that project alone.
       </p>
     </>
   );
@@ -4605,7 +4605,9 @@ function PairingCode({ link }: { link: string }) {
   );
 }
 
-// `account` is "" for the main login; `accounts` are the saved names to choose from.
+// The account choice that means Automatic; accounts::AUTO in Rust.
+const AUTO = "@auto";
+// `account` is AUTO, "" for the main login, or a saved account; `accounts` are the saved names to choose from.
 type ProjectSettings = { instructions: string; account: string; accounts: string[] };
 
 // The prompt that asks an Orchestrator to move a project's instructions into its repository's CLAUDE.md.
@@ -4673,11 +4675,11 @@ function ProjectSettingsDialog({
         Promise.all([
           invoke<{ instructions: string }>("get_project_settings", { id: project.id }),
           invoke<string[]>("list_claude_accounts"),
-        ]).then(([s, accounts]) => ({ ...s, account: project.account ?? "", accounts }))
+        ]).then(([s, accounts]) => ({ ...s, account: project.automatic ? AUTO : project.account ?? "", accounts }))
       }
       save={async (s) => {
         await invoke("save_project_settings", { id: project.id, instructions: s.instructions });
-        if (s.account !== (project.account ?? "")) await onAccount(s.account);
+        if (s.account !== (project.automatic ? AUTO : project.account ?? "")) await onAccount(s.account);
       }}
       onClose={onClose}
       actions={(settings, setSettings) => (
@@ -4734,6 +4736,7 @@ function ProjectSettingsDialog({
                 value={settings?.account ?? ""}
                 onChange={(e) => settings && setSettings({ ...settings, account: e.target.value })}
               >
+                <option value={AUTO}>Automatic</option>
                 <option value="">Main login</option>
                 {settings?.accounts.map((a) => (
                   <option key={a} value={a}>
@@ -4743,10 +4746,17 @@ function ProjectSettingsDialog({
               </select>
             </label>
           </div>
+          {settings && settings.account !== AUTO && (
+            <p className="muted" role="status">
+              This project will always use {settings.account || "Main login"} and never switch to a backup account when it
+              reaches its usage limit.
+            </p>
+          )}
           <p id="account-help" className="muted">
-            Used while Automatic is off for this project (switch it in the project's menu). When saving changes the account a running Orchestrator is on, it restarts on
-            the new one in the same conversation; other sessions of the project pick it up when they next start. Sessions on an added account
-            cannot use Remote Control or the claude.ai connectors.
+            Automatic starts sessions on the first account with usage left and moves to the next when one reaches its
+            limit; the project's menu turns it on or off too. When saving changes the account a running Orchestrator is
+            on, it restarts on the new one in the same conversation; other sessions of the project pick it up when they
+            next start. Sessions on an added account cannot use Remote Control or the claude.ai connectors.
           </p>
         </>
       )}
