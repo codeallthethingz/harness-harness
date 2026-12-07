@@ -18,11 +18,11 @@ use serde_json::Value;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
-    pid: u32,
+    pub pid: u32,
     /// Present only while Remote Control is on for the session; a cloud session has none.
     pub bridge_session_id: Option<String>,
     pub name: Option<String>,
-    cwd: String,
+    pub cwd: String,
     pub session_id: Option<String>,
     /// `<tmux session name>:@<window>.%<pane>`, present when Claude Code runs inside tmux.
     #[serde(skip_serializing)]
@@ -32,7 +32,7 @@ pub struct Session {
     pub tmux_session: Option<String>,
     /// The `%<pane>` id from `tmux`: Claude Code's own pane, where text for it is typed.
     #[serde(skip_deserializing)]
-    tmux_pane: Option<String>,
+    pub tmux_pane: Option<String>,
     #[serde(skip_deserializing)]
     pub working: bool,
     /// Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
@@ -85,9 +85,10 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
         // `harness-cloud-` is the prefix `tmux::start` gives a cloud session's tmux session.
         // An Orchestrator on a saved account runs without Remote Control; `tmux::start` names it `<slug>-orchestrator`.
+        // Any tmux session, as one the user started can be made a project's Orchestrator.
         .filter(|s| {
             let harness = |prefix: &str| s.tmux.as_deref().is_some_and(|t| t.starts_with(prefix));
-            let orchestrator = harness("harness-") && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator"));
+            let orchestrator = s.tmux.is_some() && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator"));
             (s.bridge_session_id.is_some() || harness("harness-cloud-") || orchestrator) && is_running(s.pid)
         })
         .map(|mut s| {

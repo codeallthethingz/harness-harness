@@ -70,6 +70,7 @@ const REMOTE: &[&str] = &[
     "folder_options",
     "clone_repo",
     "start_orchestrator",
+    "make_orchestrator",
     "start_cloud",
     "end_cloud",
     "teleport_repo",

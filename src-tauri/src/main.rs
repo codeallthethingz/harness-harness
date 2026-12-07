@@ -370,7 +370,7 @@ fn set_project_account(app: AppHandle, db: State<Db>, id: String, account: Strin
     if tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into()) == now_on {
         return Ok(false);
     }
-    restart_orchestrator(&app, &project, &session, &now_on, token.as_deref(), None)?;
+    restart_orchestrator(&app, &project, &session, None, &now_on, token.as_deref(), None)?;
     Ok(true)
 }
 
@@ -383,19 +383,43 @@ fn usage_dir(app: &AppHandle) -> Result<PathBuf, String> {
 const SWITCHED_PROMPT: &str = "Harness restarted you on another Claude account because the previous one reached its usage limit. Carry on with what you were doing.";
 
 /// Starts the project's Orchestrator, running in tmux session `session`, again in the same pane on `account`, resuming
-/// its conversation (found by the session's record, else the folder's latest), then sends `prompt` if given. Its rules
-/// file is reused as the last start wrote it.
-fn restart_orchestrator(app: &AppHandle, project: &Project, session: &str, account: &str, token: Option<&str>, prompt: Option<&str>) -> Result<(), String> {
-    let id = sessions::list(&home(app)?.join(".claude"))
-        .into_iter()
-        .find(|s| s.tmux_session.as_deref() == Some(session) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
-        .and_then(|s| s.session_id);
+/// its conversation (found by `record`, else by the session's record named `-orchestrator`, else the folder's latest),
+/// then sends `prompt` if given. Its rules file is reused as the last start wrote it.
+fn restart_orchestrator(
+    app: &AppHandle,
+    project: &Project,
+    session: &str,
+    record: Option<&sessions::Session>,
+    account: &str,
+    token: Option<&str>,
+    prompt: Option<&str>,
+) -> Result<(), String> {
+    let found;
+    let record = match record {
+        Some(r) => Some(r),
+        None => {
+            found = sessions::list(&home(app)?.join(".claude"))
+                .into_iter()
+                .find(|s| s.tmux_session.as_deref() == Some(session) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")));
+            found.as_ref()
+        }
+    };
     let rules_file = data_dir(app)?.join(format!("rules-{}.md", project.id));
     let model = with_db(&app.state::<Db>(), read_settings)?.model;
-    let add_dirs: Vec<String> = project.folders.iter().skip(1).map(|f| f.path.clone()).collect();
+    let folders = project.folders.iter().map(|f| f.path.clone());
+    // An Orchestrator Harness started restarts as it always has; only a session the user started needs its pane found.
+    let own = session.starts_with("harness-");
+    let (add_dirs, claude): (Vec<String>, _) = match record {
+        Some(r) if !own => (
+            folders.filter(|p| *p != r.cwd).collect(),
+            r.tmux_pane.as_deref().map(|pane| tmux::Claude { pane, pid: r.pid, cwd: &r.cwd }),
+        ),
+        _ => (folders.skip(1).collect(), None),
+    };
     let settings = usage::settings(&usage_dir(app)?)?;
     tmux::restart(
         session,
+        claude,
         &tmux::Launch {
             slug: &tmux::slug(&project.name),
             add_dirs: &add_dirs,
@@ -405,7 +429,7 @@ fn restart_orchestrator(app: &AppHandle, project: &Project, session: &str, accou
             account,
             token,
             settings: Some(&settings),
-            resume: Some((id.as_deref(), prompt)),
+            resume: Some((record.and_then(|r| r.session_id.as_deref()), prompt)),
         },
     )
 }
@@ -448,7 +472,7 @@ fn check_accounts(app: &AppHandle) -> Result<(), String> {
             }
         }
         let Ok(token) = accounts::token_for(want) else { continue };
-        let _ = restart_orchestrator(app, p, &session, want, token.as_deref(), limited.then_some(SWITCHED_PROMPT));
+        let _ = restart_orchestrator(app, p, &session, None, want, token.as_deref(), limited.then_some(SWITCHED_PROMPT));
     }
     Ok(())
 }
@@ -518,6 +542,29 @@ fn running_orchestrator(projects: &[Project], project: &Project) -> Option<Strin
     running.find(|t| live.contains(t) && !others(t)).cloned()
 }
 
+/// Writes the project's rules file as an Orchestrator starts with it: the rules from Settings, the project's
+/// instructions, the Production rules when `production`, then its folders and `started_in`, the folder it runs in when
+/// that is not the first. None when there are no rules.
+fn write_project_rules(app: &AppHandle, project: &Project, production: bool, started_in: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let db = app.state::<Db>();
+    let settings = with_db(&db, read_settings)?;
+    let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&project.id)))?.unwrap_or_default();
+    let mut rules = settings.rules.trim_end().to_string();
+    if !instructions.is_empty() {
+        rules = format!("{rules}\n\n## Instructions for this project\n\n{instructions}");
+    }
+    if production {
+        rules = format!("{rules}\n\n{}", tmux::PRODUCTION_RULES.trim_end());
+    }
+    let paths: Vec<String> = project.folders.iter().map(|f| f.path.clone()).collect();
+    // Listed per start, which is why every project has its own rules file.
+    rules = format!("{rules}\n\n{}", tmux::folders_rules(&paths, started_in));
+    // Each project gets its own file, so two projects starting at once never share one.
+    let file = format!("rules-{}.md", project.id);
+    let rules = format!("{}\n", rules.trim_start());
+    tmux::write_rules(&data_dir(app)?, &file, &rules)
+}
+
 /// Starts the project's Orchestrator in a new tmux session, remembers it, and returns its name. It
 /// runs in the project's first folder with the others as extra working directories, or in the
 /// project's own folder when it has none.
@@ -537,21 +584,8 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
     let account = with_db(&db, |c| accounts::pick(c, project.account.as_deref(), &usage))?;
     let token = accounts::token_for(&account)?;
     let settings = with_db(&db, read_settings)?;
-    let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&id)))?.unwrap_or_default();
-    let mut rules = settings.rules.trim_end().to_string();
-    if !instructions.is_empty() {
-        rules = format!("{rules}\n\n## Instructions for this project\n\n{instructions}");
-    }
-    if production {
-        rules = format!("{rules}\n\n{}", tmux::PRODUCTION_RULES.trim_end());
-    }
+    let rules_file = write_project_rules(&app, &project, production, None)?;
     let paths: Vec<String> = project.folders.into_iter().map(|f| f.path).collect();
-    // Listed per start, which is why every project has its own rules file.
-    rules = format!("{rules}\n\n{}", tmux::folders_rules(&paths));
-    // Each project gets its own file, so two projects starting at once never share one.
-    let file = format!("rules-{id}.md");
-    let rules = format!("{}\n", rules.trim_start());
-    let rules_file = tmux::write_rules(&data_dir(&app)?, &file, &rules)?;
     let model = Some(settings.model.as_str()).filter(|m| !m.is_empty());
     let (dir, add_dirs) = match paths.split_first() {
         Some((first, rest)) => (first.clone(), rest.to_vec()),
@@ -570,8 +604,56 @@ fn start_orchestrator(app: AppHandle, db: State<Db>, id: String, production: boo
         resume: None,
     };
     let name = tmux::start(&dir, &launch)?;
-    with_db(&db, |c| db::set_project_tmux(c, &id, &name))?;
+    with_db(&db, |c| db::set_project_tmux(c, &id, Some(name.as_str())))?;
     Ok(name)
+}
+
+/// Makes the running Claude session `session_id`, started by the user in tmux on this computer, the project's
+/// Orchestrator: writes the project's rules file as `start_orchestrator` does, remembers its tmux session as the
+/// project's, and starts Claude again in its pane on the same conversation, with the rules, name and account an
+/// Orchestrator gets.
+#[tauri::command]
+fn make_orchestrator(app: AppHandle, db: State<Db>, id: String, session_id: String, production: bool) -> Result<(), String> {
+    // The id names the rules file, so only a real id may.
+    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
+    if running_orchestrator(&projects, &project).is_some() {
+        return Err("This project's Orchestrator is already running, so another session cannot become it.".into());
+    }
+    let records = sessions::list(&home(&app)?.join(".claude"));
+    let record = records.iter().find(|s| s.session_id.as_deref() == Some(session_id.as_str())).ok_or("This session is no longer running.")?;
+    let (Some(session), Some(_)) = (record.tmux_session.clone(), record.tmux_pane.as_ref()) else {
+        return Err("This session is not running in tmux on this computer.".into());
+    };
+    // Its tmux session would then be two things at once: running_orchestrator skips a name another project holds.
+    let taken = projects.iter().any(|q| {
+        let folders = q.folders.iter().chain(&q.cloud_sessions).filter_map(|f| f.tmux_session.as_ref());
+        q.tmux_session.iter().chain(folders).any(|t| *t == session)
+    });
+    // `harness-` names are Harness's own, which restart_orchestrator restarts by their lowest pane.
+    if taken || session.starts_with("harness-") {
+        return Err("This session's tmux session already belongs to an Orchestrator or a cloud session.".into());
+    }
+    if record.working {
+        return Err("This session is working. Try again when it is idle.".into());
+    }
+    if record.asking {
+        return Err("This session is waiting for an answer to a question. Try again once it is answered.".into());
+    }
+    // Before anything is written, so a missing token leaves everything as it was.
+    let account = with_db(&db, |c| accounts::pick(c, project.account.as_deref(), &usage_dir(&app)?))?;
+    let token = accounts::token_for(&account)?;
+    write_project_rules(&app, &project, production, Some(record.cwd.as_str()))?;
+    with_db(&db, |c| db::set_project_tmux(c, &id, Some(session.as_str())))?;
+    if let Err(e) = restart_orchestrator(&app, &project, &session, Some(record), &account, token.as_deref(), None) {
+        let _ = with_db(&db, |c| db::set_project_tmux(c, &id, project.tmux_session.as_deref()));
+        return Err(e);
+    }
+    if let Some(pane) = &record.tmux_pane {
+        tmux::set_orchestrator_pane(&session, pane);
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -972,6 +1054,7 @@ fn main() {
             folder_options,
             clone_repo,
             start_orchestrator,
+            make_orchestrator,
             start_cloud,
             end_cloud,
             teleport_repo,
