@@ -1400,13 +1400,12 @@ li.muted,
   background: var(--ok);
 }
 
-/* The Orchestrator is waiting on an answer, or (red, which wins) a Dependabot pull request is open. */
-.orb.asking {
-  --pulse: var(--ok-light);
-  animation: pulse 1.5s ease-in-out infinite;
+/* A Dependabot pull request is open: steady red. */
+.orb.dependabot {
+  background: var(--error);
 }
 
-.orb.dependabot,
+/* The status orb beside the version flashes red while the Mac reports warnings. */
 .orb.warning {
   --pulse: var(--error-light);
   background: var(--error);
@@ -1421,8 +1420,6 @@ li.muted,
 
 /* Here rather than in the reduced-motion block above, which this file order would override. */
 @media (prefers-reduced-motion: reduce) {
-  .orb.asking,
-  .orb.dependabot,
   .orb.warning {
     animation: none;
     background: var(--pulse);

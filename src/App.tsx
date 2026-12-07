@@ -1640,7 +1640,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   );
 }
 
-const ORB_LABELS = { connected: "Connected", asking: "Waiting for your answer", dependabot: "Dependabot pull request open" };
+const ORB_LABELS = { connected: "Connected", dependabot: "Dependabot pull request open" };
 const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
   <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
 );
@@ -5279,7 +5279,7 @@ function ProjectRow({
             {dependabot ? (
               <Orb state="dependabot" />
             ) : (
-              rows.some((r) => r.session) && <Orb state={rows.some((r) => r.session?.asking) ? "asking" : "connected"} />
+              rows.some((r) => r.session) && <Orb state="connected" />
             )}
             {project.name}
             {waiting.questions + waiting.prs > 0 && (
