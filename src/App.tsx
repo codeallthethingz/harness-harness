@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE } from "./transport";
 import { copyText } from "./clipboard";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
@@ -396,6 +396,7 @@ function SessionTerminal({
           onChange={(e) => {
             addImages([...(e.target.files ?? [])].slice(0, MAX_IMAGES));
             e.target.value = "";
+            term.current?.focus();
           }}
         />
       </div>
@@ -723,11 +724,13 @@ async function sendableImage(file: File): Promise<Blob> {
   }
 }
 
-function useImages() {
+// `box`: the message field, given the focus back once images are added, so the user goes on typing.
+function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   const [images, setImages] = useState<Image[]>([]);
   const [note, setNote] = useState<string | null>(null);
   const update = (id: number, change: Partial<Image>) => setImages((list) => list.map((i) => (i.id === id ? { ...i, ...change } : i)));
   function add(files: File[]) {
+    box.current?.focus();
     const room = MAX_IMAGES - images.length;
     setNote(files.length > room ? `A message can carry at most ${MAX_IMAGES} images${room > 0 ? `; only the first ${room} were added` : ""}.` : null);
     for (const file of files.slice(0, Math.max(room, 0))) {
@@ -811,7 +814,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const pictures = useImages();
+  const pictures = useImages(box);
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // shortcut: same localStorage store as showClosed.
@@ -4771,7 +4774,7 @@ function AskDialog({
   const busy = useRef(false);
   const a = ASKS[kind];
   const message = text.trim();
-  const pictures = useImages();
+  const pictures = useImages(box);
   const canSend = (!!message || pictures.ready) && !pictures.uploading;
 
   // While the phone's "Can't connect" screen covers the app it takes the focus; the box had it before.
@@ -4788,6 +4791,8 @@ function AskDialog({
     // After a reload the box gets the focus back only if it had it, so a phone's keyboard does not pop up uninvited.
     d.autofocus = !!restore && !restore.focused;
     d.showModal();
+    // showModal would focus the first control, the "Add image" button above the box.
+    if (!d.autofocus) t.focus();
     t.setSelectionRange(restore?.start ?? t.value.length, restore?.end ?? t.value.length);
     t.scrollTop = restore?.scroll ?? t.scrollHeight;
     remember(restore ? restore.focused : true);
