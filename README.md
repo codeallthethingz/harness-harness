@@ -18,17 +18,17 @@ and what Claude Code's own apps already do.
 | Feature | Harness | Claude Code on its own |
 | --- | --- | --- |
 | Several sessions at once, each in its own project | ✅ | ✅ The desktop app's sidebar runs several sessions; in the terminal, `claude agents` lists background sessions |
-| Each session's sub-agents and teammates listed, with each one's transcript | ✅ | ✅ The agent teams panel in the terminal, agent view, and the VS Code extension |
+| Each session's sub-agents and teammates listed, with each one's transcript | ✅ | ✅ The agent teams panel in the terminal, the desktop app's tasks pane, and the VS Code extension's agent map |
 | Hooks, skills, MCP servers and `CLAUDE.md` | ✅ (its sessions are Claude Code) | ✅ |
 | Use from a phone | ✅ The same page, over Tailscale, installable as an app | ✅ Remote Control and cloud sessions in the Claude mobile app |
 | Updates itself | ✅ | ✅ The native installer and the desktop app |
 | Every open pull request of a project's repositories in one list, with each one's checks | ✅ | Partly: the desktop app shows the pull request of the session you are in, with its checks |
-| Diff, merge and review (LGTM, Request changes) of a pull request in the app | ✅ | Partly: the desktop app shows a session's diff and can turn on GitHub's auto-merge |
-| Bug, Feature and Research buttons that hand a task to the project's Orchestrator | ✅ | — |
-| A research agent's page shown as a conversation you can reply to | ✅ | — |
-| Several Claude accounts, moving to the next one when one reaches its usage limit, and back | ✅ | Partly: one account at a time, switched with `/login`; at a limit, the session waits and continues after the reset |
-| A Production switch per project that adds code review rules to its sessions | ✅ | Partly: rules go in each project's `CLAUDE.md` by hand |
-| An assistant that runs the app from a typed instruction | ✅ | — |
+| Diff, merge and review (LGTM, Request changes) of a pull request in the app | ✅ | Partly: the desktop app shows a session's diff with line comments and can turn on GitHub's auto-merge |
+| Bug, Feature and Research buttons that hand a task to the project's Orchestrator | ✅ | Partly: in a Project, you paste a bug report or task into its conversation and Claude starts a thread for it |
+| A research agent's page shown as a conversation you can reply to | ✅ | Partly: the terminal's agent teams panel opens a teammate's transcript and lets you message it |
+| Several Claude accounts, moving to the next one when one reaches its usage limit, and back | ✅ | Partly: one account per configuration directory (`CLAUDE_CONFIG_DIR`), chosen when you start `claude`; at a limit, the session can wait and continue after the reset |
+| A Production switch per project that adds code review rules to its sessions | ✅ | Partly: rules written by hand in `CLAUDE.md` or a Project's instructions |
+| An assistant that runs the app from a typed instruction | ✅ | Partly: in the desktop app, Claude can list, read, message, rename and archive your other sessions |
 | Warnings about the computer and accounts (disk nearly full, a weekly limit nearly used) | ✅ | Partly: `/usage` shows plan limits and when they reset |
 | Work that keeps going while your computer is off | Partly: it can start a Claude cloud session | ✅ Cloud sessions and Projects |
 | Windows | — | ✅ |
@@ -155,10 +155,9 @@ with "Add repository…" are cloned into the project folder.
 **Assistant** (the button at the top of the sidebar)
 - Opens a Claude Code session that runs Harness from what you type: it can list, create, rename, archive and
   unarchive projects, add or create repositories, switch Production on or off, start an Orchestrator and hand it a
-  task, and file a feature request for Harness. Archiving, creating a repository and filing a request ask you first
-  in its terminal.
+  task, and file a feature request for Harness. Archiving, creating a repository and filing a request ask you first.
 
-![The Assistant's terminal: asked to make a Billing project with a repository and a feature request, it calls Harness's create_project, add_repository and send_task tools, and Billing appears in the sidebar](docs/screenshots/assistant.png)
+![The Assistant: asked to make a Billing project with a repository and a feature request, it calls Harness's create_project, add_repository and send_task tools, and Billing appears in the sidebar](docs/screenshots/assistant.png)
 
 **Phone** ("Pair phone" at the bottom of the sidebar)
 - Shows a QR code for opening Harness on a phone signed in to the same Tailscale network. The phone gets the same
