@@ -1115,6 +1115,26 @@ async fn session_artifacts(app: AppHandle, cwd: String) -> Result<Vec<sessions::
     .map_err(|e| e.to_string())?
 }
 
+/// The tokens spent on the pull request whose branch is `path` (usePoll's name for it) in the repository at `cwd`, as
+/// `usage::pull_request_tokens` counts them, in the transcript folders of that repository, its working tree for the branch,
+/// and the folders its project's Orchestrator runs in, where teammates' transcripts are kept.
+#[tauri::command]
+async fn pull_request_tokens(app: AppHandle, cwd: String, path: String) -> Result<[u64; 4], String> {
+    let home = home(&app)?;
+    let claude = home.join(".claude");
+    let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let tree = git::repo(Path::new(&cwd))?.worktrees.into_iter().find(|w| w.branch.as_ref() == Some(&path)).map(|w| w.path);
+        let project = projects.iter().find(|p| p.folders.iter().any(|f| f.path == cwd));
+        let own = project.map(|p| workspace::root(&home).join(&p.id).to_string_lossy().into_owned());
+        let first = project.and_then(|p| p.folders.first()).map(|f| f.path.clone());
+        let dirs: Vec<PathBuf> = [Some(cwd.clone()), tree.clone(), first, own].into_iter().flatten().map(|f| sessions::records_dir(&claude, &f)).collect();
+        usage::pull_request_tokens(&app.state::<usage::TokenScans>(), &dirs, &cwd, &path, tree.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // Async and on a blocking thread, so a slow `git` or `gh` never holds up the window or other commands.
 #[tauri::command]
 async fn git_repo(cwd: String) -> Result<git::Repo, String> {
@@ -1439,6 +1459,7 @@ fn main() {
             app.manage::<Db>(Mutex::new(conn));
             app.manage(Terminals::default());
             app.manage(sessions::ArtifactScans::default());
+            app.manage(usage::TokenScans::default());
             app.manage(remote::Remote::default());
             remote::watch(app.handle().clone());
             let handle = app.handle().clone();
@@ -1515,6 +1536,7 @@ fn main() {
             swept_pull_requests,
             commented_pull_requests,
             pull_request_diff,
+            pull_request_tokens,
             pull_request_image,
             pull_request_url,
             open_pull_request,

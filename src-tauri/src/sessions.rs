@@ -908,14 +908,6 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
 // shortcut: only finds working trees under a folder named `worktrees` (Harness's own and Claude Code's
 // `.claude/worktrees`); match the repository's `git worktree list` paths if agents use other places.
 fn worktree_in(log: &Path) -> Option<String> {
-    fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
-        match v {
-            Value::String(s) => out.push(s),
-            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
-            Value::Object(o) => o.values().for_each(|x| strings(x, out)),
-            _ => {}
-        }
-    }
     let lines = read_tail(log)?;
     let mut texts = Vec::new();
     for v in &lines {
@@ -924,14 +916,27 @@ fn worktree_in(log: &Path) -> Option<String> {
             strings(&v["message"]["content"], &mut texts);
         }
     }
+    texts.iter().rev().find_map(|t| worktree_paths(t).next())
+}
+
+/// Every string inside `v`.
+pub fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+        Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+        _ => {}
+    }
+}
+
+/// The absolute paths in `t` that go through a folder named `worktrees`, last first.
+pub fn worktree_paths(t: &str) -> impl Iterator<Item = String> + '_ {
     let path_char = |c: char| c.is_alphanumeric() || "/._-".contains(c);
-    texts.iter().rev().find_map(|t| {
-        t.rmatch_indices("/worktrees/").find_map(|(i, _)| {
-            let start = t[..i].char_indices().rev().find(|&(_, c)| !path_char(c)).map_or(0, |(s, c)| s + c.len_utf8());
-            let end = t[i..].find(|c| !path_char(c)).map_or(t.len(), |e| i + e);
-            let path = t[start..end].trim_end_matches(['/', '.']);
-            (path.starts_with('/') && !path.ends_with("/worktrees")).then(|| path.to_string())
-        })
+    t.rmatch_indices("/worktrees/").filter_map(move |(i, _)| {
+        let start = t[..i].char_indices().rev().find(|&(_, c)| !path_char(c)).map_or(0, |(s, c)| s + c.len_utf8());
+        let end = t[i..].find(|c| !path_char(c)).map_or(t.len(), |e| i + e);
+        let path = t[start..end].trim_end_matches(['/', '.']);
+        (path.starts_with('/') && !path.ends_with("/worktrees")).then(|| path.to_string())
     })
 }
 
