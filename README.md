@@ -30,7 +30,7 @@ Every session Harness shows is a Claude Code session. These tables list only wha
 | A research agent's page as a conversation: its question, its answers and your messages, with a message field | ✅ | 🟡 |
 | A Production switch per project that sends code review rules to its running sessions and adds them to new ones | ✅ | 🟡 |
 | Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
-| An Assistant that creates projects, adds repositories, switches Production and hands an Orchestrator a task from one typed instruction | ✅ | 🟡 |
+| A Meta button that creates projects, adds repositories, switches Production and hands an Orchestrator a task from one typed instruction | ✅ | 🟡 |
 | When an agent needs a key or password, a paste box for it; the agent gets only the path of a file that holds it, so the key never enters the chat or Claude's history | ✅ | 🟡 |
 
 ### On the phone
@@ -140,7 +140,7 @@ with "Add repository…" are cloned into the project folder.
 
 **Sidebar**
 - Create, rename (F2 or double-click), archive and unarchive projects.
-- Each project's ☰ menu: Add folder…, Add repository… (clone from GitHub), Add Remote Control
+- Each project's ☰ menu: Add context… (a folder), Add repository… (clone from GitHub), Add Remote Control
   session… (link a session you started yourself), Add Claude cloud session…, Project settings…,
   Archive.
 - A project with nothing in it shows the four Add buttons in the main area.
@@ -181,14 +181,14 @@ with "Add repository…" are cloned into the project folder.
 
 ![The paste box over the Harness window: an agent asks for cpln-prod-token to create the Control Plane secret for the billing service, with a password field and Save and Cancel buttons](docs/screenshots/secret.png)
 
-**Assistant** (the button at the top of the sidebar)
-- Opens a conversation page: type what you want, and the Assistant's answers appear above the field. It can list, create,
+**Meta** (the button at the top of the sidebar: perform workspace actions, report bugs, ask for features)
+- Opens a conversation page: type what you want, and Meta's answers appear above the field. It can list, create,
   rename, archive and unarchive projects, add or create repositories, create a new folder inside the folders location set
   in Settings and add it to a project, switch Production on or off, start an Orchestrator and hand it a task, and file a
   feature request for Harness. Archiving, creating a GitHub repository and filing a request ask you first, in its
   terminal, which "Show terminal" opens.
 
-![The Assistant's conversation page: the request to make a Billing project with a new billing-api folder and have its Orchestrator add a Copy link button, the Assistant's one-sentence answer, its send_task call in progress, and Billing in the sidebar](docs/screenshots/assistant.png)
+![Meta's conversation page: the request to make a Billing project with a new billing-api folder and have its Orchestrator add a Copy link button, its one-sentence answer, its send_task call in progress, and Billing in the sidebar](docs/screenshots/assistant.png)
 
 **Phone** ("Pair phone" at the bottom of the sidebar)
 - Shows a QR code for opening Harness on a phone signed in to the same Tailscale network. The phone gets the same
@@ -210,14 +210,17 @@ with "Add repository…" are cloned into the project folder.
 - Bug, Feature and Research buttons above the Orchestrator's terminal: each opens a box whose text is sent to the
   Orchestrator, starting with "Bug:", "Feature:" or "Research:". After a Research task, the new research agent's page
   opens by itself.
-- Folders: the project's folders, under the Orchestrator.
+- Contexts: the project's folders, under the Orchestrator.
 - Open pull requests with their CI state and marks for your reviews and comments.
 - Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered.
 - Local branches and linked git working trees.
 - With several folders, each of these lists covers all of them, and each row starts with its
   repository's folder name. Pull requests of different repositories on the same branch are shown
   together under the branch name.
-- Click a heading to hide that group under every session.
+- Click a heading to collapse its group in every session of the project: it shrinks to its icon and count, such as
+  "(3)", in a row at the bottom of the panel, and turns red when something in it waits for you (a question from a
+  sub-agent, or a pull request ready to merge). Click it to open the group again.
+- A new project starts with only Pull requests, Sub-agents and Contexts open; the other groups start collapsed.
 
 ![The page of a research agent: its question, an answer with a table of card decline codes, a follow-up message and its answer, and a message field at the bottom](docs/screenshots/research-agent.png)
 
