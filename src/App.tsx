@@ -1426,6 +1426,11 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
                 {t}
               </div>
             ))}
+            {pr.checks.state === "failed" && (
+              <div className="muted">
+                <ChecksMark checks={pr.checks} gap={false} /> Checks failed: {pr.checks.failing.join(", ")}
+              </div>
+            )}
           </div>
           <div className="actions">
             {pr.autoMergeRequest ? (
