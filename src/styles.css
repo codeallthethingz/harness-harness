@@ -1890,6 +1890,19 @@ li.muted,
   cursor: default;
 }
 
+/* The phone's "?" beside the upgrade button, which opens what's new there since a phone has no hover. */
+.update-notes {
+  width: 18px;
+  height: 18px;
+  padding: 2px 4px;
+  line-height: 1;
+  color: inherit;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  text-align: center;
+  font-weight: 600;
+}
+
 /* Opens upward: the line sits at the bottom of the sidebar. Wider than the sidebar, so it overlaps the main area. */
 .whats-new-popover {
   position: absolute;
@@ -2151,6 +2164,7 @@ li.muted,
   .more,
   .remove,
   .add-image,
+  .update-notes,
   .nav-open-button {
     min-width: 44px;
   }
