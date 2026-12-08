@@ -19,6 +19,8 @@ pub struct Project {
     pub session_ids: Vec<String>,
     /// Folders added to this project, in the order they were added.
     pub folders: Vec<Folder>,
+    /// Files added under Important files, in the order they were added.
+    pub files: Vec<String>,
     /// Cloud sessions the app started for this project, oldest first; they may have ended since.
     pub cloud_sessions: Vec<Folder>,
     /// The saved Claude account (see accounts.rs) its sessions start under; None for the main login.
@@ -101,6 +103,12 @@ const MIGRATIONS: &[&str] = &[
     // Created the tables of the Slack integration, since removed. Kept as an empty step so later step numbers stay
     // the same for databases that ran it.
     "",
+    // Files the user added under Important files, each inside one of the project's folders when added.
+    "CREATE TABLE project_files (
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        path TEXT NOT NULL,
+        PRIMARY KEY (project_id, path)
+    );",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
@@ -210,7 +218,7 @@ pub fn production_key(id: &str) -> String {
 pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
     // Unchecked because the shared connection is only ever borrowed immutably.
     let tx = conn.unchecked_transaction().map_err(err)?;
-    for table in ["project_sessions", "project_folders", "project_cloud_sessions"] {
+    for table in ["project_sessions", "project_folders", "project_cloud_sessions", "project_files"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id]).map_err(err)?;
     }
     for key in [instructions_key(id), account_key(id), automatic_key(id), production_key(id)] {
@@ -265,6 +273,27 @@ pub fn remove_folder(conn: &Connection, id: &str, path: &str) -> Result<bool, St
     )
     .map(|n| n == 1)
     .map_err(err)
+}
+
+/// Adds a file under the project's Important files; returns false if it was already there.
+pub fn add_file(conn: &Connection, id: &str, path: &str) -> Result<bool, String> {
+    conn.execute("INSERT OR IGNORE INTO project_files (project_id, path) VALUES (?1, ?2)", params![id, path])
+        .map(|n| n == 1)
+        .map_err(err)
+}
+
+/// Takes a file off the project's Important files, never touching it on disk; returns false if it was not there.
+pub fn remove_file(conn: &Connection, id: &str, path: &str) -> Result<bool, String> {
+    conn.execute("DELETE FROM project_files WHERE project_id = ?1 AND path = ?2", params![id, path])
+        .map(|n| n == 1)
+        .map_err(err)
+}
+
+/// Every file added under any project's Important files: the ones `files::read` may read besides its own list.
+pub fn added_files(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare("SELECT path FROM project_files").map_err(err)?;
+    let paths = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    Ok(paths)
 }
 
 /// Remembers the project's Orchestrator. Leaves `updated_at` alone.
@@ -400,6 +429,12 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
         .map_err(err)?
         .collect::<Result<_, _>>()
         .map_err(err)?;
+    let mut stmt = conn.prepare("SELECT path FROM project_files WHERE project_id = ?1 ORDER BY rowid").map_err(err)?;
+    project.files = stmt
+        .query_map([&project.id], |r| r.get(0))
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
     let mut stmt = conn
         .prepare("SELECT path, tmux_session FROM project_cloud_sessions WHERE project_id = ?1 ORDER BY rowid")
         .map_err(err)?;
@@ -427,6 +462,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         tmux_session: row.get(5)?,
         session_ids: Vec::new(),
         folders: Vec::new(),
+        files: Vec::new(),
         cloud_sessions: Vec::new(),
         account: None,
         automatic: false,

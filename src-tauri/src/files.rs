@@ -1,7 +1,7 @@
 //! The Markdown files in a session's folder and Claude Code's CLAUDE.md files, listed and read for the session panel. No Tauri.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -26,7 +26,6 @@ fn is_file(path: &Path) -> bool {
 
 /// The Markdown files directly in `dir`, sorted by name, then `dir/.claude/CLAUDE.md` and
 /// `home/.claude/CLAUDE.md` when they exist.
-/// shortcut: only top-level `*.md` files and Claude Code's CLAUDE.md files count as important; let the user pick files if that is too narrow.
 pub fn list(dir: &Path, home: &Path) -> Result<Vec<Entry>, String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| e.to_string())?
@@ -55,10 +54,10 @@ pub struct File {
     truncated: bool,
 }
 
-/// Reads `path` if it is one of the files `list` gives for `dir`, so the webview cannot read
-/// arbitrary paths.
-pub fn read(dir: &Path, home: &Path, path: &str) -> Result<File, String> {
-    if !list(dir, home)?.iter().any(|e| e.path == path) {
+/// Reads `path` if it is one of the files `list` gives for `dir` or one of `added` (the files added under
+/// Important files, checked against the project's folders when added), so the webview cannot read arbitrary paths.
+pub fn read(dir: &Path, home: &Path, added: &[String], path: &str) -> Result<File, String> {
+    if !added.iter().any(|a| a == path) && !list(dir, home)?.iter().any(|e| e.path == path) {
         return Err(format!("{path} is not one of the session's important files, or no longer exists."));
     }
     let mut bytes = Vec::new();
@@ -68,4 +67,99 @@ pub fn read(dir: &Path, home: &Path, path: &str) -> Result<File, String> {
     let truncated = bytes.len() as u64 > MAX_BYTES;
     bytes.truncate(MAX_BYTES as usize);
     Ok(File { text: String::from_utf8_lossy(&bytes).into_owned(), truncated })
+}
+
+/// A file or folder in the Add an important file dialog.
+#[derive(Serialize)]
+pub struct DirEntry {
+    name: String,
+    path: String,
+    dir: bool,
+}
+
+/// `path` with links and `..` resolved, if that lies inside one of `contexts` (also resolved); the check that keeps
+/// the webview from listing or adding paths outside the project's folders.
+pub fn inside(path: &Path, contexts: &[String]) -> Result<PathBuf, String> {
+    let real = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+    if contexts.iter().filter_map(|c| Path::new(c).canonicalize().ok()).any(|c| real.starts_with(c)) {
+        Ok(real)
+    } else {
+        Err(format!("{} is not inside one of the project's contexts.", path.display()))
+    }
+}
+
+fn hidden(name: &str, dir: bool) -> bool {
+    matches!(name, ".git" | "node_modules" | "target") || (dir && name.starts_with('.') && name != ".claude")
+}
+
+/// The names among `names` in `dir` that git ignores; none outside a repository or if git fails.
+fn ignored(dir: &Path, names: &[String]) -> Vec<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("git")
+        .args(["check-ignore", "-z", "--stdin"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(names.join("\0").as_bytes());
+    }
+    let Ok(out) = child.wait_with_output() else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout).split('\0').filter(|n| !n.is_empty()).map(String::from).collect()
+}
+
+/// The folders, then the files, of `dir`, by name, if `dir` is inside one of `contexts`. Leaves out `.git`,
+/// `node_modules`, `target`, dot-folders but `.claude`, what git ignores, and links that lead out of the contexts.
+pub fn browse(dir: &Path, contexts: &[String]) -> Result<Vec<DirEntry>, String> {
+    let real = inside(dir, contexts)?;
+    let mut entries: Vec<DirEntry> = std::fs::read_dir(&real)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let target = inside(&e.path(), contexts).ok()?;
+            let dir = target.is_dir();
+            (!hidden(&name, dir)).then(|| DirEntry { path: real.join(&name).to_string_lossy().into_owned(), name, dir })
+        })
+        .collect();
+    // A trailing slash, so patterns for folders only (`build/`) match.
+    let key = |e: &DirEntry| if e.dir { format!("{}/", e.name) } else { e.name.clone() };
+    let ignored = ignored(&real, &entries.iter().map(key).collect::<Vec<_>>());
+    entries.retain(|e| !ignored.contains(&key(e)));
+    entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn browse_stays_inside_the_contexts() {
+        let root = std::env::temp_dir().join(format!("harness-browse-{}", uuid::Uuid::new_v4()));
+        let ctx = root.join("ctx");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(ctx.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), "").unwrap();
+        std::fs::write(ctx.join("sub/a.md"), "").unwrap();
+        symlink(&outside, ctx.join("out")).unwrap();
+        symlink(outside.join("secret.md"), ctx.join("secret.md")).unwrap();
+        let contexts = [ctx.to_string_lossy().into_owned()];
+
+        assert!(browse(&outside, &contexts).is_err(), "a folder outside the contexts");
+        assert!(browse(&ctx.join("../outside"), &contexts).is_err(), "a .. escape");
+        assert!(browse(&ctx.join("out"), &contexts).is_err(), "a symlink out of the context");
+        let names: Vec<String> = browse(&ctx, &contexts).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["sub"], "links out of the context are not listed");
+        let names: Vec<String> = browse(&ctx.join("sub"), &contexts).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["a.md"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

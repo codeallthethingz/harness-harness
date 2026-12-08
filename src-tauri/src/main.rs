@@ -1380,9 +1380,38 @@ async fn markdown_files(app: AppHandle, cwd: String) -> Result<Vec<files::Entry>
 }
 
 #[tauri::command]
-async fn read_markdown(app: AppHandle, cwd: String, path: String) -> Result<files::File, String> {
+async fn read_markdown(app: AppHandle, db: State<'_, Db>, cwd: String, path: String) -> Result<files::File, String> {
     let home = home(&app)?;
-    tauri::async_runtime::spawn_blocking(move || files::read(Path::new(&cwd), &home, &path)).await.map_err(|e| e.to_string())?
+    let added = with_db(&db, db::added_files)?;
+    tauri::async_runtime::spawn_blocking(move || files::read(Path::new(&cwd), &home, &added, &path)).await.map_err(|e| e.to_string())?
+}
+
+fn project_folders(db: &Db, id: &str) -> Result<Vec<String>, String> {
+    let projects = with_db(db, |c| db::list_projects(c, true))?;
+    let p = projects.into_iter().find(|p| p.id == id).ok_or_else(|| format!("No project with id {id}."))?;
+    Ok(p.folders.into_iter().map(|f| f.path).collect())
+}
+
+/// A folder's entries for the Add an important file dialog, if it is inside one of the project's folders.
+#[tauri::command]
+async fn browse_files(db: State<'_, Db>, id: String, dir: String) -> Result<Vec<files::DirEntry>, String> {
+    let contexts = project_folders(&db, &id)?;
+    tauri::async_runtime::spawn_blocking(move || files::browse(Path::new(&dir), &contexts)).await.map_err(|e| e.to_string())?
+}
+
+/// False if the file was already added. Only a file inside one of the project's folders can be added.
+#[tauri::command]
+fn add_important_file(db: State<Db>, id: String, path: String) -> Result<bool, String> {
+    if !files::inside(Path::new(&path), &project_folders(&db, &id)?)?.is_file() {
+        return Err(format!("{path} is not a file."));
+    }
+    with_db(&db, |c| db::add_file(c, &id, &path))
+}
+
+/// False if the file was not added. Only the database row goes; the file stays on disk.
+#[tauri::command]
+fn remove_important_file(db: State<Db>, id: String, path: String) -> Result<bool, String> {
+    with_db(&db, |c| db::remove_file(c, &id, &path))
 }
 
 /// Saves an image added to a message at the Mac; the page sends its bytes as the raw body. The phone's comes
@@ -1661,6 +1690,9 @@ fn main() {
             add_reviewer_and_approve,
             markdown_files,
             read_markdown,
+            browse_files,
+            add_important_file,
+            remove_important_file,
             send_to_pane,
             save_attachment,
             pane_prompting,

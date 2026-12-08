@@ -24,6 +24,8 @@ type Project = {
   tmux_session: string | null;
   session_ids: string[];
   folders: Folder[];
+  // Files the user added under Important files, in the order added.
+  files: string[];
   // Cloud sessions the app started, each with its folder and tmux session (they may have ended).
   cloud_sessions: Folder[];
   // The saved Claude account its sessions start under while Automatic is off; null for the main login.
@@ -2040,6 +2042,7 @@ function Group({
   busy,
   count,
   alert,
+  action,
   children,
 }: {
   project: string;
@@ -2049,6 +2052,8 @@ function Group({
   busy: boolean;
   count: number | undefined;
   alert?: boolean;
+  // A button right after the heading's words, such as Important files' +.
+  action?: ReactNode;
   children: ReactNode;
 }) {
   const key = `${project}/${text}`;
@@ -2081,6 +2086,7 @@ function Group({
             ))}
           </span>
         </button>
+        {action}
         {slow && <span className="spinner" role="status" aria-label={`Loading ${text.toLowerCase()}`} />}
         {icon}
       </h3>
@@ -2602,6 +2608,9 @@ function SessionPanel({
   rowKey,
   folders,
   onRemoveFolder,
+  addedFiles,
+  onAddFile,
+  onRemoveFile,
   cwds,
   open,
   showClosed,
@@ -2619,6 +2628,10 @@ function SessionPanel({
   // The project's folders, listed for its Orchestrator.
   folders?: string[];
   onRemoveFolder?: (path: string) => void;
+  // The files added under Important files, listed after the ones found in the folders.
+  addedFiles?: string[];
+  onAddFile?: () => void;
+  onRemoveFile?: (path: string) => void;
   cwds: string[];
   open: boolean;
   showClosed: boolean;
@@ -2736,6 +2749,8 @@ function SessionPanel({
       return Array.isArray(f) ? f.map((e) => ({ ...e, cwd, label: e.path.startsWith(cwd + "/") ? `${pre(cwd)}${e.label}` : e.label })) : [];
     })
     .filter((f, i, all) => all.findIndex((g) => g.path === f.path) === i);
+  // A file the folders already list (the global CLAUDE.md, a top-level .md) shows once, as theirs.
+  const addedRows = (addedFiles ?? []).filter((path) => !files.some((f) => f.path === path)).map((path) => ({ path, label: baseName(path) }));
   // Relaxed: a first scan reads the whole transcript, and artifacts are published rarely.
   const [artifactsResult, artifactsFetches, artifactsBusy] = usePoll<{ title: string; url: string }[]>(
     "session_artifacts",
@@ -2950,7 +2965,7 @@ function SessionPanel({
             ))}
           </ul>
         </Group>
-        {!!folders?.length && (
+        {folders && (
           <Group project={project} text="Contexts" icon={<ContextIcon />} fetches={0} busy={false} count={folders.length}>
             <ul>
               {folders.map((f) => {
@@ -2967,23 +2982,54 @@ function SessionPanel({
             </ul>
           </Group>
         )}
-        {files.length > 0 && (
-          <Group project={project} text="Important files" icon={<FileIcon />} fetches={filesFetches} busy={filesBusy} count={filesKnown ? files.length : undefined}>
-            <ul>
-              {files.map((f) => (
-                <li key={f.path} title={f.path}>
-                  <button
-                    className="item file"
-                    aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
-                    onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd })}
-                  >
-                    <span className="label">{f.label}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </Group>
-        )}
+        <Group
+          project={project}
+          text="Important files"
+          icon={<FileIcon />}
+          fetches={filesFetches}
+          busy={filesBusy}
+          count={filesKnown ? files.length + addedRows.length : undefined}
+          action={
+            onAddFile && (
+              <button className="add" aria-label="Add an important file" title="Add an important file" onClick={onAddFile}>
+                +
+              </button>
+            )
+          }
+        >
+          <ul>
+            {files.map((f) => (
+              <li key={f.path} title={f.path}>
+                <button
+                  className="item file"
+                  aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
+                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd })}
+                >
+                  <span className="label">{f.label}</span>
+                </button>
+              </li>
+            ))}
+            {addedRows.map((f) => (
+              <li key={f.path} className="artifact-row" title={f.path}>
+                <button
+                  className="item file"
+                  aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
+                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: cwds[0] })}
+                >
+                  <span className="label">{f.label}</span>
+                </button>
+                <button
+                  className="remove"
+                  aria-label={`Remove ${f.label} from important files (the file stays on disk)`}
+                  title={`Remove ${f.label} from important files (the file stays on disk)`}
+                  onClick={() => onRemoveFile?.(f.path)}
+                >
+                  <TrashIcon />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Group>
         <Group project={project} text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy} count={Array.isArray(artifactsResult) ? artifacts.length : undefined}>
           <ul>
             {artifacts.map((a) => (
@@ -3005,16 +3051,12 @@ function SessionPanel({
             ))}
           </ul>
         </Group>
-        {repoList.length > 0 && (
-          <>
-            <Group project={project} text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? branchRows.length : undefined}>
-              <ul>{branchRows}</ul>
-            </Group>
-            <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? treeRows.length : undefined}>
-              <ul>{treeRows}</ul>
-            </Group>
-          </>
-        )}
+        <Group project={project} text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? branchRows.length : undefined}>
+          <ul>{branchRows}</ul>
+        </Group>
+        <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? treeRows.length : undefined}>
+          <ul>{treeRows}</ul>
+        </Group>
       </div>
     </div>
   );
@@ -3466,6 +3508,96 @@ function FolderDialog({
         </>
       )}
       {options && !options.folders.length && <p className="muted">No folders in {options.location}.</p>}
+      {error && <p className="error">{error}</p>}
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" disabled={adding} onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+type DirEntry = { name: string; path: string; dir: boolean };
+
+// The Important files +: starts at the project's contexts, and steps into folders until a file is picked. Built in
+// the page, not the Mac's file picker, so the phone can use it too. The Mac hides what git ignores and dot-folders.
+function FileDialog({ project, onAdd, onClose }: { project: Project; onAdd: (path: string) => Promise<string | null>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  // null at the list of contexts.
+  const [dir, setDir] = useState<string | null>(null);
+  const [entries, setEntries] = useState<DirEntry[] | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [before] = useState(() => document.activeElement as HTMLElement | null);
+
+  useEffect(() => {
+    dialog.current?.showModal();
+    dialog.current?.focus();
+    return () => void (before?.isConnected && before.focus());
+  }, [before]);
+
+  useEffect(() => {
+    setError(null);
+    if (dir === null) return setEntries(project.folders.map((f) => ({ name: baseName(f.path), path: f.path, dir: true })));
+    setEntries(null);
+    let stale = false;
+    invoke<DirEntry[]>("browse_files", { id: project.id, dir }).then(
+      (e) => !stale && setEntries(e),
+      (e) => !stale && setError(String(e)),
+    );
+    return () => void (stale = true);
+  }, [dir, project]);
+
+  async function pick(e: DirEntry) {
+    if (e.dir) return setDir(e.path);
+    if (adding) return;
+    setAdding(true);
+    setError(null);
+    const err = await onAdd(e.path);
+    if (!err) return dialog.current?.close();
+    setError(err);
+    setAdding(false);
+  }
+
+  // Up past a context goes back to the list of contexts.
+  function up() {
+    const parent = dir?.replace(/\/[^/]*$/, "") || "/";
+    setDir(project.folders.some((f) => parent === f.path || parent.startsWith(`${f.path}/`)) ? parent : null);
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      tabIndex={-1}
+      className="connect"
+      aria-labelledby="file-title"
+      aria-describedby="file-location"
+      onClose={onClose}
+      onCancel={(e) => adding && e.preventDefault()}
+    >
+      <h2 id="file-title">Add an important file</h2>
+      <p id="file-location" className="muted repo-note">
+        {dir ?? "Contexts"}
+      </p>
+      {dir !== null && (
+        <button type="button" className="close" disabled={adding} onClick={up}>
+          Up
+        </button>
+      )}
+      {entries && entries.length > 0 && (
+        <ul aria-label={dir === null ? "Contexts" : "Files and folders"} className="repo-options folder-options file-options">
+          {entries.map((e) => (
+            <li key={e.path}>
+              <button type="button" disabled={adding} onClick={() => pick(e)}>
+                {e.dir ? `${e.name}/` : e.name}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {entries && !entries.length && <p className="muted">{dir === null ? "This project has no contexts yet." : "Nothing to show in this folder."}</p>}
+      {!entries && !error && <p className="muted">Loading…</p>}
       {error && <p className="error">{error}</p>}
       <div className="settings-row settings-actions">
         <button type="button" className="close" disabled={adding} onClick={() => dialog.current?.close()}>
@@ -5442,6 +5574,8 @@ function ProjectRow({
   onDelete,
   onAddFolder,
   onRemoveFolder,
+  onAddFile,
+  onRemoveFile,
   onAddRepo,
   onConnect,
   onAddCloud,
@@ -5478,6 +5612,8 @@ function ProjectRow({
   onDelete: () => void;
   onAddFolder: () => Promise<string | null>;
   onRemoveFolder: (path: string) => Promise<string | null>;
+  onAddFile: () => void;
+  onRemoveFile: (path: string) => Promise<string | null>;
   onAddRepo: () => void;
   onConnect: () => void;
   onAddCloud: () => void;
@@ -5877,6 +6013,9 @@ function ProjectRow({
                     rowKey={r.key}
                     folders={r.orchestrator ? project.folders.map((f) => f.path) : undefined}
                     onRemoveFolder={removeFolder}
+                    addedFiles={project.files}
+                    onAddFile={onAddFile}
+                    onRemoveFile={async (path) => setError(await onRemoveFile(path))}
                     cwds={r.cwds}
                     open={open}
                     showClosed={showClosed}
@@ -6006,7 +6145,7 @@ export default function App() {
   const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
-  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "file" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // First-start setup, Mac window only: the last check while something Harness needs is missing, and `done` once all
   // of it is found. Null when nothing was missing at start. Until it is done, the rest of the window is disabled.
@@ -6842,6 +6981,16 @@ export default function App() {
               onDelete={() => setDialog({ kind: "delete", id: p.id })}
               {...adds(p)}
               onRemoveFolder={(path) => removePath(p, path)}
+              onAddFile={() => setDialog({ kind: "file", id: p.id })}
+              onRemoveFile={async (path) => {
+                try {
+                  await invoke("remove_important_file", { id: p.id, path });
+                  await load();
+                  return null;
+                } catch (e) {
+                  return String(e);
+                }
+              }}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
               onStart={() => startOrchestrator(p)}
               onMakeOrchestrator={(s) => makeOrchestrator(p, s)}
@@ -6986,6 +7135,21 @@ export default function App() {
             onAdd={async (path) => {
               try {
                 return await addPath(dialogProject, path);
+              } catch (e) {
+                return String(e);
+              }
+            }}
+            onClose={closeDialog}
+          />
+        )}
+        {dialog?.kind === "file" && dialogProject && (
+          <FileDialog
+            project={dialogProject}
+            onAdd={async (path) => {
+              try {
+                await invoke("add_important_file", { id: dialogProject.id, path });
+                await load();
+                return null;
               } catch (e) {
                 return String(e);
               }

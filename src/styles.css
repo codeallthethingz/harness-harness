@@ -2093,6 +2093,27 @@ li.muted,
   margin: 4px 0 0;
 }
 
+/* Add an important file's rows are buttons, so the keyboard can step into folders. */
+.file-options li {
+  padding: 0;
+}
+
+.file-options button {
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+
+/* Important files' +, right after the heading's words. */
+.panel h3 .add {
+  margin-left: 6px;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 1;
+}
+
 /* Add folder's list is always shown, so it sits under the field and scrolls instead of floating. */
 .folder-options {
   position: static;
