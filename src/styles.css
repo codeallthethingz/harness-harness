@@ -426,10 +426,56 @@ span.name {
   grid-template-rows: 1fr;
 }
 
+/* Wraps so collapsed groups (.shut), moved after everything else, share a row at the foot; the rest take full rows. */
 .panel {
   min-height: 0;
   overflow: hidden;
   font-size: 11px;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+}
+
+.panel > * {
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
+/* A collapsed group: its icon and count. The first one lines up with the rows' text. */
+.panel > .shut {
+  flex: none;
+  order: 1;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 6px 0 4px 4px;
+  padding: 1px 5px;
+  background: var(--heading-bg);
+  color: rgb(168 162 158 / 0.8); /* as .panel h3 */
+}
+
+.panel > .shut:not(.shut ~ .shut) {
+  margin-left: 22px;
+}
+
+.panel > .shut .icon {
+  margin: 0;
+  padding: 0;
+  color: color-mix(in srgb, var(--icon) 70%, var(--heading-bg));
+}
+
+.panel > .shut:hover {
+  color: var(--muted);
+}
+
+/* Something inside waits for you: the red of the project's count (.waiting). */
+.panel > .shut.alert {
+  background: var(--badge);
+  color: #fff;
+}
+
+.panel > .shut.alert .icon {
+  color: #fff;
 }
 
 /* A margin, not padding, so it stays inside the clip and the shut panel has no height. */
@@ -455,10 +501,6 @@ span.name {
   color: color-mix(in srgb, var(--icon) 70%, var(--heading-bg));
 }
 
-.panel h3:has(button[aria-expanded="false"]) {
-  background: none;
-}
-
 /* The words collapse the group; they keep the heading's look. */
 .panel h3 button {
   padding: 0;
@@ -467,13 +509,6 @@ span.name {
   letter-spacing: inherit;
   text-transform: inherit;
   white-space: nowrap;
-}
-
-/* What a collapsed group hides, quieter than its name. */
-.panel h3 .count {
-  font-weight: 400;
-  color: rgb(168 162 158 / 0.6); /* --muted at 60% */
-  white-space: pre;
 }
 
 .panel h3 button:hover {
