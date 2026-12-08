@@ -73,11 +73,15 @@ async fn list_projects(app: AppHandle, include_archived: bool, looking: Option<(
 /// How many places hold a reply newer than the `seen:<project>:…` time saved for it: the Orchestrator `s` and each
 /// of its live research agents count 1 each, however many such replies they hold. An Orchestrator with no saved time starts from its newest reply, so
 /// replies from before this count existed are not counted. The place `looking` is on screen: its replies are seen.
+/// A place still working is not counted: a turn can end while a background job runs, which wakes it again.
 fn unread(c: &Connection, project: &str, s: &sessions::Session, looking: Option<&str>) -> usize {
-    let after = |place: &str, times: &[String], start: bool| {
+    let after = |place: &str, times: &[String], start: bool, working: bool| {
         let key = format!("seen:{project}:{place}");
         if looking == Some(place) {
             let _ = times.first().map(|t| see(c, &key, t));
+            return false;
+        }
+        if working {
             return false;
         }
         let Some(seen) = db::get_setting(c, &key).ok().flatten() else {
@@ -88,7 +92,8 @@ fn unread(c: &Connection, project: &str, s: &sessions::Session, looking: Option<
         // Claude Code writes every timestamp in one ISO 8601 UTC form, so text order is time order.
         times.first().is_some_and(|t| *t > seen)
     };
-    usize::from(after("orchestrator", &s.replies.times, true)) + s.research_replies().filter(|(name, times)| after(name, times, false)).count()
+    usize::from(after("orchestrator", &s.replies.times, true, s.working))
+        + s.research_replies().filter(|(name, times, working)| after(name, times, false, *working)).count()
 }
 
 /// Saves `time` as `key`'s seen time unless a later one is saved.
@@ -1757,5 +1762,19 @@ mod tests {
         // Seen while shown, so it stays seen once the user looks away.
         assert_eq!(unread(&c, "p", &s, Some("research-a")), 0);
         assert_eq!(unread(&c, "p", &s, None), 0);
+    }
+
+    #[test]
+    fn unread_skips_places_still_working() {
+        let c = db::open(":memory:").unwrap();
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        db::set_setting(&c, "seen:p:orchestrator", "2026-01-01T00:00:00.000Z").unwrap();
+        db::set_setting(&c, "seen:p:research-a", "2026-01-01T00:00:00.000Z").unwrap();
+        let s = sessions::Session::with_replies(
+            t(&["2026-01-02T00:00:00.000Z"]),
+            vec![("research-a", t(&["2026-01-02T00:00:00.000Z"]))],
+        );
+        // A turn that ended before a background job woke it again: the reply is not waiting on the user yet.
+        assert_eq!(unread(&c, "p", &s.working("orchestrator").working("research-a"), None), 0);
     }
 }

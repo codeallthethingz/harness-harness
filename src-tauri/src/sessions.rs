@@ -111,9 +111,9 @@ impl Session {
         self.agents.iter().filter(|a| !a.closed).filter_map(|a| Some((a.pane.as_deref()?, a.transcript.as_deref()?)))
     }
 
-    /// Its live `research-` agents' names and reply times (see `Replies`).
-    pub fn research_replies(&self) -> impl Iterator<Item = (&str, &[String])> {
-        self.agents.iter().filter(|a| !a.closed && a.name.starts_with("research-")).map(|a| (a.name.as_str(), &a.replies.times[..]))
+    /// Its live `research-` agents' names, reply times (see `Replies`) and whether each is working.
+    pub fn research_replies(&self) -> impl Iterator<Item = (&str, &[String], bool)> {
+        self.agents.iter().filter(|a| !a.closed && a.name.starts_with("research-")).map(|a| (a.name.as_str(), &a.replies.times[..], a.working))
     }
 
     /// A session with only reply times: the Orchestrator's, then each named agent's.
@@ -138,6 +138,16 @@ impl Session {
             })
             .collect();
         s
+    }
+
+    /// Marks the Orchestrator (`orchestrator`) or the named agent as working.
+    #[cfg(test)]
+    pub fn working(mut self, place: &str) -> Session {
+        match self.agents.iter_mut().find(|a| a.name == place) {
+            Some(a) => a.working = true,
+            None => self.working = true,
+        }
+        self
     }
 }
 
