@@ -4335,7 +4335,7 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
 // Downloading and restarting are left to the user, who may be typing in a terminal.
 // The sidebar's upgrade button, labelled with the new version number; a failure shows on the version line.
 // notes, when given, show while the button is hovered or focused from the keyboard; a phone has no hover, so there a
-// tap only updates. Escape or focus leaving closes them.
+// "?" beside it toggles them. Escape, a tap outside or focus leaving closes them.
 function RestartToUpdate({ version, state, notes }: { version: string; state: string; notes: ReleaseNotes[] }) {
   const [clicked, setClicked] = useState(false);
   const [open, setOpen] = useState(false);
@@ -4346,8 +4346,10 @@ function RestartToUpdate({ version, state, notes }: { version: string; state: st
     if (!open) return;
     // Also while only hovered, when focus is elsewhere.
     const escape = (e: globalThis.KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    const outside = (e: PointerEvent) => box.current?.contains(e.target as Node) || setOpen(false);
     document.addEventListener("keydown", escape);
-    return () => document.removeEventListener("keydown", escape);
+    document.addEventListener("pointerdown", outside);
+    return () => (document.removeEventListener("keydown", escape), document.removeEventListener("pointerdown", outside));
   }, [open]);
   return (
     <span
@@ -4377,6 +4379,17 @@ function RestartToUpdate({ version, state, notes }: { version: string; state: st
       >
         {state === "restarting" ? "Restarting…" : busy ? "Downloading…" : `↑ ${version}`}
       </button>
+      {isRemote && hasNotes && (
+        <button
+          className="update-notes"
+          aria-label={`What's new in ${version}`}
+          aria-expanded={open}
+          aria-controls="whats-new"
+          onClick={() => setOpen((o) => !o)}
+        >
+          ?
+        </button>
+      )}
       {hasNotes && (
         // Always in the page, hidden while closed, so screen readers read it as the button's description.
         // Focusable so a click or a scroll inside does not count as focus leaving.
