@@ -1397,19 +1397,19 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
               {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.[1].concat(" · ")}
               {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
               <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
-              {Array.isArray(tokens) && tokens.some((t) => t > 0) && (
-                <span
-                  title={["Used by the agents that worked on this branch, its Orchestrator left out", ...["Input", "Output", "Cache read", "Cache write"].map((l, i) => `${l}: ${tokens[i].toLocaleString("en-US")}`)].join("\n")}
-                >
-                  {" "}
-                  · {new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(tokens.reduce((a, b) => a + b, 0))} tokens
-                </span>
-              )}
             </div>
             <div className="muted">
               Opened <time dateTime={pr.createdAt}>{new Date(pr.createdAt).toLocaleDateString(undefined, { dateStyle: "medium" })}</time>
               {pr.author && ` by ${who(pr.author)}`}
             </div>
+            {Array.isArray(tokens) && tokens.some((t) => t > 0) && (
+              <div className="muted" title="Tokens used by the Claude sessions that worked on this branch. The Orchestrator session is not counted.">
+                {(() => {
+                  const n = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format;
+                  return `${n(tokens.reduce((a, b) => a + b, 0))} tokens: ${["input", "output", "cache read", "cache write"].map((l, i) => `${n(tokens[i])} ${l}`).join(" · ")}`;
+                })()}
+              </div>
+            )}
             {pr.reviewers && (
               <div className="muted">
                 {pr.reviewers.length === 0
