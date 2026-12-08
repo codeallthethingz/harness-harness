@@ -426,7 +426,8 @@ span.name {
   grid-template-rows: 1fr;
 }
 
-/* Wraps so collapsed groups (.shut), moved after everything else, share a row at the foot; the rest take full rows. */
+/* Wraps so collapsed groups (.shut), moved after everything else, share rows at the foot; the rest take full rows.
+   The padding indents every row of chips to the rows' text; full rows pull back across it. */
 .panel {
   min-height: 0;
   overflow: hidden;
@@ -434,28 +435,27 @@ span.name {
   display: flex;
   flex-wrap: wrap;
   align-content: flex-start;
+  padding-left: 22px;
 }
 
-.panel > * {
-  flex: 0 0 100%;
+/* Specific enough to beat .panel h3's margin. */
+.panel > :not(.shut) {
+  flex: 0 0 calc(100% + 22px);
+  margin-left: -22px;
   min-width: 0;
 }
 
-/* A collapsed group: its icon and count. The first one lines up with the rows' text. */
+/* A collapsed group: its icon and count. */
 .panel > .shut {
   flex: none;
   order: 1;
   display: flex;
   align-items: center;
   gap: 2px;
-  margin: 6px 0 4px 4px;
+  margin: 3px 4px 3px 0;
   padding: 1px 5px;
   background: var(--heading-bg);
   color: rgb(168 162 158 / 0.8); /* as .panel h3 */
-}
-
-.panel > .shut:not(.shut ~ .shut) {
-  margin-left: 22px;
 }
 
 .panel > .shut .icon {
@@ -479,7 +479,7 @@ span.name {
 }
 
 /* A margin, not padding, so it stays inside the clip and the shut panel has no height. */
-.panel > :last-child {
+.panel > :last-child:not(.shut) {
   margin-bottom: 4px;
 }
 
