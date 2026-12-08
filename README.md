@@ -33,6 +33,8 @@ Every session Harness shows is a Claude Code session. These tables list only wha
 | Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
 | Mac notifications when a project's Orchestrator asks a question, with the question's text, and when a pull request you wrote or review is ready to merge | ✅ | 🟡 |
 | An Assistant that creates projects, adds repositories, switches Production and hands an Orchestrator a task from one typed instruction | ✅ | 🟡 |
+| When an agent needs a key or password, a paste box for it; the agent gets only the path of a file that holds it, so the key never enters the chat or Claude's history | ✅ | 🟡 |
+| The Slack threads of the last 7 days in the channels that talk about a project's repositories, with replies sent as you | ✅ | 🟡 |
 
 ### On the phone
 
@@ -45,6 +47,8 @@ Compared with Claude Code on a phone: Remote Control and the Claude mobile app.
 | Notifications on the phone when an Orchestrator asks a question, or a pull request you wrote or review is ready to merge | ✅ | 🟡 |
 | Every open pull request of each project's repositories, with CI state | ✅ | 🟡 |
 | Merge, Update and merge, and LGTM on a pull request | ✅ | — |
+| Pasting a key an agent asked for, which goes to a file on the Mac and never into the chat | ✅ | — |
+| A project's Slack threads of the last 7 days, to read and dismiss | ✅ | 🟡 |
 | Bug, Feature and Research buttons, with the draft kept on the phone while the Mac cannot be reached | ✅ | 🟡 |
 | A research agent's page as a conversation you can reply to | ✅ | — |
 | A connection log, and a "restarting to update" page while Harness updates on the Mac | ✅ | — |
@@ -132,6 +136,8 @@ The version comes from the tag; nothing needs editing first.
 | Rules files | `rules.md` and `rules-<project id>.md`, next to `harness.db` |
 | Usage of each Claude account | `usage/<account>.json` and `usage/<account>.hit`, next to `harness.db` |
 | Tokens of added Claude accounts | the macOS Keychain, service `dev.harness.desktop.claude-token` |
+| Slack token | the macOS Keychain, service `dev.harness.desktop.slack-token` |
+| Secrets pasted for an agent, for up to 10 minutes | `harness-secrets` in your user's temporary folder (`$TMPDIR`) |
 | Project folders | `~/harness-harness/projects/<project id>` |
 
 To start over with no projects, quit the app and delete `harness.db`. The app never deletes a
@@ -168,8 +174,22 @@ with "Add repository…" are cloned into the project folder.
   to the next account (Main login first, then the order in Settings) when one reaches its usage
   limit, continuing the same conversation, and back once the earlier account has usage again.
   On Automatic, the line under the project's name says which account it is on and when it moves back.
+- Slack token: a user token (`xoxp-`) from a Slack app you create, with the scopes listed there. It is kept only in
+  the macOS Keychain. It can be added or removed only in the window on the Mac.
 
 ![Project settings with the Claude account set to Automatic; in the sidebar, the Event pipeline project is on the account work-2 and moves back to Main login at 10:00 PM](docs/screenshots/accounts.png)
+
+**Secrets**
+- When an agent needs a key, token or password, it asks Harness for it by name and says why, instead of asking you
+  to paste it into the chat. Every Orchestrator Harness starts gets this rule, and is told to put it in the brief of
+  any sub-agent that may need a key.
+- Harness shows a paste box with the name and the reason, on the Mac and on a paired phone. What you paste is saved to
+  a file on the Mac that only your user can read, and the agent gets only the file's path. The key does not appear in
+  the chat, the terminal or Claude's history.
+- The file is deleted when the agent says it is done with it, or after 10 minutes, and any file left over is deleted
+  when Harness starts.
+
+![The paste box over the Harness window: an agent asks for cpln-prod-token to create the Control Plane secret for the billing service, with a password field and Save and Cancel buttons](docs/screenshots/secret.png)
 
 **Assistant** (the button at the top of the sidebar)
 - Opens a conversation page: type what you want, and the Assistant's answers appear above the field. It can list, create,
@@ -208,10 +228,20 @@ with "Add repository…" are cloned into the project folder.
   repository's folder name. Pull requests of different repositories on the same branch are shown
   together under the branch name.
 - Click a heading to hide that group under every session.
+- Slack, once a Slack token is saved in Settings: the threads of the last 7 days in the channels that talk about the
+  project, newest activity first. Harness looks for those channels once a day, among the channels you are a member of:
+  one where at least 3 messages of the last 30 days name one of the project's GitHub repositories or the project's
+  name, or whose name, topic or purpose contains one of them. The channels are listed under the threads, with a
+  button to stop watching one. Harness reads their threads every 5 minutes.
+- A thread opens in the main area with all its replies, an "Open in Slack" button and a Dismiss button, which hides it
+  until someone replies again. On the Mac you can reply, posted in Slack as you. Harness never sends a reply to a
+  channel whose name starts with `cust-`; on the phone you can read and dismiss threads, not reply.
 
 ![The page of a research agent: its question, an answer with a table of card decline codes, a follow-up message and its answer, and a message field at the bottom](docs/screenshots/research-agent.png)
 
 ![The Research task box over the Orchestrator's terminal, with a question typed in and Cancel and Send buttons](docs/screenshots/research-task.png)
+
+![A Slack thread in Harness: messages about errors on staging in #checkout-eng, a reply box with Send and Send and dismiss buttons, and in the session panel the project's Slack threads and the three channels it watches](docs/screenshots/slack.png)
 
 **Pull request view**
 - The diff with syntax colouring, the description, and an "Open on GitHub" button.
@@ -242,6 +272,7 @@ with "Add repository…" are cloned into the project folder.
 - **Flipping Prototype / Production** types the change, and the Production rules when turned on, into
   the project's running Orchestrators once each is idle. Half-typed text there is sent with it.
 - **Move to CLAUDE.md** sends the instructions to the Orchestrator and clears them in the app.
+- **Send** on a Slack thread posts your reply in that thread, as you.
 
 ## Known limits
 
