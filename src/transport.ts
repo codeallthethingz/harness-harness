@@ -196,6 +196,7 @@ if (isRemote) {
     }
     // Only failures from now on count towards "Can't connect".
     shownAt = Date.now();
+    pingTerminals();
     checking = null;
     checkConnection("became visible").finally(() => {
       // Hidden again before the check answered: the next "visible" lets the polls go.
@@ -266,11 +267,41 @@ function openHere(url: string, tab?: Window | null) {
 
 // Terminal sockets by the id the UI gave the terminal.
 const sockets = new Map<string, WebSocket>();
+// Sockets pinged on becoming visible and not yet answered, with the input typed meanwhile, sent once the pong arrives.
+const pinged = new Map<WebSocket, string[]>();
 
 function send(id: unknown, message: object) {
   const ws = sockets.get(id as string);
   // Input before the terminal has opened is dropped, as the desktop app drops it for a terminal it does not know yet.
-  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+  if (ws?.readyState !== WebSocket.OPEN) return;
+  const held = pinged.get(ws);
+  if (held) held.push(JSON.stringify(message));
+  else ws.send(JSON.stringify(message));
+}
+
+// After the phone sleeps or the page is hidden, iOS can leave a terminal socket looking open while its connection is
+// gone: input sent on it vanishes and no close event comes, while the bar's check, on a new connection, stays green.
+// Each socket is pinged on becoming visible; one that does not answer within 4 seconds is treated as closed, and the
+// page reloads to reopen it once the Mac answers. Input typed during the ping is lost with the reload.
+function pingTerminals() {
+  for (const ws of sockets.values()) {
+    if (ws.readyState !== WebSocket.OPEN || pinged.has(ws)) continue;
+    pinged.set(ws, []);
+    ws.send(JSON.stringify({ ping: true }));
+    const at = Date.now();
+    setTimeout(() => {
+      const held = pinged.get(ws);
+      if (!held || !pinged.delete(ws)) return;
+      // Hidden again before the answer could come: the next "visible" pings again.
+      if (document.hidden || shownAt > at) return held.forEach((m) => ws.send(m));
+      record("terminal socket not answering", `no answer to a ping within 4 s; ${held.length} inputs typed meanwhile dropped`);
+      ws.onclose = null;
+      ws.close();
+      stale = true;
+      setTrouble("a terminal socket stopped answering");
+      checkConnection("socket not answering");
+    }, 4000);
+  }
 }
 
 function openTerminal(args: Record<string, unknown>): Promise<void> {
@@ -284,7 +315,12 @@ function openTerminal(args: Record<string, unknown>): Promise<void> {
     let opened = 0;
     ws.onmessage = (e) => {
       if (typeof e.data !== "string") return output.onmessage(e.data);
-      const { error } = JSON.parse(e.data);
+      const { error, pong } = JSON.parse(e.data);
+      if (pong) {
+        const held = pinged.get(ws) ?? [];
+        pinged.delete(ws);
+        return held.forEach((m) => ws.send(m));
+      }
       if (error) reject(error);
       else (opened = Date.now()), resolve();
     };
@@ -343,6 +379,7 @@ async function remoteInvoke<T>(cmd: string, args: Record<string, unknown> = {}):
       return send(args.id, { rows: args.rows, cols: args.cols }) as T;
     case "close_terminal":
       sockets.get(args.id as string)?.close();
+      pinged.delete(sockets.get(args.id as string)!);
       sockets.delete(args.id as string);
       return undefined as T;
   }

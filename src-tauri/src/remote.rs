@@ -597,10 +597,12 @@ struct Open {
     cols: u16,
 }
 
-/// Input from the phone's terminal: typed text, or a new size.
+/// Input from the phone's terminal: typed text, a new size, or a ping the page sends on becoming visible to learn
+/// whether the socket still reaches the Mac (answered with `{"pong":true}`).
 #[derive(serde::Deserialize)]
 struct Input {
     data: Option<String>,
+    ping: Option<bool>,
     rows: Option<u16>,
     cols: Option<u16>,
 }
@@ -639,6 +641,11 @@ async fn run_terminal(app: AppHandle, open: Open, mut socket: WebSocket) {
                         }
                         if let (Some(rows), Some(cols)) = (input.rows, input.cols) {
                             let _ = terms.resize(&id, rows, cols);
+                        }
+                        if input.ping == Some(true)
+                            && socket.send(Message::Text(r#"{"pong":true}"#.into())).await.is_err()
+                        {
+                            break;
                         }
                     }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
