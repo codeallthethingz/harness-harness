@@ -371,6 +371,8 @@ pub struct Launch<'a> {
     pub add_dirs: &'a [String],
     pub model: Option<&'a str>,
     pub rules_file: Option<&'a Path>,
+    /// JSON for `--agents`: the personas (see personas.rs).
+    pub agents_file: Option<&'a Path>,
     /// See `start`.
     pub cloud: Option<&'a str>,
     /// The account's name (`accounts::MAIN` for the main login), kept in the session's environment as
@@ -413,6 +415,10 @@ fn command(l: &Launch) -> Result<String, String> {
     }
     if let Some(f) = l.rules_file {
         command += &format!(" --append-system-prompt-file {}", shell_quote(&f.to_string_lossy()));
+    }
+    if let Some(f) = l.agents_file {
+        // Read by the shell, as `--agents` takes the JSON itself outside `--print`.
+        command += &format!(" --agents \"$(cat {})\"", shell_quote(&f.to_string_lossy()));
     }
     if let Some(s) = l.settings {
         command += &format!(" --settings {}", shell_quote(s));

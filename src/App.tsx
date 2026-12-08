@@ -3737,8 +3737,7 @@ type Settings = {
   automatic: boolean;
   default_rules: string;
   production_rules: string;
-  personas: Persona[];
-  persona_guide: string;
+  personas: PersonaStore;
   default_personas: Persona[];
   default_persona_guide: string;
 };
@@ -3746,6 +3745,9 @@ type Settings = {
 // A teammate type the Orchestrator starts sub-agents as (see personas.rs). tools: comma-separated, empty for all.
 // buttons: the project nav buttons whose requests it takes.
 type Persona = { name: string; description: string; model: string; tools: string; buttons: Ask[]; body: string };
+// The user's personas and guide as saved. newer: defaults that changed in an update after the user edited their copy,
+// by name, kept until the user chooses; newer_guide likewise.
+type PersonaStore = { personas: Persona[]; guide: string; newer: Record<string, Persona>; newer_guide: string | null };
 
 // The personas as last loaded or saved, for the line askText adds; null until loaded.
 let personasNow: Persona[] | null = null;
@@ -3843,8 +3845,10 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           relevantPrsOnly: s.relevant_prs_only,
           foldersLocation: s.folders_location,
           notifyMac: s.notify_mac,
-          personas: s.personas,
-          personaGuide: s.persona_guide,
+          personas: s.personas.personas,
+          personaGuide: s.personas.guide,
+          newerPending: Object.keys(s.personas.newer),
+          newerGuidePending: s.personas.newer_guide !== null,
         }).then(() => onSaved(s))
       }
       onClose={onClose}
@@ -3948,14 +3952,49 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
   );
 }
 
+// A persona's fields as text, to show a newer default next to the user's copy.
+const personaText = (p: Persona) =>
+  [
+    `Description: ${p.description}`,
+    `Model: ${p.model || "Same as the Orchestrator"}`,
+    `Tools: ${p.tools || "Every tool"}`,
+    `Takes requests from: ${p.buttons.map((k) => ASKS[k].button).join(", ") || "None"}`,
+    "",
+    p.body,
+  ].join("\n");
+
+// The default that came with an update, below the user's own copy, with the choice between them.
+function NewerDefault({ what, text, useNew, keep }: { what: string; text: string; useNew: () => void; keep: () => void }) {
+  return (
+    <>
+      <div className="settings-row">
+        <span>An update to Harness brought a new default for {what}. You have changed your copy above, so it was kept. The new default:</span>
+      </div>
+      <textarea className="rules" aria-label="The new default" readOnly spellCheck={false} value={text} />
+      <div className="settings-row">
+        <button className="close" onClick={useNew}>
+          Use the new default
+        </button>
+        <button className="close" onClick={keep}>
+          Keep mine
+        </button>
+      </div>
+    </>
+  );
+}
+
 // The Personas section of Settings. Edits are kept with the other settings and stored by the dialog's Save.
 function Personas({ settings, setSettings }: { settings: Settings | null; setSettings: (s: Settings) => void }) {
   const [open, setOpen] = useState<number | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [confirming, setConfirming] = useState<number | null>(null);
   if (!settings) return null;
-  const list = settings.personas;
-  const setList = (personas: Persona[]) => setSettings({ ...settings, personas });
+  const store = settings.personas;
+  const setStore = (change: Partial<PersonaStore>) => setSettings({ ...settings, personas: { ...store, ...change } });
+  const list = store.personas;
+  const setList = (personas: Persona[]) => setStore({ personas });
+  // Either choice settles the newer default: it is dropped from newer, and the save records the choice.
+  const settle = (name: string) => Object.fromEntries(Object.entries(store.newer).filter(([n]) => n !== name));
   const edit = (i: number, change: Partial<Persona>) => setList(list.map((p, j) => (j === i ? { ...p, ...change } : p)));
   const missing = settings.default_personas.filter((d) => !list.some((p) => p.name === d.name));
   const p = open === null ? null : list[open];
@@ -3969,14 +4008,14 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
       </div>
       <p className="muted">
         The kinds of agent the Orchestrator starts for a task. Each has its own model, its own instructions and a short list
-        of tools, so it starts with less in its context than an agent with every tool. Each persona is saved as a file in
-        ~/.claude/agents.
+        of tools, so it starts with less in its context than an agent with every tool. Changes take effect when an
+        Orchestrator next starts.
       </p>
       {guideOpen && (
         <>
           <div className="settings-row">
             <span className="muted">The Orchestrator reads this to choose a persona for each task.</span>
-            <button className="close" onClick={() => setSettings({ ...settings, persona_guide: settings.default_persona_guide })}>
+            <button className="close" onClick={() => setStore({ guide: settings.default_persona_guide })}>
               Reset to default
             </button>
           </div>
@@ -3984,9 +4023,17 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
             className="rules"
             aria-label="When to use each persona"
             spellCheck={false}
-            value={settings.persona_guide}
-            onChange={(e) => setSettings({ ...settings, persona_guide: e.target.value })}
+            value={store.guide}
+            onChange={(e) => setStore({ guide: e.target.value })}
           />
+          {store.newer_guide !== null && (
+            <NewerDefault
+              what="this text"
+              text={store.newer_guide}
+              useNew={() => setStore({ guide: store.newer_guide ?? store.guide, newer_guide: null })}
+              keep={() => setStore({ newer_guide: null })}
+            />
+          )}
         </>
       )}
       <ul className="list accounts-list" aria-labelledby="personas-title">
@@ -4015,6 +4062,7 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
               <>
                 <span>
                   <strong>{q.name || "(no name)"}</strong> <span className="muted">{q.description}</span>
+                  {store.newer[q.name] && <span className="muted"> (a newer default is available)</span>}
                 </span>
                 <span className="accounts-confirm">
                   <button className="close" aria-expanded={open === i} onClick={() => setOpen(open === i ? null : i)}>
@@ -4086,6 +4134,14 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
             value={p.body}
             onChange={(e) => edit(open, { body: e.target.value })}
           />
+          {store.newer[p.name] && (
+            <NewerDefault
+              what="this persona"
+              text={personaText(store.newer[p.name])}
+              useNew={() => setStore({ personas: list.map((q, j) => (j === open ? store.newer[p.name] : q)), newer: settle(p.name) })}
+              keep={() => setStore({ newer: settle(p.name) })}
+            />
+          )}
         </div>
       )}
       <div className="settings-row">
@@ -6507,7 +6563,7 @@ export default function App() {
   useEffect(() => {
     invoke<Settings>("get_settings").then((s) => {
       setRelevantPrsOnly(s.relevant_prs_only);
-      setPersonas((personasNow = s.personas));
+      setPersonas((personasNow = s.personas.personas));
     }, () => {});
     // The per-project ids of the "Only Relevant PRs" menu switch this setting replaced.
     try {
@@ -7261,7 +7317,7 @@ export default function App() {
         {settingsOpen && (
           <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={(s) => {
               setRelevantPrsOnly(s.relevant_prs_only);
-              setPersonas((personasNow = s.personas));
+              setPersonas((personasNow = s.personas.personas));
             }} />
         )}
         <AccountUsageRows />

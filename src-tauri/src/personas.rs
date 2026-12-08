@@ -1,24 +1,21 @@
 //! Personas: the teammate types the Orchestrator starts sub-agents as. Each is a Claude Code agent definition
 //! (name, description, model, a short tool list, and instructions that replace the default system prompt), so a
 //! teammate starts with a much smaller context than one with every tool. The defaults are the files in
-//! `personas/` in this repository; the user's edits are saved in the settings table. Each persona is written to
-//! `~/.claude/agents/<name>.md`, where the Agent tool's `subagent_type` finds it. No Tauri.
+//! `personas/` in this repository, copied into the settings table at first start; the table holds the user's edits.
+//! Each Orchestrator gets them as JSON through `claude --agents`, where the Agent tool's `subagent_type` finds them.
+//! No Tauri.
 
-use std::path::Path;
+use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 
 use crate::db;
 
-/// The settings keys of the saved personas (JSON) and of the "When to use each persona" text.
-const KEY: &str = "personas";
-const GUIDE_KEY: &str = "persona_guide";
+/// The settings key of the user's personas and guide, with what each default came from (`Store`, as JSON).
+const KEY: &str = "persona_store";
 
 /// The project nav buttons a persona can serve, as the frontend's `Ask` kinds.
 pub const BUTTONS: &[&str] = &["bug", "feature", "research"];
-
-/// The line that marks an agent file as written by Harness; files without it are the user's own and never touched.
-const MARKER: &str = "# Written by Harness from its settings. Edit this persona in Harness; changes made here are replaced.";
 
 const DEFAULTS: &[&str] = &[
     include_str!("../../personas/coder.md"),
@@ -48,8 +45,21 @@ pub struct Persona {
     pub body: String,
 }
 
-/// Reads an agent file: `key: value` frontmatter lines between `---` lines, then the body. A value in double quotes
-/// is read as a JSON string, as `render` writes the description.
+/// What the database holds. A default's base is the shipped text the user's copy was last brought up to date with;
+/// a default with a base but no persona of its name was deleted by the user and stays deleted.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Store {
+    pub personas: Vec<Persona>,
+    pub guide: String,
+    pub bases: BTreeMap<String, Persona>,
+    pub guide_base: String,
+    /// Shipped defaults newer than their base, for personas the user changed: shown in Settings until they choose.
+    pub newer: BTreeMap<String, Persona>,
+    pub newer_guide: Option<String>,
+}
+
+/// Reads a persona file: `key: value` frontmatter lines between `---` lines, then the body. A value in double quotes
+/// is read as a JSON string.
 pub fn parse(text: &str) -> Option<Persona> {
     let (head, body) = text.strip_prefix("---\n")?.split_once("\n---\n")?;
     let mut p = Persona { name: String::new(), description: String::new(), model: String::new(), tools: String::new(), buttons: Vec::new(), body: body.trim().to_string() };
@@ -69,41 +79,116 @@ pub fn parse(text: &str) -> Option<Persona> {
     (!p.name.is_empty()).then_some(p)
 }
 
-/// The agent file Harness installs: the frontmatter Claude Code reads, the marker, then the body. The buttons stay
-/// in Harness.
-pub fn render(p: &Persona) -> String {
-    let mut head = format!("name: {}\ndescription: {}\n", p.name, serde_json::to_string(&p.description).unwrap_or_default());
-    if !p.model.is_empty() {
-        head += &format!("model: {}\n", p.model);
-    }
-    if !p.tools.trim().is_empty() {
-        head += &format!("tools: {}\n", p.tools.trim());
-    }
-    format!("---\n{head}{MARKER}\n---\n{}\n", p.body.trim())
-}
-
 pub fn defaults() -> Vec<Persona> {
     DEFAULTS.iter().filter_map(|t| parse(t)).collect()
 }
 
-/// The saved personas, or the defaults when none were ever saved.
-pub fn load(c: &Connection) -> Result<Vec<Persona>, String> {
-    match db::get_setting(c, KEY)? {
-        Some(json) => serde_json::from_str(&json).map_err(|e| e.to_string()),
-        None => Ok(defaults()),
+/// Brings `stored` up to date with the shipped defaults; None (nothing stored yet) gives the defaults. A default whose
+/// shipped text changed replaces the user's copy while that copy still equals its base, and otherwise waits in
+/// `newer` for the user to choose. A deleted default stays deleted; a default new in this version is added.
+pub fn reconcile(shipped: &[Persona], shipped_guide: &str, stored: Option<Store>) -> Store {
+    let Some(mut s) = stored else {
+        return Store {
+            personas: shipped.to_vec(),
+            guide: shipped_guide.into(),
+            bases: shipped.iter().map(|d| (d.name.clone(), d.clone())).collect(),
+            guide_base: shipped_guide.into(),
+            ..Store::default()
+        };
+    };
+    for d in shipped {
+        let mine = s.personas.iter().position(|p| p.name == d.name);
+        let base = s.bases.get(&d.name);
+        match (mine, base) {
+            (None, Some(_)) => continue, // deleted by the user
+            (None, None) => s.personas.push(d.clone()),
+            (Some(i), b) if s.personas[i] == *d || b == Some(d) => {}
+            (Some(i), Some(b)) if s.personas[i] == *b => s.personas[i] = d.clone(),
+            // Changed by the user, or a persona of theirs that a new default is named like.
+            (Some(_), _) => {
+                s.newer.insert(d.name.clone(), d.clone());
+                continue;
+            }
+        }
+        s.newer.remove(&d.name);
+        s.bases.insert(d.name.clone(), d.clone());
     }
+    if s.guide == shipped_guide || s.guide == s.guide_base {
+        s.guide = shipped_guide.into();
+        s.guide_base = shipped_guide.into();
+        s.newer_guide = None;
+    } else if s.guide_base != shipped_guide {
+        s.newer_guide = Some(shipped_guide.into());
+    } else {
+        s.newer_guide = None;
+    }
+    s
 }
 
-pub fn load_guide(c: &Connection) -> Result<String, String> {
-    Ok(db::get_setting(c, GUIDE_KEY)?.unwrap_or_else(|| DEFAULT_GUIDE.into()))
+fn load_store(c: &Connection) -> Result<Option<Store>, String> {
+    db::get_setting(c, KEY)?.map(|json| serde_json::from_str(&json).map_err(|e| e.to_string())).transpose()
 }
 
-pub fn save(c: &Connection, personas: &[Persona], guide: &str) -> Result<(), String> {
-    db::set_setting(c, KEY, &serde_json::to_string(personas).map_err(|e| e.to_string())?)?;
-    db::set_setting(c, GUIDE_KEY, guide)
+fn write_store(c: &Connection, s: &Store) -> Result<(), String> {
+    db::set_setting(c, KEY, &serde_json::to_string(s).map_err(|e| e.to_string())?)
 }
 
-/// Checks what the settings dialog sends before it is saved or written to disk.
+/// Run at each app start: seeds the database on the first, and brings it up to date with this version's defaults.
+pub fn sync(c: &Connection) -> Result<Store, String> {
+    let stored = load_store(c)?;
+    let s = reconcile(&defaults(), DEFAULT_GUIDE, stored.clone());
+    if stored.as_ref() != Some(&s) {
+        write_store(c, &s)?;
+    }
+    Ok(s)
+}
+
+pub fn load(c: &Connection) -> Result<Store, String> {
+    Ok(load_store(c)?.unwrap_or_else(|| reconcile(&defaults(), DEFAULT_GUIDE, None)))
+}
+
+/// Saves the user's personas and guide. `pending` names the newer defaults the user has not chosen for yet, and
+/// `guide_pending` says the same of the guide; for each newer default no longer pending, the choice was made (the
+/// user's copy or the new default is in `personas`), so it becomes the base.
+pub fn save(c: &Connection, personas: Vec<Persona>, guide: &str, pending: &[String], guide_pending: bool) -> Result<(), String> {
+    let mut s = load(c)?;
+    let chosen: Vec<String> = s.newer.keys().filter(|n| !pending.contains(n)).cloned().collect();
+    for name in chosen {
+        if let Some(d) = s.newer.remove(&name) {
+            s.bases.insert(name, d);
+        }
+    }
+    if !guide_pending {
+        if let Some(g) = s.newer_guide.take() {
+            s.guide_base = g;
+        }
+    }
+    s.personas = personas;
+    s.guide = guide.into();
+    write_store(c, &s)
+}
+
+/// The JSON for Claude Code's `--agents`: each persona's description, instructions, and its model and tools when set.
+/// The buttons stay in Harness.
+pub fn agents_json(personas: &[Persona]) -> String {
+    let all: serde_json::Map<String, serde_json::Value> = personas
+        .iter()
+        .map(|p| {
+            let mut a = serde_json::json!({ "description": p.description, "prompt": p.body });
+            if !p.model.is_empty() {
+                a["model"] = p.model.clone().into();
+            }
+            let tools: Vec<&str> = p.tools.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+            if !tools.is_empty() {
+                a["tools"] = tools.into();
+            }
+            (p.name.clone(), a)
+        })
+        .collect();
+    serde_json::Value::Object(all).to_string()
+}
+
+/// Checks what the settings dialog sends before it is saved.
 pub fn validate(personas: &[Persona], models: &[&str]) -> Result<(), String> {
     for (i, p) in personas.iter().enumerate() {
         let ok_name = !p.name.is_empty() && p.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
@@ -124,35 +209,6 @@ pub fn validate(personas: &[Persona], models: &[&str]) -> Result<(), String> {
         }
         if let Some(b) = p.buttons.iter().find(|b| !BUTTONS.contains(&b.as_str())) {
             return Err(format!("The persona {} names an unknown button, {b}.", p.name));
-        }
-    }
-    Ok(())
-}
-
-/// Writes each persona to `dir/<name>.md` and removes the files Harness wrote for personas no longer in the list.
-/// A file without the marker is the user's own: it is never changed or removed, and a persona with its name is an
-/// error, found before anything is written.
-pub fn install(dir: &Path, personas: &[Persona]) -> Result<(), String> {
-    let ours = |path: &Path| std::fs::read_to_string(path).is_ok_and(|t| t.lines().any(|l| l == MARKER));
-    for p in personas {
-        let path = dir.join(format!("{}.md", p.name));
-        if path.exists() && !ours(&path) {
-            return Err(format!("{} already exists and was not written by Harness. Rename the persona {}.", path.display(), p.name));
-        }
-    }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
-        let path = entry.path();
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        if path.extension().is_some_and(|e| e == "md") && !personas.iter().any(|p| p.name == stem) && ours(&path) {
-            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-    }
-    for p in personas {
-        let path = dir.join(format!("{}.md", p.name));
-        let text = render(p);
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-            std::fs::write(&path, text).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -185,51 +241,69 @@ pub fn rules(personas: &[Persona], guide: &str) -> String {
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("harness-personas-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn named(name: &str, body: &str) -> Persona {
+        Persona { name: name.into(), description: "d".into(), model: String::new(), tools: String::new(), buttons: Vec::new(), body: body.into() }
     }
 
     #[test]
-    fn defaults_parse_and_survive_a_render() {
+    fn defaults_parse_and_validate() {
         let all = defaults();
         assert_eq!(all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["coder", "simple-coder", "researcher"]);
         validate(&all, crate::tmux::MODELS).unwrap();
-        for p in &all {
-            let back = parse(&render(p)).unwrap();
-            // The buttons are not written to the agent file.
-            assert_eq!(back, Persona { buttons: Vec::new(), ..p.clone() });
-        }
     }
 
     #[test]
-    fn a_description_with_a_colon_is_quoted() {
-        let p = Persona { description: "Use when: small".into(), ..defaults()[0].clone() };
-        assert!(render(&p).contains("description: \"Use when: small\"\n"));
-        assert_eq!(parse(&render(&p)).unwrap().description, "Use when: small");
+    fn agents_json_leaves_out_empty_model_and_tools() {
+        let mut p = named("a", "Do it.");
+        p.tools = "Bash, Read".into();
+        let v: serde_json::Value = serde_json::from_str(&agents_json(&[p, named("b", "x")])).unwrap();
+        assert_eq!(v["a"], serde_json::json!({ "description": "d", "prompt": "Do it.", "tools": ["Bash", "Read"] }));
+        assert_eq!(v["b"], serde_json::json!({ "description": "d", "prompt": "x" }));
     }
 
     #[test]
-    fn install_touches_only_files_harness_wrote() {
-        let dir = temp_dir("install");
-        let mine = "---\nname: mine\n---\nThe user's own.\n";
-        std::fs::write(dir.join("mine.md"), mine).unwrap();
-        let all = defaults();
-        install(&dir, &all).unwrap();
-        assert!(dir.join("coder.md").exists());
+    fn first_load_seeds_the_defaults_with_their_bases() {
+        let s = reconcile(&[named("a", "1")], "g1", None);
+        assert_eq!(s.personas, [named("a", "1")]);
+        assert_eq!(s.bases["a"], named("a", "1"));
+        assert_eq!((s.guide.as_str(), s.guide_base.as_str()), ("g1", "g1"));
+    }
 
-        // Deleting a persona removes its file; the user's file stays.
-        install(&dir, &all[1..]).unwrap();
-        assert!(!dir.join("coder.md").exists());
-        assert_eq!(std::fs::read_to_string(dir.join("mine.md")).unwrap(), mine);
+    #[test]
+    fn an_update_replaces_unchanged_copies_and_waits_on_changed_ones() {
+        let old = reconcile(&[named("a", "1"), named("b", "1")], "g1", None);
+        let mut mine = old.clone();
+        mine.personas[1].body = "mine".into();
+        mine.guide = "my guide".into();
+        let s = reconcile(&[named("a", "2"), named("b", "2")], "g2", Some(mine));
+        assert_eq!(s.personas, [named("a", "2"), named("b", "mine")]);
+        assert_eq!(s.bases["a"], named("a", "2"));
+        assert_eq!(s.bases["b"], named("b", "1"));
+        assert_eq!(s.newer.keys().collect::<Vec<_>>(), ["b"]);
+        assert_eq!((s.guide.as_str(), s.newer_guide.as_deref()), ("my guide", Some("g2")));
+        // The same version again changes nothing.
+        assert_eq!(reconcile(&[named("a", "2"), named("b", "2")], "g2", Some(s.clone())), s);
+        // Unchanged guide follows the update.
+        let s = reconcile(&[named("a", "1")], "g2", Some(old));
+        assert_eq!((s.guide.as_str(), s.guide_base.as_str(), s.newer_guide.as_deref()), ("g2", "g2", None));
+    }
 
-        // A persona named like the user's file is refused, and nothing is written.
-        let clash = Persona { name: "mine".into(), ..all[0].clone() };
-        assert!(install(&dir, &[all[0].clone(), clash]).is_err());
-        assert_eq!(std::fs::read_to_string(dir.join("mine.md")).unwrap(), mine);
-        assert!(!dir.join("coder.md").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
+    #[test]
+    fn a_deleted_default_stays_deleted_and_a_new_one_is_added() {
+        let mut s = reconcile(&[named("a", "1"), named("b", "1")], "g", None);
+        s.personas.remove(0);
+        let s = reconcile(&[named("a", "2"), named("b", "1"), named("c", "1")], "g", Some(s));
+        assert_eq!(s.personas, [named("b", "1"), named("c", "1")]);
+        assert!(s.newer.is_empty());
+        assert_eq!(s.bases["c"], named("c", "1"));
+    }
+
+    #[test]
+    fn a_copy_edited_to_match_the_new_default_takes_it_as_its_base() {
+        let mut s = reconcile(&[named("a", "1")], "g", None);
+        s.personas[0].body = "2".into();
+        let s = reconcile(&[named("a", "2")], "g", Some(s));
+        assert!(s.newer.is_empty());
+        assert_eq!(s.bases["a"], named("a", "2"));
     }
 }
