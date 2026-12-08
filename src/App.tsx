@@ -2265,7 +2265,11 @@ const addToDraft = (project: string, kind: Ask, text: string) => {
   saveDraft(project, kind, draft.trim() ? `${draft}\n\n${text}` : text);
 };
 // The prefix goes on the text alone, so each image path stays a line of its own that attachments.rs sends as an image.
-const askText = (kind: Ask, text: string, images: string[] = []) => [`${ASKS[kind].prefix}: ${text}`, ...images].join("\n\n");
+const askText = (kind: Ask, text: string, images: string[] = []) => {
+  const names = personasFor(kind);
+  const persona = names.length ? `(Start its sub-agent with ${names.length === 1 ? "the persona" : "one of the personas"} ${names.join(" or ")}.)` : "";
+  return [`${ASKS[kind].prefix}: ${text}`, persona, ...images].filter(Boolean).join("\n\n");
+};
 
 // The open Bug or Feature dialog, with its caret, scroll and focus, so a reload opens it again as it was.
 type AskOpen = { project: string; kind: Ask; start?: number; end?: number; scroll?: number; focused?: boolean };
@@ -3733,7 +3737,21 @@ type Settings = {
   automatic: boolean;
   default_rules: string;
   production_rules: string;
+  personas: Persona[];
+  persona_guide: string;
+  default_personas: Persona[];
+  default_persona_guide: string;
 };
+
+// A teammate type the Orchestrator starts sub-agents as (see personas.rs). tools: comma-separated, empty for all.
+// buttons: the project nav buttons whose requests it takes.
+type Persona = { name: string; description: string; model: string; tools: string; buttons: Ask[]; body: string };
+
+// The personas as last loaded or saved, for the line askText adds; null until loaded.
+let personasNow: Persona[] | null = null;
+const personasFor = (kind: Ask) => (personasNow ?? []).filter((p) => p.buttons.includes(kind)).map((p) => p.name);
+// Every button shows until the personas are loaded.
+const askKindsShown = (personas: Persona[] | null) => ASK_KINDS.filter((k) => !personas || personas.some((p) => p.buttons.includes(k)));
 
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
 const isMac = navigator.platform.startsWith("Mac");
@@ -3825,6 +3843,8 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           relevantPrsOnly: s.relevant_prs_only,
           foldersLocation: s.folders_location,
           notifyMac: s.notify_mac,
+          personas: s.personas,
+          personaGuide: s.persona_guide,
         }).then(() => onSaved(s))
       }
       onClose={onClose}
@@ -3920,10 +3940,171 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           <p id="folders-location-help" className="muted">
             Add context on your phone lists the folders inside this one.
           </p>
+          <Personas settings={settings} setSettings={setSettings} />
           <ClaudeAccounts />
         </>
       )}
     </SettingsForm>
+  );
+}
+
+// The Personas section of Settings. Edits are kept with the other settings and stored by the dialog's Save.
+function Personas({ settings, setSettings }: { settings: Settings | null; setSettings: (s: Settings) => void }) {
+  const [open, setOpen] = useState<number | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [confirming, setConfirming] = useState<number | null>(null);
+  if (!settings) return null;
+  const list = settings.personas;
+  const setList = (personas: Persona[]) => setSettings({ ...settings, personas });
+  const edit = (i: number, change: Partial<Persona>) => setList(list.map((p, j) => (j === i ? { ...p, ...change } : p)));
+  const missing = settings.default_personas.filter((d) => !list.some((p) => p.name === d.name));
+  const p = open === null ? null : list[open];
+  return (
+    <div className="accounts">
+      <div className="settings-row rules-head">
+        <h3 id="personas-title">Personas</h3>
+        <button className="close" aria-expanded={guideOpen} onClick={() => setGuideOpen(!guideOpen)}>
+          When to use each persona
+        </button>
+      </div>
+      <p className="muted">
+        The kinds of agent the Orchestrator starts for a task. Each has its own model, its own instructions and a short list
+        of tools, so it starts with less in its context than an agent with every tool. Each persona is saved as a file in
+        ~/.claude/agents.
+      </p>
+      {guideOpen && (
+        <>
+          <div className="settings-row">
+            <span className="muted">The Orchestrator reads this to choose a persona for each task.</span>
+            <button className="close" onClick={() => setSettings({ ...settings, persona_guide: settings.default_persona_guide })}>
+              Reset to default
+            </button>
+          </div>
+          <textarea
+            className="rules"
+            aria-label="When to use each persona"
+            spellCheck={false}
+            value={settings.persona_guide}
+            onChange={(e) => setSettings({ ...settings, persona_guide: e.target.value })}
+          />
+        </>
+      )}
+      <ul className="list accounts-list" aria-labelledby="personas-title">
+        {list.map((q, i) => (
+          <li key={i} className="settings-row">
+            {confirming === i ? (
+              <>
+                <span>Delete the persona {q.name || "with no name"}?</span>
+                <span className="accounts-confirm">
+                  <button
+                    className="close"
+                    onClick={() => {
+                      setList(list.filter((_, j) => j !== i));
+                      setConfirming(null);
+                      setOpen(null);
+                    }}
+                  >
+                    Delete
+                  </button>
+                  <button className="close" autoFocus onClick={() => setConfirming(null)}>
+                    Cancel
+                  </button>
+                </span>
+              </>
+            ) : (
+              <>
+                <span>
+                  <strong>{q.name || "(no name)"}</strong> <span className="muted">{q.description}</span>
+                </span>
+                <span className="accounts-confirm">
+                  <button className="close" aria-expanded={open === i} onClick={() => setOpen(open === i ? null : i)}>
+                    {open === i ? "Close" : "Open"}
+                  </button>
+                  <button className="close" aria-label={`Delete ${q.name}`} onClick={() => setConfirming(i)}>
+                    Delete
+                  </button>
+                </span>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+      {p && open !== null && (
+        <div className="persona-edit">
+          <div className="settings-row">
+            <label className="folders-location">
+              Name{" "}
+              <input aria-describedby="persona-name-help" autoComplete="off" spellCheck={false} value={p.name} onChange={(e) => edit(open, { name: e.target.value })} />
+            </label>
+            <label>
+              Model{" "}
+              <select value={p.model} onChange={(e) => edit(open, { model: e.target.value })}>
+                <option value="">Same as the Orchestrator</option>
+                {MODELS.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <p id="persona-name-help" className="muted">
+            Lower-case letters, digits and hyphens.
+          </p>
+          <div className="settings-row">
+            <label className="folders-location">
+              Description <input autoComplete="off" value={p.description} onChange={(e) => edit(open, { description: e.target.value })} />
+            </label>
+          </div>
+          <div className="settings-row">
+            <label className="folders-location">
+              Tools{" "}
+              <input aria-describedby="persona-tools-help" autoComplete="off" spellCheck={false} value={p.tools} onChange={(e) => edit(open, { tools: e.target.value })} />
+            </label>
+          </div>
+          <p id="persona-tools-help" className="muted">
+            Claude Code tool names, separated by commas, for example Bash, Read, Edit. Leave empty for every tool.
+          </p>
+          <div className="settings-row">
+            <span>Takes requests from</span>
+            {ASK_KINDS.map((k) => (
+              <label key={k}>
+                <input
+                  type="checkbox"
+                  checked={p.buttons.includes(k)}
+                  onChange={(e) => edit(open, { buttons: e.target.checked ? [...p.buttons, k] : p.buttons.filter((b) => b !== k) })}
+                />{" "}
+                {ASKS[k].button}
+              </label>
+            ))}
+          </div>
+          <p className="muted">A project's {ASK_KINDS.map((k) => ASKS[k].button).join(", ")} button shows only when a persona takes its requests.</p>
+          <textarea
+            className="rules"
+            aria-label={`Instructions for ${p.name}`}
+            spellCheck={false}
+            value={p.body}
+            onChange={(e) => edit(open, { body: e.target.value })}
+          />
+        </div>
+      )}
+      <div className="settings-row">
+        <button
+          className="close"
+          onClick={() => {
+            setList([...list, { name: "", description: "", model: "opus", tools: "Bash, Read, Edit, Write, SendMessage", buttons: [], body: "" }]);
+            setOpen(list.length);
+          }}
+        >
+          Add persona
+        </button>
+        {missing.length > 0 && (
+          <button className="close" onClick={() => setList([...list, ...missing])}>
+            Restore {missing.map((d) => d.name).join(", ")}
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -5177,18 +5358,19 @@ function QualityLabel({ production }: { production: boolean }) {
   );
 }
 
-type AskProps = { project: string; onOpen: (kind: Ask) => void; production: boolean; onToggleProduction: () => void };
+// kinds: the buttons to show, those a persona takes requests from.
+type AskProps = { project: string; onOpen: (kind: Ask) => void; production: boolean; onToggleProduction: () => void; kinds: Ask[] };
 
 // The selected project's name, its Bug and Feature buttons and the Production switch, over every view of the project
 // (the phone layout hides all three for AskMenu), and any message of the project waiting to be sent, or back in its
 // draft as the Orchestrator closed.
-function AskControls({ project, name, onOpen, production, onToggleProduction }: AskProps & { name: string }) {
+function AskControls({ project, name, onOpen, production, onToggleProduction, kinds }: AskProps & { name: string }) {
   const held = useSyncExternalStore(subscribeHeld, () => heldMessages).filter((h) => h.project === project);
   const waiting = held.filter((h) => !h.gone);
   return (
     <div className="ask-bar" role="group" aria-label="Send to the Orchestrator">
       <strong className="ask-project">{name}</strong>
-      {ASK_KINDS.map((kind) => {
+      {kinds.map((kind) => {
         const draft = !!readDraft(project, kind);
         return (
           <button key={kind} className="ask-open" title={ASKS[kind].hint} aria-label={`${ASKS[kind].title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
@@ -5235,11 +5417,10 @@ function AskControls({ project, name, onOpen, production, onToggleProduction }: 
 
 // The phone layout's Bug and Feature entries and Production switch: a "⋯" button at the right of the top bar, its
 // dot for a saved draft. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
-function AskMenu({ project, onOpen, production, onToggleProduction }: AskProps) {
+function AskMenu({ project, onOpen, production, onToggleProduction, kinds }: AskProps) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  const kinds = ASK_KINDS;
   const drafts = kinds.filter((k) => readDraft(project, k));
   useLayoutEffect(() => {
     if (!open) return;
@@ -6212,6 +6393,7 @@ export default function App() {
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
+  const [personas, setPersonas] = useState<Persona[] | null>(null);
   const [view, setView] = useState<View | null>(saved.view);
   // The assistant's tmux session once opened, kept mounted while hidden; shown until a project is selected.
   const [assistant, setAssistant] = useState<string | null>(null);
@@ -6323,7 +6505,10 @@ export default function App() {
   }, [selectedId, view]);
 
   useEffect(() => {
-    invoke<Settings>("get_settings").then((s) => setRelevantPrsOnly(s.relevant_prs_only), () => {});
+    invoke<Settings>("get_settings").then((s) => {
+      setRelevantPrsOnly(s.relevant_prs_only);
+      setPersonas((personasNow = s.personas));
+    }, () => {});
     // The per-project ids of the "Only Relevant PRs" menu switch this setting replaced.
     try {
       localStorage.removeItem("worktreePrsOnly");
@@ -7074,7 +7259,10 @@ export default function App() {
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
         </button>
         {settingsOpen && (
-          <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={(s) => setRelevantPrsOnly(s.relevant_prs_only)} />
+          <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={(s) => {
+              setRelevantPrsOnly(s.relevant_prs_only);
+              setPersonas((personasNow = s.personas));
+            }} />
         )}
         <AccountUsageRows />
         <Updates />
@@ -7109,6 +7297,7 @@ export default function App() {
               onOpen={(k) => openAsk(selected.id, k)}
               production={selected.production}
               onToggleProduction={() => toggleQuality(selected)}
+              kinds={askKindsShown(personas)}
             />
           )}
         </div>
@@ -7219,6 +7408,7 @@ export default function App() {
             onOpen={(k) => openAsk(selected.id, k)}
             production={selected.production}
             onToggleProduction={() => toggleQuality(selected)}
+            kinds={askKindsShown(personas)}
           />
         )}
         {setup && !setup.done ? (

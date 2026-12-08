@@ -7,6 +7,7 @@ mod db;
 mod files;
 mod git;
 mod notify;
+mod personas;
 mod push;
 mod remote;
 mod secrets;
@@ -299,6 +300,11 @@ async fn folder_options(app: AppHandle, db: State<'_, Db>) -> Result<FolderOptio
     .map_err(|e| e.to_string())?
 }
 
+/// Where Claude Code finds agent definitions; personas are installed here.
+fn agents_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(home(app)?.join(".claude").join("agents"))
+}
+
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_data_dir().map_err(|e| e.to_string())
 }
@@ -315,6 +321,11 @@ struct Settings {
     automatic: bool,
     default_rules: &'static str,
     production_rules: &'static str,
+    personas: Vec<personas::Persona>,
+    /// The "When to use each persona" text given to every Orchestrator.
+    persona_guide: String,
+    default_personas: Vec<personas::Persona>,
+    default_persona_guide: &'static str,
 }
 
 fn read_settings(c: &Connection) -> Result<Settings, String> {
@@ -331,6 +342,10 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         automatic: db::get_setting(c, db::AUTOMATIC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
         production_rules: tmux::PRODUCTION_RULES,
+        personas: personas::load(c)?,
+        persona_guide: personas::load_guide(c)?,
+        default_personas: personas::defaults(),
+        default_persona_guide: personas::DEFAULT_GUIDE,
     })
 }
 
@@ -348,12 +363,17 @@ fn save_settings(
     relevant_prs_only: bool,
     folders_location: String,
     notify_mac: bool,
+    personas: Vec<personas::Persona>,
+    persona_guide: String,
 ) -> Result<(), String> {
     if !model.is_empty() && !tmux::MODELS.contains(&model.as_str()) {
         return Err(format!("Unknown model {model}."));
     }
+    personas::validate(&personas, tmux::MODELS)?;
+    personas::install(&agents_dir(&app)?, &personas)?;
     tmux::write_rules(&data_dir(&app)?, "rules.md", &rules)?;
     with_db(&db, |c| {
+        personas::save(c, &personas, persona_guide.trim())?;
         db::set_setting(c, "rules", &rules)?;
         db::set_setting(c, "model", &model)?;
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
@@ -913,6 +933,10 @@ fn write_project_rules(app: &AppHandle, project: &Project, started_in: Option<&s
     // Listed per start, which is why every project has its own rules file.
     rules = format!("{rules}\n\n{}", tmux::folders_rules(&paths, started_in));
     rules = format!("{rules}\n\n{}", tmux::secrets_rules());
+    let team = personas::rules(&settings.personas, &settings.persona_guide);
+    if !team.is_empty() {
+        rules = format!("{rules}\n\n{team}");
+    }
     // Each project gets its own file, so two projects starting at once never share one.
     let file = format!("rules-{}.md", project.id);
     let rules = format!("{}\n", rules.trim_start());
@@ -1596,6 +1620,10 @@ fn main() {
                 }
             }
             let _ = setup::install_skill();
+            // Best effort, like the skill: a failure shows when the user next saves Settings.
+            if let (Ok(dir), Ok(list)) = (agents_dir(app.handle()), personas::load(&conn)) {
+                let _ = personas::install(&dir, &list);
+            }
             app.manage::<Db>(Mutex::new(conn));
             app.manage(Terminals::default());
             app.manage(sessions::ArtifactScans::default());
