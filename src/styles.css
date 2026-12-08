@@ -468,16 +468,6 @@ span.name {
   color: var(--muted);
 }
 
-/* Something inside waits for you: the red of the project's count (.waiting). */
-.panel > .shut.alert {
-  background: var(--badge);
-  color: #fff;
-}
-
-.panel > .shut.alert .icon {
-  color: #fff;
-}
-
 /* A margin, not padding, so it stays inside the clip and the shut panel has no height. */
 .panel > :last-child:not(.shut) {
   margin-bottom: 4px;
