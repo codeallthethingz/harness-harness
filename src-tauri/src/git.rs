@@ -292,7 +292,8 @@ fn run_bytes(program: &str, cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String
 }
 
 /// One pull request's number, title, body, headRefName, headRefOid, baseRefName, url, state, isDraft, mergeable, autoMergeRequest,
-/// mergeStateStatus, createdAt and author (`{login, name}`) as `gh pr view` returns them, with `reviewRequested`: whether review is
+/// mergeStateStatus, createdAt and author (`{login, name}`) as `gh pr view` returns them, with `autoMergeAllowed`: whether the
+/// repository allows auto-merge, `reviewRequested`: whether review is
 /// asked of the `gh` user, `mine`: whether the `gh` user wrote it, `reviewers` as `reviewers` gives it (null if that call failed),
 /// `checks` as `pull_requests` gives it and
 /// `diff`: the unified diff `gh pr diff` prints. The diff is parsed by the front end, which draws it.
@@ -316,6 +317,14 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
         let out = run("gh", cwd, &["pr", "list", "--search", "review-requested:@me", "--state", "open", "--json", "number", "--limit", "100"])?;
         serde_json::from_str(&out).map_err(|e| e.to_string())
     });
+    // Whether the repository allows auto-merge; a repository setting, so asked once an hour, not per pull request.
+    let allowed = cached(cwd, "auto-merge", Duration::from_secs(3600), || {
+        // GraphQL, not `gh repo view` (older gh lacks the field) or REST (it leaves allow_auto_merge out for non-admins).
+        let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){autoMergeAllowed}}";
+        let out = run("gh", cwd, &["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-f", &format!("query={query}"), "--jq", ".data.repository.autoMergeAllowed"])?;
+        serde_json::from_str(out.trim()).map_err(|e| e.to_string())
+    });
+    pr["autoMergeAllowed"] = (allowed.ok() == Some(Value::Bool(true))).into();
     pr["reviewRequested"] = requested.ok().and_then(|v| v.as_array().map(|prs| prs.iter().any(|p| p["number"] == number))).unwrap_or(false).into();
     Ok(pr)
 }
@@ -460,6 +469,31 @@ pub fn ready_pull_request(cwd: &Path, number: u32) -> Result<(), String> {
     run("gh", cwd, &["pr", "ready", &number.to_string()]).map(|_| ())
 }
 
+/// Turns on GitHub's auto-merge, squashing: GitHub merges the pull request once its checks pass and the base branch's
+/// other requirements are met. `head` is the commit whose diff was shown; GitHub refuses if the branch has moved past it.
+pub fn enable_auto_merge(cwd: &Path, number: u32, head: &str) -> Result<(), String> {
+    check_head(head)?;
+    let _forget = Forget(cwd);
+    run("gh", cwd, &["pr", "merge", &number.to_string(), "--squash", "--auto", "--match-head-commit", head]).map(|_| ()).map_err(moved)
+}
+
+/// Refuses anything but a full commit hash, before `gh` sees it.
+fn check_head(head: &str) -> Result<(), String> {
+    if !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid head commit.".into());
+    }
+    Ok(())
+}
+
+/// GitHub's refusal of a merge whose `--match-head-commit` is no longer the branch's tip, in plain words.
+fn moved(e: String) -> String {
+    if e.contains("Head branch was modified") {
+        "The branch has new commits. Review the updated changes, then merge again.".to_string()
+    } else {
+        e
+    }
+}
+
 /// Turns off GitHub's auto-merge for the pull request.
 pub fn disable_auto_merge(cwd: &Path, number: u32) -> Result<(), String> {
     let _forget = Forget(cwd);
@@ -531,20 +565,12 @@ fn add_me_as_reviewer(cwd: &Path, n: &str) -> String {
 /// Not `gh pr merge --delete-branch`: it deletes the local branch with `git branch -D` even when that
 /// branch has commits the pull request lacks.
 pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<Value, String> {
-    if !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("Invalid head commit.".into());
-    }
+    check_head(head)?;
     let n = number.to_string();
     let _forget = Forget(cwd);
     // A failure here does not stop the merge; it is reported beside it.
     let reviewer = add_me_as_reviewer(cwd, &n);
-    run("gh", cwd, &["pr", "merge", &n, "--squash", "--match-head-commit", head]).map_err(|e| {
-        if e.contains("Head branch was modified") {
-            "The branch has new commits. Review the updated changes, then merge again.".to_string()
-        } else {
-            e
-        }
-    })?;
+    run("gh", cwd, &["pr", "merge", &n, "--squash", "--match-head-commit", head]).map_err(moved)?;
     // The merge is done; from here on a failure only adds to the note.
     let pr = run("gh", cwd, &["pr", "view", &n, "--json", "headRefName,baseRefName,isCrossRepository"])
         .ok()

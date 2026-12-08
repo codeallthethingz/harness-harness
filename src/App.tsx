@@ -1143,6 +1143,8 @@ type PullRequestDiff = {
   mergeStateStatus: string;
   // Non-null once auto-merge is on: GitHub merges the pull request when its requirements are met.
   autoMergeRequest: object | null;
+  // Whether the repository allows auto-merge.
+  autoMergeAllowed: boolean;
   reviewRequested: boolean;
   mine: boolean;
   createdAt: string;
@@ -1302,6 +1304,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const [approve, setApprove] = useState<"idle" | "approving" | "approved">("idle");
   const [approveError, setApproveError] = useState<string | null>(null);
   const [readying, setReadying] = useState(false);
+  const [scheduling, setScheduling] = useState(false);
   // The head commit the Orchestrator was last asked to resolve conflicts on, so one press sends one message per commit.
   const [resolveAsked, setResolveAsked] = useState("");
   const worktrees = useSyncExternalStore(subscribeWorktrees, () => worktreesOf)[cwd];
@@ -1381,6 +1384,9 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   };
   // Branch rules that require the branch to be up to date with the base make GitHub refuse the merge until it is.
   const behind = pr.mergeStateStatus === "BEHIND";
+  // GitHub's auto-merge waits only on a base branch rule's requirements (BLOCKED); without one, `gh` merges at once.
+  // A branch that is behind gets auto-merge from "Update and merge".
+  const canAutoMerge = pr.autoMergeAllowed && blocked === "Blocked by branch rules" && pr.checks.state === "pending";
   const updateAndMerge = () => {
     setMerge("updating");
     setMergeError(null);
@@ -1489,6 +1495,23 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
                 <button ref={mergeFocus.ref} className="primary" disabled={blocked !== null} onClick={() => setMerge("confirm")}>
                   {behind ? "Update and merge" : "Merge pull request"}
                 </button>
+                {canAutoMerge && (
+                  <button
+                    disabled={scheduling}
+                    onClick={() => {
+                      setScheduling(true);
+                      setMergeError(null);
+                      invoke("enable_auto_merge", { cwd, number, head: pr.headRefOid })
+                        .catch((e) => setMergeError(String(e)))
+                        .finally(() => {
+                          setScheduling(false);
+                          setReload((n) => n + 1);
+                        });
+                    }}
+                  >
+                    {scheduling ? "Turning on auto-merge…" : "Merge when checks pass"}
+                  </button>
+                )}
                 {behind && (
                   <button
                     onClick={() => {

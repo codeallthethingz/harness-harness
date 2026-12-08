@@ -1317,6 +1317,11 @@ async fn update_pull_request_branch(cwd: String, number: u32) -> Result<(), Stri
 }
 
 #[tauri::command]
+async fn enable_auto_merge(cwd: String, number: u32, head: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || git::enable_auto_merge(Path::new(&cwd), number, &head)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn disable_auto_merge(cwd: String, number: u32) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || git::disable_auto_merge(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
 }
@@ -1729,6 +1734,7 @@ fn main() {
             ready_pull_request,
             update_and_merge,
             update_pull_request_branch,
+            enable_auto_merge,
             disable_auto_merge,
             clean_up_merged,
             approve_pull_request,
