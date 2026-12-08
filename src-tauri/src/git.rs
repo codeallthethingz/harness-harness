@@ -96,16 +96,25 @@ fn fetch_pull_requests(cwd: &Path) -> Result<Value, String> {
         pr["reviewer"] = reviewer.into();
         pr["mine"] = is_me(&author).into();
         pr["involved"] = (reviewer || is_me(&author)).into();
-        pr["checks"] = checks(rollup.as_array().map_or(&[], |v| v));
+        pr["checks"] = checks(rollup.as_array().map_or(&[], |v| v), &pr["headRefOid"]);
     }
     Ok(Value::Array(prs))
 }
 
-/// Reduces a pull request's check runs and commit statuses to `{state, failing, running}`: state is
-/// pending, passed, failed or none (no checks), failing the names of up to three failed checks,
-/// running the names of all checks still running. A failure wins over checks still running in
+/// When each head commit (`headRefOid`) was first read; see `NOT_YET_REPORTED`.
+static FIRST_SEEN: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
+
+/// How long after a commit is first read no checks still means "not reported yet": GitHub attaches a pushed
+/// commit's check runs a few seconds after the push, and until then they would read as none, which counts as ready.
+/// shortcut: in a repository without checks a new commit spins this long first; ask GitHub whether the repository
+/// runs checks on pull requests if that delay bothers.
+const NOT_YET_REPORTED: Duration = Duration::from_secs(120);
+
+/// Reduces a pull request's check runs and commit statuses (on head commit `head`) to `{state, failing, running}`:
+/// state is pending, passed, failed or none (no checks, and the commit was first read over `NOT_YET_REPORTED` ago),
+/// failing the names of up to three failed checks, running the names of all checks still running. A failure wins over checks still running in
 /// `state`: the build is already broken, so it is worth looking at now.
-fn checks(rollup: &[Value]) -> Value {
+fn checks(rollup: &[Value], head: &Value) -> Value {
     let name = |c: &Value| c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string();
     let (mut running, mut failing) = (Vec::new(), Vec::new());
     for c in rollup {
@@ -128,7 +137,11 @@ fn checks(rollup: &[Value]) -> Value {
         }
     }
     let state = match () {
-        _ if rollup.is_empty() => "none",
+        _ if rollup.is_empty() => {
+            let mut seen = FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let first = *seen.entry(head.as_str().unwrap_or("").to_string()).or_insert_with(Instant::now);
+            if first.elapsed() < NOT_YET_REPORTED { "pending" } else { "none" }
+        }
         _ if !failing.is_empty() => "failed",
         _ if !running.is_empty() => "pending",
         _ => "passed",
@@ -293,7 +306,7 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     // If the login can't be read, `mine` is false and GitHub's refusal shows instead.
     pr["mine"] = viewer(cwd).is_ok_and(|me| pr["author"]["login"] == me.as_str()).into();
     pr["reviewers"] = reviewers(cwd, &n).unwrap_or(Value::Null);
-    pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v));
+    pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v), &pr["headRefOid"]);
     // Fetched after headRefOid, so the diff may be newer than it; then the merge is refused, which is safe.
     // The REST form of `gh pr diff`, which first looks the pull request up with a GraphQL call.
     pr["diff"] = run("gh", cwd, &["api", "-H", "Accept: application/vnd.github.diff", &format!("repos/{{owner}}/{{repo}}/pulls/{n}")])?.into();
