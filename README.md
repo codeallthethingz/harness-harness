@@ -177,7 +177,7 @@ with "Add repository…" are cloned into the project folder.
 - Slack token: a user token (`xoxp-`) from a Slack app you create, with the scopes listed there. It is kept only in
   the macOS Keychain. It can be added or removed only in the window on the Mac.
 
-![Project settings with the Claude account set to Automatic; in the sidebar, the Event pipeline project is on the account work-2 and moves back to Main login at 10:00 PM](docs/screenshots/accounts.png)
+![Project settings for the Event pipeline project with the Claude account set to Automatic](docs/screenshots/accounts.png)
 
 **Secrets**
 - When an agent needs a key, token or password, it asks Harness for it by name and says why, instead of asking you
