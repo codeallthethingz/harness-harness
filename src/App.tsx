@@ -2207,10 +2207,10 @@ const mergeNoticeText = (ns: MergeNotice[]) => {
 // Bug, Feature and Research messages for a project's Orchestrator. Their drafts are saved on every keystroke on
 // this device, as a reload or a lost connection must lose nothing, and cleared only once the Mac has them.
 type Ask = "bug" | "feature" | "research";
-const ASKS = {
+const ASKS: Record<Ask, { title: string; button: string; menu: string; noun: string; prefix: string; placeholder: string; hint?: string }> = {
   bug: { title: "Report a bug", button: "Bug", menu: "Report a bug…", noun: "bug report", prefix: "Bug", placeholder: "What happened, and what did you expect to happen?" },
   feature: { title: "Request a feature", button: "Feature", menu: "Request a feature…", noun: "feature request", prefix: "Feature", placeholder: "What should it do, and why?" },
-  research: { title: "Research task", button: "Research", menu: "Research task…", noun: "research task", prefix: "Research", placeholder: "What should be looked into, and what do you want to know?" },
+  research: { title: "New conversation", button: "Conversation", menu: "New conversation…", noun: "conversation", prefix: "Research", placeholder: "What do you want to talk through?", hint: "A focused conversation in its own tab that stays open, without the noise of the Orchestrator." },
 };
 const ASK_KINDS = Object.keys(ASKS) as Ask[];
 // How long after a Research request is sent the app waits for its sub-agent before it stops looking.
@@ -4969,7 +4969,7 @@ function AskControls({ project, name, onOpen, production, onToggleProduction }: 
       {ASK_KINDS.map((kind) => {
         const draft = !!readDraft(project, kind);
         return (
-          <button key={kind} className="ask-open" aria-label={`${ASKS[kind].title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
+          <button key={kind} className="ask-open" title={ASKS[kind].hint} aria-label={`${ASKS[kind].title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
             {ASKS[kind].button}
             {draft && <span className="muted" aria-hidden="true"> •</span>}
           </button>
@@ -5035,7 +5035,7 @@ function AskMenu({ project, onOpen, production, onToggleProduction }: AskProps) 
       <button
         ref={trigger}
         className="ask-menu-button"
-        aria-label={`Report a bug, request a feature or start a research task${drafts.length ? ", draft saved" : ""}`}
+        aria-label={`Report a bug, request a feature or start a conversation${drafts.length ? ", draft saved" : ""}`}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(true)}
