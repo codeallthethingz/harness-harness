@@ -626,13 +626,24 @@ fn restart_orchestrator(
     Ok(())
 }
 
-/// Every 20 seconds, for each project on Automatic whose Orchestrator runs: moves it to the first account in the
-/// order with usage left, at once when its own account is at a limit, else (moving back to an earlier one) only
-/// while it is neither working nor waiting on an answer. When every account is at a limit it is left alone.
+/// Every 20 seconds, and within 2 seconds of any session refusing a turn at a usage limit, for each project on
+/// Automatic whose Orchestrator runs: moves it to the first account in the order with usage left, at once when its own
+/// account is at a limit, else (moving back to an earlier one) only while it is neither working nor waiting on an
+/// answer. When every account is at a limit it is left alone.
 fn watch_accounts(app: AppHandle) {
-    std::thread::spawn(move || loop {
-        let _ = check_accounts(&app);
-        std::thread::sleep(std::time::Duration::from_secs(20));
+    std::thread::spawn(move || {
+        let usage = usage_dir(&app).ok();
+        let mut seen = None;
+        let mut checked = std::time::Instant::now() - std::time::Duration::from_secs(20);
+        loop {
+            let hit = usage.as_deref().and_then(last_hit);
+            if hit != seen || checked.elapsed().as_secs() >= 20 {
+                seen = hit;
+                checked = std::time::Instant::now();
+                let _ = check_accounts(&app);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
     });
 }
 
@@ -688,17 +699,33 @@ fn check_accounts(app: &AppHandle) -> Result<(), String> {
         }
         // An account no longer in the order (removed) counts as one to move back from.
         let limited = order.contains(&current) && !free(&current);
-        if !limited {
-            let records = records.get_or_insert_with(|| home(app).map(|h| sessions::list(&h.join(".claude"))).unwrap_or_default());
-            let busy = orchestrator_record(&records[..], p, &session).map_or(true, |s| s.working || s.asking);
-            if busy {
-                continue;
-            }
+        let records = records.get_or_insert_with(|| home(app).map(|h| sessions::list(&h.join(".claude"))).unwrap_or_default());
+        let record = orchestrator_record(&records[..], p, &session);
+        if !limited && record.map_or(true, |s| s.working || s.asking) {
+            continue;
         }
         let Ok(token) = accounts::token_for(want) else { continue };
-        let _ = restart_orchestrator(app, p, &session, None, want, token.as_deref(), limited.then_some(SWITCHED_PROMPT));
+        // Its sub-agents run inside it and restart with it; its teammates share the used-up account, so they move too.
+        // Moving back to an earlier account leaves them on the one that still has usage.
+        let teammates: Vec<(String, String)> =
+            record.filter(|_| limited).map(|r| r.teammate_panes().map(|(p, t)| (p.into(), t.into())).collect()).unwrap_or_default();
+        if restart_orchestrator(app, p, &session, record, want, token.as_deref(), limited.then_some(SWITCHED_PROMPT)).is_ok() {
+            for (pane, transcript) in &teammates {
+                let _ = tmux::restart_teammate(&session, pane, transcript, SWITCHED_PROMPT);
+            }
+        }
     }
     Ok(())
+}
+
+/// When any session's `harness limit-hit` hook last wrote (see usage.rs), as the newest `.hit` file's change time.
+fn last_hit(usage: &Path) -> Option<std::time::SystemTime> {
+    std::fs::read_dir(usage)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "hit"))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max()
 }
 
 /// Names of the session panel's collapsed groups; None when never saved.

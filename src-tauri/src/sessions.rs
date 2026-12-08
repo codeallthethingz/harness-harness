@@ -91,6 +91,11 @@ impl Session {
     pub fn agent_worktrees(&self) -> impl Iterator<Item = &str> {
         self.agents.iter().filter(|a| a.working && !a.closed).filter_map(|a| a.worktree.as_deref())
     }
+
+    /// Its live teammates in their own tmux panes: (pane, transcript id).
+    pub fn teammate_panes(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.agents.iter().filter(|a| !a.closed).filter_map(|a| Some((a.pane.as_deref()?, a.transcript.as_deref()?)))
+    }
 }
 
 /// How long a closed agent is still listed.

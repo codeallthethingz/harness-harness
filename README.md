@@ -165,6 +165,9 @@ with "Add repository…" are cloned into the project folder.
   project's Claude account: Main login, an added account, or Automatic, which moves the Orchestrator
   to the next account (Main login first, then the order in Settings) when one reaches its usage
   limit, continuing the same conversation, and back once the earlier account has usage again.
+  The move happens within a few seconds of any of the project's sessions being refused at the limit,
+  and the Orchestrator's teammates move with it, each continuing its own conversation. Sub-agents
+  run inside the Orchestrator and restart with it.
   A project fixed to an added account shows that account's name under the project's name.
 
 ![Project settings for the Event pipeline project with the Claude account set to Automatic](docs/screenshots/accounts.png)

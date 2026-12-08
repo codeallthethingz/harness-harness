@@ -521,7 +521,8 @@ fn default_shell() -> String {
 
 /// Ends the Orchestrator in the running session `session` and starts it again as `l` says, in the same pane: `claude`'s
 /// pane when given, else the session's lowest pane id, which only a session Harness started may use. The session's
-/// other panes (teammates) keep running, on the account they started with; panes opened later get the new one.
+/// other panes (teammates) keep running, on the account they started with, until `restart_teammate`; panes opened
+/// later get the new one.
 pub fn restart(session: &str, claude: Option<Claude>, l: &Launch) -> Result<(), String> {
     let command = command(l)?;
     let mut respawn = vec!["respawn-pane".to_string(), "-k".into(), "-t".into()];
@@ -542,6 +543,51 @@ pub fn restart(session: &str, claude: Option<Claude>, l: &Launch) -> Result<(), 
     // -k ends what runs there; the new shell gets the session's environment as just set.
     tmux_ok(&respawn.iter().map(String::as_str).collect::<Vec<_>>())?;
     tmux_ok(&["send-keys", "-t", &pane, &command, "Enter"])
+}
+
+/// Starts the teammate in pane `pane` of `session` again in place, on the account `set_account` last gave the session:
+/// its own launch command, as Claude Code typed it, with `--resume <transcript>` and `prompt` added. The pane keeps its
+/// id, so its lead still finds it.
+pub fn restart_teammate(session: &str, pane: &str, transcript: &str, prompt: &str) -> Result<(), String> {
+    check_pane(pane)?;
+    let out = tmux(&["list-panes", "-s", "-t", &format!("={session}"), "-F", "#{pane_id} #{pane_start_command}"])?;
+    let listed = String::from_utf8_lossy(&out.stdout);
+    let start = listed.lines().find_map(|l| l.strip_prefix(pane)?.strip_prefix(' ')).map(unescape).unwrap_or_default();
+    // Only a teammate Claude Code started: its command names the team, and a resume can be added at its end.
+    if !start.contains(" --agent-id ") {
+        return Err("The pane does not run a teammate Claude Code started.".into());
+    }
+    let command = format!("{start} --resume {} {}", shell_quote(transcript), shell_quote(prompt));
+    tmux_ok(&["respawn-pane", "-k", "-t", pane, &command])
+}
+
+/// Undoes tmux's quoting of a format value (`"…"` with C-style backslash escapes and octal bytes).
+fn unescape(s: &str) -> String {
+    let s = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(s);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 == b.len() {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let octal = b.get(i + 1..i + 4).filter(|o| o.iter().all(|d| (b'0'..=b'7').contains(d)));
+        match (octal, b[i + 1]) {
+            (Some(o), _) => {
+                out.push(o.iter().fold(0u8, |n, d| n.wrapping_mul(8) + (d - b'0')));
+                i += 4;
+                continue;
+            }
+            (_, b'n') => out.push(b'\n'),
+            (_, b't') => out.push(b'\t'),
+            (_, b'r') => out.push(b'\r'),
+            (_, c) => out.push(c),
+        }
+        i += 2;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Creates a detached tmux session in `folder` running the user's shell, types the command for `l` into it
