@@ -319,8 +319,10 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     });
     // Whether the repository allows auto-merge; a repository setting, so asked once an hour, not per pull request.
     let allowed = cached(cwd, "auto-merge", Duration::from_secs(3600), || {
-        let out = run("gh", cwd, &["repo", "view", "--json", "autoMergeAllowed"])?;
-        serde_json::from_str::<Value>(&out).map(|v| v["autoMergeAllowed"].clone()).map_err(|e| e.to_string())
+        // GraphQL, not `gh repo view` (older gh lacks the field) or REST (it leaves allow_auto_merge out for non-admins).
+        let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){autoMergeAllowed}}";
+        let out = run("gh", cwd, &["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-f", &format!("query={query}"), "--jq", ".data.repository.autoMergeAllowed"])?;
+        serde_json::from_str(out.trim()).map_err(|e| e.to_string())
     });
     pr["autoMergeAllowed"] = (allowed.ok() == Some(Value::Bool(true))).into();
     pr["reviewRequested"] = requested.ok().and_then(|v| v.as_array().map(|prs| prs.iter().any(|p| p["number"] == number))).unwrap_or(false).into();
