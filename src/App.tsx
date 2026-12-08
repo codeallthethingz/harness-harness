@@ -36,6 +36,8 @@ type Project = {
   reconnect: boolean;
   // Its estimated percent of its Claude account's 5-hour and weekly limits; null when it has used none.
   usage: [number, number] | null;
+  // Replies from its Orchestrator and live research agents not yet seen on the Mac or the phone.
+  unread: number;
 };
 
 const usagePercent = (u: number) => (u === 0 ? "none" : u < 1 ? "less than 1%" : `about ${Math.round(u)}%`);
@@ -820,7 +822,19 @@ function AddImageButton({ state, disabled }: { state: ReturnType<typeof useImage
   );
 }
 
-function LogView({ sessionId, transcript, agent, assistant }: { sessionId: string; transcript: string; agent: Agent; assistant?: AssistantParts }) {
+function LogView({
+  sessionId,
+  transcript,
+  agent,
+  assistant,
+  projectId,
+}: {
+  sessionId: string;
+  transcript: string;
+  agent: Agent;
+  assistant?: AssistantParts;
+  projectId?: string;
+}) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState("");
@@ -871,8 +885,17 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
 
   // Follow new lines unless the reader has scrolled up.
   const atBottom = useRef(true);
+  // A research agent's page at the bottom has shown its last text: tell the Mac, which counts the replies not yet seen.
+  const seen = useRef<string | null>(null);
+  const markSeen = () => {
+    const time = log?.filter((e) => e.kind === "text").pop()?.time;
+    if (!research || assistant || !projectId || !atBottom.current || !time || time === seen.current) return;
+    seen.current = time;
+    invoke("research_seen", { id: projectId, name: agent.name, time }).catch(() => (seen.current = null));
+  };
   useEffect(() => {
     if (atBottom.current && el.current) el.current.scrollTop = el.current.scrollHeight;
+    markSeen();
   }, [log]);
   // The field growing, or a phone's keyboard opening, shortens the log: keep its last line in view.
   useEffect(() => {
@@ -938,6 +961,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
         onScroll={(e) => {
           const p = e.currentTarget;
           atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
+          markSeen();
         }}
       >
         {rows?.length
@@ -5331,6 +5355,8 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
     .filter(Boolean)
     .join(", ")}`;
 
+const unreadLabel = (n: number) => `${n} ${n === 1 ? "reply" : "replies"} you have not seen`;
+
 function ProjectRow({
   project,
   selected,
@@ -5539,10 +5565,16 @@ function ProjectRow({
               rows.some((r) => r.session) && <Orb state="connected" />
             )}
             {project.name}
-            {waiting.questions + waiting.prs > 0 && (
+            {waiting.questions + waiting.prs > 0 ? (
               <span className="waiting" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)}>
                 {waiting.questions + waiting.prs}
               </span>
+            ) : (
+              project.unread > 0 && (
+                <span className="waiting unread" role="img" aria-label={unreadLabel(project.unread)} title={unreadLabel(project.unread)}>
+                  {project.unread > 9 ? "9+" : project.unread}
+                </span>
+              )
             )}
             {productionQuality && (
               <span className="fable" role="img" aria-label="Production quality">
@@ -6541,6 +6573,19 @@ export default function App() {
     setView({ session: orchestrator(p).key, agent: agent.name });
   }, [sessions]);
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
+  // While the selected project's Orchestrator terminal is shown, the Mac checks every 3 s whether its newest reply is on
+  // the screen. Never for a project not shown: Claude Code draws its newest reply in its pane whether or not anyone looks.
+  const onScreen =
+    selected && !setup && viewRow?.tmux && viewRow.key === orchestrator(selected).key && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined
+      ? selected.id
+      : null;
+  useEffect(() => {
+    if (!onScreen) return;
+    const check = () => document.visibilityState === "visible" && invoke("orchestrator_on_screen", { id: onScreen }).catch(() => {});
+    check();
+    const timer = setInterval(check, 3000);
+    return () => clearInterval(timer);
+  }, [onScreen]);
 
   // The project menu's Add items, shared with the buttons shown for an empty project.
   function adds(p: Project) {
@@ -6637,7 +6682,7 @@ export default function App() {
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
     if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
-      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} />;
+      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} projectId={selected?.id} />;
     return (
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}

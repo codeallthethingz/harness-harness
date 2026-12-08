@@ -16,6 +16,7 @@
   --ok-light: #bbf7d0;
   --error-light: #fecaca;
   --badge: #dc2626; /* white text on it is 4.8:1; --error is too light for that */
+  --unread: #2563eb; /* white text on it is 5.2:1 */
   /* Failed CI checks: amber, apart from the --error red of app errors and the pastel rows. */
   --warn: #f59e0b;
   /* Session panel: group headings a touch darker than the sidebar, and one pastel or gray per kind of row. */
@@ -407,6 +408,11 @@ span.name {
   font-weight: 600;
   line-height: 16px;
   text-align: center;
+}
+
+/* How many replies wait unseen in a project, shown in place of .waiting when nothing is waiting. */
+.unread {
+  background: var(--unread);
 }
 
 .fable {

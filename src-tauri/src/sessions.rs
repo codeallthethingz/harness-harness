@@ -48,6 +48,18 @@ pub struct Session {
     agents: Vec<Agent>,
     #[serde(skip_deserializing)]
     cold: Option<Cold>,
+    /// See `Replies`. Not sent to the page.
+    #[serde(skip)]
+    pub replies: Replies,
+}
+
+/// The finished replies in the tail of a transcript, for the count of replies not yet seen.
+#[derive(Debug, Default)]
+pub struct Replies {
+    /// Each reply's record `timestamp`, newest first.
+    pub times: Vec<String>,
+    /// The newest reply's last two non-empty lines, to find it on screen; see `shows`.
+    pub last_lines: Option<String>,
 }
 
 /// Set when a conversation has been idle past its prompt cache's life with a context above `COLD_TOKENS`: the next
@@ -84,6 +96,8 @@ pub struct Agent {
     cold: Option<Cold>,
     /// What the Orchestrator last gave it to do; see `intents`.
     intent: Option<String>,
+    #[serde(skip)]
+    replies: Replies,
 }
 
 impl Session {
@@ -95,6 +109,11 @@ impl Session {
     /// Its live teammates in their own tmux panes: (pane, transcript id).
     pub fn teammate_panes(&self) -> impl Iterator<Item = (&str, &str)> {
         self.agents.iter().filter(|a| !a.closed).filter_map(|a| Some((a.pane.as_deref()?, a.transcript.as_deref()?)))
+    }
+
+    /// Its live `research-` agents' names and reply times (see `Replies`).
+    pub fn research_replies(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.agents.iter().filter(|a| !a.closed && a.name.starts_with("research-")).map(|a| (a.name.as_str(), &a.replies.times[..]))
     }
 }
 
@@ -139,8 +158,9 @@ pub fn list(claude: &Path) -> Vec<Session> {
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working, asking, question, cold, intents_in) =
+                let (model, working, asking, question, cold, intents_in, replies) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
+                s.replies = replies;
                 s.cold = cold;
                 s.working = working;
                 s.asking = asking;
@@ -622,12 +642,13 @@ fn unwrap_pastes(text: &str) -> String {
 }
 
 /// Model of the last assistant turn, whether the session is mid-task, whether it is asking, the question's text
-/// (see `Session::question`), whether it is `Cold`, and its sub-agents' `intents`, from the transcript. The session record's own `status` goes
-/// stale, so it is not used.
+/// (see `Session::question`), whether it is `Cold`, its sub-agents' `intents` and its `Replies`, from the transcript. The session record's own
+/// `status` goes stale, so it is not used.
+#[allow(clippy::type_complexity)]
 fn read_transcript(
     dir: &Path,
     id: &str,
-) -> Option<(Option<String>, bool, bool, Option<String>, Option<Cold>, HashMap<String, String>)> {
+) -> Option<(Option<String>, bool, bool, Option<String>, Option<Cold>, HashMap<String, String>, Replies)> {
     let path = dir.join(format!("{id}.jsonl"));
     let recent = is_recent(&path, STALE);
     let idle = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -697,7 +718,69 @@ fn read_transcript(
         .filter(|age| *age >= CACHE_LIFE)
         .zip(context.filter(|t| *t > COLD_TOKENS))
         .map(|(age, tokens)| Cold { minutes: age.as_secs() / 60, tokens });
-    Some((model, working, asking, question, cold, intents(&lines)))
+    Some((model, working, asking, question, cold, intents(&lines), replies(&lines)))
+}
+
+/// The finished replies in `lines` (newest first): main-thread assistant records that ended the turn with text,
+/// less Claude Code's `<synthetic>` notices. Records of one message that share its id count once.
+fn replies(lines: &[Value]) -> Replies {
+    let mut out = Replies::default();
+    let mut last_id = None;
+    for v in lines {
+        let m = &v["message"];
+        if v["type"] != "assistant" || v["isSidechain"] == true || m["stop_reason"] != "end_turn" || m["model"] == "<synthetic>" {
+            continue;
+        }
+        let text = m["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).last();
+        let (Some(text), Some(time)) = (text, v["timestamp"].as_str()) else { continue };
+        if m["id"].is_string() && last_id == Some(&m["id"]) {
+            continue;
+        }
+        last_id = Some(&m["id"]);
+        if out.last_lines.is_none() {
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            out.last_lines = Some(lines[lines.len().saturating_sub(2)..].join(" "));
+        }
+        out.times.push(time.to_string());
+    }
+    out
+}
+
+/// Whether `screen` (a terminal's text) shows `reply` (`Replies::last_lines`): up to its last 150 characters, with
+/// markdown marks dropped and every run of whitespace as one space.
+// shortcut: a reply ending in a table or box drawing never matches, and a closing line repeated from an older
+// reply matches early; compare more of the rendered reply if that shows.
+pub fn shows(screen: &str, reply: &str) -> bool {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let reply: Vec<char> = flat(&plain(reply)).chars().collect();
+    let tail: String = reply[reply.len().saturating_sub(150)..].iter().collect();
+    let tail = tail.trim();
+    !tail.is_empty() && flat(screen).contains(tail)
+}
+
+/// `text` as Claude Code draws it: `[label](url)` as `label`, and no `**`, `__` or backticks.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('[') {
+        let link = rest[i + 1..]
+            .split_once("](")
+            .filter(|(label, _)| !label.contains(['[', ']', '\n']))
+            .and_then(|(label, after)| Some((label, &after[after.find(')')? + 1..])));
+        match link {
+            Some((label, after)) => {
+                out.push_str(&rest[..i]);
+                out.push_str(label);
+                rest = after;
+            }
+            None => {
+                out.push_str(&rest[..=i]);
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("**", "").replace("__", "").replace('`', "")
 }
 
 /// What the session last gave each sub-agent to do, by its name: the `summary` of the newest
@@ -796,6 +879,7 @@ fn teammates(
             pane: None,
             cold: None,
             intent: None,
+            replies: Replies::default(),
         })
         .collect();
     Some(
@@ -817,10 +901,11 @@ fn teammates(
                     .filter(|id| m["backendType"] == "tmux" && panes.is_some_and(|p| p.contains(*id)))
                     .map(String::from);
                 let read = transcript.as_deref().zip(dir).and_then(|(t, d)| read_transcript(d, t));
-                let (fable, asking, cold) =
-                    read.map_or((false, false, None), |(model, _, asking, _, cold, _)| (is_fable(model.as_deref()), asking, cold));
+                let (fable, asking, cold, replies) = read.map_or((false, false, None, Replies::default()), |(model, _, asking, _, cold, _, replies)| {
+                    (is_fable(model.as_deref()), asking, cold, replies)
+                });
                 let (asking, cold) = (asking && !closed, cold.filter(|_| !closed));
-                Some(Agent { name: name.to_string(), working, closed, asking, fable, transcript, worktree, pane, cold, intent: None })
+                Some(Agent { name: name.to_string(), working, closed, asking, fable, transcript, worktree, pane, cold, intent: None, replies })
             })
             .chain(gone)
             .collect(),
@@ -895,6 +980,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     pane: None,
                     cold: None,
                     intent,
+                    replies: Replies::default(),
                 })
             })
             .collect(),
@@ -969,4 +1055,28 @@ fn is_running(pid: u32) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_replies_and_matches_the_screen() {
+        let jsonl = [
+            r#"{"type":"assistant","timestamp":"2026-12-08T10:00:00.000Z","message":{"id":"a","stop_reason":"end_turn","content":[{"type":"text","text":"Older reply."}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-08T10:01:00.000Z","message":{"id":"b","stop_reason":"tool_use","content":[{"type":"text","text":"Mid-turn text."}]}}"#,
+            r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-12-08T10:02:00.000Z","message":{"id":"c","stop_reason":"end_turn","content":[{"type":"text","text":"Sub-agent."}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-08T10:03:00.000Z","message":{"id":"d","model":"<synthetic>","stop_reason":"end_turn","content":[{"type":"text","text":"Limit reached."}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-08T10:04:00.000Z","message":{"id":"e","stop_reason":"end_turn","content":[{"type":"text","text":"First block."}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-08T10:04:01.000Z","message":{"id":"e","stop_reason":"end_turn","content":[{"type":"text","text":"Done.\n\nOpened **[PR #9](https://x/9)**,\n\n`main` is   clean.\n"}]}}"#,
+        ];
+        let mut lines: Vec<Value> = jsonl.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        lines.reverse();
+        let r = replies(&lines);
+        assert_eq!(r.times, ["2026-12-08T10:04:01.000Z", "2026-12-08T10:00:00.000Z"]);
+        let last = r.last_lines.unwrap();
+        assert!(shows("⏺ Done.\n\n  Opened PR #9,\n\n  main is clean.\n\n> ", &last));
+        assert!(!shows("⏺ Done.\n  Opened PR #9,\n", &last));
+    }
 }

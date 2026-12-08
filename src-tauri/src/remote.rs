@@ -60,6 +60,8 @@ const COOKIE_NAME: &str = "harness_token";
 /// of its own, `attach`, for its raw body.
 const REMOTE: &[&str] = &[
     "list_projects",
+    "orchestrator_on_screen",
+    "research_seen",
     "create_project",
     "rename_project",
     "archive_project",

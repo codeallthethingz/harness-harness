@@ -119,7 +119,7 @@ fn screen_choice(pane: &str) -> Result<(bool, Vec<String>), String> {
 }
 
 /// The non-empty lines of the pane's screen, trimmed.
-fn screen_lines(pane: &str) -> Result<Vec<String>, String> {
+pub fn screen_lines(pane: &str) -> Result<Vec<String>, String> {
     check_pane(pane)?;
     let out = tmux(&["capture-pane", "-p", "-t", pane])?;
     if !out.status.success() {
