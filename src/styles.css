@@ -2055,7 +2055,7 @@ li.muted,
   margin-right: auto;
 }
 
-/* Above the Orchestrator's terminal on the desktop layout; the phone layout has AskMenu's "⋯" in the top bar instead. */
+/* Above every view of the selected project on the desktop layout; the phone layout has AskMenu's "⋯" in the top bar instead. */
 .ask-bar {
   flex: none;
   display: flex;
@@ -2063,6 +2063,12 @@ li.muted,
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
+}
+
+/* The bar's left end; the buttons and the switch follow it. */
+.ask-project {
+  margin-right: 8px;
+  white-space: nowrap;
 }
 
 .ask-status {
@@ -2318,6 +2324,7 @@ li.muted,
     padding: 0 8px;
   }
 
+  .ask-bar > .ask-project,
   .ask-bar > .ask-open,
   .ask-bar > .quality-row {
     display: none;
