@@ -14,7 +14,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 
@@ -33,6 +33,8 @@ const DOWNLOADS: &str = "https://github.com/codeallthethingz/harness-harness/rel
 const IDENTIFIER: &str = "dev.harness.desktop";
 const FIRST_CHECK: Duration = Duration::from_secs(5);
 const RECHECK: Duration = Duration::from_secs(10);
+/// Fetching the notes again for a version already shown picks up an older release published after it.
+const NOTES_AGAIN: Duration = Duration::from_secs(300);
 /// Bytes; the .dmg is about 5 MB.
 const MAX_DMG: &str = "200000000";
 
@@ -67,8 +69,8 @@ pub struct Updates(Mutex<State>);
 
 /// Held while the new version is copied and swapped in, and by the Exit hook from then on, so quitting never leaves half of it.
 static SWAP: Mutex<()> = Mutex::new(());
-/// One look at GitHub at a time, so the notes of a newly found version are fetched once.
-static LOOKING: Mutex<()> = Mutex::new(());
+/// One look at GitHub at a time, so the notes of a newly found version are fetched once; holds when they were last fetched.
+static LOOKING: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// What Settings and the sidebar show.
 #[derive(serde::Serialize)]
@@ -106,22 +108,30 @@ pub fn start(app: AppHandle) {
 
 /// Asks GitHub whether a newer version exists and shows the answer; when GitHub cannot be reached, the state stays as it is.
 fn look(app: &AppHandle) {
-    let _one = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fetched = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
     let found = latest(app);
     let shown = match &*lock(app) {
         State::Available { version, .. } => Some(version.clone()),
         _ => None,
     };
-    // Only for a version not shown yet, and before taking the lock: GitHub's API allows 60 requests an hour.
+    // For a version not shown yet, or every NOTES_AGAIN, and before taking the lock: GitHub's API allows 60 requests an hour.
+    let due = fetched.map_or(true, |at| at.elapsed() >= NOTES_AGAIN);
     let new_notes = match &found {
-        Ok(Some(version)) if shown.as_ref() != Some(version) => notes(app, version),
+        Ok(Some(version)) if shown.as_ref() != Some(version) || due => {
+            *fetched = Some(Instant::now());
+            notes(app, version)
+        }
         _ => Vec::new(),
     };
     let mut state = lock(app);
     *state = match (found, std::mem::take(&mut *state)) {
         // A click started an update while GitHub was asked.
         (_, s @ (State::Updating { .. } | State::Restarting { .. } | State::Dev)) => s,
-        (Ok(Some(found)), State::Available { version, notes, failed }) if found == version => State::Available { version, notes, failed },
+        (Ok(Some(found)), State::Available { version, notes, failed }) if found == version => {
+            // Empty when not fetched or GitHub failed: keep what is shown.
+            let notes = if new_notes.is_empty() { notes } else { new_notes };
+            State::Available { version, notes, failed }
+        }
         (Ok(Some(version)), _) => State::Available { version, notes: new_notes, failed: None },
         (Ok(None), _) => State::UpToDate,
         (Err(_), s) => s,
