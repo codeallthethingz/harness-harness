@@ -2965,7 +2965,7 @@ function SessionPanel({
             ))}
           </ul>
         </Group>
-        {!!folders?.length && (
+        {folders && (
           <Group project={project} text="Contexts" icon={<ContextIcon />} fetches={0} busy={false} count={folders.length}>
             <ul>
               {folders.map((f) => {
@@ -2982,56 +2982,54 @@ function SessionPanel({
             </ul>
           </Group>
         )}
-        {(files.length > 0 || addedRows.length > 0 || onAddFile) && (
-          <Group
-            project={project}
-            text="Important files"
-            icon={<FileIcon />}
-            fetches={filesFetches}
-            busy={filesBusy}
-            count={filesKnown ? files.length + addedRows.length : undefined}
-            action={
-              onAddFile && (
-                <button className="add" aria-label="Add an important file" title="Add an important file" onClick={onAddFile}>
-                  +
+        <Group
+          project={project}
+          text="Important files"
+          icon={<FileIcon />}
+          fetches={filesFetches}
+          busy={filesBusy}
+          count={filesKnown ? files.length + addedRows.length : undefined}
+          action={
+            onAddFile && (
+              <button className="add" aria-label="Add an important file" title="Add an important file" onClick={onAddFile}>
+                +
+              </button>
+            )
+          }
+        >
+          <ul>
+            {files.map((f) => (
+              <li key={f.path} title={f.path}>
+                <button
+                  className="item file"
+                  aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
+                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd })}
+                >
+                  <span className="label">{f.label}</span>
                 </button>
-              )
-            }
-          >
-            <ul>
-              {files.map((f) => (
-                <li key={f.path} title={f.path}>
-                  <button
-                    className="item file"
-                    aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
-                    onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd })}
-                  >
-                    <span className="label">{f.label}</span>
-                  </button>
-                </li>
-              ))}
-              {addedRows.map((f) => (
-                <li key={f.path} className="artifact-row" title={f.path}>
-                  <button
-                    className="item file"
-                    aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
-                    onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: cwds[0] })}
-                  >
-                    <span className="label">{f.label}</span>
-                  </button>
-                  <button
-                    className="remove"
-                    aria-label={`Remove ${f.label} from important files (the file stays on disk)`}
-                    title={`Remove ${f.label} from important files (the file stays on disk)`}
-                    onClick={() => onRemoveFile?.(f.path)}
-                  >
-                    <TrashIcon />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </Group>
-        )}
+              </li>
+            ))}
+            {addedRows.map((f) => (
+              <li key={f.path} className="artifact-row" title={f.path}>
+                <button
+                  className="item file"
+                  aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
+                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: cwds[0] })}
+                >
+                  <span className="label">{f.label}</span>
+                </button>
+                <button
+                  className="remove"
+                  aria-label={`Remove ${f.label} from important files (the file stays on disk)`}
+                  title={`Remove ${f.label} from important files (the file stays on disk)`}
+                  onClick={() => onRemoveFile?.(f.path)}
+                >
+                  <TrashIcon />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Group>
         <Group project={project} text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy} count={Array.isArray(artifactsResult) ? artifacts.length : undefined}>
           <ul>
             {artifacts.map((a) => (
@@ -3053,16 +3051,12 @@ function SessionPanel({
             ))}
           </ul>
         </Group>
-        {repoList.length > 0 && (
-          <>
-            <Group project={project} text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? branchRows.length : undefined}>
-              <ul>{branchRows}</ul>
-            </Group>
-            <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? treeRows.length : undefined}>
-              <ul>{treeRows}</ul>
-            </Group>
-          </>
-        )}
+        <Group project={project} text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? branchRows.length : undefined}>
+          <ul>{branchRows}</ul>
+        </Group>
+        <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? treeRows.length : undefined}>
+          <ul>{treeRows}</ul>
+        </Group>
       </div>
     </div>
   );
