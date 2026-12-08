@@ -298,6 +298,19 @@ pub fn folders_rules(paths: &[String], started_in: Option<&str>) -> String {
     format!("## This project's folders\n{start}\n{}", list.join("\n"))
 }
 
+/// How to get a secret from the user (see secrets.rs), with this app's own path as the command. Added to every
+/// Orchestrator's rules, also when the user saved rules of their own.
+pub fn secrets_rules() -> String {
+    let exe = std::env::current_exe().map(|e| shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
+    format!(
+        r#"## Secrets
+- Never ask the user to paste a secret (an API key, token or password) into the chat. Request it instead: `{exe} secret request <name> "<why it is needed>"`, run with a Bash timeout of 10 minutes. The user pastes it in Harness, and the command prints only the path of a file that holds it.
+- Use only the path inside commands, for example `--file <path>` or `"$(cat <path>)"` as an argument. Never print the value: no `cat`, `echo` or anything else that would show it in output.
+- When done, run `{exe} secret done <path>` to delete the file. Harness deletes it after 10 minutes anyway.
+- Put these rules in the brief of every sub-agent that may need a secret."#
+    )
+}
+
 /// Writes `rules` to `file` in `dir`, replacing it, and returns its path; None when `rules` is
 /// empty, so no file is passed to Claude Code.
 pub fn write_rules(dir: &Path, file: &str, rules: &str) -> Result<Option<PathBuf>, String> {

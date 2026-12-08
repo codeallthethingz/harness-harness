@@ -2316,6 +2316,97 @@ function ColdWarning({ cold, answer }: { cold: Cold; answer: (send: boolean) => 
   );
 }
 
+// A secret an agent asked for with `harness secret request` (src-tauri/src/secrets.rs). The value goes to the Mac and
+// into a file only; it is never shown, and the field is cleared once it is sent.
+type SecretRequest = { id: string; name: string; reason: string };
+function SecretDialog() {
+  const [requests, setRequests] = useState<SecretRequest[]>([]);
+  const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    const load = () => poll<SecretRequest[]>("secret_requests").then(setRequests, () => {});
+    load();
+    const timer = setInterval(load, 2000);
+    return () => clearInterval(timer);
+  }, []);
+  const first = requests[0];
+  if (saved) return <SecretSaved onClose={() => setSaved(false)} />;
+  return first ? (
+    <SecretPaste
+      key={first.id}
+      request={first}
+      onDone={(sent) => {
+        setRequests((r) => r.filter((x) => x.id !== first.id));
+        if (sent && isRemote) setSaved(true);
+      }}
+    />
+  ) : null;
+}
+function SecretPaste({ request, onDone }: { request: SecretRequest; onDone: (sent: boolean) => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const value = useRef<HTMLInputElement>(null);
+  const sent = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => dialog.current?.showModal(), []);
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke("save_secret", { id: request.id, value: value.current?.value ?? "" });
+      sent.current = true;
+      dialog.current?.close();
+    } catch (err) {
+      setError(String(err));
+    }
+    if (value.current) value.current.value = "";
+    setBusy(false);
+  }
+  return (
+    <dialog
+      ref={dialog}
+      className="connect"
+      aria-labelledby="secret-title"
+      onClose={() => {
+        if (!sent.current) invoke("cancel_secret", { id: request.id }).catch(() => {});
+        onDone(sent.current);
+      }}
+    >
+      <h2 id="secret-title">An agent needs a secret: {request.name}</h2>
+      <p>{request.reason}</p>
+      <p className="muted">
+        Harness saves it to a file on the Mac that only your user can read, gives the agent only the file's path, and
+        deletes the file within 10 minutes. It never appears in the chat.
+      </p>
+      <form className="settings-row accounts-form" onSubmit={save}>
+        <input ref={value} type="password" aria-label="Secret" placeholder="Paste the secret" autoComplete="off" spellCheck={false} autoFocus />
+        <button className="close" type="submit" disabled={busy}>
+          Save
+        </button>
+        <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+      </form>
+      {error && <p className="error">{error}</p>}
+    </dialog>
+  );
+}
+function SecretSaved({ onClose }: { onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => dialog.current?.showModal(), []);
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="secret-saved-title" onClose={onClose}>
+      <h2 id="secret-saved-title">Secret sent to the Mac</h2>
+      <p>Now clear it from this phone's clipboard: copy some other text, so the secret is not pasted somewhere by mistake.</p>
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" onClick={() => dialog.current?.close()}>
+          OK
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // Run with each sessions poll that answered: per pane, the oldest held message is sent once the prompt is gone.
 function deliverHeld(sessions: Session[]) {
   const panes = new Set<string>();
@@ -6905,6 +6996,7 @@ export default function App() {
           />
         )}
         <ColdDialog />
+        <SecretDialog />
         {isRemote && <PhoneWelcome />}
         {ask && askProject && !setupLocked && (
           <AskDialog
