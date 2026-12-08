@@ -4209,7 +4209,15 @@ function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
         <section key={n.version}>
           <h3>
             Version {n.version}
-            {n.published && <span className="muted"> · {new Date(n.published).toLocaleDateString()}</span>}
+            <span className="whats-new-meta muted">
+              {n.published && <> · {new Date(n.published).toLocaleDateString()}</>} ·{" "}
+              <a
+                href={`https://github.com/codeallthethingz/harness-harness/releases/tag/v${n.version}`}
+                onClick={(e) => (e.preventDefault(), invoke("open_url", { url: e.currentTarget.href }).catch(() => {}))}
+              >
+                Release notes on GitHub
+              </a>
+            </span>
           </h3>
           <ul>
             {n.items.map((item, i) => (
