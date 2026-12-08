@@ -2077,6 +2077,8 @@ const prCache = new Map<string, PullRequest[]>(
     }
   })(),
 );
+// When each folder's list in prCache arrived this run, so the sidebar can tell it from an older sweep.
+const prCacheAt = new Map<string, number>();
 
 // Folder and pull request number -> the head commit whose failed checks the Orchestrator was told
 // about, so the 5 s poll tells it once per push. Entries go once their pull request leaves the list.
@@ -2677,6 +2679,7 @@ function SessionPanel({
                 localStorage.setItem(CHECKS_TOLD_KEY, JSON.stringify(checksTold));
               } catch {}
               prCache.set(cwd, r);
+              prCacheAt.set(cwd, Date.now());
               try {
                 localStorage.setItem(PR_CACHE_KEY, JSON.stringify(Object.fromEntries(prCache)));
               } catch {}
@@ -5872,7 +5875,7 @@ export default function App() {
   // The project whose Research request is waiting for its sub-agent, and the names listed when it was sent; see sendAsk.
   const researchWatch = useRef<{ project: string; known: Set<string>; until: number } | null>(null);
   // Each folder's open pull requests and working trees, as the sweep below last found them.
-  const [swept, setSwept] = useState<Record<string, { prs: PullRequest[]; worktrees: Repo["worktrees"] }>>({});
+  const [swept, setSwept] = useState<Record<string, { prs: PullRequest[]; worktrees: Repo["worktrees"]; at: number }>>({});
   const [saved] = useState(readSelection);
   const [selectedId, setSelectedId] = useState<string | null>(saved.project);
   const [creating, setCreating] = useState(false);
@@ -6393,7 +6396,9 @@ export default function App() {
     const agents = sessions.flatMap((s) => s.agents);
     const cwds = [...new Set(projectRows(p).flatMap((r) => r.cwds))];
     const prs = cwds.flatMap((c) => {
-      const list = (p.id === selectedId ? prCache.get(c) : undefined) ?? swept[c]?.prs ?? prCache.get(c) ?? [];
+      // A sweep older than the project's last opened list would count pull requests merged since.
+      const fresh = p.id === selectedId || (prCacheAt.get(c) ?? 0) > (swept[c]?.at ?? 0);
+      const list = (fresh ? prCache.get(c) : undefined) ?? swept[c]?.prs ?? prCache.get(c) ?? [];
       const trees = worktreesOf[c] ?? swept[c]?.worktrees ?? [];
       // As SessionPanel's `relevant`, less "commented on", which the sweep does not fetch.
       const involved = (pr: PullRequest) => pr.involved !== false || trees.some((w) => w.branch === pr.headRefName);
@@ -6424,7 +6429,7 @@ export default function App() {
         const found = await shown()
           .then(() => Promise.all([invoke<PullRequest[]>("swept_pull_requests", { cwd }), invoke<Repo>("git_repo", { cwd })]))
           .catch(() => null);
-        setSwept(({ [cwd]: _, ...s }) => (found ? { ...s, [cwd]: { prs: found[0], worktrees: found[1].worktrees } } : s));
+        setSwept(({ [cwd]: _, ...s }) => (found ? { ...s, [cwd]: { prs: found[0], worktrees: found[1].worktrees, at: Date.now() } } : s));
       }
       if (!stopped) timer = setTimeout(sweep, 5 * 60_000);
     };
