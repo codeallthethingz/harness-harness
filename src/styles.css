@@ -415,6 +415,20 @@ span.name {
   background: var(--unread);
 }
 
+/* The row inside a project that needs the user: red (.dot) or blue (.dot.unread), with no number. */
+.dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--badge);
+}
+
+.dot.unread {
+  background: var(--unread);
+}
+
 .fable {
   flex: none;
   margin-left: 4px;

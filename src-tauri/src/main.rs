@@ -52,14 +52,14 @@ async fn list_projects(app: AppHandle, include_archived: bool, looking: Option<(
         let reconnect: Vec<bool> =
             projects.iter().zip(&running).map(|(p, r)| !p.archived && r.is_none() && earlier_orchestrator(&home, p).is_some()).collect();
         let records = sessions::list(&home.join(".claude"));
-        let counts: Vec<usize> = with_db(&app.state::<Db>(), |c| {
+        let counts: Vec<Vec<String>> = with_db(&app.state::<Db>(), |c| {
             Ok(projects
                 .iter()
                 .zip(&running)
-                .map(|(p, r)| r.as_ref().and_then(|t| orchestrator_record(&records, p, t)).map_or(0, |s| unread(c, &p.id, s, looking.as_ref().filter(|l| l.0 == p.id).map(|l| l.1.as_str()))))
+                .map(|(p, r)| r.as_ref().and_then(|t| orchestrator_record(&records, p, t)).map_or(Vec::new(), |s| unread(c, &p.id, s, looking.as_ref().filter(|l| l.0 == p.id).map(|l| l.1.as_str()))))
                 .collect())
         })?;
-        projects.iter_mut().zip(reconnect.into_iter().zip(counts)).for_each(|(p, (r, u))| (p.reconnect, p.unread) = (r, u));
+        projects.iter_mut().zip(reconnect.into_iter().zip(counts)).for_each(|(p, (r, u))| (p.reconnect, p.unread, p.unread_places) = (r, u.len(), u));
         let shares = usage::SHARES.lock().map_err(|e| e.to_string())?;
         for p in &mut projects {
             p.usage = shares.iter().find(|s| s.0 == p.id && s.1.iter().any(|&u| u > 0.0)).map(|s| s.1);
@@ -70,11 +70,11 @@ async fn list_projects(app: AppHandle, include_archived: bool, looking: Option<(
     .map_err(|e| e.to_string())?
 }
 
-/// How many places hold a reply newer than the `seen:<project>:…` time saved for it: the Orchestrator `s` and each
-/// of its live research agents count 1 each, however many such replies they hold. An Orchestrator with no saved time starts from its newest reply, so
+/// The places (`orchestrator` or a research agent's name) that hold a reply newer than the `seen:<project>:…` time saved for it: the Orchestrator `s` and each
+/// of its live research agents are listed once, however many such replies they hold. An Orchestrator with no saved time starts from its newest reply, so
 /// replies from before this count existed are not counted. The place `looking` is on screen: its replies are seen.
 /// A place still working is not counted: a turn can end while a background job runs, which wakes it again.
-fn unread(c: &Connection, project: &str, s: &sessions::Session, looking: Option<&str>) -> usize {
+fn unread(c: &Connection, project: &str, s: &sessions::Session, looking: Option<&str>) -> Vec<String> {
     let after = |place: &str, times: &[String], start: bool, working: bool| {
         let key = format!("seen:{project}:{place}");
         if looking == Some(place) {
@@ -92,8 +92,9 @@ fn unread(c: &Connection, project: &str, s: &sessions::Session, looking: Option<
         // Claude Code writes every timestamp in one ISO 8601 UTC form, so text order is time order.
         times.first().is_some_and(|t| *t > seen)
     };
-    usize::from(after("orchestrator", &s.replies.times, true, s.working))
-        + s.research_replies().filter(|(name, times, working)| after(name, times, false, *working)).count()
+    let orchestrator = after("orchestrator", &s.replies.times, true, s.working).then_some("orchestrator");
+    let research = s.research_replies().filter(|(name, times, working)| after(name, times, false, *working)).map(|r| r.0);
+    orchestrator.into_iter().chain(research).map(String::from).collect()
 }
 
 /// Saves `time` as `key`'s seen time unless a later one is saved.
@@ -1745,7 +1746,7 @@ mod tests {
             ],
         );
         // Orchestrator 3 unseen, research-a 2, research-b 2 with no seen time, research-c none: three places.
-        assert_eq!(unread(&c, "p", &s, None), 3);
+        assert_eq!(unread(&c, "p", &s, None), ["orchestrator", "research-a", "research-b"]);
     }
 
     #[test]
@@ -1758,10 +1759,10 @@ mod tests {
             t(&["2026-01-02T00:00:00.000Z"]),
             vec![("research-a", t(&["2026-01-02T00:00:00.000Z"]))],
         );
-        assert_eq!(unread(&c, "p", &s, Some("orchestrator")), 1);
+        assert_eq!(unread(&c, "p", &s, Some("orchestrator")), ["research-a"]);
         // Seen while shown, so it stays seen once the user looks away.
-        assert_eq!(unread(&c, "p", &s, Some("research-a")), 0);
-        assert_eq!(unread(&c, "p", &s, None), 0);
+        assert!(unread(&c, "p", &s, Some("research-a")).is_empty());
+        assert!(unread(&c, "p", &s, None).is_empty());
     }
 
     #[test]
@@ -1775,6 +1776,6 @@ mod tests {
             vec![("research-a", t(&["2026-01-02T00:00:00.000Z"]))],
         );
         // A turn that ended before a background job woke it again: the reply is not waiting on the user yet.
-        assert_eq!(unread(&c, "p", &s.working("orchestrator").working("research-a"), None), 0);
+        assert!(unread(&c, "p", &s.working("orchestrator").working("research-a"), None).is_empty());
     }
 }
