@@ -759,9 +759,21 @@ button.item {
   overflow-y: auto;
 }
 
+.archived-head {
+  display: flex;
+  justify-content: space-between;
+}
+
 .disclosure {
-  width: 100%;
   padding-left: 16px;
+  color: var(--muted);
+}
+
+.pair-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 16px;
   color: var(--muted);
 }
 
