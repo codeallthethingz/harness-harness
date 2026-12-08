@@ -701,45 +701,6 @@ fn check_accounts(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(serde::Serialize)]
-struct AccountState {
-    id: String,
-    /// The account its Orchestrator runs on (`accounts::MAIN` for the main login).
-    current: String,
-    /// When `current` is at a limit, the time its usage comes back (Unix seconds).
-    limited_until: Option<u64>,
-    /// An account earlier in the order it will move back to, and when its usage comes back; None for "now", when the
-    /// move waits for the Orchestrator to be idle.
-    back_to: Option<String>,
-    back_at: Option<u64>,
-}
-
-/// For the sidebar: each project on Automatic whose Orchestrator runs, with its account and when it moves back.
-#[tauri::command]
-fn account_states(app: AppHandle, db: State<Db>) -> Result<Vec<AccountState>, String> {
-    let projects = with_db(&db, |c| db::list_projects(c, false))?;
-    let order = with_db(&db, accounts::order)?;
-    let usage = usage_dir(&app)?;
-    let now = usage::now();
-    let until = |a: &String| usage::limited_until(&usage, a, now);
-    Ok(projects
-        .iter()
-        .filter(|p| p.automatic)
-        .filter_map(|p| {
-            let current = tmux::account(&running_orchestrator(&projects, p)?).unwrap_or_else(|| accounts::MAIN.into());
-            let earlier = &order[..order.iter().position(|a| *a == current).unwrap_or(order.len())];
-            let back = earlier.iter().find(|a| until(*a).is_none()).map(|a| (a, None)).or_else(|| earlier.iter().map(|a| (a, until(a))).min_by_key(|x| x.1));
-            Some(AccountState {
-                id: p.id.clone(),
-                limited_until: until(&current),
-                back_to: back.map(|b| b.0.clone()),
-                back_at: back.and_then(|b| b.1),
-                current,
-            })
-        })
-        .collect())
-}
-
 /// Names of the session panel's collapsed groups; None when never saved.
 #[tauri::command]
 fn get_collapsed_groups(db: State<Db>) -> Result<Option<Vec<String>>, String> {
@@ -1501,7 +1462,6 @@ fn main() {
             set_automatic,
             set_project_production,
             send_task,
-            account_states,
             get_collapsed_groups,
             save_collapsed_groups,
             remote_access,
