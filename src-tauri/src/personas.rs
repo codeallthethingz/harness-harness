@@ -2,7 +2,7 @@
 //! (name, description, model, a short tool list, and instructions that replace the default system prompt), so a
 //! teammate starts with a much smaller context than one with every tool. The defaults are the files in
 //! `personas/` in this repository, copied into the settings table at first start; the table holds the user's edits.
-//! Each Orchestrator gets them as JSON through `claude --agents`, where the Agent tool's `subagent_type` finds them.
+//! The JSON for `claude --agents` is written to the data folder, where `harness teammate` (teammate.rs) starts them.
 //! No Tauri.
 
 use std::collections::BTreeMap;
@@ -30,7 +30,7 @@ and anything that touches more than two files.
 reports that the task is bigger, give it to a coder.
 - researcher: questions to investigate and conversations with the user (a `Research:` message, a research agent or a \
 research panel). It reads and searches but never edits files.
-- No persona (the default teammate, every tool): a task that needs the browser, a skill, or tools from an MCP server.";
+- No persona (a teammate started with the Agent tool, with every tool): a task that needs the browser, a skill, or tools from an MCP server.";
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Persona {
@@ -214,17 +214,25 @@ pub fn validate(personas: &[Persona], models: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// The Orchestrator's rules for starting teammates as personas, with the guide and the list. Empty with no personas.
-pub fn rules(personas: &[Persona], guide: &str) -> String {
+/// The Orchestrator's rules for starting teammates as personas with `start` (the `harness teammate` command and the
+/// data folder, quoted), with the guide and the list. Empty with no personas.
+pub fn rules(personas: &[Persona], guide: &str, start: &str) -> String {
     if personas.is_empty() {
         return String::new();
     }
     let list: Vec<String> = personas.iter().map(|p| format!("- `{}`: {}", p.name, p.description)).collect();
     format!(
         r#"## Personas
-- Start every sub-agent and teammate with one of the personas below as `subagent_type`, and the task's name as `name`, for example `subagent_type: "coder", name: "fix-login-timeout"`. A persona sets the agent's model, its instructions and a short list of tools, so it starts with a much smaller context. Do not pass `model` as well. This overrides any rule above about which model a sub-agent uses.
-- The exception: a task that needs the browser, a skill, or tools from an MCP server gets the default teammate, with no `subagent_type`, as a persona's tool list leaves those out.
-- A research agent is still named `research-<topic>` and still gets its own pane, whichever persona it uses.
+- Start every teammate as one of the personas below with the Bash tool, giving the persona, the task's name and the working folder the teammate works in, with its brief on standard input:
+  ```
+  {start} coder fix-login-timeout /path/to/working/tree <<'BRIEF'
+  The brief.
+  BRIEF
+  ```
+  The name is in lower case with hyphens. Harness opens the teammate's tmux pane beside yours, sizes and colours it, adds it to your team and prints its pane. Do not resize or colour that pane yourself. A persona sets the teammate's model, its instructions and a short list of tools, so it starts with a much smaller context. This overrides any rule above about how to start a sub-agent and which model it uses.
+- Message a teammate, and shut it down, with `SendMessage` to its name, as with any teammate. It reports to you the same way.
+- Use the Agent tool, with no `subagent_type`, only for a task that needs the browser, a skill, or tools from an MCP server, as a persona's tool list leaves those out.
+- A research agent is still named `research-<topic>`.
 - A message from the Harness app may end with a line naming the personas for that request. Pick one of them.
 
 ### When to use each persona

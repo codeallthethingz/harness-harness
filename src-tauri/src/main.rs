@@ -15,6 +15,7 @@ mod sessions;
 mod setup;
 mod shell_path;
 mod terminal;
+mod teammate;
 mod tmux;
 mod tools;
 mod update;
@@ -934,7 +935,9 @@ fn write_project_rules(app: &AppHandle, project: &Project, started_in: Option<&s
     // Listed per start, which is why every project has its own rules file.
     rules = format!("{rules}\n\n{}", tmux::folders_rules(&paths, started_in));
     rules = format!("{rules}\n\n{}", tmux::secrets_rules());
-    let team = personas::rules(&settings.personas.personas, &settings.personas.guide);
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let start = format!("{} teammate {}", tmux::shell_quote(&exe.to_string_lossy()), tmux::shell_quote(&data_dir(app)?.to_string_lossy()));
+    let team = personas::rules(&settings.personas.personas, &settings.personas.guide, &start);
     if !team.is_empty() {
         rules = format!("{rules}\n\n{team}");
     }
@@ -1606,6 +1609,10 @@ fn main() {
     // An agent asking for a secret (see secrets.rs): no window then.
     if args.get(1).is_some_and(|a| a == "secret") {
         std::process::exit(secrets::run(&args[2..]));
+    }
+    // An Orchestrator starting a persona as a teammate (see teammate.rs): no window then.
+    if args.get(1).is_some_and(|a| a == "teammate") {
+        std::process::exit(teammate::run(&args[2..]));
     }
     // First, while this is the only thread: it sets PATH, which other threads may be reading.
     shell_path::fix();
