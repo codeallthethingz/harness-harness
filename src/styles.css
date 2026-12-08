@@ -596,15 +596,30 @@ span.name {
 /* A folder row's remove button (and an artifact row's open-in-browser button): right after the name, which
    truncates before it; no taller than the row. */
 .item .remove,
-.artifact-row .remove {
+.artifact-row .remove,
+.agent-row .remove {
   flex: none;
   padding: 0 4px;
   color: var(--muted);
 }
 
 .item .remove .icon,
-.artifact-row .remove .icon {
+.artifact-row .remove .icon,
+.agent-row .remove .icon {
   padding: 0;
+}
+
+/* A sub-agent row: its line, then the button that ends a teammate; the row carries the selected band. */
+.agent-row {
+  display: flex;
+}
+
+.agent-row .line {
+  min-width: 0;
+}
+
+.agent-row:has(> .line[aria-current="true"]) {
+  background: var(--selected);
 }
 
 .item.pr {

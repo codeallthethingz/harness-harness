@@ -1378,6 +1378,21 @@ fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
     tmux::send(pane, &images, &text)
 }
 
+/// Ends the teammate in tmux pane `pane` by closing the pane: no message is sent, so it spends no tokens. Only a
+/// pane a team lists for a teammate is closed, never an Orchestrator's.
+#[tauri::command]
+async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
+    let claude = home(&app)?.join(".claude");
+    tauri::async_runtime::spawn_blocking(move || {
+        if !sessions::is_teammate_pane(&claude, &pane) {
+            return Err("That pane is not a sub-agent's.".into());
+        }
+        tmux::kill_pane(&pane)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
 #[tauri::command]
 async fn pane_prompting(pane: String) -> Result<bool, String> {
@@ -1619,6 +1634,7 @@ fn main() {
             send_to_pane,
             save_attachment,
             pane_prompting,
+            end_teammate,
             open_terminal,
             write_terminal,
             resize_terminal,

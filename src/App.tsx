@@ -2921,7 +2921,7 @@ function SessionPanel({
         >
           <ul>
             {agents.map((a, i) => (
-              <li key={i}>
+              <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
                   selected={view?.session === rowKey && view.agent === a.name}
@@ -2932,6 +2932,17 @@ function SessionPanel({
                       requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".log-send textarea")?.focus());
                   }}
                 />
+                {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
+                {a.pane && !a.closed && (
+                  <button
+                    className="remove"
+                    aria-label={`End ${a.name}`}
+                    title="End this sub-agent"
+                    onClick={() => invoke("end_teammate", { pane: a.pane }).catch((e) => console.error("Ending a sub-agent:", e))}
+                  >
+                    <TrashIcon />
+                  </button>
+                )}
               </li>
             ))}
           </ul>
