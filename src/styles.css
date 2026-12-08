@@ -609,9 +609,11 @@ span.name {
   padding: 0;
 }
 
-/* A sub-agent row: its line, then the button that ends a teammate; the row carries the selected band. */
+/* A sub-agent row: its line, then the button that ends a teammate; the row carries the selected band.
+   12px plus the button's 4px puts the trashcan's right edge under the heading's icon (.panel h3's 16px). */
 .agent-row {
   display: flex;
+  padding-right: 12px;
 }
 
 .agent-row .line {
