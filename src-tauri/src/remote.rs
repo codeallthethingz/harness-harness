@@ -104,7 +104,6 @@ const REMOTE: &[&str] = &[
     "set_project_automatic",
     "set_automatic",
     "set_project_production",
-    "account_states",
     "get_collapsed_groups",
     "save_collapsed_groups",
     "tmux_sessions",
