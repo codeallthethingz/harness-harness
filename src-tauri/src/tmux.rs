@@ -54,12 +54,22 @@ fn tmux_ok(args: &[&str]) -> Result<(), String> {
 /// Types `text` into the tmux pane `pane` (`%<number>`) as one bracketed paste, so several lines
 /// arrive as one prompt, then presses Enter. Each of `images` (saved image paths) goes first, as a paste of
 /// its own followed by a space: Claude Code attaches an image only when a paste is nothing but its path.
+/// It reads the file in the background, so the text and Enter wait until the screen shows an `[Image #…]` marker
+/// for each image; an Enter before that submits the text alone and leaves the image in the input.
 /// Changes no other tmux state: no pane is selected, resized or zoomed.
 pub fn send(pane: &str, images: &[String], text: &str) -> Result<(), String> {
     check_pane(pane)?;
+    let markers = || screen_lines(pane).map(|l| l.iter().map(|l| l.matches("[Image #").count()).sum::<usize>());
+    let before = if images.is_empty() { 0 } else { markers()? };
     for path in images {
         paste(pane, path)?;
         tmux_ok(&["send-keys", "-t", pane, "-l", " "])?;
+    }
+    // shortcut: counts markers on the visible screen and sends anyway after 5 s, so a marker scrolled off the
+    // screen meanwhile only delays the send; read the input box itself if that delay shows up.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !images.is_empty() && markers()? < before + images.len() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if !text.is_empty() {
         paste(pane, text)?;
@@ -99,19 +109,24 @@ pub fn choosing(pane: &str) -> Result<bool, String> {
 
 /// Whether the pane's screen has a selected numbered choice, and its non-empty lines, trimmed.
 fn screen_choice(pane: &str) -> Result<(bool, Vec<String>), String> {
-    check_pane(pane)?;
-    let out = tmux(&["capture-pane", "-p", "-t", pane])?;
-    if !out.status.success() {
-        return Err("The terminal has closed.".into());
-    }
-    let screen = String::from_utf8_lossy(&out.stdout);
-    let lines: Vec<String> = screen.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    let lines = screen_lines(pane)?;
     let choice = lines.iter().any(|l| {
         l.strip_prefix('❯')
             .and_then(|r| r.trim_start().split_once('.'))
             .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     });
     Ok((choice, lines))
+}
+
+/// The non-empty lines of the pane's screen, trimmed.
+fn screen_lines(pane: &str) -> Result<Vec<String>, String> {
+    check_pane(pane)?;
+    let out = tmux(&["capture-pane", "-p", "-t", pane])?;
+    if !out.status.success() {
+        return Err("The terminal has closed.".into());
+    }
+    let screen = String::from_utf8_lossy(&out.stdout);
+    Ok(screen.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
 /// The `session_…` ID if `text` is `session_<letters and digits>` or `https://claude.ai/code/` and that,
