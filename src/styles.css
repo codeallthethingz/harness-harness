@@ -609,15 +609,17 @@ span.name {
   padding: 0;
 }
 
-/* A sub-agent row: its line, then the button that ends a teammate; the row carries the selected band.
-   12px plus the button's 4px puts the trashcan's right edge under the heading's icon (.panel h3's 16px). */
+/* A sub-agent row: its line, then the button that ends a teammate right after the name, as in an artifact row.
+   The row, not the line, carries the selected band, so it runs to the panel's edge. */
 .agent-row {
   display: flex;
-  padding-right: 12px;
+  padding-right: 15px;
 }
 
 .agent-row .line {
+  width: auto;
   min-width: 0;
+  padding-right: 6px; /* .item's gap, as before an artifact row's button */
 }
 
 .agent-row:has(> .line[aria-current="true"]) {
