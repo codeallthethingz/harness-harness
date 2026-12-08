@@ -40,6 +40,8 @@ type Project = {
   usage: [number, number] | null;
   // Replies from its Orchestrator and live research agents not yet seen on the Mac or the phone.
   unread: number;
+  // Where those replies are: "orchestrator" or a research agent's name.
+  unread_places: string[];
 };
 
 const usagePercent = (u: number) => (u === 0 ? "none" : u < 1 ? "less than 1%" : `about ${Math.round(u)}%`);
@@ -1662,6 +1664,12 @@ const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
   <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
 );
 
+// A small dot on the row that needs the user: red where something waits on them, blue where a reply is unseen.
+const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge", unread: "A reply you have not seen" };
+const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
+  <span className={kind === "unread" ? "dot unread" : "dot"} role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
+);
+
 // A session or sub-agent line in the sidebar; the name truncates, the marks do not.
 function AgentLine({
   name,
@@ -1675,6 +1683,7 @@ function AgentLine({
   onSelect,
   icon,
   mark,
+  dot,
 }: Pick<Agent, "name" | "working" | "closed" | "fable" | "intent"> & {
   waiting?: boolean;
   selected: boolean;
@@ -1684,6 +1693,7 @@ function AgentLine({
   icon?: ReactNode;
   // Replaces the state mark, for a folder with no Claude session.
   mark?: ReactNode;
+  dot?: ReactNode;
 }) {
   return (
     <button
@@ -1717,6 +1727,7 @@ function AgentLine({
           🧠
         </span>
       )}
+      {dot}
       {icon}
     </button>
   );
@@ -2620,9 +2631,12 @@ function SessionPanel({
   view,
   onView,
   onPrs,
+  unreadPlaces,
 }: {
   // Its project's id, for the groups' collapsed state.
   project: string;
+  // The research agents with a reply not yet seen, for its Orchestrator.
+  unreadPlaces?: string[];
   session: Session;
   rowKey: string;
   // The project's folders, listed for its Orchestrator.
@@ -2806,6 +2820,7 @@ function SessionPanel({
     return r ? agentsOn(session.agents, r.cwd, r.worktrees, p.headRefName) : [];
   };
   const agentOn = (p: FolderPr) => agentsOnPr(p).length > 0;
+  const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, session.agents, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []);
   const spinnerLabel = (p: FolderPr) => {
     const on = agentsOnPr(p);
     return on.length === 1 && on[0].intent ? workingOn(on[0]) : "A sub-agent is working on this";
@@ -2847,7 +2862,7 @@ function SessionPanel({
           fetches={prsFetch}
           busy={prsInFlight > 0}
           count={shownPrs?.length}
-          alert={shownPrs?.some((p) => relevant(p) && readyToMerge(p, session.agents, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []))}
+          alert={shownPrs?.some(ready)}
         >
             {repoList.length === 0 && !repoErrors.length && <p className="muted">Loading…</p>}
             {repoErrors.map((e) => (
@@ -2889,6 +2904,7 @@ function SessionPanel({
                         <ChecksMark checks={p.checks} gap={markGap} />
                       )}
                       <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
+                      {ready(p) && <Dot kind="ready" />}
                       {p.reviewer && <ReviewIcon />}
                       {commentedOn(p) && <CommentIcon />}
                     </button>
@@ -2942,6 +2958,7 @@ function SessionPanel({
               <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
+                  dot={a.asking && !a.closed ? <Dot kind="asking" /> : unreadPlaces?.includes(a.name) && <Dot kind="unread" />}
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => {
                     onView({ session: rowKey, agent: a.name });
@@ -5987,6 +6004,7 @@ function ProjectRow({
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
                     icon={r.orchestrator && <NoteIcon />}
+                    dot={s?.asking ? <Dot kind="asking" /> : r.orchestrator && project.unread_places.includes("orchestrator") && <Dot kind="unread" />}
                     selected={selected}
                     expanded={s && !r.orchestrator ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
@@ -6025,6 +6043,7 @@ function ProjectRow({
                     view={view}
                     onView={onView}
                     onPrs={onPrs}
+                    unreadPlaces={r.orchestrator ? project.unread_places : undefined}
                   />
                 )}
               </li>

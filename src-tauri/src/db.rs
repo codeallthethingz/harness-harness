@@ -35,6 +35,8 @@ pub struct Project {
     pub usage: Option<[f64; 2]>,
     /// How many of its Orchestrator and live research agents hold a reply not yet seen on a screen; set by `list_projects` only.
     pub unread: usize,
+    /// Those places: `orchestrator` or a research agent's name; set by `list_projects` only.
+    pub unread_places: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -470,6 +472,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         reconnect: false,
         usage: None,
         unread: 0,
+        unread_places: Vec::new(),
     })
 }
 
