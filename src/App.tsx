@@ -2583,6 +2583,7 @@ function SessionPanel({
   sessionsBusy,
   view,
   onView,
+  onPrs,
 }: {
   // Its project's id, for the groups' collapsed state.
   project: string;
@@ -2599,6 +2600,7 @@ function SessionPanel({
   sessionsBusy: boolean;
   view: View | null;
   onView: (v: View) => void;
+  onPrs: (cwd: string, prs: PullRequest[]) => void;
 }) {
   const multi = cwds.length > 1;
   const pre = (cwd: string) => (multi ? `${baseName(cwd)} ` : "");
@@ -2677,6 +2679,7 @@ function SessionPanel({
                 localStorage.setItem(CHECKS_TOLD_KEY, JSON.stringify(checksTold));
               } catch {}
               prCache.set(cwd, r);
+              onPrs(cwd, r);
               try {
                 localStorage.setItem(PR_CACHE_KEY, JSON.stringify(Object.fromEntries(prCache)));
               } catch {}
@@ -5356,10 +5359,12 @@ function ProjectRow({
   accountTag,
   view,
   onView,
+  onPrs,
   note,
 }: {
   view: View | null;
   onView: (v: View) => void;
+  onPrs: (cwd: string, prs: PullRequest[]) => void;
   note: { message: string; error?: true } | null;
   project: Project;
   selected: boolean;
@@ -5775,6 +5780,7 @@ function ProjectRow({
               sessionsBusy={sessionsBusy}
                     view={view}
                     onView={onView}
+                    onPrs={onPrs}
                   />
                 )}
               </li>
@@ -5873,6 +5879,12 @@ export default function App() {
   const researchWatch = useRef<{ project: string; known: Set<string>; until: number } | null>(null);
   // Each folder's open pull requests and working trees, as the sweep below last found them.
   const [swept, setSwept] = useState<Record<string, { prs: PullRequest[]; worktrees: Repo["worktrees"] }>>({});
+  // The open project's 5 s poll replaces the sweep's older list, so the sidebar counts what the project shows.
+  const onPrs = useCallback(
+    (cwd: string, prs: PullRequest[]) =>
+      setSwept((s) => (JSON.stringify(s[cwd]?.prs) === JSON.stringify(prs) ? s : { ...s, [cwd]: { prs, worktrees: s[cwd]?.worktrees ?? [] } })),
+    [],
+  );
   const [saved] = useState(readSelection);
   const [selectedId, setSelectedId] = useState<string | null>(saved.project);
   const [creating, setCreating] = useState(false);
@@ -6690,6 +6702,7 @@ export default function App() {
                 setView(first ? { session: first.key } : null);
               }}
               view={p.id === selectedId ? view : null}
+              onPrs={onPrs}
               note={cloudNote?.id === p.id ? cloudNote : null}
               onView={(v) => {
                 setSelectedId(p.id);
