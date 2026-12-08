@@ -1288,7 +1288,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const description = useMemo(() => body && <Markdown text={body} html cwd={cwd} />, [body, cwd]);
   const [asking, setAsking] = useState(false);
   const requestButton = useRef<HTMLButtonElement>(null);
-  const [shut, setShut] = useState<Set<string>>(() => new Set());
+  const [opened, setOpened] = useState<Set<string>>(() => new Set());
   const [openError, setOpenError] = useState<string | null>(null);
   // The head commit before the update; until GitHub shows a newer one, the loaded state is stale.
   const [updatedFrom, setUpdatedFrom] = useState("");
@@ -1403,7 +1403,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   };
 
   const toggle = (path: string) =>
-    setShut((s) => {
+    setOpened((s) => {
       const next = new Set(s);
       if (!next.delete(path)) next.add(path);
       return next;
@@ -1609,23 +1609,11 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
           {openError && <p className="error">{openError}</p>}
         </header>
         {description && <div className="pr-description">{description}</div>}
-        {files.length === 0 ? (
-          <p className="muted diff-note">This pull request changes no files.</p>
-        ) : (
-          <ul className="diff-files">
-            {files.map((f) => (
-              <li key={f.path}>
-                <button onClick={() => document.getElementById(`diff:${f.path}`)?.scrollIntoView()}>
-                  <span className="label">{f.path}</span> <Counts f={f} />
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+        {files.length === 0 && <p className="muted diff-note">This pull request changes no files.</p>}
         {files.map((f) => {
-          const open = !shut.has(f.path);
+          const open = opened.has(f.path);
           return (
-            <section key={f.path} id={`diff:${f.path}`} className="diff-file">
+            <section key={f.path} className="diff-file">
               <h3>
                 <button aria-expanded={open} onClick={() => toggle(f.path)}>
                   <span aria-hidden="true">{open ? "▾" : "▸"}</span>
@@ -2921,7 +2909,7 @@ function SessionPanel({
         >
           <ul>
             {agents.map((a, i) => (
-              <li key={i}>
+              <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
                   selected={view?.session === rowKey && view.agent === a.name}
@@ -2932,6 +2920,17 @@ function SessionPanel({
                       requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".log-send textarea")?.focus());
                   }}
                 />
+                {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
+                {a.pane && !a.closed && (
+                  <button
+                    className="remove"
+                    aria-label={`End ${a.name}`}
+                    title="End this sub-agent"
+                    onClick={() => invoke("end_teammate", { pane: a.pane }).catch((e) => console.error("Ending a sub-agent:", e))}
+                  >
+                    <TrashIcon />
+                  </button>
+                )}
               </li>
             ))}
           </ul>
@@ -4956,15 +4955,16 @@ function QualityLabel({ production }: { production: boolean }) {
 
 type AskProps = { project: string; onOpen: (kind: Ask) => void; production: boolean; onToggleProduction: () => void };
 
-// The Bug and Feature buttons and the Production switch for a project's running Orchestrator (the phone layout
-// hides them for AskMenu), and any message of the project waiting to be sent, or back in its draft as the Orchestrator closed.
-function AskControls({ project, buttons, onOpen, production, onToggleProduction }: AskProps & { buttons: boolean }) {
+// The selected project's name, its Bug and Feature buttons and the Production switch, over every view of the project
+// (the phone layout hides all three for AskMenu), and any message of the project waiting to be sent, or back in its
+// draft as the Orchestrator closed.
+function AskControls({ project, name, onOpen, production, onToggleProduction }: AskProps & { name: string }) {
   const held = useSyncExternalStore(subscribeHeld, () => heldMessages).filter((h) => h.project === project);
   const waiting = held.filter((h) => !h.gone);
-  if (!buttons && !held.length) return null;
   return (
     <div className="ask-bar" role="group" aria-label="Send to the Orchestrator">
-      {buttons && ASK_KINDS.map((kind) => {
+      <strong className="ask-project">{name}</strong>
+      {ASK_KINDS.map((kind) => {
         const draft = !!readDraft(project, kind);
         return (
           <button key={kind} className="ask-open" aria-label={`${ASKS[kind].title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
@@ -4973,19 +4973,17 @@ function AskControls({ project, buttons, onOpen, production, onToggleProduction 
           </button>
         );
       })}
-      {buttons && (
-        <div className="quality-row">
-          <button role="switch" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-bar" onClick={onToggleProduction}>
-            <QualityLabel production={production} />
-          </button>
-          <button className="help" aria-label="What does this switch do?" aria-describedby="quality-help-bar">
-            ?
-          </button>
-          <span id="quality-help-bar" role="tooltip" className="tip">
-            {QUALITY_HELP}
-          </span>
-        </div>
-      )}
+      <div className="quality-row">
+        <button role="switch" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-bar" onClick={onToggleProduction}>
+          <QualityLabel production={production} />
+        </button>
+        <button className="help" aria-label="What does this switch do?" aria-describedby="quality-help-bar">
+          ?
+        </button>
+        <span id="quality-help-bar" role="tooltip" className="tip">
+          {QUALITY_HELP}
+        </span>
+      </div>
       {waiting.length > 0 && (
         <div className="ask-status" role="status">
           <p>
@@ -6527,7 +6525,7 @@ export default function App() {
   }
   const askProject = active.find((p) => p.id === ask?.project);
   const orchestratorPane = (p: Project) => orchestrator(p).session?.tmuxPane ?? null;
-  // Bug and Feature show on the selected project's running Orchestrator only.
+  // The phone's AskMenu shows on the selected project's running Orchestrator only; the desktop's AskControls on every view.
   const askHere = !!selected && !!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected);
   // Ignores a second click until the first is saved, so both cannot send the same value and cancel each other's notices.
   const qualitySaving = useRef(new Set<string>());
@@ -6949,7 +6947,7 @@ export default function App() {
         {selected && !setupLocked && (
           <AskControls
             project={selected.id}
-            buttons={askHere}
+            name={selected.name}
             onOpen={(k) => openAsk(selected.id, k)}
             production={selected.production}
             onToggleProduction={() => toggleQuality(selected)}

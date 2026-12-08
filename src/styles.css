@@ -596,15 +596,30 @@ span.name {
 /* A folder row's remove button (and an artifact row's open-in-browser button): right after the name, which
    truncates before it; no taller than the row. */
 .item .remove,
-.artifact-row .remove {
+.artifact-row .remove,
+.agent-row .remove {
   flex: none;
   padding: 0 4px;
   color: var(--muted);
 }
 
 .item .remove .icon,
-.artifact-row .remove .icon {
+.artifact-row .remove .icon,
+.agent-row .remove .icon {
   padding: 0;
+}
+
+/* A sub-agent row: its line, then the button that ends a teammate; the row carries the selected band. */
+.agent-row {
+  display: flex;
+}
+
+.agent-row .line {
+  min-width: 0;
+}
+
+.agent-row:has(> .line[aria-current="true"]) {
+  background: var(--selected);
 }
 
 .item.pr {
@@ -1289,14 +1304,6 @@ li.muted,
   white-space: nowrap;
 }
 
-.diff-files {
-  list-style: none;
-  margin: 0 0 12px;
-  padding: 0 24px;
-  font-size: 12px;
-}
-
-.diff-files button,
 .diff-file h3 button {
   display: flex;
   align-items: center;
@@ -1306,7 +1313,6 @@ li.muted,
   overflow-wrap: anywhere;
 }
 
-.diff-files .label,
 .diff-file h3 .label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2055,7 +2061,7 @@ li.muted,
   margin-right: auto;
 }
 
-/* Above the Orchestrator's terminal on the desktop layout; the phone layout has AskMenu's "⋯" in the top bar instead. */
+/* Above every view of the selected project on the desktop layout; the phone layout has AskMenu's "⋯" in the top bar instead. */
 .ask-bar {
   flex: none;
   display: flex;
@@ -2063,6 +2069,12 @@ li.muted,
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
+}
+
+/* The bar's left end; the buttons and the switch follow it. */
+.ask-project {
+  margin-right: 8px;
+  white-space: nowrap;
 }
 
 .ask-status {
@@ -2221,7 +2233,6 @@ li.muted,
   .log-tool,
   .log-time,
   .log-bar,
-  .diff-files,
   .diff-file h3,
   .diff-note,
   .diff-body table,
@@ -2310,14 +2321,11 @@ li.muted,
     overflow-wrap: anywhere;
   }
 
-  .diff-files {
-    padding: 0 4px;
-  }
-
   .diff-file h3 {
     padding: 0 8px;
   }
 
+  .ask-bar > .ask-project,
   .ask-bar > .ask-open,
   .ask-bar > .quality-row {
     display: none;
