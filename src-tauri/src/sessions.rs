@@ -207,6 +207,14 @@ pub fn assistant(claude: &Path) -> Option<Assistant> {
     Some(Assistant { pane, transcript: dir.map(|_| id), working })
 }
 
+/// Whether `pane` is a teammate's own tmux pane in a team under `claude` (never a team lead's).
+pub fn is_teammate_pane(claude: &Path, pane: &str) -> bool {
+    let Ok(teams) = std::fs::read_dir(claude.join("teams")) else { return false };
+    teams.flatten().filter_map(|e| read_json(&e.path().join("config.json"))).any(|c| {
+        c["members"].as_array().is_some_and(|ms| ms.iter().any(|m| m["agentType"] != "team-lead" && m["tmuxPaneId"] == pane))
+    })
+}
+
 fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }

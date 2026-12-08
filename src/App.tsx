@@ -1288,7 +1288,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const description = useMemo(() => body && <Markdown text={body} html cwd={cwd} />, [body, cwd]);
   const [asking, setAsking] = useState(false);
   const requestButton = useRef<HTMLButtonElement>(null);
-  const [shut, setShut] = useState<Set<string>>(() => new Set());
+  const [opened, setOpened] = useState<Set<string>>(() => new Set());
   const [openError, setOpenError] = useState<string | null>(null);
   // The head commit before the update; until GitHub shows a newer one, the loaded state is stale.
   const [updatedFrom, setUpdatedFrom] = useState("");
@@ -1403,7 +1403,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   };
 
   const toggle = (path: string) =>
-    setShut((s) => {
+    setOpened((s) => {
       const next = new Set(s);
       if (!next.delete(path)) next.add(path);
       return next;
@@ -1609,23 +1609,11 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
           {openError && <p className="error">{openError}</p>}
         </header>
         {description && <div className="pr-description">{description}</div>}
-        {files.length === 0 ? (
-          <p className="muted diff-note">This pull request changes no files.</p>
-        ) : (
-          <ul className="diff-files">
-            {files.map((f) => (
-              <li key={f.path}>
-                <button onClick={() => document.getElementById(`diff:${f.path}`)?.scrollIntoView()}>
-                  <span className="label">{f.path}</span> <Counts f={f} />
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+        {files.length === 0 && <p className="muted diff-note">This pull request changes no files.</p>}
         {files.map((f) => {
-          const open = !shut.has(f.path);
+          const open = opened.has(f.path);
           return (
-            <section key={f.path} id={`diff:${f.path}`} className="diff-file">
+            <section key={f.path} className="diff-file">
               <h3>
                 <button aria-expanded={open} onClick={() => toggle(f.path)}>
                   <span aria-hidden="true">{open ? "▾" : "▸"}</span>
@@ -2921,7 +2909,7 @@ function SessionPanel({
         >
           <ul>
             {agents.map((a, i) => (
-              <li key={i}>
+              <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
                   selected={view?.session === rowKey && view.agent === a.name}
@@ -2932,6 +2920,17 @@ function SessionPanel({
                       requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".log-send textarea")?.focus());
                   }}
                 />
+                {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
+                {a.pane && !a.closed && (
+                  <button
+                    className="remove"
+                    aria-label={`End ${a.name}`}
+                    title="End this sub-agent"
+                    onClick={() => invoke("end_teammate", { pane: a.pane }).catch((e) => console.error("Ending a sub-agent:", e))}
+                  >
+                    <TrashIcon />
+                  </button>
+                )}
               </li>
             ))}
           </ul>

@@ -208,6 +208,12 @@ pub fn kill(name: &str) {
     let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
 }
 
+/// Closes the tmux pane `pane` (`%<number>`), which ends the program in it at once; nothing is typed into it.
+pub fn kill_pane(pane: &str) -> Result<(), String> {
+    check_pane(pane)?;
+    tmux_ok(&["kill-pane", "-t", pane])
+}
+
 /// Names of every tmux session; none when tmux is missing or no tmux server is running.
 pub fn sessions() -> Vec<String> {
     match tmux(&["list-sessions", "-F", "#{session_name}"]) {
