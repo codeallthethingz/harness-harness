@@ -109,6 +109,7 @@ const REMOTE: &[&str] = &[
     "swept_pull_requests",
     "commented_pull_requests",
     "pull_request_diff",
+    "pull_request_tokens",
     "pull_request_image",
     "pull_request_url",
     "merge_pull_request",

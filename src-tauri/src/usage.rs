@@ -150,7 +150,7 @@ pub struct Scan {
 // shortcut: a project that changed account mid-window is counted on its current one; split by record time if accounts change often.
 pub fn shares(dir: &Path, scans: &mut HashMap<PathBuf, Scan>, projects: &[(String, String, Vec<PathBuf>)]) -> Vec<(String, [f64; 2])> {
     let now = now();
-    let files: Vec<Vec<PathBuf>> = projects.iter().map(|p| p.2.iter().flat_map(|f| transcripts(f)).collect()).collect();
+    let files: Vec<Vec<PathBuf>> = projects.iter().map(|p| p.2.iter().flat_map(|f| transcripts(f, WEEK)).collect()).collect();
     // Files no longer listed are dropped.
     let mut old = std::mem::take(scans);
     for path in files.iter().flatten() {
@@ -180,40 +180,128 @@ pub fn shares(dir: &Path, scans: &mut HashMap<PathBuf, Scan>, projects: &[(Strin
         .collect()
 }
 
-/// The transcripts in Claude Code's folder `dir`, sub-agents' included, written within the week.
-fn transcripts(dir: &Path) -> Vec<PathBuf> {
+/// The transcripts in Claude Code's folder `dir`, sub-agents' included, written within `max_age` seconds.
+fn transcripts(dir: &Path, max_age: u64) -> Vec<PathBuf> {
     let list = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
     let subagents = list(dir).filter(|p| p.is_dir()).flat_map(|p| list(&p.join("subagents")));
     list(dir)
         .chain(subagents)
         .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        .filter(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() < WEEK))
+        .filter(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() < max_age))
         .collect()
 }
 
 /// Adds what was written to `path` since the last read to `scan`, reading from the start again when the file got shorter.
 fn read_new(path: &Path, scan: &mut Scan) {
-    let Ok(file) = std::fs::File::open(path) else { return };
-    if file.metadata().map_or(0, |m| m.len()) < scan.offset {
+    if std::fs::metadata(path).map_or(0, |m| m.len()) < scan.offset {
         *scan = Scan::default();
     }
+    let Scan { offset, hours, seen } = scan;
+    each_new_line(path, offset, |line| {
+        // Most lines carry no usage, so they skip the JSON parser.
+        if has(line, b"\"usage\"") {
+            if let Some((hour, id, tokens)) = assistant_tokens(line).filter(|(_, id, _)| !seen.contains(id)) {
+                *hours.entry(hour).or_default() += tokens;
+                seen.insert(id);
+            }
+        }
+    });
+}
+
+fn has(line: &[u8], part: &[u8]) -> bool {
+    line.windows(part.len()).any(|w| w == part)
+}
+
+/// Hands `each` every whole line written to `path` from `offset` on, moving `offset` past it.
+fn each_new_line(path: &Path, offset: &mut u64, mut each: impl FnMut(&[u8])) {
+    let Ok(file) = std::fs::File::open(path) else { return };
     let mut reader = BufReader::new(file);
-    if reader.seek(SeekFrom::Start(scan.offset)).is_err() {
+    if reader.seek(SeekFrom::Start(*offset)).is_err() {
         return;
     }
     let mut line = Vec::new();
     // A line still being written has no newline yet; it is read whole next time.
     while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) && line.ends_with(b"\n") {
-        scan.offset += line.len() as u64;
-        // Most lines carry no usage, so they skip the JSON parser.
-        if line.windows(7).any(|w| w == b"\"usage\"") {
-            if let Some((hour, id, tokens)) = assistant_tokens(&line).filter(|(_, id, _)| !scan.seen.contains(id)) {
-                *scan.hours.entry(hour).or_default() += tokens;
-                scan.seen.insert(id);
-            }
-        }
+        *offset += line.len() as u64;
+        each(&line);
         line.clear();
     }
+}
+
+/// One transcript as `pull_request_tokens` needs it, and how far it has been read.
+#[derive(Default)]
+pub struct TokenScan {
+    offset: u64,
+    /// By message and request id, as a message is written once per content block: the record's folder, branch,
+    /// and its input, output, cache read and cache write tokens.
+    messages: HashMap<String, (String, String, [u64; 4])>,
+    /// Working-tree paths in the session's own folders, tool calls and text.
+    trees: HashSet<String>,
+    /// Whether this is an Orchestrator's own conversation, started with `--name <project>-orchestrator`.
+    orchestrator: bool,
+}
+
+/// Scans by transcript path, so a poll reads only what was written since the last one.
+pub type TokenScans = Mutex<HashMap<PathBuf, TokenScan>>;
+
+/// The input, output, cache read and cache write tokens of the sessions in Claude Code's folders `dirs` that worked
+/// on `branch` of the repository at `repo`: every message written on that branch in the repository or in its working
+/// tree `tree`, and every message of a session that named `tree` in its own tool calls or text, as a teammate that
+/// works there by `cd` keeps the lead's folder and branch. Orchestrators' own conversations are left out.
+// shortcut: a session that worked in several working trees counts whole toward each; split by record if one agent
+// takes on several pull requests.
+pub fn pull_request_tokens(scans: &TokenScans, dirs: &[PathBuf], repo: &str, branch: &str, tree: Option<&str>) -> Result<[u64; 4], String> {
+    let under = |p: &str, root: &str| p == root || p.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
+    let mut scans = scans.lock().map_err(|e| e.to_string())?;
+    let mut counted: HashMap<&str, [u64; 4]> = HashMap::new();
+    let paths: HashSet<PathBuf> = dirs.iter().flat_map(|d| transcripts(d, u64::MAX)).collect();
+    for path in &paths {
+        let scan = scans.entry(path.clone()).or_default();
+        if std::fs::metadata(path).map_or(0, |m| m.len()) < scan.offset {
+            *scan = TokenScan::default();
+        }
+        let TokenScan { offset, messages, trees, orchestrator } = scan;
+        each_new_line(path, offset, |line| read_tokens(line, messages, trees, orchestrator));
+    }
+    for path in &paths {
+        let scan = &scans[path];
+        if scan.orchestrator {
+            continue;
+        }
+        let tied = tree.is_some_and(|t| scan.trees.iter().any(|p| under(p, t)));
+        for (id, (cwd, b, tokens)) in &scan.messages {
+            if tied || (b == branch && (under(cwd, repo) || tree.is_some_and(|t| under(cwd, t)))) {
+                counted.insert(id, *tokens);
+            }
+        }
+    }
+    Ok(counted.values().fold([0; 4], |a, t| std::array::from_fn(|i| a[i] + t[i])))
+}
+
+/// Adds one transcript line to a `TokenScan`'s parts.
+fn read_tokens(line: &[u8], messages: &mut HashMap<String, (String, String, [u64; 4])>, trees: &mut HashSet<String>, orchestrator: &mut bool) {
+    let path = has(line, b"/worktrees/");
+    // Most lines carry none of these, so they skip the JSON parser.
+    if !path && !has(line, b"\"usage\"") && !has(line, b"\"customTitle\"") {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
+    *orchestrator |= v["customTitle"].as_str().is_some_and(|t| t.ends_with("-orchestrator"));
+    let cwd = v["cwd"].as_str().unwrap_or_default();
+    if path {
+        let mut texts = vec![cwd];
+        // Tool output and messages to the session are skipped, so a `git worktree list` or a brief naming another tree does not tie it.
+        if v["type"] == "assistant" {
+            crate::sessions::strings(&v["message"]["content"], &mut texts);
+        }
+        trees.extend(texts.iter().flat_map(|t| crate::sessions::worktree_paths(t)));
+    }
+    let usage = &v["message"]["usage"];
+    let (true, Some(id)) = (v["type"] == "assistant" && usage.is_object(), v["message"]["id"].as_str()) else { return };
+    let n = |k: &str| usage[k].as_u64().unwrap_or(0);
+    let tokens = [n("input_tokens"), n("output_tokens"), n("cache_read_input_tokens"), n("cache_creation_input_tokens")];
+    let key = format!("{id}/{}", v["requestId"].as_str().unwrap_or_default());
+    messages.insert(key, (cwd.to_string(), v["gitBranch"].as_str().unwrap_or_default().to_string(), tokens));
 }
 
 /// The hour, message id and price-weighted tokens of an assistant record.
