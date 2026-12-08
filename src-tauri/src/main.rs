@@ -45,11 +45,19 @@ async fn list_projects(app: AppHandle, include_archived: bool) -> Result<Vec<Pro
     tauri::async_runtime::spawn_blocking(move || {
         let mut projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, include_archived))?;
         let home = home(&app)?;
-        let reconnect: Vec<bool> = projects
-            .iter()
-            .map(|p| !p.archived && running_orchestrator(&projects, p).is_none() && earlier_orchestrator(&home, p).is_some())
-            .collect();
-        projects.iter_mut().zip(reconnect).for_each(|(p, r)| p.reconnect = r);
+        let running: Vec<Option<String>> =
+            projects.iter().map(|p| (!p.archived).then(|| running_orchestrator(&projects, p)).flatten()).collect();
+        let reconnect: Vec<bool> =
+            projects.iter().zip(&running).map(|(p, r)| !p.archived && r.is_none() && earlier_orchestrator(&home, p).is_some()).collect();
+        let records = sessions::list(&home.join(".claude"));
+        let counts: Vec<usize> = with_db(&app.state::<Db>(), |c| {
+            Ok(projects
+                .iter()
+                .zip(&running)
+                .map(|(p, r)| r.as_ref().and_then(|t| orchestrator_record(&records, p, t)).map_or(0, |s| unread(c, &p.id, s)))
+                .collect())
+        })?;
+        projects.iter_mut().zip(reconnect.into_iter().zip(counts)).for_each(|(p, (r, u))| (p.reconnect, p.unread) = (r, u));
         let shares = usage::SHARES.lock().map_err(|e| e.to_string())?;
         for p in &mut projects {
             p.usage = shares.iter().find(|s| s.0 == p.id && s.1.iter().any(|&u| u > 0.0)).map(|s| s.1);
@@ -58,6 +66,59 @@ async fn list_projects(app: AppHandle, include_archived: bool) -> Result<Vec<Pro
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// How many of the Orchestrator `s`'s replies, and of its live research agents', are newer than the
+/// `seen:<project>:…` time saved for each. An Orchestrator with no saved time starts from its newest reply, so
+/// replies from before this count existed are not counted.
+fn unread(c: &Connection, project: &str, s: &sessions::Session) -> usize {
+    let after = |key: String, times: &[String], start: bool| {
+        let Some(seen) = db::get_setting(c, &key).ok().flatten() else {
+            // "0" sorts before any timestamp, so every later reply counts.
+            let _ = db::set_setting(c, &key, times.first().filter(|_| start).map_or("0", |t| t));
+            return if start { 0 } else { times.len() };
+        };
+        // Claude Code writes every timestamp in one ISO 8601 UTC form, so text order is time order.
+        times.iter().filter(|t| **t > seen).count()
+    };
+    after(format!("seen:{project}:orchestrator"), &s.replies.times, true)
+        + s.research_replies().map(|(name, times)| after(format!("seen:{project}:{name}"), times, false)).sum::<usize>()
+}
+
+/// Saves `time` as `key`'s seen time unless a later one is saved.
+fn see(c: &Connection, key: &str, time: &str) -> Result<(), String> {
+    if db::get_setting(c, key)?.is_some_and(|seen| *seen >= *time) {
+        return Ok(());
+    }
+    db::set_setting(c, key, time)
+}
+
+/// The page shows project `id`'s Orchestrator terminal: if its newest reply is on the pane's screen, it is seen.
+/// Off the main thread, as it asks tmux.
+#[tauri::command]
+async fn orchestrator_on_screen(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, true))?;
+        let project = projects.iter().find(|p| p.id == id).ok_or("No such project.")?;
+        let Some(session) = running_orchestrator(&projects, project) else { return Ok(()) };
+        let records = sessions::list(&home(&app)?.join(".claude"));
+        let Some(s) = orchestrator_record(&records, project, &session) else { return Ok(()) };
+        let (Some(pane), Some(time), Some(last)) = (&s.tmux_pane, s.replies.times.first(), &s.replies.last_lines) else {
+            return Ok(());
+        };
+        if sessions::shows(&tmux::screen_lines(pane)?.join("\n"), last) {
+            with_db(&app.state::<Db>(), |c| see(c, &format!("seen:{id}:orchestrator"), time))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Project `id`'s research agent `name` has been read, scrolled to the bottom, up to `time`.
+#[tauri::command]
+fn research_seen(db: State<Db>, id: String, name: String, time: String) -> Result<(), String> {
+    with_db(&db, |c| see(c, &format!("seen:{id}:{name}"), &time))
 }
 
 #[tauri::command]
@@ -1478,6 +1539,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             list_projects,
+            orchestrator_on_screen,
+            research_seen,
             create_project,
             rename_project,
             archive_project,
