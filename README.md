@@ -18,20 +18,18 @@ Every session Harness shows is a Claude Code session. These tables list only wha
 
 | Feature | Harness | Claude Code |
 | --- | :---: | :---: |
-| One list of every open pull request in a project's repositories, other people's included, with CI state and marks for your reviews and comments | ✅ | 🟡 |
-| Dependabot pull requests marked on the project | ✅ | — |
+| The open pull requests of all of a project's repositories in one list under the project, by default only the ones you wrote, are asked to review, have reviewed or commented on, or have checked out in a working tree; Show all adds the rest. Each shows its CI state and marks for your reviews and comments | ✅ | 🟡 |
 | Merge, Update and merge, Update branch and Ready for review on any pull request in that list | ✅ | 🟡 |
 | LGTM: approve a pull request on GitHub, adding yourself as a reviewer first if needed | ✅ | — |
 | A Resolve conflicts button that asks the Orchestrator to fix a pull request's conflicts | ✅ | 🟡 |
 | After a merge, including one made on GitHub, the branch deleted on GitHub and locally, its working tree removed and the local default branch brought up to date | ✅ | 🟡 |
 | After a merge, a message to the project's Orchestrator saying which pull request merged | ✅ | 🟡 |
-| The local branches and linked working trees of all of a project's repositories in one list | ✅ | — |
-| The Markdown and `CLAUDE.md` files of each folder in one list, shown rendered | ✅ | 🟡 |
+| The local branches and linked working trees of all of a project's repositories in one list under the project, leaving out the default branch and any branch already listed as a pull request | ✅ | — |
+| The `CLAUDE.md` and other Markdown files that steer a project's agents, in one list next to its sessions, so you can review them often | ✅ | 🟡 |
 | Bug, Feature and Research buttons that hand a task to the project's Orchestrator, with the draft kept through a reload | ✅ | 🟡 |
 | A research agent's page as a conversation: its question, its answers and your messages, with a message field | ✅ | 🟡 |
 | A Production switch per project that sends code review rules to its running sessions and adds them to new ones | ✅ | 🟡 |
 | Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
-| Mac notifications when a project's Orchestrator asks a question, with the question's text, and when a pull request you wrote or review is ready to merge | ✅ | 🟡 |
 | An Assistant that creates projects, adds repositories, switches Production and hands an Orchestrator a task from one typed instruction | ✅ | 🟡 |
 | When an agent needs a key or password, a paste box for it; the agent gets only the path of a file that holds it, so the key never enters the chat or Claude's history | ✅ | 🟡 |
 | The Slack threads of the last 7 days in the channels that talk about a project's repositories, with replies sent as you | ✅ | 🟡 |
@@ -43,16 +41,13 @@ Compared with Claude Code on a phone: Remote Control and the Claude mobile app.
 | Feature | Harness | Claude Code |
 | --- | :---: | :---: |
 | Connects straight to your Mac over your own Tailscale network, with no Claude sign-in on the phone | ✅ | — |
-| Each session's terminal itself, with Esc, Tab, Shift+Tab, arrow and Ctrl+C keys under it | ✅ | — |
-| Notifications on the phone when an Orchestrator asks a question, or a pull request you wrote or review is ready to merge | ✅ | 🟡 |
-| Every open pull request of each project's repositories, with CI state | ✅ | 🟡 |
+| Notifications on the phone once you have left the Mac (no use of the Harness window for a minute), when something needs you: an Orchestrator asks a question, an agent asks for a key, or a pull request you wrote, review or have checked out becomes ready to merge | ✅ | 🟡 |
+| Each project's open pull requests, by default only the ones you wrote, review, commented on or have checked out, with CI state | ✅ | 🟡 |
 | Merge, Update and merge, and LGTM on a pull request | ✅ | — |
 | Pasting a key an agent asked for, which goes to a file on the Mac and never into the chat | ✅ | — |
 | A project's Slack threads of the last 7 days, to read and dismiss | ✅ | 🟡 |
 | Bug, Feature and Research buttons, with the draft kept on the phone while the Mac cannot be reached | ✅ | 🟡 |
 | A research agent's page as a conversation you can reply to | ✅ | — |
-| A connection log, and a "restarting to update" page while Harness updates on the Mac | ✅ | — |
-| Installing an update of Harness on the Mac | ✅ | — |
 
 ✅ has it · 🟡 has part of it · — does not have it
 
