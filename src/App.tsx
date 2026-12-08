@@ -2204,7 +2204,8 @@ const addToDraft = (project: string, kind: Ask, text: string) => {
   const draft = readDraft(project, kind);
   saveDraft(project, kind, draft.trim() ? `${draft}\n\n${text}` : text);
 };
-const askText = (kind: Ask, text: string) => `${ASKS[kind].prefix}: ${text}`;
+// The prefix goes on the text alone, so each image path stays a line of its own that attachments.rs sends as an image.
+const askText = (kind: Ask, text: string, images: string[] = []) => [`${ASKS[kind].prefix}: ${text}`, ...images].join("\n\n");
 
 // The open Bug or Feature dialog, with its caret, scroll and focus, so a reload opens it again as it was.
 type AskOpen = { project: string; kind: Ask; start?: number; end?: number; scroll?: number; focused?: boolean };
@@ -2230,12 +2231,13 @@ const saveAskOpen = (a: AskOpen | null) => {
 // Messages held while the Orchestrator showed a question or permission prompt, where typed text and Enter
 // would answer it. Kept in this device's storage and sent only from here, so a Mac window and a phone that
 // are both open never send one twice. `gone`: its pane closed first, and the text went back to the draft.
-type Held = { project: string; kind: Ask; pane: string; text: string; at: number; gone?: true };
+// `images`: the saved paths of its images.
+type Held = { project: string; kind: Ask; pane: string; text: string; images?: string[]; at: number; gone?: true };
 const HELD_KEY = "heldMessages";
 let heldMessages: Held[] = (() => {
   try {
     const v = JSON.parse(localStorage.getItem(HELD_KEY) ?? "[]");
-    const ok = (h: any) => typeof h?.project === "string" && isAsk(h.kind) && typeof h.pane === "string" && typeof h.text === "string" && typeof h.at === "number";
+    const ok = (h: any) => typeof h?.project === "string" && isAsk(h.kind) && typeof h.pane === "string" && typeof h.text === "string" && (h.images === undefined || Array.isArray(h.images) && h.images.every((i: unknown) => typeof i === "string")) && typeof h.at === "number";
     return Array.isArray(v) ? v.filter(ok) : [];
   } catch {
     return [];
@@ -2250,8 +2252,10 @@ const saveHeld = (q: Held[]) => {
   } catch {}
   heldListeners.forEach((l) => l());
 };
+// Back in the draft, the images' paths are lines of its text, so a send from there still carries them.
+const heldDraft = (h: Held) => [h.text, ...(h.images ?? [])].filter(Boolean).join("\n\n");
 const cancelHeld = (h: Held) => {
-  if (h.text) addToDraft(h.project, h.kind, h.text);
+  if (heldDraft(h)) addToDraft(h.project, h.kind, heldDraft(h));
   saveHeld(heldMessages.filter((m) => m.at !== h.at));
 };
 // The held messages being sent now, so a poll that comes while a send is answering does not send it again.
@@ -2426,13 +2430,13 @@ function deliverHeld(sessions: Session[]) {
     panes.add(h.pane);
     if (delivering.has(h.at)) continue;
     if (!sessions.some((s) => s.tmuxPane === h.pane)) {
-      addToDraft(h.project, h.kind, h.text);
-      saveHeld(heldMessages.map((m) => (m.at === h.at ? { ...m, text: "", gone: true as const } : m)));
+      addToDraft(h.project, h.kind, heldDraft(h));
+      saveHeld(heldMessages.map((m) => (m.at === h.at ? { ...m, text: "", images: undefined, gone: true as const } : m)));
       continue;
     }
     delivering.add(h.at);
     invoke<boolean>("pane_prompting", { pane: h.pane })
-      .then((prompting) => prompting ? undefined : invoke("send_to_pane", { pane: h.pane, text: askText(h.kind, h.text) }).then(() => saveHeld(heldMessages.filter((m) => m.at !== h.at))))
+      .then((prompting) => prompting ? undefined : invoke("send_to_pane", { pane: h.pane, text: askText(h.kind, h.text, h.images) }).then(() => saveHeld(heldMessages.filter((m) => m.at !== h.at))))
       .catch(() => {})
       .finally(() => delivering.delete(h.at));
   }
@@ -5041,7 +5045,7 @@ function AskDialog({
   project: string;
   name: string;
   kind: Ask;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, images: string[]) => Promise<void>;
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -5084,7 +5088,7 @@ function AskDialog({
     setSending(true);
     setError(null);
     try {
-      await onSend(withImages(message, pictures.images));
+      await onSend(message, pictures.images.flatMap((i) => (i.path ? [i.path] : [])));
       dialog.current?.close();
     } catch (e) {
       setError(`Not sent: ${String(e)} Your text is kept.`);
@@ -6480,14 +6484,14 @@ export default function App() {
     );
   }
   // Typed at once while the Orchestrator is idle or working (Claude Code queues it); held while it shows a prompt.
-  async function sendAsk(p: Project, kind: Ask, text: string) {
+  async function sendAsk(p: Project, kind: Ask, text: string, images: string[]) {
     const pane = orchestratorPane(p);
     if (!pane) throw "The Orchestrator of this project is not running in tmux.";
     if (!(await confirmCold(pane))) throw "you chose Cancel.";
     // Behind a message already waiting for the same Orchestrator, so the two arrive in order.
     if (heldMessages.some((h) => h.pane === pane && !h.gone) || (await invoke<boolean>("pane_prompting", { pane })))
-      saveHeld([...heldMessages, { project: p.id, kind, pane, text, at: Date.now() }]);
-    else await invoke("send_to_pane", { pane, text: askText(kind, text) });
+      saveHeld([...heldMessages, { project: p.id, kind, pane, text, images, at: Date.now() }]);
+    else await invoke("send_to_pane", { pane, text: askText(kind, text, images) });
     saveDraft(p.id, kind, "");
     if (kind === "research") researchWatch.current = { project: p.id, known: new Set(orchestrator(p).session?.agents.map((a) => a.name)), until: Date.now() + RESEARCH_WAIT };
   }
@@ -6809,7 +6813,7 @@ export default function App() {
             project={ask.project}
             name={askProject.name}
             kind={ask.kind}
-            onSend={(text) => sendAsk(askProject, ask.kind, text)}
+            onSend={(text, images) => sendAsk(askProject, ask.kind, text, images)}
             onClose={() => {
               saveAskOpen(null);
               setAsk(null);
