@@ -2486,12 +2486,21 @@ function sendMergeNotices(sessions: Session[], asked: number) {
 
 const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
-// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent working on it.
-const readyToMerge = (p: PullRequest, agents: Agent[], cwd: string, worktrees: Repo["worktrees"]) =>
-  (p.checks.state === "passed" || p.checks.state === "none") &&
-  !p.isDraft &&
-  p.mergeable !== "CONFLICTING" &&
-  agentsOn(agents, cwd, worktrees, p.headRefName).length === 0;
+// Pull requests (`cwd#number`) that have been ready to merge. After a merge the Orchestrator updates
+// the others from the default branch, which re-runs their checks; they keep counting meanwhile.
+const wasReady = new Set<string>();
+
+// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent working on it;
+// or once that held, only checks running again or a sub-agent on it. Failed checks, a conflict or a draft end it.
+const readyToMerge = (p: PullRequest, agents: Agent[], cwd: string, worktrees: Repo["worktrees"]) => {
+  const key = `${cwd}#${p.number}`;
+  if (p.checks.state === "failed" || p.isDraft || p.mergeable === "CONFLICTING") {
+    wasReady.delete(key);
+    return false;
+  }
+  if (p.checks.state !== "pending" && agentsOn(agents, cwd, worktrees, p.headRefName).length === 0) wasReady.add(key);
+  return wasReady.has(key);
+};
 
 // A pull request with the folder of the repository it belongs to; numbers repeat across repositories.
 type FolderPr = PullRequest & { cwd: string };
