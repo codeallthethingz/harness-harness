@@ -1776,6 +1776,12 @@ const NoteIcon = () => (
   </Icon>
 );
 
+const QrIcon = () => (
+  <Icon>
+    <path d="M1.5 1.5h3v3h-3zM7.5 1.5h3v3h-3zM1.5 7.5h3v3h-3zM7.5 7.5h1M10 7.5v1M7.5 10h3" />
+  </Icon>
+);
+
 const TreeIcon = () => (
   <Icon>
     <path d="M1.5 3h3l1 1.2h5v5.3h-9z" />
@@ -7011,14 +7017,21 @@ export default function App() {
           ))}
         </ul>
         <section className="archived" inert={setupLocked}>
-          <button
-            className="disclosure"
-            aria-expanded={archivedOpen}
-            aria-controls="archived-list"
-            onClick={() => setArchivedOpen(!archivedOpen)}
-          >
-            Archived
-          </button>
+          <div className="archived-head">
+            <button
+              className="disclosure"
+              aria-expanded={archivedOpen}
+              aria-controls="archived-list"
+              onClick={() => setArchivedOpen(!archivedOpen)}
+            >
+              Archived
+            </button>
+            {!isRemote && (
+              <button className="pair-open" onClick={() => setPairOpen(true)}>
+                <QrIcon /> Pair phone
+              </button>
+            )}
+          </div>
           <ul id="archived-list" className="list" hidden={!archivedOpen}>
             {archived.map((p) => (
               <li key={p.id} className="row">
@@ -7043,11 +7056,6 @@ export default function App() {
             {archived.length === 0 && <li className="muted">No archived projects</li>}
           </ul>
         </section>
-        {!isRemote && (
-          <button className="settings-open" inert={setupLocked} onClick={() => setPairOpen(true)}>
-            Pair phone
-          </button>
-        )}
         {pairOpen && <PairPhoneDialog onClose={() => setPairOpen(false)} />}
         <button className="settings-open" inert={setupLocked} onClick={() => setSettingsOpen(true)}>
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
