@@ -89,17 +89,10 @@ const REMOTE: &[&str] = &[
     "save_project_settings",
     // Not add_claude_account or remove_claude_account: tokens are added and removed at the Mac only.
     "list_claude_accounts",
-    // Only whether a Slack token is saved, never the token. Not save_slack_token, remove_slack_token or
-    // send_slack_reply: the phone reads Slack threads and dismisses them, and never posts to Slack or sees the token.
-    "slack_token_status",
     // The phone can paste a secret an agent asked for; it only ever sends one, and reads back names and reasons.
     "secret_requests",
     "save_secret",
     "cancel_secret",
-    "slack_threads",
-    "slack_thread",
-    "dismiss_slack_thread",
-    "remove_slack_channel",
     "set_project_account",
     "set_project_automatic",
     "set_automatic",

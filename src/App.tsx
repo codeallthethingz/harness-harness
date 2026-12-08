@@ -105,15 +105,7 @@ type Row = { key: string; orchestrator?: true; adopted?: boolean; old?: Folder; 
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
 // the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
 // of the folder `cwd`. `file` is an important file's absolute path and `label` its row label.
-type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; artifact?: string; slack?: SlackRef; label?: string };
-// A Slack thread: its channel id and its parent message's timestamp.
-type SlackRef = { channel: string; ts: string };
-type SlackList = {
-  token: boolean;
-  error: string | null;
-  threads: { channel: string; channel_name: string; ts: string; author: string; text: string; latest: string }[];
-  channels: { id: string; name: string; reason: string; removed: boolean }[];
-};
+type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; artifact?: string; label?: string };
 
 const baseName = (path: string) => path.split("/").pop() || path;
 
@@ -1729,12 +1721,6 @@ const ReviewIcon = () => (
   </Icon>
 );
 
-const SlackIcon = () => (
-  <Icon>
-    <path d="M1.5 2.5h9v5.5H6l-2.5 2v-2h-2z" />
-  </Icon>
-);
-
 const CommentIcon = () => (
   <Icon label="You have commented">
     <path d="M1.5 2.5h9v5.5H6l-2.5 2v-2h-2z" />
@@ -2525,11 +2511,9 @@ function SessionPanel({
   sessionsBusy,
   view,
   onView,
-  projectId,
 }: {
   session: Session;
   rowKey: string;
-  projectId: string;
   // The project's folders, listed for its Orchestrator.
   folders?: string[];
   onRemoveFolder?: (path: string) => void;
@@ -2656,30 +2640,6 @@ function SessionPanel({
     15000,
   );
   const artifacts = Array.isArray(artifactsResult) ? artifactsResult : [];
-  // From the Mac's memory, which its own loop fills from Slack every 5 minutes.
-  const [slack, setSlack] = useState<SlackList | string | null>(null);
-  const [slackFetches, setSlackFetches] = useState(0);
-  const [slackReload, setSlackReload] = useState(0);
-  useEffect(() => {
-    if (!open) return;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const load = () => {
-      setSlackFetches((n) => n + 1);
-      shown()
-        .then(() => invoke<SlackList>("slack_threads", { project: projectId }))
-        .then((r) => !stopped && setSlack(r), (e) => !stopped && e !== UNREACHABLE && setSlack(String(e)))
-        .then(() => {
-          if (!stopped) timer = setTimeout(load, 5000);
-        });
-    };
-    load();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, [open, projectId, slackReload]);
-  const slackChannels = typeof slack === "object" && slack ? slack.channels.filter((c) => !c.removed) : [];
   const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
   const row = (key: string | number, label: ReactNode, title?: string, className = "item", mark?: ReactNode) => (
     <li key={key} className={className} title={title}>
@@ -2913,47 +2873,6 @@ function SessionPanel({
               </li>
             ))}
           </ul>
-        </Group>
-        <Group text="Slack" icon={<SlackIcon />} fetches={slackFetches} busy={false} count={typeof slack === "object" && slack ? slack.threads.length : undefined}>
-          {typeof slack === "string" && <p className="muted">{slack}</p>}
-          {typeof slack === "object" && slack && !slack.token && <p className="muted">Add a Slack token in Settings to see this project's threads.</p>}
-          {typeof slack === "object" && slack?.error && <p className="muted">{slack.error}</p>}
-          {typeof slack === "object" && slack?.token && (
-            <ul>
-              {slack.threads.map((t) => (
-                <li key={`${t.channel}/${t.ts}`} title={t.text}>
-                  <button
-                    className="item slack-thread"
-                    aria-current={view?.session === rowKey && view.slack?.channel === t.channel && view.slack.ts === t.ts ? "true" : undefined}
-                    onClick={() => onView({ session: rowKey, slack: { channel: t.channel, ts: t.ts }, label: `#${t.channel_name}` })}
-                  >
-                    <span className="label">{`#${t.channel_name} · ${t.author}: ${t.text.split("\n")[0]}`}</span>
-                  </button>
-                </li>
-              ))}
-              {slackChannels.map((c) => {
-                const label = `Stop watching #${c.name} for this project`;
-                return (
-                  <li key={c.id} className="item muted" title={c.reason}>
-                    <span className="label">{`#${c.name}`}</span>
-                    <button
-                      className="remove"
-                      aria-label={label}
-                      title={label}
-                      onClick={() =>
-                        invoke("remove_slack_channel", { project: projectId, channel: c.id }).then(
-                          () => setSlackReload((n) => n + 1),
-                          (e) => setSlack(String(e)),
-                        )
-                      }
-                    >
-                      <TrashIcon />
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
         </Group>
         {repoList.length > 0 && (
           <>
@@ -3722,7 +3641,6 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             Add folder on your phone lists the folders inside this one.
           </p>
           <ClaudeAccounts />
-          <SlackToken />
         </>
       )}
     </SettingsForm>
@@ -4145,80 +4063,6 @@ function ClaudeAccounts() {
           Add account
         </button>
       </form>
-      {error && <p className="error">{error}</p>}
-    </div>
-  );
-}
-
-// The Slack user token: whether one is saved, never the token itself.
-function SlackToken() {
-  const [saved, setSaved] = useState<boolean | null>(null);
-  const token = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const reload = () => invoke<boolean>("slack_token_status").then(setSaved, (e) => setError(String(e)));
-  useEffect(() => void reload(), []);
-
-  async function run(call: () => Promise<unknown>) {
-    setBusy(true);
-    setError(null);
-    try {
-      await call();
-      await reload();
-    } catch (e) {
-      setError(String(e));
-    }
-    setBusy(false);
-  }
-
-  if (isRemote)
-    return (
-      <div className="accounts">
-        <h3>Slack token</h3>
-        {saved !== null && <p className="settings-row">{saved ? "A Slack token is saved." : "No Slack token is saved."}</p>}
-        {error && <p className="error">{error}</p>}
-        <p className="muted">For security reasons, you can only add or remove the Slack token in Harness on your Mac.</p>
-      </div>
-    );
-
-  return (
-    <div className="accounts">
-      <h3>Slack token</h3>
-      <p className="muted">
-        A user token (xoxp-) from a Slack app of yours, with the user token scopes channels:history, groups:history,
-        channels:read, groups:read, chat:write, users:read and search:read. It is stored only in this Mac's Keychain, and
-        replies sent from Harness are posted as you.
-      </p>
-      <p className="muted">
-        Bot token scopes, for posting merged pull requests later (not used yet): chat:write and chat:write.public. With
-        chat:write.public the bot can post in a public channel without being invited; a private channel needs the bot
-        invited. Add them when you create the app so it need not be installed again. Harness asks only for the user token
-        today.
-      </p>
-      {saved ? (
-        <div className="settings-row">
-          <span>A Slack token is saved.</span>
-          <button className="close" disabled={busy} onClick={() => run(() => invoke("remove_slack_token"))}>
-            Remove
-          </button>
-        </div>
-      ) : (
-        <form
-          className="settings-row accounts-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            run(async () => {
-              await invoke("save_slack_token", { token: token.current?.value ?? "" });
-              if (token.current) token.current.value = "";
-            });
-          }}
-        >
-          <input ref={token} type="password" aria-label="Slack token" placeholder="xoxp-…" autoComplete="off" spellCheck={false} />
-          <button className="close" type="submit" disabled={busy || saved === null}>
-            Save token
-          </button>
-        </form>
-      )}
       {error && <p className="error">{error}</p>}
     </div>
   );
@@ -4870,101 +4714,6 @@ function ArtifactView({ url }: { url: string }) {
     };
   }, [url]);
   return <div ref={box} className="pane">{error && <p className="error">{error}</p>}</div>;
-}
-
-// A Slack thread as plain text, read from Slack every minute, with a reply box. In a `cust-` channel, and on the
-// phone, there is no reply box: the Mac refuses those replies too.
-function SlackThreadView({ at, onDone }: { at: SlackRef; onDone: () => void }) {
-  type Thread = { channel_name: string; url: string; messages: { ts: string; author: string; text: string }[] };
-  const [thread, setThread] = useState<Thread | string | null>(null);
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const load = () =>
-      shown()
-        .then(() => invoke<Thread>("slack_thread", { channel: at.channel, ts: at.ts }))
-        .then((r) => !stopped && setThread(r), (e) => !stopped && e !== UNREACHABLE && setThread(String(e)))
-        .then(() => {
-          if (!stopped) timer = setTimeout(load, 60000);
-        });
-    load();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, [at.channel, at.ts]);
-
-  async function act(send: boolean, dismiss: boolean) {
-    setBusy(true);
-    setError(null);
-    try {
-      const sent = send ? await invoke<string>("send_slack_reply", { channel: at.channel, ts: at.ts, text }) : null;
-      if (sent) setText("");
-      if (dismiss) {
-        await invoke("dismiss_slack_thread", { channel: at.channel, ts: at.ts, after: sent });
-        onDone();
-      } else if (sent && typeof thread === "object" && thread) {
-        setThread({ ...thread, messages: [...thread.messages, { ts: sent, author: "You", text }] });
-      }
-    } catch (e) {
-      setError(String(e));
-    }
-    setBusy(false);
-  }
-
-  if (thread === null) return <p className="muted">Loading…</p>;
-  if (typeof thread === "string") return <p className="muted">{thread}</p>;
-  const customer = thread.channel_name.startsWith("cust-");
-  return (
-    <div className="pane file-view">
-      <header className="diff-head">
-        <h2>#{thread.channel_name}</h2>
-        <div className="actions">
-          <button className="open" onClick={() => invoke("open_url", { url: thread.url })}>
-            Open in Slack
-          </button>
-          <button className="open" disabled={busy} onClick={() => act(false, true)}>
-            Dismiss
-          </button>
-        </div>
-      </header>
-      <div className="log" tabIndex={0} aria-label={`Thread in #${thread.channel_name}`}>
-        {thread.messages.map((m) => (
-          <div key={m.ts} className="slack-message">
-            <p className="muted">
-              {m.author} · {new Date(Number(m.ts) * 1000).toLocaleString()}
-            </p>
-            <p className="slack-text">{m.text}</p>
-          </div>
-        ))}
-        {customer && <p className="muted">Replies to customer channels are sent from Slack.</p>}
-        {!customer && isRemote && <p className="muted">Replies to Slack are sent from Harness on your Mac.</p>}
-        {!customer && !isRemote && (
-          <form
-            className="slack-reply"
-            onSubmit={(e) => {
-              e.preventDefault();
-              act(true, false);
-            }}
-          >
-            <textarea aria-label="Reply" rows={4} value={text} onChange={(e) => setText(e.target.value)} />
-            <div className="actions">
-              <button className="primary" type="submit" disabled={busy || !text.trim()}>
-                Send
-              </button>
-              <button type="button" disabled={busy || !text.trim()} onClick={() => act(true, true)}>
-                Send and dismiss
-              </button>
-            </div>
-          </form>
-        )}
-        {error && <p className="error">{error}</p>}
-      </div>
-    </div>
-  );
 }
 
 // A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
@@ -5891,7 +5640,7 @@ function ProjectRow({
             const errorFor = r.orchestrator ? startError : null;
             // The Orchestrator's panel stays open while its project is; gated on that so closed projects do not poll.
             const open = !!s && projectSelected && (r.orchestrator || (view?.session === r.key && hidden !== view));
-            const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined && view.slack === undefined;
+            const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined;
             return (
               <li key={r.key}>
                 <div className="row-line" title={(r.old ?? r.cloud)?.path || undefined}>
@@ -5934,7 +5683,6 @@ function ProjectRow({
               sessionsBusy={sessionsBusy}
                     view={view}
                     onView={onView}
-                    projectId={project.id}
                   />
                 )}
               </li>
@@ -6757,16 +6505,6 @@ export default function App() {
         />
       );
     if (view?.artifact !== undefined) return <ArtifactView url={view.artifact} />;
-    if (view?.slack !== undefined) {
-      const at = view.slack;
-      return (
-        <SlackThreadView
-          key={`${at.channel}/${at.ts}`}
-          at={at}
-          onDone={() => setView((v) => (v && v.slack?.channel === at.channel && v.slack.ts === at.ts ? { session: v.session } : v))}
-        />
-      );
-    }
     if (view?.pr !== undefined)
       return viewSession && view.cwd ? (
         <DiffView
