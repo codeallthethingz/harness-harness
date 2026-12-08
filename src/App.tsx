@@ -861,7 +861,7 @@ function LogView({ sessionId, transcript, agent, assistant }: { sessionId: strin
   // A research agent's page is a conversation: its question, its text and the user's messages, and while it
   // works its latest tool call since then.
   const research = agent.name.startsWith("research-") || !!assistant;
-  const who = assistant ? "the Assistant" : "the sub-agent";
+  const who = assistant ? "Meta" : "the sub-agent";
   let rows = log;
   let live: Extract<Entry, { kind: "tool" }> | undefined;
   if (research && log) {
@@ -1020,7 +1020,7 @@ const ASSISTANT_INTRO = (
   <div className="md">
     <p>
       Tell Harness what to do in your own words. It can create, rename and archive projects, add folders and GitHub
-      repositories to them, make new folders inside the folders location set in Settings, and start a project's
+      repositories to them as contexts, make new folders inside the folders location set in Settings, and start a project's
       Orchestrator and give it a task.
     </p>
     <p>For example:</p>
@@ -1063,11 +1063,11 @@ function AssistantView({ session, error, onRetry, terminal, onTerminal }: {
   const showTerminal = <button className="close" onClick={() => onTerminal(true)}>Show terminal</button>;
   const notice = error ? (
     <div className="log-send error" role="alert">
-      The Assistant did not start: {error} <button className="close" onClick={onRetry}>Try again</button>
+      Meta did not start: {error} <button className="close" onClick={onRetry}>Try again</button>
     </div>
   ) : !session ? (
     <p className="log-send muted" role="status">
-      <span className="spinner" aria-hidden="true" /> Starting the Assistant…
+      <span className="spinner" aria-hidden="true" /> Starting Meta…
     </p>
   ) : !state ? (
     <p className="log-send muted" role="status">
@@ -1076,7 +1076,7 @@ function AssistantView({ session, error, onRetry, terminal, onTerminal }: {
     </p>
   ) : !state.pane ? (
     <p className="log-send muted" role="status">
-      The Assistant is waiting for an answer in its terminal: it asks before it archives a project, creates a GitHub
+      Meta is waiting for an answer in its terminal: it asks before it archives a project, creates a GitHub
       repository or files a feature request, and Claude Code asks its own questions there too. Your message is kept
       until then. {showTerminal}
     </p>
@@ -1093,7 +1093,7 @@ function AssistantView({ session, error, onRetry, terminal, onTerminal }: {
         <LogView
           sessionId={state?.transcript ?? ""}
           transcript={state?.transcript ?? ""}
-          agent={{ name: "Assistant", working: !!state?.working, pane: state?.pane ?? null }}
+          agent={{ name: "Meta", working: !!state?.working, pane: state?.pane ?? null }}
           assistant={{ intro: ASSISTANT_INTRO, notice, bar: session && state?.pane && showTerminal }}
         />
       </div>
@@ -1736,6 +1736,14 @@ const AgentIcon = () => (
   </Icon>
 );
 
+const NoteIcon = () => (
+  <Icon>
+    <path d="M4.5 9V2.5l5-1V8" />
+    <circle cx="3.2" cy="9" r="1.3" />
+    <circle cx="8.2" cy="8" r="1.3" />
+  </Icon>
+);
+
 const TreeIcon = () => (
   <Icon>
     <path d="M1.5 3h3l1 1.2h5v5.3h-9z" />
@@ -1902,7 +1910,9 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
   return [result, fetches, busy] as const;
 }
 
-// Panel group names whose contents are hidden, shared by every panel of every session and project.
+// Panel groups whose contents are hidden, as `<project id>/<group name>`, shared by every session panel of
+// the project. `<project id>/` marks a project whose groups were set up (see seedCollapsed), and "/" that
+// the plain names an older version kept for every project were copied to each project.
 // Kept in the database's settings table; localStorage keeps a copy so the first paint is right
 // before the database answers.
 const COLLAPSED_KEY = "collapsedGroups";
@@ -1931,14 +1941,38 @@ function toggleCollapsed(name: string) {
   setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
   saveCollapsed();
 }
-invoke<string[] | null>("get_collapsed_groups").then(
+const collapsedReady = invoke<string[] | null>("get_collapsed_groups").then(
   (saved) => {
-    if (collapsedToggled) return; // a click before the database answered wins
+    if (collapsedToggled) return true; // a click before the database answered wins
     if (saved === null) saveCollapsed(); // first run: carry over the localStorage list
     else if (JSON.stringify(saved) !== JSON.stringify(collapsed)) setCollapsed(saved);
+    return true;
   },
-  (e) => console.error("Loading collapsed groups:", e),
+  (e) => {
+    console.error("Loading collapsed groups:", e);
+    return false;
+  },
 );
+// A new project shows its Orchestrator, Pull requests, Sub-agents and Contexts; its other groups start collapsed.
+const NEW_PROJECT_SHUT = ["Important files", "Artifacts", "Branches", "Working trees"];
+// Sets up the groups of projects not seen before: the first time, every project keeps the names an older version
+// shared between projects; after that, a project is new and gets NEW_PROJECT_SHUT.
+// shortcut: a deleted project's entries stay (a few dozen bytes each); prune them if that grows.
+async function seedCollapsed(ids: string[]) {
+  if (!(await collapsedReady)) return;
+  const migrated = collapsed.includes("/");
+  const fresh = ids.filter((id) => !collapsed.includes(`${id}/`));
+  if (migrated && !fresh.length) return;
+  const names = migrated
+    ? NEW_PROJECT_SHUT
+    : collapsed.filter((n) => !n.includes("/")).map((n) => (n === "Folders" ? "Contexts" : n));
+  setCollapsed([
+    ...collapsed.filter((n) => n.includes("/")),
+    ...(migrated ? [] : ["/"]),
+    ...fresh.flatMap((id) => [`${id}/`, ...names.map((n) => `${id}/${n}`)]),
+  ]);
+  saveCollapsed();
+}
 function subscribeCollapsed(l: () => void) {
   collapsedListeners.add(l);
   return () => collapsedListeners.delete(l);
@@ -1952,24 +1986,30 @@ const WAVE_STEP = 25;
 // A panel group: a heading that collapses its contents when clicked. Each fetch start bumps `fetches`,
 // which remounts the letters so they play one whole wave, lightening in turn; if the fetch is still
 // `busy` 2 s after the wave ends, a spinner shows until it finishes. Collapsed, neither plays, and
-// expanding plays one pass. Screen readers get the words from the label. Collapsed, the heading
-// shows `count`, the rows it hides; undefined while the list is not loaded yet.
+// expanding plays one pass. Screen readers get the words from the label. Collapsed, the group is only a
+// small button with its icon and `count`, the rows it hides (undefined while the list is not loaded yet),
+// which the panel's styles move to a row at its foot; red, as the project's count, when `alert`.
 function Group({
+  project,
   text,
   icon,
   fetches,
   busy,
   count,
+  alert,
   children,
 }: {
+  project: string;
   text: string;
   icon: ReactNode;
   fetches: number;
   busy: boolean;
   count: number | undefined;
+  alert?: boolean;
   children: ReactNode;
 }) {
-  const shut = useSyncExternalStore(subscribeCollapsed, () => collapsed.includes(text));
+  const key = `${project}/${text}`;
+  const shut = useSyncExternalStore(subscribeCollapsed, () => collapsed.includes(key));
   const [slow, setSlow] = useState(false);
   useEffect(() => {
     setSlow(false);
@@ -1977,29 +2017,31 @@ function Group({
     const timer = setTimeout(() => setSlow(true), WAVE_MS + WAVE_STEP * (text.length - 1) + 2000);
     return () => clearTimeout(timer);
   }, [fetches, busy, shut, text]);
+  if (shut) {
+    const label = [text, count !== undefined && `${count} hidden`, alert && "something here is waiting for you"].filter(Boolean).join(", ");
+    return (
+      <button className={alert ? "shut alert" : "shut"} aria-label={label} title={label} aria-expanded={false} onClick={() => toggleCollapsed(key)}>
+        {icon}
+        {count !== undefined && <span aria-hidden="true">({count})</span>}
+      </button>
+    );
+  }
   return (
     <>
       <h3>
-        <button
-          aria-label={shut && count !== undefined ? `${text}, ${count} hidden` : text}
-          aria-expanded={!shut}
-          onClick={() => toggleCollapsed(text)}
-        >
-          <span key={fetches} className={shut ? undefined : "wave"} aria-hidden="true">
+        <button aria-label={text} aria-expanded onClick={() => toggleCollapsed(key)}>
+          <span key={fetches} className="wave" aria-hidden="true">
             {[...text].map((c, i) => (
               <span key={i} style={{ animationDelay: `${i * WAVE_STEP}ms` }}>
                 {c}
               </span>
             ))}
           </span>
-          {shut && count !== undefined && (
-            <span className="count" aria-hidden="true">{` (${count})`}</span>
-          )}
         </button>
         {slow && <span className="spinner" role="status" aria-label={`Loading ${text.toLowerCase()}`} />}
         {icon}
       </h3>
-      {!shut && children}
+      {children}
     </>
   );
 }
@@ -2499,6 +2541,7 @@ function usePolls<T>(cmd: string, cwds: string[], open: boolean, ms: number) {
 // files, the repositories' branches (less those with an open pull request) and linked working trees.
 // With more than one folder each row starts with its repository's folder name.
 function SessionPanel({
+  project,
   session,
   rowKey,
   folders,
@@ -2512,6 +2555,8 @@ function SessionPanel({
   view,
   onView,
 }: {
+  // Its project's id, for the groups' collapsed state.
+  project: string;
   session: Session;
   rowKey: string;
   // The project's folders, listed for its Orchestrator.
@@ -2721,7 +2766,15 @@ function SessionPanel({
       <div className="panel">
         {session.cold && <p className="muted">{coldNote(session.cold)}</p>}
         {/* Always rendered, so collapsing it also hides a folder's error or the loading note. */}
-        <Group text="Pull requests" icon={<PullIcon />} fetches={prsFetch} busy={prsInFlight > 0} count={shownPrs?.length}>
+        <Group
+          project={project}
+          text="Pull requests"
+          icon={<PullIcon />}
+          fetches={prsFetch}
+          busy={prsInFlight > 0}
+          count={shownPrs?.length}
+          alert={shownPrs?.some((p) => relevant(p) && readyToMerge(p, session.agents, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []))}
+        >
             {repoList.length === 0 && !repoErrors.length && <p className="muted">Loading…</p>}
             {repoErrors.map((e) => (
               <p key={e} className="muted">{e}</p>
@@ -2801,7 +2854,15 @@ function SessionPanel({
               </ul>
             )}
         </Group>
-        <Group text="Sub-agents" icon={<AgentIcon />} fetches={sessionsFetches} busy={sessionsBusy} count={agents.length}>
+        <Group
+          project={project}
+          text="Sub-agents"
+          icon={<AgentIcon />}
+          fetches={sessionsFetches}
+          busy={sessionsBusy}
+          count={agents.length}
+          alert={agents.some((a) => a.asking && !a.closed)}
+        >
           <ul>
             {agents.map((a, i) => (
               <li key={i}>
@@ -2820,10 +2881,10 @@ function SessionPanel({
           </ul>
         </Group>
         {!!folders?.length && (
-          <Group text="Folders" icon={<TreeIcon />} fetches={0} busy={false} count={folders.length}>
+          <Group project={project} text="Contexts" icon={<TreeIcon />} fetches={0} busy={false} count={folders.length}>
             <ul>
               {folders.map((f) => {
-                const label = `Remove ${baseName(f)} from this project (the folder stays on disk)`;
+                const label = `Remove ${baseName(f)} from this project's contexts (the folder stays on disk)`;
                 return (
                   <li key={f} className="item tree" title={f}>
                     <span className="label">{baseName(f)}</span>
@@ -2837,7 +2898,7 @@ function SessionPanel({
           </Group>
         )}
         {files.length > 0 && (
-          <Group text="Important files" icon={<FileIcon />} fetches={filesFetches} busy={filesBusy} count={filesKnown ? files.length : undefined}>
+          <Group project={project} text="Important files" icon={<FileIcon />} fetches={filesFetches} busy={filesBusy} count={filesKnown ? files.length : undefined}>
             <ul>
               {files.map((f) => (
                 <li key={f.path} title={f.path}>
@@ -2853,7 +2914,7 @@ function SessionPanel({
             </ul>
           </Group>
         )}
-        <Group text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy} count={Array.isArray(artifactsResult) ? artifacts.length : undefined}>
+        <Group project={project} text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy} count={Array.isArray(artifactsResult) ? artifacts.length : undefined}>
           <ul>
             {artifacts.map((a) => (
               <li key={a.url} className="artifact-row" title={a.url}>
@@ -2876,10 +2937,10 @@ function SessionPanel({
         </Group>
         {repoList.length > 0 && (
           <>
-            <Group text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? branchRows.length : undefined}>
+            <Group project={project} text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? branchRows.length : undefined}>
               <ul>{branchRows}</ul>
             </Group>
-            <Group text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? treeRows.length : undefined}>
+            <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? treeRows.length : undefined}>
               <ul>{treeRows}</ul>
             </Group>
           </>
@@ -3278,7 +3339,7 @@ function FolderDialog({
       // Escape waits for the folder to be added, so its result is not lost.
       onCancel={(e) => adding && e.preventDefault()}
     >
-      <h2 id="folder-title">Add folder</h2>
+      <h2 id="folder-title">Add context</h2>
       {options ? (
         <p id="folder-location" className="muted repo-note">
           Folders in {options.location}
@@ -3638,7 +3699,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             </label>
           </div>
           <p id="folders-location-help" className="muted">
-            Add folder on your phone lists the folders inside this one.
+            Add context on your phone lists the folders inside this one.
           </p>
           <ClaudeAccounts />
         </>
@@ -5508,7 +5569,7 @@ function ProjectRow({
             }}
           >
             <button role="menuitem" tabIndex={-1} onClick={addFolder}>
-              Add folder…
+              Add context…
             </button>
             <button
               role="menuitem"
@@ -5650,6 +5711,7 @@ function ProjectRow({
                     fable={!!s?.fable}
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
+                    icon={r.orchestrator && <NoteIcon />}
                     selected={selected}
                     expanded={s && !r.orchestrator ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
@@ -5671,6 +5733,7 @@ function ProjectRow({
                 {errorFor && <p className="error">{errorFor}</p>}
                 {s && (
                   <SessionPanel
+                    project={project.id}
                     session={s}
                     rowKey={r.key}
                     folders={r.orchestrator ? project.folders.map((f) => f.path) : undefined}
@@ -5994,6 +6057,7 @@ export default function App() {
       (p) => {
         if (n !== loads.current) return;
         setProjects(p);
+        seedCollapsed(p.map((x) => x.id));
         setLoadError(null);
       },
       (e) => void (n === loads.current && !quiet && setLoadError(String(e))),
@@ -6479,7 +6543,7 @@ export default function App() {
                 setAddError(message ? { id, message } : null);
               }}
             >
-              Add folder…
+              Add context…
             </button>
             <button onClick={a.onAddRepo}>Add repository…</button>
             <button onClick={a.onConnect}>Add Remote Control session…</button>
@@ -6572,8 +6636,8 @@ export default function App() {
               <button ref={newFocus.ref} className="new" onClick={() => setCreating(true)}>
                 New project
               </button>
-              <button title="Tell Harness what to do, in your own words" onClick={openAssistant}>
-                Assistant
+              <button title="Perform workspace actions, report bugs, ask for features." onClick={openAssistant}>
+                Meta
               </button>
             </>
           )}
