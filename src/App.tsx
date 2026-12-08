@@ -38,31 +38,14 @@ type Project = {
   usage: [number, number] | null;
 };
 
-// A project on Automatic whose Orchestrator runs (see account_states): its account ("@main" for the main login), when
-// that account's usage comes back if it is at a limit, and the earlier account it moves back to and when (null: once idle).
-type AccountState = { id: string; current: string; limited_until: number | null; back_to: string | null; back_at: number | null };
-const accountLabel = (a: string) => (a === "@main" ? "Main login" : a);
 const usagePercent = (u: number) => (u === 0 ? "none" : u < 1 ? "less than 1%" : `about ${Math.round(u)}%`);
 const usageText = ([fiveHour, week]: [number, number]) =>
   `Estimated use by this project: ${usagePercent(fiveHour)} of the Claude account's 5-hour limit and ${usagePercent(week)} of its weekly limit`;
-const clock = (secs: number) => new Date(secs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-// The faded line under a project's name, short, and the full sentence for its tooltip: its saved account, or on
-// Automatic, the account now and when it moves back.
-function accountTag(project: Project, state: AccountState | undefined): [string, string] | null {
-  if (!project.automatic) return project.account ? [project.account, `On the Claude account ${project.account}`] : null;
-  if (!state) return null;
-  const now = accountLabel(state.current);
-  if (state.back_to) {
-    const back = accountLabel(state.back_to);
-    const when = state.back_at ? clock(state.back_at) : "when idle";
-    return [`${now} → ${back} ${when}`, `On ${now}; back to ${back} ${state.back_at ? `at ${when}` : "once the Orchestrator is idle"}`];
-  }
-  if (state.limited_until) {
-    const until = clock(state.limited_until);
-    return [`${now} · limit until ${until}`, `On ${now}, which is at its usage limit until ${until}, like every other account`];
-  }
-  return state.current === "@main" ? null : [now, `On the Claude account ${now}`];
+// The faded line under a project's name, short, and the full sentence for its tooltip: its fixed account; none on
+// Automatic or the main login.
+function accountTag(project: Project): [string, string] | null {
+  return !project.automatic && project.account ? [project.account, `On the Claude account ${project.account}`] : null;
 }
 
 // A folder added to a project, with the tmux session an older version of the app last started in it,
@@ -6065,7 +6048,6 @@ export default function App() {
   const [sessionsDone, setSessionsDone] = useState(0);
   const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
-  const [accountStates, setAccountStates] = useState<AccountState[]>([]);
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -6305,7 +6287,6 @@ export default function App() {
             loadSessions(),
             loadTmux(),
             load(true),
-            invoke<AccountState[]>("account_states").then(setAccountStates, () => setAccountStates([])),
           ]),
         )
         .finally(() => (busy = false));
@@ -6907,7 +6888,7 @@ export default function App() {
                 )
               }
               productionQuality={p.production}
-              accountTag={accountTag(p, accountStates.find((a) => a.id === p.id))}
+              accountTag={accountTag(p)}
             />
           ))}
         </ul>
