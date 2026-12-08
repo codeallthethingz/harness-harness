@@ -1015,14 +1015,18 @@ pub fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-/// The absolute paths in `t` that go through a folder named `worktrees`, last first.
+/// The absolute paths in `t` that go through a folder named `worktrees`, last first; `~/…` comes out under the home folder.
 pub fn worktree_paths(t: &str) -> impl Iterator<Item = String> + '_ {
-    let path_char = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+    let path_char = |c: char| c.is_alphanumeric() || "/._-~".contains(c);
     t.rmatch_indices("/worktrees/").filter_map(move |(i, _)| {
         let start = t[..i].char_indices().rev().find(|&(_, c)| !path_char(c)).map_or(0, |(s, c)| s + c.len_utf8());
         let end = t[i..].find(|c| !path_char(c)).map_or(t.len(), |e| i + e);
         let path = t[start..end].trim_end_matches(['/', '.']);
-        (path.starts_with('/') && !path.ends_with("/worktrees")).then(|| path.to_string())
+        let path = match path.strip_prefix("~/") {
+            Some(rest) => format!("{}/{rest}", std::env::var("HOME").ok()?),
+            None => path.to_string(),
+        };
+        (path.starts_with('/') && !path.ends_with("/worktrees")).then_some(path)
     })
 }
 
@@ -1060,6 +1064,13 @@ fn is_running(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_paths_expands_a_tilde() {
+        let home = std::env::var("HOME").unwrap();
+        let found: Vec<_> = worktree_paths("cd ~/h/worktrees/a && ls /x/worktrees/b").collect();
+        assert_eq!(found, ["/x/worktrees/b".to_string(), format!("{home}/h/worktrees/a")]);
+    }
 
     #[test]
     fn finds_replies_and_matches_the_screen() {
