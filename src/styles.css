@@ -2460,32 +2460,3 @@ li.muted,
 
 .log-send .muted {
   margin: 0 0 6px;
-}
-
-/* A Slack message reads as plain text, its line breaks kept. */
-.slack-message {
-  margin: 0 32px 12px;
-  max-width: 85ch;
-}
-
-.slack-message p {
-  margin: 0;
-}
-
-.slack-text {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.slack-reply {
-  margin: 0 32px 16px;
-  max-width: 85ch;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.slack-reply .actions {
-  display: flex;
-  gap: 8px;
-}
