@@ -790,6 +790,40 @@ li.muted,
   background: var(--version-bg);
 }
 
+/* Above the version line, in its style: per Claude account, the five-hour and weekly usage, each over a 2px bar. */
+.account-usage {
+  padding: 4px 16px 0;
+  font-size: 11px;
+  background: var(--version-bg);
+}
+
+.account-usage-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr);
+  gap: 8px;
+  padding-bottom: 4px;
+}
+
+.account-usage-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-usage-cell {
+  white-space: nowrap;
+}
+
+.account-usage-bar {
+  height: 2px;
+  background: var(--border);
+}
+
+.account-usage-bar span {
+  display: block;
+  height: 100%;
+}
+
 .main {
   flex: 1;
   min-width: 0;

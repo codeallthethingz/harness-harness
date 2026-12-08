@@ -512,6 +512,29 @@ fn health(app: AppHandle) -> Result<Vec<Warning>, String> {
     Ok(out)
 }
 
+/// One Claude account's limits for the sidebar footer: (percent used, reset time) for the five-hour window, then the
+/// weekly one; None for a window not reported yet or already reset.
+#[derive(serde::Serialize)]
+struct AccountUsage {
+    account: String,
+    windows: [Option<(f64, u64)>; 2],
+}
+
+/// Every account in Automatic's order, the main login first, with its last reported usage.
+#[tauri::command]
+fn account_usage(app: AppHandle, db: State<Db>) -> Result<Vec<AccountUsage>, String> {
+    let usage = usage_dir(&app)?;
+    let now = usage::now();
+    Ok(with_db(&db, accounts::order)?
+        .into_iter()
+        .map(|account| {
+            let w = usage::windows(&usage, &account);
+            let pick = |name: &str| w.iter().find(|x| x.2 == name && x.1 > now).map(|x| (x.0, x.1));
+            AccountUsage { windows: [pick("five-hour"), pick("weekly")], account }
+        })
+        .collect())
+}
+
 /// Bytes free to an ordinary user on the disk holding `path`.
 fn free_space(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
@@ -1602,6 +1625,7 @@ fn main() {
             app_version,
             update_status,
             health,
+            account_usage,
             release_history,
             restart_to_update,
             tmux_sessions,
