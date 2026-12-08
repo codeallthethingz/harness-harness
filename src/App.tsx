@@ -1780,6 +1780,13 @@ const TreeIcon = () => (
   </Icon>
 );
 
+// A book: a context is reference material, not a working folder.
+const ContextIcon = () => (
+  <Icon>
+    <path d="M2.5 10V2.5a1 1 0 0 1 1-1h6v8h-6a1 1 0 0 0 0 2h6" />
+  </Icon>
+);
+
 const TrashIcon = () => (
   <Icon>
     <path d="M2 3h8M5 3V2h2v1M3 3l.5 7h5L9 3M5 5v3M7 5v3" />
@@ -2938,7 +2945,7 @@ function SessionPanel({
           </ul>
         </Group>
         {!!folders?.length && (
-          <Group project={project} text="Contexts" icon={<TreeIcon />} fetches={0} busy={false} count={folders.length}>
+          <Group project={project} text="Contexts" icon={<ContextIcon />} fetches={0} busy={false} count={folders.length}>
             <ul>
               {folders.map((f) => {
                 const label = `Remove ${baseName(f)} from this project's contexts (the folder stays on disk)`;
