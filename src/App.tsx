@@ -5407,7 +5407,7 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
     .filter(Boolean)
     .join(", ")}`;
 
-const unreadLabel = (n: number) => `${n} ${n === 1 ? "reply" : "replies"} you have not seen`;
+const unreadLabel = (n: number) => `Replies you have not seen in ${n} ${n === 1 ? "place" : "places"}`;
 
 function ProjectRow({
   project,

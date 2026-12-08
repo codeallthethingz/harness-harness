@@ -68,21 +68,21 @@ async fn list_projects(app: AppHandle, include_archived: bool) -> Result<Vec<Pro
     .map_err(|e| e.to_string())?
 }
 
-/// How many of the Orchestrator `s`'s replies, and of its live research agents', are newer than the
-/// `seen:<project>:…` time saved for each. An Orchestrator with no saved time starts from its newest reply, so
+/// How many places hold a reply newer than the `seen:<project>:…` time saved for it: the Orchestrator `s` and each
+/// of its live research agents count 1 each, however many such replies they hold. An Orchestrator with no saved time starts from its newest reply, so
 /// replies from before this count existed are not counted.
 fn unread(c: &Connection, project: &str, s: &sessions::Session) -> usize {
     let after = |key: String, times: &[String], start: bool| {
         let Some(seen) = db::get_setting(c, &key).ok().flatten() else {
             // "0" sorts before any timestamp, so every later reply counts.
             let _ = db::set_setting(c, &key, times.first().filter(|_| start).map_or("0", |t| t));
-            return if start { 0 } else { times.len() };
+            return !start && !times.is_empty();
         };
         // Claude Code writes every timestamp in one ISO 8601 UTC form, so text order is time order.
-        times.iter().filter(|t| **t > seen).count()
+        times.first().is_some_and(|t| *t > seen)
     };
-    after(format!("seen:{project}:orchestrator"), &s.replies.times, true)
-        + s.research_replies().map(|(name, times)| after(format!("seen:{project}:{name}"), times, false)).sum::<usize>()
+    usize::from(after(format!("seen:{project}:orchestrator"), &s.replies.times, true))
+        + s.research_replies().filter(|(name, times)| after(format!("seen:{project}:{name}"), times, false)).count()
 }
 
 /// Saves `time` as `key`'s seen time unless a later one is saved.
@@ -1681,4 +1681,27 @@ fn main() {
                 remote::stop(app);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_counts_places_not_replies() {
+        let c = db::open(":memory:").unwrap();
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        db::set_setting(&c, "seen:p:orchestrator", "2026-01-01T00:00:00.000Z").unwrap();
+        db::set_setting(&c, "seen:p:research-a", "2026-01-01T00:00:00.000Z").unwrap();
+        let s = sessions::Session::with_replies(
+            t(&["2026-01-04T00:00:00.000Z", "2026-01-03T00:00:00.000Z", "2026-01-02T00:00:00.000Z"]),
+            vec![
+                ("research-a", t(&["2026-01-03T00:00:00.000Z", "2026-01-02T00:00:00.000Z"])),
+                ("research-b", t(&["2026-01-02T00:00:00.000Z", "2026-01-01T12:00:00.000Z"])),
+                ("research-c", vec![]),
+            ],
+        );
+        // Orchestrator 3 unseen, research-a 2, research-b 2 with no seen time, research-c none: three places.
+        assert_eq!(unread(&c, "p", &s), 3);
+    }
 }
