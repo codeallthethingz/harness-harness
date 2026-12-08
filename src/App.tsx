@@ -5407,7 +5407,7 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
     .filter(Boolean)
     .join(", ")}`;
 
-const unreadLabel = (n: number) => `${n} ${n === 1 ? "reply" : "replies"} you have not seen`;
+const unreadLabel = (n: number) => `Replies you have not seen in ${n} ${n === 1 ? "place" : "places"}`;
 
 function ProjectRow({
   project,
@@ -6176,9 +6176,11 @@ export default function App() {
   // Only the latest call's answer is shown, so a poll that answers after a change cannot put back the list from before it.
   // The poll's (quiet) keeps the last list and shows no error when the Mac cannot be reached.
   const loads = useRef(0);
+  // The project id and place (the Orchestrator or a research agent) on screen, whose replies the Mac counts as seen.
+  const looking = useRef<[string, string] | null>(null);
   const load = useCallback((quiet = false) => {
     const n = ++loads.current;
-    return invoke<Project[]>("list_projects", { includeArchived: true }).then(
+    return invoke<Project[]>("list_projects", { includeArchived: true, looking: looking.current }).then(
       (p) => {
         if (n !== loads.current) return;
         setProjects(p);
@@ -6630,6 +6632,11 @@ export default function App() {
   const onScreen =
     selected && !setup && viewRow?.tmux && viewRow.key === orchestrator(selected).key && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined
       ? selected.id
+      : null;
+  looking.current = onScreen
+    ? [onScreen, "orchestrator"]
+    : selected && viewAgent?.name.startsWith("research-") && view?.session === orchestrator(selected).key
+      ? [selected.id, viewAgent.name]
       : null;
   useEffect(() => {
     if (!onScreen) return;

@@ -115,6 +115,30 @@ impl Session {
     pub fn research_replies(&self) -> impl Iterator<Item = (&str, &[String])> {
         self.agents.iter().filter(|a| !a.closed && a.name.starts_with("research-")).map(|a| (a.name.as_str(), &a.replies.times[..]))
     }
+
+    /// A session with only reply times: the Orchestrator's, then each named agent's.
+    #[cfg(test)]
+    pub fn with_replies(times: Vec<String>, agents: Vec<(&str, Vec<String>)>) -> Session {
+        let mut s: Session = serde_json::from_str(r#"{"pid":1,"cwd":"/"}"#).unwrap();
+        s.replies.times = times;
+        s.agents = agents
+            .into_iter()
+            .map(|(name, times)| Agent {
+                name: name.to_string(),
+                working: false,
+                closed: false,
+                asking: false,
+                fable: false,
+                transcript: None,
+                worktree: None,
+                pane: None,
+                cold: None,
+                intent: None,
+                replies: Replies { times, last_lines: None },
+            })
+            .collect();
+        s
+    }
 }
 
 /// How long a closed agent is still listed.

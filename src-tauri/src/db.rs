@@ -31,7 +31,7 @@ pub struct Project {
     pub reconnect: bool,
     /// Its estimated percent of its account's five-hour and weekly limits (see `usage::shares`); set by `list_projects` only.
     pub usage: Option<[f64; 2]>,
-    /// Replies from its Orchestrator and live research agents not yet seen on a screen; set by `list_projects` only.
+    /// How many of its Orchestrator and live research agents hold a reply not yet seen on a screen; set by `list_projects` only.
     pub unread: usize,
 }
 
