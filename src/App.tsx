@@ -6280,7 +6280,12 @@ function QueueColumn({
         data-id={item.id}
         data-to={into ? "next" : undefined}
         data-movable={movable || undefined}
-        onClick={() => item.state === "queued" && setHeld(item.id)}
+        onClick={(e) => {
+          if (item.state !== "queued") return;
+          // On the phone a second tap releases; taps on the row's buttons and links do not count.
+          const release = phone && !(e.target as Element).closest("button, a");
+          setHeld((h) => (release && h === item.id ? null : item.id));
+        }}
       >
         {hasWorker(item) ? (
           <div className="queue-meta">
