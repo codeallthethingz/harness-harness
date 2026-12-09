@@ -21,6 +21,7 @@ use crate::db::{self, QueueItem};
 use crate::{accounts, data_dir, home, personas, sessions, tmux, with_db, workspace, Db};
 
 pub const SIZES: &[&str] = &["paper cut", "small", "large", "x-large"];
+pub const CATEGORIES: &[&str] = &["bug", "feature"];
 pub const WHENS: &[&str] = &["now", "tonight"];
 /// How much of the triager's newest step a row shows.
 const STEP_CHARS: usize = 60;
@@ -46,6 +47,8 @@ after investigation and involves timing or concurrency. Most queues should have 
 - model_reason: one line saying why that model.
 - size: paper cut (a line or two), small (one file or a short change), large (several files), x-large (big enough \
 to split).
+- category: bug (something that worked, or should work, does not) or feature (something new, or a change in how \
+something works).
 - when: now, unless the work needs nobody watching and can wait for the night (large work, or a paper cut that is \
 not urgent); then tonight. If the item says when, follow it.
 - overlaps: the numbers of the other items in the message that will change any of the same files.
@@ -269,10 +272,11 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
             "model": { "enum": tmux::MODELS },
             "model_reason": { "type": "string" },
             "size": { "enum": SIZES },
+            "category": { "enum": CATEGORIES },
             "when": { "enum": WHENS },
             "overlaps": { "type": "array", "items": { "type": "integer" } },
         },
-        "required": ["description", "files", "approach", "persona", "model", "model_reason", "size", "when", "overlaps"],
+        "required": ["description", "files", "approach", "persona", "model", "model_reason", "size", "category", "when", "overlaps"],
         "additionalProperties": false,
     });
 
@@ -368,12 +372,13 @@ fn message(app: &AppHandle, item: &QueueItem, others: &[QueueItem]) -> String {
     }
     let current = || {
         format!(
-            "The current brief:\n\nDescription: {}\nPersona: {}\nModel: {} ({})\nSize: {}\nWhen: {}\n\n{}\n",
+            "The current brief:\n\nDescription: {}\nPersona: {}\nModel: {} ({})\nSize: {}\nCategory: {}\nWhen: {}\n\n{}\n",
             item.description.as_deref().unwrap_or_default(),
             item.persona.as_deref().filter(|p| !p.is_empty()).unwrap_or("none"),
             item.model.as_deref().unwrap_or_default(),
             item.model_reason.as_deref().unwrap_or_default(),
             item.size.as_deref().unwrap_or_default(),
+            item.category.as_deref().unwrap_or_default(),
             item.when,
             brief(app, item.id).trim(),
         )
@@ -419,6 +424,7 @@ fn finish(app: &AppHandle, id: i64, triager_session_id: &str, stdout: &[u8], std
         model: &text("model"),
         model_reason: &text("model_reason"),
         size: &text("size"),
+        category: &text("category"),
         when: &text("when"),
         overlaps: &overlaps,
     };
@@ -988,6 +994,7 @@ mod tests {
             kind: None,
             pr_number: None,
             pr_url: None,
+            category: None,
             pr_folder: None,
             checks_head: None,
             pr_failure: None,
