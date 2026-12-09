@@ -2187,15 +2187,15 @@ li.muted,
   margin-top: 3px;
 }
 
-.kind-bug svg {
+.whats-new-bug svg {
   color: var(--error);
 }
 
-.kind-feature svg {
+.whats-new-feature svg {
   color: var(--ok);
 }
 
-.kind-chore svg {
+.whats-new-chore svg {
   color: var(--muted);
 }
 

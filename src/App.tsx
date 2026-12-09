@@ -5044,7 +5044,7 @@ function WhatsNewItem({ item }: { item: string }) {
   const kind = m[1] === "fix" ? "bug" : m[1] === "feat" ? "feature" : "chore";
   const { label, d } = KIND_ICONS[kind];
   return (
-    <li className={`whats-new-item kind-${kind}`}>
+    <li className={`whats-new-item whats-new-${kind}`}>
       <svg viewBox="0 0 12 12" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" role="img" aria-label={label}>
         <title>{label}</title>
         <path d={d} />
