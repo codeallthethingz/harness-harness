@@ -93,26 +93,54 @@ fn front_position(items: &[(i64, bool)]) -> i64 {
     items.iter().find(|(_, front)| !front).or(items.last()).map_or(1, |&(p, front)| if front { p + 1 } else { p })
 }
 
-/// What the item's worker does after pull request `number` (`title`, branch `branch`, in `folder`) merged: the
-/// clean-up and release steps. `note` is what Harness's own clean-up left undone.
-fn merged_brief(folder: &str, number: i64, title: &str, branch: &str, note: &str) -> String {
-    let done = if note.is_empty() {
+/// What Harness's own clean-up of pull request `pr` did, for its brief.
+fn merged_note(pr: &db::MergedPr) -> String {
+    if pr.note.is_empty() {
         "Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.".to_string()
     } else {
-        format!("Harness's own clean-up reported: {note}")
-    };
-    format!(
-        "## Files\n\n## Approach\nPull request #{number} ({title}, branch `{branch}`) in `{folder}` was merged. {done}\n\n\
-1. Confirm the merge: `gh pr view {number} --json state,headRefOid` must say MERGED. If it does not, change nothing and report `failed`.\n\
-2. Remove its working tree if `git worktree list` still shows one for `{branch}`: `git worktree remove <path>`, only if it has no uncommitted \
+        format!("Harness's own clean-up reported: {}", pr.note)
+    }
+}
+
+/// What a `merged` item's worker does after the pull requests `prs` in `folder` merged: the clean-up steps once per
+/// pull request, then one update of the main checkout and one release.
+fn merged_brief(folder: &str, prs: &[db::MergedPr]) -> String {
+    let steps = |pr: &db::MergedPr, first: usize| {
+        let (number, branch) = (pr.number, &pr.branch);
+        format!(
+            "{first}. Confirm the merge: `gh pr view {number} --json state,headRefOid` must say MERGED. If it does not, change nothing for it and report `failed`.\n\
+{}. Remove its working tree if `git worktree list` still shows one for `{branch}`: `git worktree remove <path>`, only if it has no uncommitted \
 changes and no commits that are not in the pull request. Never use `--force` on a working tree with changes; leave it and say so.\n\
-3. Delete the branch locally (`git branch -D {branch}`) and on the remote (`git push origin --delete {branch}`) if they still exist. First \
-compare the branch tip with the pull request's `headRefOid`; if the branch has commits that are not in the pull request, leave it and say so.\n\
-4. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\
-5. Read the project's instructions (CLAUDE.md and AGENTS.md in the main checkout). If they say to release after a merge, do it as they say \
-(choose the version, tag the default branch, push the tag), then watch the release run to its end with `gh run watch` and give its result \
-in your report. If they say nothing about releases, skip this step.\n\n\
-Report `done` with no number, listing what each step did.\n"
+{}. Delete the branch locally (`git branch -D {branch}`) and on the remote (`git push origin --delete {branch}`) if they still exist. First \
+compare the branch tip with the pull request's `headRefOid`; if the branch has commits that are not in the pull request, leave it and say so.\n",
+            first + 1,
+            first + 2
+        )
+    };
+    let (intro, clean, last) = match prs {
+        [pr] => (
+            format!("Pull request #{} ({}, branch `{}`) in `{folder}` was merged. {}", pr.number, pr.title, pr.branch, merged_note(pr)),
+            steps(pr, 1),
+            4,
+        ),
+        _ => {
+            let list: String = prs.iter().map(|pr| format!("- #{} ({}, branch `{}`). {}\n", pr.number, pr.title, pr.branch, merged_note(pr))).collect();
+            let each: String = prs.iter().enumerate().map(|(i, pr)| format!("Pull request #{}:\n{}", pr.number, steps(pr, i * 3 + 1))).collect::<Vec<_>>().join("\n");
+            (format!("These pull requests in `{folder}` were merged:\n{list}\nDo the first three steps for each of them, then update the main checkout and release once."), each, prs.len() * 3 + 1)
+        }
+    };
+    let numbers = prs.iter().map(|pr| pr.number.to_string()).collect::<Vec<_>>().join(", ");
+    let bump = if prs.len() > 1 { " with the largest version bump any of these pull requests calls for," } else { "" };
+    format!(
+        "## Files\n\n## Approach\n{intro}\n\n{clean}\
+{last}. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\
+{}. Read the project's instructions (CLAUDE.md and AGENTS.md in the main checkout). If they say to release after a merge, do it as they say \
+(choose the version,{bump} tag the default branch, push the tag), then watch the release run to its end with `gh run watch` and give its result \
+in your report. If they say nothing about releases, skip this step. Skip it too when the latest tag (`git tag --sort=-v:refname | head -1`) \
+already contains the merge commit (`gh pr view <number> --json mergeCommit`) of every pull request ({numbers}): \
+`git merge-base --is-ancestor <merge commit> <tag>` succeeds for each; say so in the report.\n\n\
+Report `done` with no number, listing what each step did.\n",
+        last + 1
     )
 }
 
@@ -172,8 +200,9 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     // Named for the pull request, not the branch: `worktrees/<repo>/<branch>` may be the user's own tree with the branch checked out.
     let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
     let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(format!("pr-{number}-{kind}")).to_string_lossy().into_owned();
+    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string() };
     let (text, md, model, worktree) = match kind {
-        "merged" => (format!("Clean up after merged pull request #{number}: {title}"), merged_brief(folder, number, title, branch, note), "sonnet", None),
+        "merged" => (merged_text(std::slice::from_ref(&pr)), merged_brief(folder, std::slice::from_ref(&pr)), "sonnet", None),
         // Opus, not sonnet: the cause of a failed check is not known yet.
         "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree)),
         // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
@@ -184,14 +213,26 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     // A change is follow-up work in the user's words, so a triager briefs it, starting from `change_brief`; merged and
     // checks items follow Harness's own fixed steps and are queued as written.
     let triager = (kind == "change").then(|| uuid::Uuid::new_v4().to_string());
-    let id = with_db(&db, |c| {
+    let added = with_db(&db, |c| {
         let items = db::queue_items(c, &project.id)?;
-        let same_pr = |i: &&QueueItem| i.pr_number == Some(number) && i.pr_folder.as_deref() == Some(folder);
+        let same_pr = |i: &&QueueItem| covers(i, folder, number);
         let taken = kind != "change"
             && (items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || matches!(kind, "checks" | "conflict"))
                 || (matches!(kind, "checks" | "conflict") && items.iter().any(|i| i.branch.as_deref() == Some(branch))));
         if taken {
             return Ok(None);
+        }
+        // One clean-up per repository while it waits: a merge joins the queued one instead of adding another. Items
+        // from before `merged_prs` lack the title and branch to rebuild their brief, so they are not joined.
+        let waiting = items.iter().find(|i| {
+            i.kind.as_deref() == Some("merged") && i.pr_folder.as_deref() == Some(folder) && i.state == "queued" && i.worker_pane.is_none() && !i.merged_prs.is_empty()
+        });
+        if let (true, Some(waiting)) = (kind == "merged", waiting) {
+            let prs = [waiting.merged_prs.as_slice(), std::slice::from_ref(&pr)].concat();
+            // False when its worker started in between: then the pull request gets an item of its own below.
+            if db::update_merged_item(c, waiting.id, &merged_text(&prs), &prs)? {
+                return Ok(Some((waiting.id, merged_brief(folder, &prs))));
+            }
         }
         let at = front_position(&items.iter().map(|i| (i.position, i.kind.is_some())).collect::<Vec<_>>());
         let item = db::NewFinishing {
@@ -205,10 +246,11 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             number,
             folder,
             triager: triager.as_deref(),
+            merged: (kind == "merged").then_some(&pr),
         };
-        db::add_finishing_item(c, &item).map(Some)
+        db::add_finishing_item(c, &item).map(|id| Some((id, md.clone())))
     })?;
-    if let Some(id) = id {
+    if let Some((id, md)) = added {
         let dir = brief_dir(app)?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save the brief: {e}"))?;
         std::fs::write(brief_path(app, id)?, md).map_err(|e| format!("Could not save the brief: {e}"))?;
@@ -218,6 +260,23 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
         }
     }
     Ok(())
+}
+
+/// The text of a `merged` item cleaning up after `prs`.
+fn merged_text(prs: &[db::MergedPr]) -> String {
+    match prs {
+        [pr] => format!("Clean up after merged pull request #{}: {}", pr.number, pr.title),
+        _ => format!(
+            "Clean up after merged pull requests {}: {}",
+            prs.iter().map(|p| format!("#{}", p.number)).collect::<Vec<_>>().join(", "),
+            prs.iter().map(|p| p.title.as_str()).collect::<Vec<_>>().join("; ")
+        ),
+    }
+}
+
+/// Whether item `i` is about pull request `number` in `folder`: its own, or one of those a combined clean-up covers.
+fn covers(i: &QueueItem, folder: &str, number: i64) -> bool {
+    i.pr_folder.as_deref() == Some(folder) && (i.pr_number == Some(number) || i.merged_prs.iter().any(|p| p.number == number))
 }
 
 /// The project's main folder, where its triagers start: its first folder, else its own folder under the home folder.
@@ -1286,10 +1345,10 @@ fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{front_position, model_unavailable, ready, report_pr, to_start, WAIT};
+    use super::{covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, to_start, WAIT};
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
-    use crate::db::QueueItem;
+    use crate::db::{self, QueueItem};
 
     fn item(id: i64, project: &str, state: &str, overlaps: &[i64]) -> QueueItem {
         QueueItem {
@@ -1325,6 +1384,7 @@ mod tests {
             pr_failure: None,
             added_by: None,
             overnight: false,
+            merged_prs: vec![],
             step: None,
             wait: None,
         }
@@ -1470,6 +1530,38 @@ mod tests {
         assert_eq!(front_position(&[(1, true), (2, true)]), 3);
         // One dragged down the queue is not part of the front run.
         assert_eq!(front_position(&[(1, true), (2, false), (3, true)]), 2);
+    }
+
+    fn merged(number: i64, branch: &str) -> db::MergedPr {
+        db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new() }
+    }
+
+    #[test]
+    fn a_combined_clean_up_names_each_branch_and_updates_and_releases_once() {
+        let brief = merged_brief("/repo", &[merged(328, "fix-a"), merged(329, "feat-b")]);
+        assert!(brief.contains("git branch -D fix-a") && brief.contains("git branch -D feat-b"));
+        assert_eq!(brief.matches("git merge --ff-only").count(), 1);
+        assert_eq!(brief.matches("tag the default branch").count(), 1);
+        assert!(brief.contains("7. Update the main checkout") && brief.contains("largest version bump"));
+        assert!(brief.contains("git merge-base --is-ancestor"));
+        let one = merged_brief("/repo", &[merged(328, "fix-a")]);
+        assert!(one.contains("Pull request #328 (Title 328, branch `fix-a`)") && one.contains("4. Update the main checkout") && !one.contains("largest"));
+        assert_eq!(merged_text(&[merged(328, "a"), merged(329, "b")]), "Clean up after merged pull requests #328, #329: Title 328; Title 329");
+    }
+
+    #[test]
+    fn a_pull_request_inside_a_combined_clean_up_counts_as_taken() {
+        let combined = QueueItem {
+            kind: Some("merged".into()),
+            pr_number: Some(328),
+            pr_folder: Some("/repo".into()),
+            merged_prs: vec![merged(328, "a"), merged(329, "b")],
+            ..item(1, "p", "queued", &[])
+        };
+        assert!(covers(&combined, "/repo", 329));
+        assert!(covers(&combined, "/repo", 328));
+        assert!(!covers(&combined, "/repo", 330));
+        assert!(!covers(&combined, "/other", 329));
     }
 
     #[test]
