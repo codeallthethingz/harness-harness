@@ -528,6 +528,12 @@ async fn restart_to_update(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || update::install(&app)).await.map_err(|e| e.to_string())?
 }
 
+/// Quits and opens Harness again, from the About dialog; tmux sessions and Orchestrators keep running, as on an update.
+#[tauri::command]
+fn restart_app(app: AppHandle) -> Result<(), String> {
+    update::restart(&app)
+}
+
 /// Empty instructions are saved as "", which means none.
 #[tauri::command]
 fn save_project_settings(db: State<Db>, id: String, instructions: String) -> Result<(), String> {
@@ -1777,6 +1783,7 @@ fn main() {
             account_usage,
             release_history,
             restart_to_update,
+            restart_app,
             tmux_sessions,
             list_remote_sessions,
             transcript_log,
@@ -1855,7 +1862,7 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while running Harness")
         .run(|app, event| {
-            // Detach every tmux client; the tmux sessions themselves keep running. Also on Restart to update.
+            // Detach every tmux client; the tmux sessions themselves keep running. Also on Restart to update and Restart.
             if let RunEvent::Exit = event {
                 update::hold();
                 app.state::<Terminals>().close_all();
