@@ -2787,7 +2787,8 @@ li.muted,
   .settings-row label,
   .session,
   .repo-options li,
-  .log-send-row > textarea {
+  .log-send-row > textarea,
+  .log-send-row > button {
     min-height: 44px;
   }
 
