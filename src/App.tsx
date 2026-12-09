@@ -3798,6 +3798,7 @@ type Settings = {
   relevant_prs_only: boolean;
   folders_location: string;
   notify_mac: boolean;
+  auto_update: boolean;
   // How many queue workers run at the same time, across all projects.
   agents_at_once: number;
   // The --permission-mode workers and conversations start with; empty for Claude's default.
@@ -3905,6 +3906,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           relevantPrsOnly: s.relevant_prs_only,
           foldersLocation: s.folders_location,
           notifyMac: s.notify_mac,
+          autoUpdate: s.auto_update,
           agentsAtOnce: s.agents_at_once,
           permissionMode: s.permission_mode,
           personas: s.personas.personas,
@@ -3986,6 +3988,19 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
                     onChange={(e) => settings && setSettings({ ...settings, notify_mac: e.target.checked })}
                   />{" "}
                   Notifications on this Mac
+                </label>
+              </div>
+            )}
+            {!isRemote && (
+              <div className="settings-row">
+                <label>
+                  <input
+                    type="checkbox"
+                    disabled={!settings}
+                    checked={settings?.auto_update ?? false}
+                    onChange={(e) => settings && setSettings({ ...settings, auto_update: e.target.checked })}
+                  />{" "}
+                  Restart automatically when a new version is available
                 </label>
               </div>
             )}

@@ -233,6 +233,7 @@ struct Settings {
     relevant_prs_only: bool,
     folders_location: String,
     notify_mac: bool,
+    auto_update: bool,
     /// How many queue workers run at the same time (queue.rs).
     agents_at_once: usize,
     /// The `--permission-mode` workers and conversations start with (one of PERMISSION_MODES), or empty for none.
@@ -259,6 +260,8 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         folders_location: folders_location(c)?,
         // Never saved: on.
         notify_mac: db::get_setting(c, notify::MAC)?.as_deref() != Some("false"),
+        // Never saved: off.
+        auto_update: db::get_setting(c, update::AUTO)?.as_deref() == Some("true"),
         agents_at_once: queue::agents_at_once(c)?,
         // Never saved: empty, Claude Code's default.
         permission_mode: db::get_setting(c, PERMISSION_MODE)?.unwrap_or_default(),
@@ -285,6 +288,7 @@ fn save_settings(
     relevant_prs_only: bool,
     folders_location: String,
     notify_mac: bool,
+    auto_update: bool,
     agents_at_once: usize,
     permission_mode: String,
     personas: Vec<personas::Persona>,
@@ -310,6 +314,7 @@ fn save_settings(
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
         db::set_setting(c, "folders_location", &folders_location)?;
         db::set_setting(c, notify::MAC, &notify_mac.to_string())?;
+        db::set_setting(c, update::AUTO, &auto_update.to_string())?;
         db::set_setting(c, queue::AGENTS_AT_ONCE, &agents_at_once.to_string())?;
         db::set_setting(c, PERMISSION_MODE, &permission_mode)
     })?;
