@@ -485,6 +485,8 @@ fn health(app: AppHandle) -> Result<Vec<Warning>, String> {
 struct AccountUsage {
     account: String,
     windows: [Option<(f64, u64)>; 2],
+    /// The account Automatic starts new sessions on now.
+    active: bool,
 }
 
 /// Every account in Automatic's order, paused ones too, the main login first, with its last reported usage.
@@ -492,12 +494,14 @@ struct AccountUsage {
 fn account_usage(app: AppHandle, db: State<Db>) -> Result<Vec<AccountUsage>, String> {
     let usage = usage_dir(&app)?;
     let now = usage::now();
-    Ok(with_db(&db, accounts::all_order)?
+    let (order, active) =
+        with_db(&db, |c| Ok((accounts::all_order(c)?, accounts::pick(c, Some(accounts::AUTO), &usage)?)))?;
+    Ok(order
         .into_iter()
         .map(|account| {
             let w = usage::windows(&usage, &account);
             let pick = |name: &str| w.iter().find(|x| x.2 == name && x.1 > now).map(|x| (x.0, x.1));
-            AccountUsage { windows: [pick("five-hour"), pick("weekly")], account }
+            AccountUsage { windows: [pick("five-hour"), pick("weekly")], active: account == active, account }
         })
         .collect())
 }

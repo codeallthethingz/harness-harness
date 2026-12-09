@@ -4911,7 +4911,8 @@ function StatusDialog({ warnings, onClose }: { warnings: Warning[] | string | un
 
 // One Claude account's limits, from account_usage in main.rs: [percent used, reset time] for the five-hour window,
 // then the weekly one; null when not reported yet or already reset.
-type AccountUsage = { account: string; windows: [[number, number] | null, [number, number] | null] };
+// active: the account Automatic starts new sessions on now.
+type AccountUsage = { account: string; windows: [[number, number] | null, [number, number] | null]; active: boolean };
 
 // "7pm", or "7:30pm" off the hour.
 const hourText = (d: Date) =>
@@ -4951,7 +4952,11 @@ function AccountUsageRows() {
         const name = r.account === "@main" ? "Main" : r.account;
         return (
           <div key={r.account} className="account-usage-row">
-            <span className="account-usage-name">{name}</span>
+            <span aria-hidden="true">{r.active ? "→" : ""}</span>
+            <span className="account-usage-name">
+              {name}
+              {r.active && <span className="sr-only">, new sessions start here</span>}
+            </span>
             {cell(r.windows[0], false, `${name}, five-hour limit`)}
             {cell(r.windows[1], true, `${name}, weekly limit`)}
           </div>
