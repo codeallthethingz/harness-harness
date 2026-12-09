@@ -147,6 +147,7 @@ const REMOTE: &[&str] = &[
     "add_important_file",
     "remove_important_file",
     "send_to_pane",
+    "read_attachment",
     "pane_prompting",
     "end_teammate",
     "app_version",

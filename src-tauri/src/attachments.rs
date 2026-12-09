@@ -57,6 +57,20 @@ pub fn save(app: &AppHandle, bytes: &[u8]) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// A saved image as a `data:` URL, for a sent message in an agent's history. `name` is the file name alone
+/// (`<uuid>.png`), so nothing outside the attachments folder can be named.
+pub fn read(app: &AppHandle, name: &str) -> Result<String, String> {
+    if name.is_empty() || name.contains('/') || name.contains("..") {
+        return Err("Not a saved image's name.".into());
+    }
+    let bytes = std::fs::read(dir(app)?.join(name)).map_err(|_| "This image is no longer on the Mac.".to_string())?;
+    let mime = match extension(&bytes).ok_or(NOT_IMAGE)? {
+        "jpg" => "jpeg",
+        ext => ext,
+    };
+    Ok(format!("data:image/{mime};base64,{}", crate::git::base64(&bytes)))
+}
+
 /// Splits a message into the saved images it carries, each a line that is exactly the path of a file in the
 /// attachments folder (src/App.tsx `withImages` adds them), and the rest of its text, for `tmux::send` to paste the
 /// images on their own.

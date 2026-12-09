@@ -1103,6 +1103,11 @@ async fn save_attachment(app: AppHandle, request: tauri::ipc::Request<'_>) -> Re
     tauri::async_runtime::spawn_blocking(move || attachments::save(&app, &bytes)).await.map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn read_attachment(app: AppHandle, name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || attachments::read(&app, &name)).await.map_err(|e| e.to_string())?
+}
+
 /// Types `text` into a session's own tmux pane (`%<number>`) and presses Enter.
 #[tauri::command]
 async fn send_to_pane(app: AppHandle, pane: String, text: String) -> Result<(), String> {
@@ -1688,6 +1693,7 @@ fn main() {
             remove_important_file,
             send_to_pane,
             save_attachment,
+            read_attachment,
             pane_prompting,
             answer_question,
             end_teammate,

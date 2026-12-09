@@ -1187,6 +1187,19 @@ li.muted,
   background: var(--log-message-bg);
 }
 
+.log-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 2px;
+}
+
+.log-image {
+  max-height: 160px;
+  max-width: 100%;
+  border-radius: 6px;
+}
+
 .log-from {
   color: var(--accent);
   font-weight: 600;
