@@ -359,6 +359,27 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
     Ok(())
 }
 
+/// At app start: runs the triager again on each item whose triager failed, once and one at a time, so a
+/// triage that always fails stays failed with its Retry button.
+pub fn retry_failed(app: &AppHandle) {
+    let db = app.state::<Db>();
+    let Ok(ids) = with_db(&db, db::failed_triages) else { return };
+    for id in ids {
+        // The user may have deleted or retried it since the list was read.
+        if !with_db(&db, |c| db::queue_item(c, id)).is_ok_and(|i| i.state == "failed") {
+            continue;
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        if with_db(&db, |c| db::start_triage(c, id, &session, None)).is_err() || crate::start_triager(app, id, &session).is_err() {
+            continue;
+        }
+        // The next starts once this triager has written its brief or failed, or the item was deleted or taken by a Retry.
+        while with_db(&db, |c| db::queue_item(c, id)).is_ok_and(|i| i.state == "triaging" && i.triager_session_id.as_deref() == Some(session.as_str())) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+}
+
 /// Whether a triager failed because its model cannot be used on this account (no access, or out of usage credits),
 /// so the next model down should try.
 fn model_unavailable(error: &str) -> bool {
