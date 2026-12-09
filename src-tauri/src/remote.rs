@@ -64,6 +64,7 @@ const REMOTE: &[&str] = &[
     "research_seen",
     "create_project",
     "rename_project",
+    "reorder_projects",
     "archive_project",
     "unarchive_project",
     "delete_project",
