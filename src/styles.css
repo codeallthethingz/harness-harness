@@ -166,6 +166,7 @@ input[aria-invalid="true"] {
 /* A project being dragged in the sidebar, and a line where it will land. */
 .list > .row.dragging {
   opacity: 0.5;
+  touch-action: none;
 }
 
 .list > .row:is(.drop-before, .drop-after) {
@@ -199,6 +200,10 @@ input[aria-invalid="true"] {
 
 .row .name {
   padding-left: 16px;
+  /* A long press drags the project on a phone, so it does not select the name or open the callout. */
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
