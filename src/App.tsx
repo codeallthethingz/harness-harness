@@ -3781,6 +3781,8 @@ type Settings = {
   notify_mac: boolean;
   // How many queue workers run at the same time, across all projects.
   agents_at_once: number;
+  // The --permission-mode workers and conversations start with; empty for Claude's default.
+  permission_mode: string;
   // Saved at once by set_automatic, not with Save.
   automatic: boolean;
   default_rules: string;
@@ -3797,6 +3799,8 @@ type Persona = { name: string; description: string; model: string; tools: string
 type PersonaStore = { personas: Persona[]; guide: string; newer: Record<string, Persona>; newer_guide: string | null };
 
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
+// The modes `claude --permission-mode` accepts (main.rs PERMISSION_MODES).
+const PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
 const isMac = navigator.platform.startsWith("Mac");
 const SETTINGS_SHORTCUT = isMac ? "⌘," : "Ctrl+,";
 
@@ -3889,6 +3893,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           foldersLocation: s.folders_location,
           notifyMac: s.notify_mac,
           agentsAtOnce: s.agents_at_once,
+          permissionMode: s.permission_mode,
           personas: s.personas.personas,
           personaGuide: s.personas.guide,
           newerPending: Object.keys(s.personas.newer),
@@ -4004,6 +4009,27 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             </div>
             <p id="agents-at-once-help" className="muted">
               How many queue items are worked on at the same time, across all projects. Each runs its own Claude Code.
+            </p>
+            <div className="settings-row">
+              <label className="folders-location">
+                Permission mode for workers{" "}
+                <select
+                  aria-describedby="permission-mode-help"
+                  disabled={!settings}
+                  value={settings?.permission_mode ?? ""}
+                  onChange={(e) => settings && setSettings({ ...settings, permission_mode: e.target.value })}
+                >
+                  <option value="">Claude's default</option>
+                  {PERMISSION_MODES.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <p id="permission-mode-help" className="muted">
+              The permission mode queue workers and conversations start in.
             </p>
           </div>
           <div role="tabpanel" id={`${tabsId}-Accounts`} aria-labelledby={`${tabsId}-Accounts-tab`} hidden={tab !== "Accounts"}>

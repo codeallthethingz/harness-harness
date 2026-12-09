@@ -789,7 +789,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
     let session_id = uuid::Uuid::new_v4().to_string();
     let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
-    let mut command = claude_command(app, projects, project, &session_id, &rules, item.persona.as_deref(), model)?;
+    let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), model)?;
     // The prompt file is removed once read; `--add-dir` takes every word after it, so it comes last.
     let dirs = if merged { String::new() } else { format!("{} ", tmux::shell_quote(&worktree)) };
     command += &format!(" \"$(cat {f} && rm {f})\" --add-dir {dirs}{}", q(&data.join("attachments")), f = q(&prompt_file));
@@ -804,8 +804,8 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
 }
 
 /// The `claude` command a worker or a conversation starts with, before its first message: its session, the agents
-/// file, the usage settings, its rules, its persona (if it still exists), its model and the permission mode.
-fn claude_command(app: &AppHandle, projects: &[db::Project], project: &db::Project, session_id: &str, rules: &Path, persona: Option<&str>, model: Option<&str>) -> Result<String, String> {
+/// file, the usage settings, its rules, its persona (if it still exists), its model and the permission mode from Settings.
+fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Option<&str>, model: Option<&str>) -> Result<String, String> {
     let db = app.state::<Db>();
     let data = data_dir(app)?;
     let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
@@ -821,10 +821,8 @@ fn claude_command(app: &AppHandle, projects: &[db::Project], project: &db::Proje
     if let Some(m) = model {
         command += &format!(" --model {m}");
     }
-    // The permission mode the project's Orchestrator runs in, as teammate.rs gives a teammate the lead's.
-    let orchestrator = crate::running_orchestrator(projects, project)
-        .and_then(|t| sessions::list(&home(app).ok()?.join(".claude")).into_iter().find(|s| s.tmux_session.as_deref() == Some(t.as_str())));
-    if let Some(mode) = orchestrator.and_then(|s| crate::teammate::permission_mode(s.pid)) {
+    let mode = with_db(&db, crate::read_settings)?.permission_mode;
+    if !mode.is_empty() {
         command += &format!(" --permission-mode {}", tmux::shell_quote(&mode));
     }
     Ok(command)
@@ -886,7 +884,7 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
 
     let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
     let session_id = uuid::Uuid::new_v4().to_string();
-    let mut command = claude_command(app, &projects, project, &session_id, &rules, item.persona.as_deref(), Some(tmux::MODELS[m]))?;
+    let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), Some(tmux::MODELS[m]))?;
     if m + 1 < tmux::MODELS.len() {
         command += &format!(" --fallback-model {}", tmux::MODELS[m + 1..].join(","));
     }

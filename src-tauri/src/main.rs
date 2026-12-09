@@ -320,6 +320,8 @@ struct Settings {
     notify_mac: bool,
     /// How many queue workers run at the same time (queue.rs).
     agents_at_once: usize,
+    /// The `--permission-mode` workers and conversations start with (one of PERMISSION_MODES), or empty for none.
+    permission_mode: String,
     /// The app-wide Automatic switch (`db::AUTOMATIC`), saved by `set_automatic`, not `save_settings`.
     automatic: bool,
     default_rules: &'static str,
@@ -328,6 +330,10 @@ struct Settings {
     default_personas: Vec<personas::Persona>,
     default_persona_guide: &'static str,
 }
+
+/// The setting key of Settings' permission mode, and the modes `claude --permission-mode` accepts.
+const PERMISSION_MODE: &str = "permission_mode";
+const PERMISSION_MODES: &[&str] = &["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
 
 fn read_settings(c: &Connection) -> Result<Settings, String> {
     Ok(Settings {
@@ -340,6 +346,8 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         // Never saved: on.
         notify_mac: db::get_setting(c, notify::MAC)?.as_deref() != Some("false"),
         agents_at_once: queue::agents_at_once(c)?,
+        // Never saved: empty, as the Orchestrator started with no --permission-mode.
+        permission_mode: db::get_setting(c, PERMISSION_MODE)?.unwrap_or_default(),
         // Never saved: on.
         automatic: db::get_setting(c, db::AUTOMATIC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
@@ -365,6 +373,7 @@ fn save_settings(
     folders_location: String,
     notify_mac: bool,
     agents_at_once: usize,
+    permission_mode: String,
     personas: Vec<personas::Persona>,
     persona_guide: String,
     // The newer defaults the user has not yet chosen for, by persona name, and whether the guide's is one.
@@ -378,6 +387,9 @@ fn save_settings(
     if agents_at_once == 0 {
         return Err("Agents at once must be at least 1.".into());
     }
+    if !permission_mode.is_empty() && !PERMISSION_MODES.contains(&permission_mode.as_str()) {
+        return Err(format!("Unknown permission mode {permission_mode}."));
+    }
     std::fs::write(data_dir(&app)?.join(AGENTS_FILE), personas::agents_json(&personas)).map_err(|e| format!("Could not save the personas file: {e}"))?;
     tmux::write_rules(&data_dir(&app)?, "rules.md", &rules)?;
     with_db(&db, |c| {
@@ -387,7 +399,8 @@ fn save_settings(
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
         db::set_setting(c, "folders_location", &folders_location)?;
         db::set_setting(c, notify::MAC, &notify_mac.to_string())?;
-        db::set_setting(c, queue::AGENTS_AT_ONCE, &agents_at_once.to_string())
+        db::set_setting(c, queue::AGENTS_AT_ONCE, &agents_at_once.to_string())?;
+        db::set_setting(c, PERMISSION_MODE, &permission_mode)
     })?;
     queue::nudge();
     update_rules_when_idle(app, None);
