@@ -2325,6 +2325,17 @@ li.muted,
   border-left-color: var(--warn);
 }
 
+/* Newly briefed: no worker takes it for its first 30 seconds. */
+.queue-item.waiting {
+  border-left-color: var(--muted);
+}
+
+/* Selected: no worker takes it until a click elsewhere. */
+.queue-item.held {
+  border-left-color: var(--warn);
+  outline: 1px dashed var(--warn);
+}
+
 .queue-item.failed,
 .queue-item.work_failed {
   border-left-color: var(--error);
@@ -2418,6 +2429,13 @@ li.muted,
 
 .queue-brief {
   font-size: 11px;
+}
+
+/* A queued item waiting for another that changes the same files; the hover names it. */
+.queue-blocked {
+  color: var(--muted);
+  font-size: 11px;
+  cursor: help;
 }
 
 .queue-item .error {

@@ -825,11 +825,13 @@ function LogView({
   transcript,
   agent,
   assistant,
+  conversation,
 }: {
   sessionId: string;
   transcript: string;
   agent: Agent;
   assistant?: AssistantParts;
+  conversation?: boolean;
 }) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -870,7 +872,9 @@ function LogView({
 
   // A research agent's page is a conversation: its question, its text and the user's messages, and while it
   // works its latest tool call since then.
-  const research = agent.name.startsWith("research-") || !!assistant;
+  const research = agent.name.startsWith("research-") || !!assistant || !!conversation;
+  // A conversation is always passed working: derive it from the log: working until the agent's text arrives.
+  const working = conversation ? !!log?.length && log[log.length - 1].kind !== "text" : agent.working;
   const who = assistant ? "Meta" : "the sub-agent";
   let rows = log;
   let live: Extract<Entry, { kind: "tool" }> | undefined;
@@ -955,11 +959,11 @@ function LogView({
           ? rows.map((e, i) => (
               <div key={e.key} className="log-row">
                 {times && e.time && <Time iso={e.time} />}
-                {research && !assistant && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
+                {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
               </div>
             ))
           : (assistant?.intro ?? "No messages yet.")}
-        {research && agent.working && (
+        {research && working && (
           <div className="log-row" aria-live="off">
             <div className="log-live">
               <span className="spinner" role="img" aria-label="Working" />
@@ -5501,6 +5505,8 @@ type QueueItem = {
   pr_url: string | null;
   // From the triager; null for items triaged before it said.
   category: "bug" | "feature" | null;
+  // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
+  wait: number | null;
 };
 
 const CATEGORY_LABEL = { bug: "Bug", feature: "Feature" };
@@ -5623,8 +5629,9 @@ function DeleteItemDialog({ item, error, onDelete, onClose }: { item: QueueItem;
   );
 }
 
-// An item's model, persona and size, each a menu that changes it in place, and whether it is a bug or a feature.
-function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Persona[] | null; call: QueueCall }) {
+// An item's model, persona and size, each a menu that changes it in place, whether it is a bug or a feature,
+// and `children` after them.
+function ItemBadges({ item, personas, call, children }: { item: QueueItem; personas: Persona[] | null; call: QueueCall; children?: ReactNode }) {
   const set = (field: string, value: string) => call("set_queue_item", { id: item.id, field, value });
   return (
     <span className="queue-badges">
@@ -5655,12 +5662,15 @@ function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Perso
         </select>
       )}
       {item.category && <span className="queue-badge">{CATEGORY_LABEL[item.category]}</span>}
+      {children}
     </span>
   );
 }
 
 // The project's queue, at the right of the window, or a panel from the right on the phone. Queued items move by
-// dragging, within a section or between Next and Tonight, or on the phone by Move to top and Move to bottom.
+// dragging, within a section or between Next and Tonight, or on the phone by Move to top and Move to bottom. Dragging
+// one to Working starts it as soon as a place is free. A selected (clicked) queued item does not start until a click
+// elsewhere lets it go.
 function QueueColumn({
   name,
   items,
@@ -5690,6 +5700,35 @@ function QueueColumn({
   const dragged = useRef(false);
   const move = (id: number, before: number | null, when: string) => call("move_queue_item", { id, before, when });
   const working = items.filter(hasWorker);
+  const [held, setHeld] = useState<number | null>(null);
+  useEffect(() => {
+    if (held === null) return;
+    invoke("select_queue_item", { id: held, on: true }).catch(() => {});
+    // Capture phase, so a click in a terminal, which stops its events, still lets the item go.
+    const away = (e: PointerEvent) => !(e.target as Element).closest?.(`li.queue-item[data-id="${held}"]`) && setHeld(null);
+    document.addEventListener("pointerdown", away, true);
+    return () => {
+      document.removeEventListener("pointerdown", away, true);
+      invoke("select_queue_item", { id: held, on: false }).catch(() => {});
+    };
+  }, [held]);
+  // An item that started, moved to another state, or belongs to another project is no longer held.
+  useEffect(() => {
+    if (held !== null && !items.some((i) => i.id === held && i.state === "queued")) setHeld(null);
+  }, [items, held]);
+
+  // The items a queued item waits for, as pick-up decides it (queue.rs `to_start`): a working item, or a queued item
+  // above it, that changes some of the same files. Either item may list the other. Empty when nothing blocks it.
+  // shortcut: a Next item ignores Tonight items above it, which block it only during a night run the UI does not know of.
+  function blockers(item: QueueItem) {
+    const above = items.slice(0, items.indexOf(item));
+    const by = items.filter(
+      (b) =>
+        (item.overlaps.includes(b.id) || b.overlaps.includes(item.id)) &&
+        (b.state === "working" || (b.state === "queued" && above.includes(b) && (b.when === "now" || item.when === "tonight"))),
+    );
+    return by.length ? `Waiting for ${by.map((b) => `${b.id}: ${itemTitle(b)}`).join("; ")}` : "";
+  }
 
   // A row of Next or Tonight under the pointer puts the item before it; the rest of a section, at its bottom.
   function dropAt(x: number, y: number, id: number) {
@@ -5707,17 +5746,20 @@ function QueueColumn({
   function row(item: QueueItem, section: QueueItem[], n: number) {
     const movable = !phone && item.state === "queued";
     const into = !hasWorker(item);
+    const blocked = item.state === "queued" ? blockers(item) : "";
     return (
       <li
         key={item.id}
-        className={`queue-item ${item.state}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
+        className={`queue-item ${item.state}${held === item.id ? " held" : item.state === "queued" && item.wait ? " waiting" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
         data-id={item.id}
         data-when={into ? item.when : undefined}
         data-movable={movable || undefined}
+        onClick={() => item.state === "queued" && setHeld(item.id)}
       >
         <div className="queue-state">
           {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
           {QUEUE_LABEL[item.state]}
+          {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
           {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
         </div>
         <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
@@ -5771,7 +5813,13 @@ function QueueColumn({
         )}
         {(item.state === "queued" || item.state === "hold") && (
           <div className="queue-meta">
-            <ItemBadges item={item} personas={personas} call={call} />
+            <ItemBadges item={item} personas={personas} call={call}>
+              {blocked && (
+                <span className="queue-blocked" title={blocked} aria-label={blocked} role="img">
+                  ⏳
+                </span>
+              )}
+            </ItemBadges>
             <button className="queue-brief" onClick={() => onOpen(item.id)}>
               Brief
             </button>
@@ -5823,7 +5871,8 @@ function QueueColumn({
       onPointerUp={() => {
         dragged.current = !!drag;
         setTimeout(() => (dragged.current = false));
-        if (drag?.when && drag.before !== drag.id) move(drag.id, drag.before, drag.when);
+        if (drag?.when === "working") call("start_queue_item", { id: drag.id });
+        else if (drag?.when && drag.before !== drag.id) move(drag.id, drag.before, drag.when);
         endDrag();
       }}
       onPointerCancel={endDrag}
@@ -5845,7 +5894,7 @@ function QueueColumn({
           {error}
         </p>
       )}
-      <section className="queue-section">
+      <section className={drag?.when === "working" ? "queue-section drop" : "queue-section"} data-when="working">
         <h3>Working</h3>
         {working.length ? <ol className="list">{working.map((i, n) => row(i, working, n))}</ol> : <p className="muted queue-empty">Nothing is being worked on.</p>}
       </section>
@@ -7197,6 +7246,7 @@ export default function App() {
           sessionId={openWorker.worker_session_id}
           transcript={openWorker.worker_session_id}
           agent={{ name: itemTitle(openWorker), working: true, pane: openWorker.worker_pane, persona: openWorker.persona }}
+          conversation={openWorker.state === "talking"}
         />
       );
     if (briefId !== null)
