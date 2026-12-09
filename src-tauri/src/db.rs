@@ -29,7 +29,7 @@ pub struct Project {
     pub production: bool,
     /// Its estimated percent of its account's five-hour and weekly limits (see `usage::shares`); set by `list_projects` only.
     pub usage: Option<[f64; 2]>,
-    /// Its queue items still triaging or waiting to be worked on now; tonight's are left out.
+    /// Its queue items in every section (working, Next and Tonight): the rows `queue_items` returns.
     pub queue: usize,
 }
 
@@ -758,7 +758,7 @@ pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> 
     .map_err(err)
 }
 
-/// An item Harness adds for a merged pull request or failed checks (queue.rs `add_finishing`), queued as written.
+/// An item Harness adds for a pull request: merged, failed checks or a change asked for (queue.rs `add_finishing`).
 pub struct NewFinishing<'a> {
     pub project: &'a str,
     pub position: i64,
@@ -769,6 +769,8 @@ pub struct NewFinishing<'a> {
     pub worktree: Option<&'a str>,
     pub number: i64,
     pub folder: &'a str,
+    /// Set for an item that goes through triage first, as its triager's session; None queues it as written.
+    pub triager: Option<&'a str>,
 }
 
 /// Inserts the item at `position`, moving the items there and below down one; returns its id.
@@ -779,10 +781,11 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
         .query_row(
             &format!(
                 "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, run_when, overlaps,
-                    branch, worktree, kind, pr_number, pr_folder, created_at, updated_at)
-                 VALUES (?1, ?2, 'queued', ?3, '[]', ?3, 'coder', ?4, 'small', 'now', '[]', ?5, ?6, ?7, ?8, ?9, {NOW}, {NOW}) RETURNING id"
+                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, created_at, updated_at)
+                 VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, 'coder', ?4, 'small', 'now', '[]',
+                    ?5, ?6, ?7, ?8, ?9, ?10, {NOW}, {NOW}) RETURNING id"
             ),
-            params![n.project, n.position, n.text, n.model, n.branch, n.worktree, n.kind, n.number, n.folder],
+            params![n.project, n.position, n.text, n.model, n.branch, n.worktree, n.kind, n.number, n.folder, n.triager],
             |r| r.get(0),
         )
         .map_err(err)?;
@@ -877,7 +880,7 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
     };
     project.production = get_setting(conn, &production_key(&project.id))?.as_deref() == Some("1");
     project.queue = conn
-        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state IN ('triaging', 'queued') AND run_when != 'tonight'", [&project.id], |r| r.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state <> 'talking'", [&project.id], |r| r.get::<_, i64>(0))
         .map_err(err)? as usize;
     Ok(project)
 }

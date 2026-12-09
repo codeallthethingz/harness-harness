@@ -5462,7 +5462,7 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
     .filter(Boolean)
     .join(", ")}`;
 
-const queueLabel = (n: number) => `${n} ${n === 1 ? "item waits" : "items wait"} in the queue`;
+const queueLabel = (n: number) => `${n} ${n === 1 ? "item is" : "items are"} in the queue`;
 
 // An item of a project's queue (queue.rs): the user's text and images, and the brief its triager wrote.
 type QueueItem = {
@@ -5676,7 +5676,7 @@ function QueueColumn({
   open: number | null;
   ahead: [string, number] | null;
   call: QueueCall;
-  onOpen: (id: number) => void;
+  onOpen: (id: number, brief?: boolean) => void;
   onDelete: (item: QueueItem) => void;
 }) {
   // The item being dragged and where it would land: before the row `before`, or at the bottom of section `when`.
@@ -5772,9 +5772,14 @@ function QueueColumn({
                 </span>
               ))}
             </span>
-            <button className="queue-brief" onClick={() => onOpen(item.id)}>
-              Agent
-            </button>
+            <span className="queue-badges">
+              <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
+                Brief
+              </button>
+              <button className="queue-brief" onClick={() => onOpen(item.id)}>
+                Agent
+              </button>
+            </span>
           </div>
         )}
         {(item.state === "queued" || item.state === "hold") && (
@@ -5877,7 +5882,7 @@ function QueueImage({ path, n }: { path: string; n: number }) {
   return <p className={shown.error ? "error" : "muted"}>{shown.error ? `Image ${n} not shown: ${shown.error}` : `Loading image ${n}…`}</p>;
 }
 
-// An item in the middle pane: what the user wrote, then the brief, then Request changes and Delete.
+// An item in the middle pane: Request changes and Delete, then what the user wrote, then the brief.
 function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; items: QueueItem[]; error: string | null; call: QueueCall; onDelete: () => void }) {
   const [brief, setBrief] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -5898,6 +5903,29 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {item.state === "triaging" && item.step && `: ${item.step}`}
       </p>
       {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
+      <div className="brief-actions">
+        {item.state === "queued" && <button className="primary" onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
+        {item.state === "hold" && (
+          <>
+            <button disabled={sending} onClick={() => (setNote(""), call("unhold_queue_item", { id: item.id }))}>
+              Cancel
+            </button>
+            <button
+              disabled={!note.trim() || sending}
+              onClick={async () => {
+                setSending(true);
+                if (await call("revise_queue_item", { id: item.id, note: note.trim() })) setNote("");
+                setSending(false);
+              }}
+            >
+              {sending ? "Sending…" : "Send"}
+            </button>
+          </>
+        )}
+        {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
+        {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
+        <button className="close" onClick={onDelete}>Delete</button>
+      </div>
       <h3>What you asked for</h3>
       {item.text && <p className="brief-text">{item.text}</p>}
       {item.images.length > 0 && (
@@ -5944,29 +5972,6 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
           <textarea id="brief-note" value={note} autoFocus readOnly={sending} onChange={(e) => setNote(e.target.value)} />
         </div>
       )}
-      <div className="brief-actions">
-        {item.state === "queued" && <button onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
-        {item.state === "hold" && (
-          <>
-            <button disabled={sending} onClick={() => (setNote(""), call("unhold_queue_item", { id: item.id }))}>
-              Cancel
-            </button>
-            <button
-              disabled={!note.trim() || sending}
-              onClick={async () => {
-                setSending(true);
-                if (await call("revise_queue_item", { id: item.id, note: note.trim() })) setNote("");
-                setSending(false);
-              }}
-            >
-              {sending ? "Sending…" : "Send"}
-            </button>
-          </>
-        )}
-        {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
-        {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
-        <button onClick={onDelete}>Delete</button>
-      </div>
       {error && (
         <p className="error" role="alert">
           {error}
@@ -6673,6 +6678,8 @@ export default function App() {
   const [queueError, setQueueError] = useState<string | null>(null);
   const [queueReload, setQueueReload] = useState(0);
   const [briefId, setBriefId] = useState<number | null>(null);
+  // A working item's Brief button shows its brief instead of its worker's page.
+  const [showBrief, setShowBrief] = useState(false);
   // Working items of every project, for the Sub-agents panel.
   const [workers, setWorkers] = useState<QueueItem[]>([]);
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
@@ -6712,7 +6719,7 @@ export default function App() {
   const queueHere = queue.filter((i) => i.project_id === selectedId);
   const briefItem = queueHere.find((i) => i.id === briefId);
   // The open worker, also when its project's queue is not loaded yet.
-  const openWorker = workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
+  const openWorker = showBrief ? undefined : workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
   const projectWorkers = workers.filter((w) => w.project_id === selectedId);
   const workerRows: Worker[] = projectWorkers.map((w) => ({ ...w, label: itemTitle(w) }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
@@ -7160,6 +7167,7 @@ export default function App() {
       setQueueError(null);
       setWorkers((w) => [...w, item]);
       setBriefId(item.id);
+      setShowBrief(false);
       return true;
     } catch (e) {
       setQueueError(String(e));
@@ -7378,6 +7386,7 @@ export default function App() {
               openWorker={briefId}
               onWorker={(id) => {
                 setBriefId(id);
+                setShowBrief(false);
                 closeNav();
               }}
               onView={(v) => {
@@ -7634,8 +7643,9 @@ export default function App() {
             open={briefId}
             ahead={queueAhead}
             call={queueCall}
-            onOpen={(id) => {
+            onOpen={(id, brief = false) => {
               setBriefId(id);
+              setShowBrief(brief);
               closeQueue();
             }}
             onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
