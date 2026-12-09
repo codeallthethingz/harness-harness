@@ -316,8 +316,13 @@ pub fn show_pane(pane: &str) -> Result<String, String> {
     check_pane(pane)?;
     tmux_ok(&["select-window", "-t", pane])?;
     tmux_ok(&["select-pane", "-t", pane])?;
-    let out = tmux(&["display-message", "-p", "-t", pane, "#{session_name}"])?;
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| out.status.success() && !s.is_empty()).ok_or_else(|| "That agent's tmux pane is gone.".to_string())
+    pane_session(pane).ok_or_else(|| "That agent's tmux pane is gone.".to_string())
+}
+
+/// The name of the tmux session holding pane `pane` (`%<number>`); None when the pane is gone.
+pub fn pane_session(pane: &str) -> Option<String> {
+    let out = tmux(&["display-message", "-p", "-t", pane, "#{session_name}"]).ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| out.status.success() && !s.is_empty())
 }
 
 /// Names of every tmux session; none when tmux is missing or no tmux server is running.
@@ -523,6 +528,14 @@ pub fn start_worker(name: &str, folder: &str, account: &str, token: Option<&str>
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|p| out.status.success() && p.starts_with('%')).ok_or_else(|| "The worker ended as it started.".to_string())
     };
     run().inspect_err(|_| kill(name))
+}
+
+/// Runs `command` afresh in a queue worker's pane `pane` of tmux session `session`, on `account`, as `start_worker`
+/// does: -k ends the Claude running there, and the new shell gets the session's environment as just set.
+pub fn restart(session: &str, pane: &str, account: &str, token: Option<&str>, command: &str) -> Result<(), String> {
+    check_pane(pane)?;
+    set_account(session, account, token)?;
+    tmux_ok(&["respawn-pane", "-k", "-t", pane, &default_shell(), "-l", "-i", "-c", command])
 }
 
 /// The assistant's tmux session (see `assistant`).

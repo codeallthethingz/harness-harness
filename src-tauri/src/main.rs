@@ -459,8 +459,9 @@ fn health(app: AppHandle) -> Result<Vec<Warning>, String> {
             out.push(warn(
                 format!("{name} has reached its Claude usage limit"),
                 format!(
-                    "Sessions on {name} get no answers from Claude until the limit resets. Projects set to Automatic \
-                     move to another account; for the others, choose another account in the project's settings."
+                    "Sessions on {name} get no answers from Claude until the limit resets. Queue workers and \
+                     conversations of projects set to Automatic move to another account with usage left within a \
+                     minute; for other sessions, choose another account in the project's settings."
                 ),
                 Some(until),
             ));
@@ -604,8 +605,8 @@ fn set_automatic(db: State<Db>, on: bool) -> Result<(), String> {
 }
 
 /// Saves with `save` the account settings `project` already holds, once the account that now applies has its token.
-/// Workers and conversations take the account when they start.
-/// shortcut: a running worker stays on its account, even one at a usage limit; restart workers on a limit hit if they stall there.
+/// Workers and conversations take the account when they start; on Automatic, `queue::move_off_limits` moves them
+/// when it reaches a usage limit.
 fn apply_account(app: &AppHandle, project: &db::Project, save: impl FnOnce(&Connection) -> Result<(), String>) -> Result<(), String> {
     let db = app.state::<Db>();
     let usage = usage_dir(app)?;
@@ -626,6 +627,9 @@ fn watch_usage(app: AppHandle) {
         let mut scans = std::collections::HashMap::new();
         loop {
             let _ = measure_usage(&app, &mut scans);
+            if let Err(e) = queue::move_off_limits(&app) {
+                eprintln!("usage: {e}");
+            }
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
     });
