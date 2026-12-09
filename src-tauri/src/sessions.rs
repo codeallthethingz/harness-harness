@@ -336,8 +336,18 @@ enum Kind {
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<String>,
     },
+    /// An AskUserQuestion that has been answered; an unanswered one is shown by the page's question card instead.
+    Answered { questions: Vec<Answered> },
     /// Records left out between the task and the tail.
     Gap,
+}
+
+/// One question of an answered AskUserQuestion and the answer chosen.
+#[derive(Serialize)]
+struct Answered {
+    header: String,
+    question: String,
+    answer: String,
 }
 
 /// What an agent was asked, what it said and the tools it called, from the transcript at
@@ -550,6 +560,19 @@ fn log_lines(v: &Value, results: &HashMap<&str, &Value>) -> Vec<Entry> {
             let mut key = format!("{uuid}:{i}");
             let kind = match b["type"].as_str()? {
                 "text" => Kind::Text { text: b["text"].as_str()?.trim().to_string() },
+                "tool_use" if b["name"] == "AskUserQuestion" => {
+                    let record = results.get(b["id"].as_str().unwrap_or_default())?;
+                    // Claude Code keeps the answers by question text; a declined or failed call has none, so show what the model was told.
+                    let answers = &record["toolUseResult"]["answers"];
+                    let told = tool_output(&record["message"]["content"][0]["content"]);
+                    let str = |q: &Value, k: &str| q[k].as_str().unwrap_or_default().to_string();
+                    let questions = b["input"]["questions"].as_array().into_iter().flatten().map(|q| Answered {
+                        header: str(q, "header"),
+                        question: str(q, "question"),
+                        answer: answers[q["question"].as_str().unwrap_or_default()].as_str().map_or_else(|| told.clone(), String::from),
+                    });
+                    Kind::Answered { questions: questions.collect() }
+                }
                 "tool_use" => {
                     let input = &b["input"];
                     let arg = ["file_path", "command", "pattern", "to", "description", "prompt", "query", "url", "path", "skill"]
@@ -1124,6 +1147,27 @@ mod tests {
         assert_eq!((q.len(), q[0].header.as_str(), q[0].multi_select, q[1].multi_select), (2, "Colour", false, true));
         assert_eq!((q[0].options[1].label.as_str(), q[0].options[1].description.as_str()), ("Blue", "cool"));
         assert_eq!((q[1].options[0].label.as_str(), q[1].options[0].description.as_str()), ("Apple", ""));
+    }
+
+    #[test]
+    fn an_answered_question_stays_in_the_log() {
+        let call = serde_json::json!({
+            "type": "assistant", "uuid": "a",
+            "message": {"content": [{"type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": {"questions": [
+                {"question": "Pick a colour?", "header": "Colour", "multiSelect": false, "options": [{"label": "Red"}, {"label": "Blue"}]}
+            ]}}]}
+        });
+        let result = serde_json::json!({
+            "type": "user", "uuid": "b",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Your questions have been answered: \"Pick a colour?\"=\"Blue\"."}]},
+            "toolUseResult": {"answers": {"Pick a colour?": "Blue"}}
+        });
+        // Unanswered: the page's question card shows it, so the log holds nothing.
+        assert!(log_lines(&call, &HashMap::new()).is_empty());
+        let results = HashMap::from([("t1", &result)]);
+        let got = serde_json::to_value(log_lines(&call, &results)).unwrap();
+        assert_eq!(got, serde_json::json!([{"key": "a:0", "time": null, "kind": "answered",
+            "questions": [{"header": "Colour", "question": "Pick a colour?", "answer": "Blue"}]}]));
     }
 
     #[test]

@@ -513,6 +513,7 @@ type Entry = { key: string; time: string | null } & (
   | { kind: "task" | "message"; from: string | null; text: string }
   | { kind: "text"; text: string }
   | { kind: "tool"; name: string; arg: string; diff?: Hunk[]; result?: string }
+  | { kind: "answered"; questions: { header: string; question: string; answer: string }[] }
   | { kind: "gap" }
 );
 
@@ -703,6 +704,18 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
         <div className="log-tool">
           <span className={`tool-name ${TOOL_FAMILY[e.name] ?? ""}`}>{toolName(e.name)}</span> {e.arg}
           {e.diff && <LogDiff path={e.arg} hunks={e.diff} />}
+        </div>
+      );
+    case "answered":
+      return (
+        <div className="log-message ask">
+          {e.questions.map((q, i) => (
+            <fieldset key={i}>
+              <legend className="log-from">{q.header || "Question"}</legend>
+              <Markdown text={q.question} />
+              <p className="ask-answer">Answer: {q.answer}</p>
+            </fieldset>
+          ))}
         </div>
       );
     case "gap":
@@ -1072,7 +1085,7 @@ function LogView({
   let rows = log;
   let live: Extract<Entry, { kind: "tool" }> | undefined;
   if (research && log) {
-    rows = log.filter((e, i) => (i === 0 && (e.kind === "task" || e.kind === "message")) || e.kind === "text" || (e.kind === "message" && !e.from));
+    rows = log.filter((e, i) => (i === 0 && (e.kind === "task" || e.kind === "message")) || e.kind === "text" || e.kind === "answered" || (e.kind === "message" && !e.from));
     for (const e of log.slice(log.indexOf(rows[rows.length - 1]) + 1)) if (e.kind === "tool") live = e;
   }
 
@@ -1163,7 +1176,11 @@ function LogView({
       >
         {rows?.length
           ? rows.map((e, i) => {
-            const copy = e.kind === "gap" ? null : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}` : e.text;
+            const copy =
+              e.kind === "gap" ? null
+              : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
+              : e.kind === "answered" ? e.questions.map((q) => `${q.question}\n${q.answer}`).join("\n\n")
+              : e.text;
             return (
               <div key={e.key} className="log-row">
                 {times && e.time && <Time iso={e.time} />}
@@ -2953,7 +2970,7 @@ function SessionPanel({
                         const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
                         return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
                       })()}
-                      {ready(p) ? <Dot kind="ready" /> : unread.has(unreadKey.pr(p.cwd, p.number)) && <Dot kind="unread" />}
+                      {ready(p) && <Dot kind="ready" />}{unread.has(unreadKey.pr(p.cwd, p.number)) && <Dot kind="unread" />}
                       {p.reviewer && <ReviewIcon />}
                       {commentedOn(p) && <CommentIcon />}
                     </button>
@@ -3023,7 +3040,7 @@ function SessionPanel({
               <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
-                  dot={a.asking && !a.closed ? <Dot kind="asking" /> : unread.has(unreadKey.agent(rowKey, a.name)) && <Dot kind="unread" />}
+                  dot={<>{a.asking && !a.closed && <Dot kind="asking" />}{unread.has(unreadKey.agent(rowKey, a.name)) && <Dot kind="unread" />}</>}
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => {
                     onView({ session: rowKey, agent: a.name });
@@ -7089,7 +7106,7 @@ function ProjectRow({
                     fable={!!s?.fable}
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
-                    dot={s?.asking ? <Dot kind="asking" /> : unread.has(unreadKey.session(r.key)) && <Dot kind="unread" />}
+                    dot={<>{s?.asking && <Dot kind="asking" />}{unread.has(unreadKey.session(r.key)) && <Dot kind="unread" />}</>}
                     selected={selected}
                     expanded={s ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
