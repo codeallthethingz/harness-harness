@@ -1861,7 +1861,7 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
             ))}
             {pr.checks.state === "failed" && (
               <div className="muted">
-                <ChecksMark checks={pr.checks} gap={false} /> Checks failed: {pr.checks.failing.join(", ")}
+                <ChecksMark checks={pr.checks} conflict={false} gap={false} /> Checks failed: {pr.checks.failing.join(", ")}
               </div>
             )}
           </div>
@@ -2188,7 +2188,16 @@ type PullRequest = {
 // Pull requests shown before the "N more…" button.
 const PR_ROWS = 5;
 
-function ChecksMark({ checks, gap }: { checks: PullRequest["checks"]; gap: boolean }) {
+function ChecksMark({ checks, conflict, gap }: { checks: PullRequest["checks"]; conflict: boolean; gap: boolean }) {
+  if (conflict) {
+    const label = checks.state === "failed" ? `Has conflicts. Checks failed: ${checks.failing.join(", ")}` : "Has conflicts";
+    return (
+      <svg className="mark failed" viewBox="0 0 12 12" role="img" aria-label="Has conflicts" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <title>{label}</title>
+        <path d="M6 1.5L11 10.5H1zM6 5v2.3M6 9h0" />
+      </svg>
+    );
+  }
   if (checks.state === "pending")
     return <span className="spinner" role="img" aria-label="Checks running" title="Checks running" />;
   if (checks.state === "none") return gap ? <span className="mark" /> : null;
@@ -2891,7 +2900,7 @@ function SessionPanel({
     return on.length === 1 ? on[0] : "Agents are working on this";
   };
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
-  const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentOn(p));
+  const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || p.mergeable === "CONFLICTING" || agentOn(p));
   const [prsExpanded, setPrsExpanded] = useState(false);
   // Leaving the session (another session, another project, or folding this one) folds the list back.
   useEffect(() => {
@@ -2966,7 +2975,7 @@ function SessionPanel({
                       {agentOn(p) && p.checks.state !== "pending" ? (
                         <span className="spinner" role="img" aria-label={spinnerLabel(p)} title={spinnerLabel(p)} />
                       ) : (
-                        <ChecksMark checks={p.checks} gap={markGap} />
+                        <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} />
                       )}
                       <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
                       {(() => {
