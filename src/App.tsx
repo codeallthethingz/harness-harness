@@ -6192,6 +6192,9 @@ function QueueColumn({
   const dragStart = useRef<{ id: number; y: number } | null>(null);
   const verdicts = useVerdicts();
   const dragged = useRef(false);
+  // The pointer during a drag and the frame that scrolls the pane while it is near the top or bottom edge.
+  const edge = useRef<{ el: HTMLElement; x: number; y: number; frame: number }>({ el: null!, x: 0, y: 0, frame: 0 });
+  useEffect(() => () => cancelAnimationFrame(edge.current.frame), []);
   const move = (id: number, before: number | null) => call("move_queue_item", { id, before });
   const working = items.filter(hasWorker);
   const [held, setHeld] = useState<number | null>(null);
@@ -6231,7 +6234,23 @@ function QueueColumn({
     const sec = el?.closest<HTMLElement>(".queue-section[data-to]");
     return sec ? { id, before: null, to: sec.dataset.to! } : { id, before: null, to: "" };
   }
+  // Pointer capture stops the browser scrolling the pane, so scroll it here, faster the nearer the edge.
+  function scrollEdge() {
+    const e = edge.current;
+    const start = dragStart.current;
+    const r = e.el.getBoundingClientRect();
+    const close = (d: number) => Math.min(40, Math.max(0, 40 - d)); // 0 at 40 px from the edge, 40 at it or past it
+    const near = close(r.bottom - e.y) - close(e.y - r.top);
+    if (!start || !near) return (e.frame = 0);
+    const before = e.el.scrollTop;
+    e.el.scrollTop += (near / 40) * 15;
+    if (e.el.scrollTop === before) return (e.frame = 0);
+    setDrag(dropAt(e.x, Math.min(Math.max(e.y, r.top + 1), r.bottom - 1), start.id));
+    e.frame = requestAnimationFrame(scrollEdge);
+  }
   function endDrag() {
+    cancelAnimationFrame(edge.current.frame);
+    edge.current.frame = 0;
     dragStart.current = null;
     setDrag(null);
   }
@@ -6383,6 +6402,8 @@ function QueueColumn({
         if (!start || (!drag && Math.abs(e.clientY - start.y) < 5)) return;
         if (!drag) e.currentTarget.setPointerCapture(e.pointerId);
         setDrag(dropAt(e.clientX, e.clientY, start.id));
+        Object.assign(edge.current, { el: e.currentTarget, x: e.clientX, y: e.clientY });
+        if (!edge.current.frame) edge.current.frame = requestAnimationFrame(scrollEdge);
       }}
       onPointerUp={() => {
         dragged.current = !!drag;
