@@ -310,6 +310,16 @@ pub fn kill_pane(pane: &str) -> Result<(), String> {
     tmux_ok(&["kill-pane", "-t", pane])
 }
 
+/// Makes tmux pane `pane` (`%<number>`) the current pane of its window, and that window the current one of its
+/// session, so a terminal attached to the session shows it. Returns the session's name.
+pub fn show_pane(pane: &str) -> Result<String, String> {
+    check_pane(pane)?;
+    tmux_ok(&["select-window", "-t", pane])?;
+    tmux_ok(&["select-pane", "-t", pane])?;
+    let out = tmux(&["display-message", "-p", "-t", pane, "#{session_name}"])?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| out.status.success() && !s.is_empty()).ok_or_else(|| "That agent's tmux pane is gone.".to_string())
+}
+
 /// Names of every tmux session; none when tmux is missing or no tmux server is running.
 pub fn sessions() -> Vec<String> {
     match tmux(&["list-sessions", "-F", "#{session_name}"]) {
