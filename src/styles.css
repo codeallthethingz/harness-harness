@@ -2238,7 +2238,7 @@ li.muted,
 /* The selected project's queue, right of the main area. Each item has a strip on its left in its state's colour,
    and its state in words: Triaging grey, Queued blue, Changing amber, Triage failed red. */
 .queue {
-  width: 300px;
+  width: 600px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -2355,6 +2355,17 @@ li.muted,
   font-size: 12px;
 }
 
+.queue-verdict {
+  margin: 4px 0 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.judged .queue-state,
+.queue-state.judged {
+  color: var(--warn);
+}
+
 .queue-ahead {
   margin: 0;
   padding: 6px 12px;
@@ -2412,6 +2423,22 @@ li.muted,
 
 .queue-meta {
   justify-content: space-between;
+}
+
+/* An item's state and its menus, kept on one line on the desktop; Brief and Agent wrap below when they do not fit. */
+.queue-lead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.queue-lead .queue-badges {
+  flex-wrap: nowrap;
+}
+
+.queue-lead .queue-badge {
+  min-width: 0;
 }
 
 .queue-actions {
@@ -2613,6 +2640,11 @@ li.muted,
     justify-content: center;
     min-width: 44px;
     margin-left: auto;
+  }
+
+  .queue-lead,
+  .queue-lead .queue-badges {
+    flex-wrap: wrap;
   }
 
   .queue-badge {
