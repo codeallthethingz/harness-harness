@@ -1185,6 +1185,10 @@ li.muted,
   font-size: 12px;
 }
 
+.log-bar .persona {
+  margin-right: auto;
+}
+
 .log-bar label {
   display: inline-flex;
   align-items: center;

@@ -97,6 +97,8 @@ type Agent = {
   cold?: Cold | null;
   // What the Orchestrator last gave it to do, in a few words.
   intent?: string | null;
+  // Its persona (coder, researcher, ...), from the agent type it was started with.
+  persona?: string | null;
   // Waiting on the user, as a session's `asking`.
   asking?: boolean;
 };
@@ -941,6 +943,7 @@ function LogView({
   return (
     <div className="pane">
       <div className="log-bar">
+        {agent.persona && <span className="persona">Persona: {agent.persona}</span>}
         {assistant?.bar}
         <label>
           Timestamps

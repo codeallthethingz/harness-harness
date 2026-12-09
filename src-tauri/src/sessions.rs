@@ -96,6 +96,8 @@ pub struct Agent {
     cold: Option<Cold>,
     /// What the Orchestrator last gave it to do; see `intents`.
     intent: Option<String>,
+    /// Its persona, from `agentType`; None when that is missing or generic (see `persona`).
+    persona: Option<String>,
     #[serde(skip)]
     replies: Replies,
 }
@@ -134,6 +136,7 @@ impl Session {
                 pane: None,
                 cold: None,
                 intent: None,
+                persona: None,
                 replies: Replies { times, last_lines: None },
             })
             .collect();
@@ -877,6 +880,11 @@ pub fn team(claude: &Path, id: &str, pid: u32) -> Option<(String, Value)> {
 }
 
 /// Teammates whose pane is alive, plus those whose pane is gone and who closed within the hour.
+/// A member's or sub-agent's persona: its `agentType`, unless that is missing or one Claude Code gives every agent.
+fn persona(m: &Value) -> Option<String> {
+    m["agentType"].as_str().filter(|t| !["", "general-purpose", "team-lead"].contains(t)).map(String::from)
+}
+
 fn teammates(
     claude: &Path,
     dir: Option<&Path>,
@@ -926,6 +934,7 @@ fn teammates(
             pane: None,
             cold: None,
             intent: None,
+            persona: None,
             replies: Replies::default(),
         })
         .collect();
@@ -952,7 +961,7 @@ fn teammates(
                     (is_fable(model.as_deref()), asking, cold, replies)
                 });
                 let (asking, cold) = (asking && !closed, cold.filter(|_| !closed));
-                Some(Agent { name: name.to_string(), working, closed, asking, fable, transcript, worktree, pane, cold, intent: None, replies })
+                Some(Agent { name: name.to_string(), working, closed, asking, fable, transcript, worktree, pane, cold, intent: None, persona: persona(m), replies })
             })
             .chain(gone)
             .collect(),
@@ -1027,6 +1036,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     pane: None,
                     cold: None,
                     intent,
+                    persona: persona(&m),
                     replies: Replies::default(),
                 })
             })
@@ -1111,6 +1121,14 @@ fn is_running(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persona_is_read_from_agent_type() {
+        let p = |j: &str| persona(&serde_json::from_str(j).unwrap());
+        assert_eq!(p(r#"{"agentType":"coder"}"#).as_deref(), Some("coder"));
+        assert_eq!(p(r#"{"agentType":"general-purpose"}"#), None);
+        assert_eq!(p(r#"{"name":"x"}"#), None);
+    }
 
     #[test]
     fn worktree_paths_expands_a_tilde() {
