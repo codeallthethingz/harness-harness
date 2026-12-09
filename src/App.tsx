@@ -6749,7 +6749,7 @@ function ProjectRow({
                 e.currentTarget.focus();
               }}
             >
-              Automatic
+              Automatic account switching
               <span className="switch" aria-hidden="true" />
             </button>
           </div>
