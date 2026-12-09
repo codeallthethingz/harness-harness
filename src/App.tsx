@@ -2759,6 +2759,7 @@ function SessionPanel({
   const relevant = (p: FolderPr) => p.involved !== false || commentedOn(p) || trees.includes(at(p.cwd, p.headRefName));
   // The pull request poll above outlives this render; it reads the latest test through the ref.
   const relevantRef = useRef(relevant);
+  const verdicts = useVerdicts();
   relevantRef.current = relevant;
   const involvedPrs = prs && worktreePrsOnly && repoList.length ? prs.filter((p) => relevant(p) || isOpen(p)) : prs;
   const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
@@ -2864,6 +2865,10 @@ function SessionPanel({
                         <ChecksMark checks={p.checks} gap={markGap} />
                       )}
                       <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
+                      {(() => {
+                        const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
+                        return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
+                      })()}
                       {ready(p) && <Dot kind="ready" />}
                       {p.reviewer && <ReviewIcon />}
                       {commentedOn(p) && <CommentIcon />}
@@ -5673,6 +5678,7 @@ type QueueItem = {
   // The item's pull request, while its checks run.
   pr_number: number | null;
   pr_url: string | null;
+  pr_folder: string | null;
   // From the triager; null for items triaged before it said.
   category: "bug" | "feature" | "chore" | null;
   // The first line of the conversation that added the item without the user (a cleanup chore); null for the rest.
@@ -5680,6 +5686,40 @@ type QueueItem = {
   // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
   wait: number | null;
 };
+
+// The judge's verdict on an open pull request at head commit `head` (queue.rs `judge_prs`); `yes` merges it by itself.
+type Verdict = { folder: string; number: number; head: string; yes: boolean; reason: string };
+
+// The judge's verdicts, read every 5 s while the component that asks is shown.
+function useVerdicts() {
+  const [verdicts, setVerdicts] = useState<Verdict[]>([]);
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () =>
+      shown()
+        .then(() => invoke<Verdict[]>("pr_verdicts"))
+        .then((r) => !stopped && setVerdicts(r), () => {})
+        .then(() => {
+          if (!stopped) timer = setTimeout(load, 5000);
+        });
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, []);
+  return verdicts;
+}
+
+// The 🤖 for Fable's work: an item a Fable conversation added, or a pull request the judge lets merge by itself.
+function RobotHead({ title }: { title: string }) {
+  return (
+    <span className="robot-head" title={title} aria-label={title} role="img">
+      🤖
+    </span>
+  );
+}
 
 const CATEGORY_LABEL = { bug: "Bug", feature: "Feature", chore: "Chore" };
 
@@ -5865,6 +5905,7 @@ function QueueColumn({
   // The item being dragged and where it would land: before the row `before`, or at the bottom of section `when`.
   const [drag, setDrag] = useState<{ id: number; before: number | null; when: string } | null>(null);
   const dragStart = useRef<{ id: number; y: number } | null>(null);
+  const verdicts = useVerdicts();
   const dragged = useRef(false);
   const move = (id: number, before: number | null, when: string) => call("move_queue_item", { id, before, when });
   const working = items.filter(hasWorker);
@@ -5977,11 +6018,11 @@ function QueueColumn({
         )}
         <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
           {/* Only Fable conversations get `harness queue cleanup`, the one way an item gets added_by. */}
-          {item.added_by && (
-            <span className="queue-fable" title="Added by Fable" aria-label="Added by Fable" role="img">
-              🤖
-            </span>
-          )}
+          {(() => {
+            const verdict = verdicts.find((v) => v.yes && v.number === item.pr_number && v.folder === item.pr_folder);
+            const why = [item.added_by && "Added by Fable", verdict && `Merges by itself: ${verdict.reason}`].filter(Boolean).join(". ");
+            return why && <RobotHead title={why} />;
+          })()}
           {itemTitle(item)}
         </button>
         {item.state === "failed" && (

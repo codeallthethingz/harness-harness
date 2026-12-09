@@ -156,6 +156,17 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE queue_items ADD COLUMN added_by TEXT;",
     // Judge items are no longer made; drop those already in the queue (their brief files stay on disk).
     "DELETE FROM queue_items WHERE kind = 'judge';",
+    // The judge's verdict on each open pull request at the head commit it read (queue.rs `judge_prs`); one row per
+    // pull request, replaced when its head moves. `judged_at` is in Unix seconds.
+    "CREATE TABLE pr_verdicts (
+        folder TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        yes INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        judged_at INTEGER NOT NULL,
+        PRIMARY KEY (folder, number)
+    );",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -394,6 +405,47 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Stri
     )
     .map(drop)
     .map_err(err)
+}
+
+/// Whether pull request `number`, read in `folder`, may merge without the user at head commit `head`, and why.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Verdict {
+    pub folder: String,
+    pub number: i64,
+    pub head: String,
+    pub yes: bool,
+    pub reason: String,
+    /// Seconds since the verdict.
+    pub age: i64,
+}
+
+pub fn verdicts(conn: &Connection) -> Result<Vec<Verdict>, String> {
+    let mut stmt = conn
+        .prepare("SELECT folder, number, head, yes, reason, CAST(strftime('%s', 'now') AS INTEGER) - judged_at FROM pr_verdicts")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |r| Ok(Verdict { folder: r.get(0)?, number: r.get(1)?, head: r.get(2)?, yes: r.get(3)?, reason: r.get(4)?, age: r.get(5)? }))
+        .map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
+}
+
+/// Saves a verdict, replacing the pull request's last one.
+pub fn save_verdict(conn: &Connection, folder: &str, number: i64, head: &str, yes: bool, reason: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO pr_verdicts (folder, number, head, yes, reason, judged_at) VALUES (?1, ?2, ?3, ?4, ?5, CAST(strftime('%s', 'now') AS INTEGER))",
+        params![folder, number, head, yes, reason],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
+/// A verdict that said yes is now no, for `why`, keeping its time.
+pub fn refuse_verdict(conn: &Connection, folder: &str, number: i64, why: &str) -> Result<(), String> {
+    conn.execute("UPDATE pr_verdicts SET yes = 0, reason = ?3 WHERE folder = ?1 AND number = ?2", params![folder, number, why]).map(drop).map_err(err)
+}
+
+pub fn delete_verdict(conn: &Connection, folder: &str, number: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM pr_verdicts WHERE folder = ?1 AND number = ?2", params![folder, number]).map(drop).map_err(err)
 }
 
 /// A phone that turned on notifications, as the Pair phone dialog lists it: no endpoint or keys.
@@ -1001,6 +1053,21 @@ fn err(e: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_head_replaces_the_verdict_and_a_refusal_keeps_its_head() {
+        let conn = open(":memory:").unwrap();
+        save_verdict(&conn, "/r", 7, "aaa", true, "Small.").unwrap();
+        save_verdict(&conn, "/r", 7, "bbb", false, "Schema.").unwrap();
+        save_verdict(&conn, "/r", 8, "ccc", true, "Small.").unwrap();
+        refuse_verdict(&conn, "/r", 8, "Its checks failed.").unwrap();
+        let mut v = verdicts(&conn).unwrap();
+        v.sort_by_key(|v| v.number);
+        let got: Vec<_> = v.iter().map(|v| (v.number, v.head.as_str(), v.yes, v.reason.as_str(), v.age < 5)).collect();
+        assert_eq!(got, [(7, "bbb", false, "Schema.", true), (8, "ccc", false, "Its checks failed.", true)]);
+        delete_verdict(&conn, "/r", 7).unwrap();
+        assert_eq!(verdicts(&conn).unwrap().len(), 1);
+    }
 
     #[test]
     fn a_proposed_item_is_added_only_from_proposed() {

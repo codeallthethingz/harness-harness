@@ -1111,6 +1111,180 @@ fn watch_start(app: &AppHandle, id: i64, pane: &str, m: usize) {
     STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
+/// The judge's instructions. The criteria are a first set, for the owner to tune.
+const JUDGE_RULES: &str = "You judge whether Harness may merge a pull request without the user once all its checks \
+pass. Change nothing: no file, no branch, no comment, no review, no merge. The message gives the pull request's title, \
+description and diff. You may read the project's instructions (CLAUDE.md, AGENTS.md) for what a merge sets off.
+
+Say yes only if every one of these holds:
+- The diff is small: about 200 changed lines or fewer, outside lock files and generated files.
+- It does what its description says and nothing more.
+- A check (a test, a type check, a build) would fail if the change were wrong, or the change is wording or styling only.
+- It changes no saved data or its format (database schema, migrations, files the app reads back), no phone or device \
+pairing, and no sign-in, tokens, secrets, permissions or other security code.
+- It changes no release, build, signing or workflow file (`.github/`, release scripts, version numbers).
+- It deletes no user data and removes no feature.
+When in doubt, say no.
+
+Answer with `yes` (true or false) and `reason`: one line under 120 characters.";
+
+/// The judge's model.
+const JUDGE_MODEL: &str = "claude-fable-5-2";
+/// How long a pull request's head commit is open before it is judged, and how long a yes waits before the merge.
+const JUDGE_AFTER: Duration = Duration::from_secs(60);
+const MERGE_AFTER: i64 = 120;
+/// A diff longer than this is a no without asking the judge.
+const JUDGE_MAX_DIFF: usize = 200_000;
+
+/// When this loop first saw each folder's pull request at each head commit.
+static FIRST_SEEN: LazyLock<Mutex<HashMap<(String, i64, String), Instant>>> = LazyLock::new(Mutex::default);
+
+/// One background loop, every 30 s: judges each open pull request the user wrote, in every folder of every project,
+/// once its head commit has been open a minute, and merges it 2 minutes after a yes. A push moves the head, which drops
+/// the verdict, so the new head is judged again. Judges run one at a time.
+pub fn judge_prs(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        if let Err(e) = judge_step(&app) {
+            eprintln!("judge: {e}");
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    });
+}
+
+fn judge_step(app: &AppHandle) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let verdicts = with_db(&db, db::verdicts)?;
+    // A repository in two folders is judged once.
+    let mut heads = HashSet::new();
+    let mut seen = HashSet::new();
+    for project in &projects {
+        for folder in project.folders.iter().map(|f| f.path.as_str()) {
+            // Not a GitHub repository, or GitHub did not answer: its verdicts stay until it does.
+            let Ok(prs) = crate::git::pull_requests(Path::new(folder)) else { continue };
+            let prs = prs.as_array().map_or(&[][..], |v| v);
+            let open = |n: i64, head: &str| prs.iter().any(|p| p["number"] == n && p["headRefOid"] == head);
+            for v in verdicts.iter().filter(|v| v.folder == folder && !open(v.number, &v.head)) {
+                with_db(&db, |c| db::delete_verdict(c, folder, v.number))?;
+            }
+            for pr in prs {
+                let (Some(number), Some(head)) = (pr["number"].as_i64(), pr["headRefOid"].as_str()) else { continue };
+                let key = (folder.to_string(), number, head.to_string());
+                seen.insert(key.clone());
+                let first = *FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(Instant::now);
+                // Only the user's own, ready pull requests: someone else's is theirs to merge.
+                if pr["mine"] != true || pr["isDraft"] == true || !heads.insert(head.to_string()) {
+                    continue;
+                }
+                let title = pr["title"].as_str().unwrap_or_default();
+                match verdicts.iter().find(|v| v.folder == folder && v.number == number && v.head == head) {
+                    Some(v) if v.yes && v.age >= MERGE_AFTER => merge_judged(app, folder, number, head)?,
+                    Some(_) => {}
+                    None if first.elapsed() >= JUDGE_AFTER => {
+                        let (yes, reason) = judge(app, project, folder, number).unwrap_or_else(|e| (false, format!("The judge failed: {e}")));
+                        with_db(&db, |c| db::save_verdict(c, folder, number, head, yes, &reason))?;
+                        eprintln!("judge: #{number} {title} in {folder}: {}: {reason}", if yes { "yes" } else { "no" });
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| seen.contains(k));
+    Ok(())
+}
+
+/// Asks the judge (`JUDGE_RULES`) about pull request `number` in `folder`: whether it may merge by itself, and why.
+fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> Result<(bool, String), String> {
+    let cwd = Path::new(folder);
+    let n = number.to_string();
+    let pr: Value = serde_json::from_str(&crate::git::run("gh", cwd, &["pr", "view", &n, "--json", "title,body"])?).map_err(|e| e.to_string())?;
+    let diff = crate::git::run("gh", cwd, &["pr", "diff", &n])?;
+    if diff.len() > JUDGE_MAX_DIFF {
+        return Ok((false, "The diff is too long to merge without the user.".into()));
+    }
+    let message = format!(
+        "Pull request #{number}: {}\n\n## Description\n{}\n\n## Diff\n```diff\n{diff}\n```\n",
+        pr["title"].as_str().unwrap_or_default(),
+        pr["body"].as_str().unwrap_or_default()
+    );
+    let token = {
+        let db = app.state::<Db>();
+        let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+        accounts::token_for(&account)?
+    };
+    let schema = json!({
+        "type": "object",
+        "properties": { "yes": { "type": "boolean" }, "reason": { "type": "string" } },
+        "required": ["yes", "reason"],
+        "additionalProperties": false,
+    })
+    .to_string();
+    let mut cmd = Command::new("claude");
+    cmd.current_dir(cwd)
+        .args(["-p", "--no-session-persistence", "--model", JUDGE_MODEL])
+        .args(["--output-format", "json", "--json-schema", &schema])
+        .args(["--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk"])
+        .args(["--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"])
+        .args(["--append-system-prompt", JUDGE_RULES])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(t) = &token {
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start Claude Code: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(message.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it gave no answer").to_string()
+    })?;
+    let b = &v["structured_output"];
+    match (v["is_error"] == true, b["yes"].as_bool(), b["reason"].as_str()) {
+        (false, Some(yes), Some(reason)) => Ok((yes, reason.trim().to_string())),
+        _ => Err(v["result"].as_str().filter(|r| !r.is_empty()).unwrap_or("it returned no verdict").to_string()),
+    }
+}
+
+/// A pull request judged yes 2 minutes ago: merges it if it is still open at the head the judge read and its checks
+/// pass, or, where the repository requires it, turns on GitHub's auto-merge. Failed checks or a refused merge turn the
+/// verdict to no, so it stays for the user; checks still running wait for the next round.
+fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Result<(), String> {
+    let cwd = Path::new(folder);
+    let out = crate::git::run("gh", cwd, &["pr", "view", &number.to_string(), "--json", "state,title,headRefName,headRefOid,statusCheckRollup,autoMergeRequest"])?;
+    let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    // Gone or pushed to: the next round drops the verdict.
+    if pr["state"] != "OPEN" || pr["headRefOid"] != head || !pr["autoMergeRequest"].is_null() {
+        return Ok(());
+    }
+    let db = app.state::<Db>();
+    let refuse = |why: &str| with_db(&db, |c| db::refuse_verdict(c, folder, number, why));
+    match crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"])["state"].as_str() {
+        Some("passed" | "none") => {}
+        Some("failed") => return refuse("Its checks failed."),
+        _ => return Ok(()),
+    }
+    let Ok(n) = u32::try_from(number) else { return refuse("Its number is out of range.") };
+    match crate::git::merge_pull_request(cwd, n, head) {
+        Ok(v) => {
+            let (title, branch) = (pr["title"].as_str().unwrap_or_default(), pr["headRefName"].as_str().unwrap_or_default());
+            eprintln!("judge: merged #{number} {title} in {folder}");
+            add_finishing(app, folder, "merged", number, title, branch, v["note"].as_str().unwrap_or_default())?;
+            for c in v["conflicts"].as_array().map_or(&[][..], |v| v) {
+                let s = |k: &str| c[k].as_str().unwrap_or_default();
+                add_finishing(app, folder, "conflict", c["number"].as_i64().unwrap_or_default(), s("title"), s("headRefName"), s("baseRefName"))?;
+            }
+            Ok(())
+        }
+        // A branch rule that wants more than passing checks: GitHub merges it once they are met.
+        Err(e) => crate::git::enable_auto_merge(cwd, n, head).or_else(|e2| refuse(&format!("{e} {e2}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{front_position, model_unavailable, night_run, ready, report_pr, to_start, WAIT};

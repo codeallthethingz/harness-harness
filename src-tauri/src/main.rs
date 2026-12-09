@@ -848,6 +848,12 @@ async fn pull_requests(cwd: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || git::pull_requests(Path::new(&cwd))).await.map_err(|e| e.to_string())?
 }
 
+/// The judge's verdicts on open pull requests (queue.rs `judge_prs`), for the 🤖 on those it may merge.
+#[tauri::command]
+fn pr_verdicts(db: State<'_, Db>) -> Result<Vec<db::Verdict>, String> {
+    with_db(&db, db::verdicts)
+}
+
 // For the sidebar's sweep of every project: one answer per repository shared for 5 minutes by the Mac and the phone.
 #[tauri::command]
 async fn swept_pull_requests(cwd: String) -> Result<serde_json::Value, String> {
@@ -1605,6 +1611,7 @@ fn main() {
             app.manage(update::Updates::default());
             update::start(app.handle().clone());
             queue::watch(app.handle().clone());
+            queue::judge_prs(app.handle().clone());
             watch_usage(app.handle().clone());
             notify::watch(app.handle().clone());
             secrets::start(app.handle().clone());
@@ -1666,6 +1673,7 @@ fn main() {
             session_artifacts,
             git_repo,
             pull_requests,
+            pr_verdicts,
             swept_pull_requests,
             commented_pull_requests,
             pull_request_diff,
