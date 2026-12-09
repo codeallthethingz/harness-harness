@@ -32,7 +32,7 @@ export default function Offline() {
         onCancel={(e) => e.preventDefault()}
         onClose={(e) => e.currentTarget.showModal()}
       >
-        <h1 id="offline-title">Harness is restarting on the Mac to update</h1>
+        <h1 id="offline-title">Harness is restarting on the Mac</h1>
         <p id="offline-text">This page opens again by itself when it is back.</p>
       </dialog>
     );

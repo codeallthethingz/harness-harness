@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type CSSProperties, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE, WELCOME_KEY } from "./transport";
 import { copyText } from "./clipboard";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
@@ -4899,8 +4899,9 @@ type UpdateReport = {
     // Not downloaded yet. notes: what is new in each version after the running one, newest first; empty when the
     // releases say nothing. failed: why the last click could not finish.
     | { state: "available"; version: string; notes: ReleaseNotes[]; failed: string | null }
-    // After a click on the upgrade button.
-    | { state: "updating" | "restarting"; version: string };
+    // After a click on the upgrade button. downloaded of size bytes; size is null when GitHub does not list it.
+    | { state: "updating"; version: string; downloaded: number; size: number | null }
+    | { state: "restarting"; version: string };
 };
 
 // published: an ISO date, only in the About dialog's list. items is empty for releases before 0.4.0, which the dialog leaves out.
@@ -4939,11 +4940,14 @@ function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
 const SHARE_LINK = "https://github.com/codeallthethingz/harness-harness/releases/latest";
 
 // Opened from the version line. The notes are fetched from GitHub each time it opens (see history in update.rs).
-function AboutDialog({ version, onClose }: { version: string; onClose: () => void }) {
+// Restart is off while an update is under way, which restarts by itself.
+function AboutDialog({ version, updating, onClose }: { version: string; updating: boolean; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [notes, setNotes] = useState<ReleaseNotes[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const [restartError, setRestartError] = useState<string | null>(null);
   // Focus goes back here on close, as in SettingsForm.
   const [before] = useState(() => document.activeElement as HTMLElement | null);
   useEffect(() => {
@@ -4981,7 +4985,25 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
       ) : (
         <p className="muted">Loading release notes…</p>
       )}
+      {restartError && <p className="error">Could not restart: {restartError}</p>}
       <div className="settings-row settings-actions">
+        <button
+          className="close"
+          disabled={restarting || updating}
+          aria-label={isRemote ? "Restart Harness on your Mac" : "Restart Harness"}
+          onClick={() => {
+            setRestarting(true);
+            setRestartError(null);
+            invoke("restart_app").catch(async (e) => {
+              // From the phone, the Mac quitting can cut off its answer: the "Can't connect" screen covers that.
+              if (isRemote && (await checkConnection("restart button"), !connection.reachable())) return;
+              setRestarting(false);
+              setRestartError(String(e));
+            });
+          }}
+        >
+          {restarting ? "Restarting…" : "Restart"}
+        </button>
         <button className="close" data-primary onClick={() => dialog.current?.close()}>
           Close
         </button>
@@ -4994,7 +5016,8 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
 // The sidebar's upgrade button, labelled with the new version number; a failure shows on the version line.
 // notes, when given, show while the button is hovered or focused from the keyboard; a phone has no hover, so there a
 // "?" beside it toggles them. Escape, a tap outside or focus leaving closes them.
-function RestartToUpdate({ version, state, notes }: { version: string; state: string; notes: ReleaseNotes[] }) {
+// progress: the share of the download done, from 0 to 1; null when it is not known.
+function RestartToUpdate({ version, state, notes, progress }: { version: string; state: string; notes: ReleaseNotes[]; progress: number | null }) {
   const [clicked, setClicked] = useState(false);
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLSpanElement>(null);
@@ -5023,6 +5046,7 @@ function RestartToUpdate({ version, state, notes }: { version: string; state: st
       <button
         className="update-restart"
         disabled={busy}
+        style={progress === null ? undefined : ({ "--progress": `${progress * 100}%` } as CSSProperties)}
         aria-label={!busy ? `Update${isRemote ? " Harness on your Mac" : ""} to ${version} and restart` : undefined}
         aria-describedby={hasNotes ? "whats-new" : undefined}
         onFocus={(e) => e.currentTarget.matches(":focus-visible") && setOpen(true)}
@@ -5193,14 +5217,16 @@ function AccountUsageRows() {
 function Updates() {
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [about, setAbout] = useState(false);
+  const downloading = report?.status.state === "updating";
   useEffect(() => {
     // Not while hidden, so a phone in a pocket does not wake its radio.
     const load = () => document.hidden || poll<UpdateReport>("update_status").then(setReport, () => {});
     load();
     // Often enough to follow a check and an update as they happen; update_status only reads a lock.
-    const timer = setInterval(load, 2000);
+    // Faster while downloading, so the upgrade button's fill moves smoothly.
+    const timer = setInterval(load, downloading ? 500 : 2000);
     return () => clearInterval(timer);
-  }, []);
+  }, [downloading]);
   const s = report?.status;
   if (!report || !s) return null;
   const busy = s.state === "updating" || s.state === "restarting";
@@ -5224,10 +5250,16 @@ function Updates() {
       <button className={`about-open${busy ? " busy" : ""}`} aria-label={`About Harness ${report.version}`} onClick={() => setAbout(true)}>
         Harness {report.version}
       </button>
-      {about && <AboutDialog version={report.version} onClose={() => setAbout(false)} />}
+      {about && <AboutDialog version={report.version} updating={busy} onClose={() => setAbout(false)} />}
       {(s.state === "available" || s.state === "updating" || s.state === "restarting") && (
         <>
-          <RestartToUpdate key={s.version} version={s.version} state={s.state} notes={s.state === "available" ? s.notes : []} />
+          <RestartToUpdate
+            key={s.version}
+            version={s.version}
+            state={s.state}
+            notes={s.state === "available" ? s.notes : []}
+            progress={s.state === "updating" && s.size ? Math.min(s.downloaded / s.size, 1) : null}
+          />
         </>
       )}
       <span role="status" className={failure ? "update-failed" : "sr-only"}>
