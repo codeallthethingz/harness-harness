@@ -3105,9 +3105,7 @@ function SessionPanel({
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => {
                     onView({ session: rowKey, agent: a.name });
-                    // On the desktop, type to the sub-agent at once; a phone would open its keyboard.
-                    if (!isRemote && !phoneLayout.matches)
-                      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".log-send textarea")?.focus());
+                    focusMessageBox();
                   }}
                 />
                 {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
@@ -6508,9 +6506,11 @@ function ProjectRow({
                     selected={selected}
                     expanded={s && !r.orchestrator ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
-                    onSelect={() =>
-                      open && selected && !r.orchestrator && !phoneLayout.matches ? setHidden(view) : onView({ session: r.key })
-                    }
+                    onSelect={() => {
+                      if (open && selected && !r.orchestrator && !phoneLayout.matches) return setHidden(view);
+                      onView({ session: r.key });
+                      focusMessageBox();
+                    }}
                   />
                   {r.orchestrator && !r.tmux && (
                     <button
@@ -6609,6 +6609,12 @@ function readSelection(): { project: string | null; view: View | null } {
 
 // The phone layout (see styles.css) shows the main area full-screen, with the sidebar as a drawer over it.
 const phoneLayout = matchMedia("(max-width: 700px)");
+
+// On the desktop, type to the selected agent at once; a phone would open its keyboard.
+function focusMessageBox() {
+  if (!isRemote && !phoneLayout.matches)
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".log-send textarea")?.focus());
+}
 
 // What a tapped phone notification is about (public/sw.js): "project=…", plus "pr=…&repo=owner/name" for a pull
 // request; in the address of a page it opened, or in a message to a page already open. Kept in this tab's session
@@ -7552,6 +7558,7 @@ export default function App() {
                 const first = shownRows(p)[0];
                 setSelectedId(p.id);
                 setView(first ? { session: first.key } : null);
+                focusMessageBox();
               }}
               view={p.id === selectedId ? view : null}
               onPrs={onPrs}
