@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 /// The largest image accepted, in bytes. remote.rs caps a phone's request body at this too.
 pub const MAX: usize = 10 * 1024 * 1024;
@@ -70,12 +70,19 @@ pub fn split(app: &AppHandle, text: &str) -> Result<(Vec<String>, String), Strin
     Ok((images.into_iter().map(String::from).collect(), rest.join("\n").trim_end().to_string()))
 }
 
-/// Deletes saved images older than `KEEP`; best effort.
+/// A path `save` returned: a file in the attachments folder.
+pub fn is_saved(app: &AppHandle, path: &str) -> bool {
+    let p = Path::new(path);
+    dir(app).is_ok_and(|d| p.parent() == Some(d.as_path()) && p.is_file())
+}
+
+/// Deletes saved images older than `KEEP`, except those a queue item holds; best effort.
 pub fn clean(app: &AppHandle) {
+    let Ok(keep) = crate::with_db(&app.state::<crate::Db>(), crate::db::queue_images) else { return };
     let Ok(entries) = dir(app).and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string())) else { return };
     let old = |m: std::fs::Metadata| m.is_file() && m.modified().is_ok_and(|t| SystemTime::now().duration_since(t).is_ok_and(|age| age > KEEP));
     for entry in entries.flatten() {
-        if entry.metadata().is_ok_and(old) {
+        if entry.metadata().is_ok_and(old) && !keep.iter().any(|k| Path::new(k) == entry.path()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }

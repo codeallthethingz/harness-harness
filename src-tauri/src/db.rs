@@ -37,6 +37,8 @@ pub struct Project {
     pub unread: usize,
     /// Those places: `orchestrator` or a research agent's name; set by `list_projects` only.
     pub unread_places: Vec<String>,
+    /// Its queue items still sorting or waiting to be worked on.
+    pub queue: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -110,6 +112,27 @@ const MIGRATIONS: &[&str] = &[
         project_id TEXT NOT NULL REFERENCES projects(id),
         path TEXT NOT NULL,
         PRIMARY KEY (project_id, path)
+    );",
+    // The project's queue of work (see queue.rs). The brief's files and approach are a markdown file per item.
+    "CREATE TABLE queue_items (
+        id INTEGER PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        position INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        text TEXT NOT NULL,
+        images TEXT NOT NULL,
+        description TEXT,
+        persona TEXT,
+        model TEXT,
+        model_reason TEXT,
+        size TEXT,
+        run_when TEXT NOT NULL DEFAULT 'now',
+        overlaps TEXT NOT NULL DEFAULT '[]',
+        note TEXT,
+        session_id TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
     );",
 ];
 
@@ -220,7 +243,7 @@ pub fn production_key(id: &str) -> String {
 pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
     // Unchecked because the shared connection is only ever borrowed immutably.
     let tx = conn.unchecked_transaction().map_err(err)?;
-    for table in ["project_sessions", "project_folders", "project_cloud_sessions", "project_files"] {
+    for table in ["project_sessions", "project_folders", "project_cloud_sessions", "project_files", "queue_items"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id]).map_err(err)?;
     }
     for key in [instructions_key(id), account_key(id), automatic_key(id), production_key(id)] {
@@ -398,6 +421,193 @@ pub fn clear_push_subscriptions(conn: &Connection) -> Result<(), String> {
     conn.execute("DELETE FROM push_subscriptions", []).map(drop).map_err(err)
 }
 
+/// One piece of work in a project's queue: the user's text and images, and the brief the sorter wrote (queue.rs).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QueueItem {
+    pub id: i64,
+    pub project_id: String,
+    pub position: i64,
+    /// `sorting`, `queued`, `hold` (changes being written) or `failed` (the sorter failed; `error` says why).
+    pub state: String,
+    pub text: String,
+    pub images: Vec<String>,
+    pub description: Option<String>,
+    /// A persona's name, or empty for none.
+    pub persona: Option<String>,
+    pub model: Option<String>,
+    pub model_reason: Option<String>,
+    /// `paper cut`, `small`, `large` or `x-large`.
+    pub size: Option<String>,
+    /// `now` or `tonight`.
+    pub when: String,
+    /// Other items of the queue that touch the same files.
+    pub overlaps: Vec<i64>,
+    /// The change the user asked for, while the sorter rewrites the brief.
+    pub note: Option<String>,
+    pub session_id: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    /// While sorting, the sorter's newest step; set by the `list_queue` command only.
+    pub step: Option<String>,
+}
+
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, session_id, error, created_at, updated_at";
+
+fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
+    let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
+    Ok(QueueItem {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        position: r.get(2)?,
+        state: r.get(3)?,
+        text: r.get(4)?,
+        images: serde_json::from_str(&json(5)?).unwrap_or_default(),
+        description: r.get(6)?,
+        persona: r.get(7)?,
+        model: r.get(8)?,
+        model_reason: r.get(9)?,
+        size: r.get(10)?,
+        when: r.get(11)?,
+        overlaps: serde_json::from_str(&json(12)?).unwrap_or_default(),
+        note: r.get(13)?,
+        session_id: r.get(14)?,
+        error: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
+        step: None,
+    })
+}
+
+/// A project's queue in order.
+pub fn queue_items(conn: &Connection, project: &str) -> Result<Vec<QueueItem>, String> {
+    let sql = format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE project_id = ?1 ORDER BY position");
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let items = stmt.query_map([project], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    items
+}
+
+pub fn queue_item(conn: &Connection, id: i64) -> Result<QueueItem, String> {
+    conn.query_row(&format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE id = ?1"), [id], to_queue_item)
+        .optional()
+        .map_err(err)?
+        .ok_or_else(|| "This item is no longer in the queue.".to_string())
+}
+
+/// Adds an item at the bottom of the project's queue, sorting under `session_id`.
+pub fn add_queue_item(conn: &Connection, project: &str, text: &str, images: &[String], session_id: &str) -> Result<QueueItem, String> {
+    let images = serde_json::to_string(images).map_err(|e| e.to_string())?;
+    let sql = format!(
+        "INSERT INTO queue_items (project_id, position, state, text, images, session_id, created_at, updated_at)
+         VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'sorting', ?2, ?3, ?4, {NOW}, {NOW})
+         RETURNING {QUEUE_COLUMNS}"
+    );
+    conn.query_row(&sql, params![project, text, images, session_id], to_queue_item).map_err(err)
+}
+
+pub fn delete_queue_item(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM queue_items WHERE id = ?1", [id]).map(|_| ()).map_err(err)
+}
+
+/// Sets the state and clears the error; `queued` from `hold` only, so a Cancel never undoes a sorter's run.
+pub fn set_queue_state(conn: &Connection, id: i64, state: &str) -> Result<(), String> {
+    let from = if state == "queued" { "hold" } else { "queued" };
+    conn.execute(&format!("UPDATE queue_items SET state = ?2, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = ?3"), params![id, state, from])
+        .map(|_| ())
+        .map_err(err)
+}
+
+/// Starts a sorter run on the item: Sorting under `session_id`, with the change asked for (None for a first brief,
+/// or to keep the note of a run being retried).
+pub fn start_sorting(conn: &Connection, id: i64, session_id: &str, note: Option<&str>) -> Result<(), String> {
+    conn.execute(
+        &format!("UPDATE queue_items SET state = 'sorting', session_id = ?2, note = COALESCE(?3, note), error = NULL, updated_at = {NOW} WHERE id = ?1"),
+        params![id, session_id, note],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// The brief a sorter wrote, saved unless a later run (Retry or Request changes) has taken the item since.
+/// A rewritten brief goes to the bottom of the queue.
+pub struct Brief<'a> {
+    pub description: &'a str,
+    pub persona: &'a str,
+    pub model: &'a str,
+    pub model_reason: &'a str,
+    pub size: &'a str,
+    pub when: &'a str,
+    pub overlaps: &'a [i64],
+}
+
+pub fn finish_sorting(conn: &Connection, id: i64, session_id: &str, b: &Brief) -> Result<bool, String> {
+    let overlaps = serde_json::to_string(b.overlaps).map_err(|e| e.to_string())?;
+    let sql = format!(
+        "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
+            run_when = ?8, overlaps = ?9, error = NULL, updated_at = {NOW},
+            position = CASE WHEN note IS NULL THEN position
+                ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
+            note = NULL
+         WHERE id = ?1 AND session_id = ?2 AND state = 'sorting'"
+    );
+    let n = conn
+        .execute(&sql, params![id, session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.when, overlaps])
+        .map_err(err)?;
+    Ok(n > 0)
+}
+
+pub fn fail_sorting(conn: &Connection, id: i64, session_id: &str, error: &str) -> Result<(), String> {
+    conn.execute(
+        &format!("UPDATE queue_items SET state = 'failed', error = ?3, updated_at = {NOW} WHERE id = ?1 AND session_id = ?2 AND state = 'sorting'"),
+        params![id, session_id, error],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// At app start: a sorter does not outlive the app, so a row still sorting has lost it.
+pub fn fail_all_sorting(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        &format!("UPDATE queue_items SET state = 'failed', error = 'Harness quit before the brief was written.', updated_at = {NOW} WHERE state = 'sorting'"),
+        [],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// Moves an item before `before` (an item of the same project), or to the bottom when None, and sets when it runs.
+pub fn move_queue_item(conn: &Connection, id: i64, before: Option<i64>, when: &str) -> Result<(), String> {
+    let item = queue_item(conn, id)?;
+    let mut ids: Vec<i64> = queue_items(conn, &item.project_id)?.into_iter().map(|i| i.id).filter(|&i| i != id).collect();
+    let at = before.and_then(|b| ids.iter().position(|&i| i == b)).unwrap_or(ids.len());
+    ids.insert(at, id);
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    for (n, i) in ids.iter().enumerate() {
+        tx.execute("UPDATE queue_items SET position = ?2 WHERE id = ?1", params![i, n as i64 + 1]).map_err(err)?;
+    }
+    tx.execute(&format!("UPDATE queue_items SET run_when = ?2, updated_at = {NOW} WHERE id = ?1"), params![id, when]).map_err(err)?;
+    tx.commit().map_err(err)
+}
+
+/// Sets the item's `model` or `persona`; its place stays.
+pub fn set_queue_choice(conn: &Connection, id: i64, field: &str, value: &str) -> Result<(), String> {
+    let column = match field {
+        "model" => "model",
+        "persona" => "persona",
+        _ => return Err(format!("An item has no {field} to change.")),
+    };
+    conn.execute(&format!("UPDATE queue_items SET {column} = ?2, updated_at = {NOW} WHERE id = ?1"), params![id, value])
+        .map(|_| ())
+        .map_err(err)
+}
+
+/// Every image a queue item holds, which attachments::clean must keep.
+pub fn queue_images(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare("SELECT images FROM queue_items").map_err(err)?;
+    let rows: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    Ok(rows.iter().flat_map(|j| serde_json::from_str::<Vec<String>>(j).unwrap_or_default()).collect())
+}
+
 fn update(
     conn: &Connection,
     id: &str,
@@ -451,6 +661,9 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
         None => get_setting(conn, AUTOMATIC)?.as_deref() != Some("false"),
     };
     project.production = get_setting(conn, &production_key(&project.id))?.as_deref() == Some("1");
+    project.queue = conn
+        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state IN ('sorting', 'queued')", [&project.id], |r| r.get::<_, i64>(0))
+        .map_err(err)? as usize;
     Ok(project)
 }
 
@@ -473,6 +686,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         usage: None,
         unread: 0,
         unread_places: Vec::new(),
+        queue: 0,
     })
 }
 

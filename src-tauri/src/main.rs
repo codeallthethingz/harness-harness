@@ -9,6 +9,7 @@ mod git;
 mod notify;
 mod personas;
 mod push;
+mod queue;
 mod remote;
 mod secrets;
 mod sessions;
@@ -1732,6 +1733,115 @@ fn cancel_secret(id: String) {
     secrets::cancel(&id)
 }
 
+/// The project's queue in order (see queue.rs).
+#[tauri::command]
+async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
+}
+
+/// Starts a sorter on an item already marked Sorting under `session`; a sorter that cannot start marks it failed.
+fn start_sorter(app: &AppHandle, id: i64, session: &str) -> Result<(), String> {
+    if let Err(e) = queue::start(app, id, session) {
+        with_db(&app.state::<Db>(), |c| db::fail_sorting(c, id, session, &e))?;
+    }
+    Ok(())
+}
+
+/// Adds an item at the bottom of the project's queue and starts its sorter. `images` are paths `save_attachment`
+/// returned.
+#[tauri::command]
+async fn add_queue_item(app: AppHandle, project: String, text: String, images: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if text.trim().is_empty() && images.is_empty() {
+            return Err("Write what the work is, or add an image.".to_string());
+        }
+        if !images.iter().all(|i| attachments::is_saved(&app, i)) {
+            return Err("An image of this item is no longer on the Mac. Remove it and add it again.".into());
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        let item = with_db(&app.state::<Db>(), |c| db::add_queue_item(c, &project, text.trim(), &images, &session))?;
+        start_sorter(&app, item.id, &session)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Runs the sorter again on an item whose sorter failed.
+#[tauri::command]
+async fn retry_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let session = uuid::Uuid::new_v4().to_string();
+        with_db(&app.state::<Db>(), |c| db::start_sorting(c, id, &session, None))?;
+        start_sorter(&app, id, &session)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Gives the sorter the user's note and the current brief; the new brief puts the item at the bottom of the queue.
+#[tauri::command]
+async fn revise_queue_item(app: AppHandle, id: i64, note: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if note.trim().is_empty() {
+            return Err("Write what to change.".to_string());
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        with_db(&app.state::<Db>(), |c| db::start_sorting(c, id, &session, Some(note.trim())))?;
+        start_sorter(&app, id, &session)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Puts a queued item on hold while the user writes what to change.
+#[tauri::command]
+fn hold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
+    with_db(&db, |c| db::set_queue_state(c, id, "hold"))
+}
+
+/// Returns an item on hold to the queue, in the same place.
+#[tauri::command]
+fn unhold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
+    with_db(&db, |c| db::set_queue_state(c, id, "queued"))
+}
+
+#[tauri::command]
+fn delete_queue_item(app: AppHandle, db: State<Db>, id: i64) -> Result<(), String> {
+    with_db(&db, |c| db::delete_queue_item(c, id))?;
+    queue::remove_brief(&app, id);
+    Ok(())
+}
+
+/// The brief's files and approach, in markdown.
+#[tauri::command]
+fn queue_brief(app: AppHandle, id: i64) -> String {
+    queue::brief(&app, id)
+}
+
+/// Moves an item before `before`, or to the bottom when None, and sets when it runs: `now` or `tonight`.
+#[tauri::command]
+fn move_queue_item(db: State<Db>, id: i64, before: Option<i64>, when: String) -> Result<(), String> {
+    if !queue::WHENS.contains(&when.as_str()) {
+        return Err(format!("An item cannot run at {when}."));
+    }
+    with_db(&db, |c| db::move_queue_item(c, id, before, &when))
+}
+
+/// Changes an item's `model` (one of tmux::MODELS) or `persona` (a persona's name, or empty for none).
+#[tauri::command]
+fn set_queue_item(db: State<Db>, id: i64, field: String, value: String) -> Result<(), String> {
+    with_db(&db, |c| {
+        let known = match field.as_str() {
+            "model" => tmux::MODELS.contains(&value.as_str()),
+            _ => value.is_empty() || personas::load(c)?.personas.iter().any(|p| p.name == value),
+        };
+        if !known {
+            return Err(format!("There is no {field} named {value}."));
+        }
+        db::set_queue_choice(c, id, &field, &value)
+    })
+}
+
 fn main() {
     // Claude Code runs this binary as an Orchestrator's status line and hook (see usage.rs): no window then.
     let args: Vec<String> = std::env::args().collect();
@@ -1771,6 +1881,8 @@ fn main() {
             if let (Ok(dir), Ok(s)) = (data_dir(app.handle()), personas::sync(&conn)) {
                 let _ = std::fs::write(dir.join(AGENTS_FILE), personas::agents_json(&s.personas));
             }
+            // A sorter does not outlive the app (see queue.rs).
+            let _ = db::fail_all_sorting(&conn);
             app.manage::<Db>(Mutex::new(conn));
             // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
             // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.
@@ -1896,7 +2008,17 @@ fn main() {
             end_setup,
             secret_requests,
             save_secret,
-            cancel_secret
+            cancel_secret,
+            list_queue,
+            add_queue_item,
+            retry_queue_item,
+            revise_queue_item,
+            hold_queue_item,
+            unhold_queue_item,
+            delete_queue_item,
+            queue_brief,
+            move_queue_item,
+            set_queue_item
         ])
         .build(tauri::generate_context!())
         .expect("error while running Harness")

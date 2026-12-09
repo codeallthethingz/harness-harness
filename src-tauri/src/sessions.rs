@@ -302,6 +302,21 @@ fn read_head(path: &Path) -> Option<impl Iterator<Item = Value>> {
     Some(lines.filter_map(|l| serde_json::from_slice(&l).ok()))
 }
 
+/// The newest tool call in a transcript, as its name and argument cut to `max` characters; the queue's sorter step.
+pub fn last_tool(path: &Path, max: usize) -> Option<String> {
+    let lines = read_tail(path)?;
+    let call = lines.iter().rev().find_map(|v| {
+        log_lines(v, &HashMap::new()).into_iter().rev().find_map(|e| match e.kind {
+            Kind::Tool { name, arg, .. } => Some(format!("{name} {arg}").trim().to_string()),
+            _ => None,
+        })
+    })?;
+    Some(match call.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &call[..i]),
+        None => call,
+    })
+}
+
 /// Where Claude Code keeps the transcripts of conversations run in `folder`: a folder named by its path with each
 /// character other than a letter or digit as `-`.
 pub fn records_dir(claude: &Path, folder: &str) -> PathBuf {
