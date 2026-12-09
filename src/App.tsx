@@ -4587,9 +4587,25 @@ function HandsOnTime() {
   const minutes = useSyncExternalStore(handsOn.subscribe, handsOn.get);
   const n = minutes.filter((m) => m > Date.now() / 60_000 - 600).length;
   const text = n >= 60 ? `${Math.floor(n / 60)} h ${n % 60} min` : `${n} min`;
+  // One bar per clock hour, the current one last. shortcut: the store keeps 600 minutes, so the oldest bar can be short.
+  const thisHour = Math.floor(Date.now() / 3_600_000);
+  const hours = Array.from({ length: 10 }, (_, i) => thisHour - 9 + i).map((h) => ({
+    h,
+    count: minutes.filter((m) => Math.floor(m / 60) === h).length,
+  }));
   return (
     <div className="muted account-usage" title="Minutes in the last 10 hours with any mouse or keyboard input in Harness">
       Hands-on time, last 10 hours: {text}
+      <div className="hands-on-bars" role="img" aria-label="Share of each of the last 10 hours with input in Harness">
+        {hours.map(({ h, count }) => (
+          <div
+            key={h}
+            title={`${new Date(h * 3_600_000).toLocaleTimeString([], { hour: "numeric" })}: ${Math.round((count / 60) * 100)}% (${count} min)`}
+          >
+            <span style={{ height: `${(count / 60) * 100}%` }} />
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
