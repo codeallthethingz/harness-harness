@@ -2493,8 +2493,8 @@ li.muted,
   cursor: help;
 }
 
-/* An item a Fable conversation added without the user. */
-.queue-fable {
+/* Fable's work: an item a Fable conversation added, or a pull request the judge lets merge by itself. */
+.robot-head {
   margin-right: 4px;
   font-size: 11px;
   cursor: help;
