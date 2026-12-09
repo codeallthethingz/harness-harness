@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Project {
@@ -169,6 +169,9 @@ const MIGRATIONS: &[&str] = &[
     );",
     // An item that waits for the night and empty queues before it starts (queue.rs `to_start`).
     "ALTER TABLE queue_items ADD COLUMN overnight INTEGER NOT NULL DEFAULT 0;",
+    // The pull requests a `merged` item cleans up after, as a JSON list of `MergedPr`; NULL for items added before
+    // one item could cover several (they cover `pr_number` only).
+    "ALTER TABLE queue_items ADD COLUMN merged_prs TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -566,13 +569,16 @@ pub struct QueueItem {
     pub added_by: Option<String>,
     /// Starts only in the night window and when no other item is waiting or running in any project (queue.rs `to_start`).
     pub overnight: bool,
+    /// For a `merged` item, every pull request it cleans up after (queue.rs `add_finishing`); empty for other items
+    /// and for `merged` items added before this, which cover `pr_number` only.
+    pub merged_prs: Vec<MergedPr>,
     /// While triaging, the triager's newest step; set by the `list_queue` command only.
     pub step: Option<String>,
     /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
     pub wait: Option<u64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -609,6 +615,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         category: r.get(29)?,
         added_by: r.get(30)?,
         overnight: r.get(31)?,
+        merged_prs: r.get::<_, Option<String>>(32)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         step: None,
         wait: None,
     })
@@ -907,6 +914,15 @@ pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> 
     .map_err(err)
 }
 
+/// A merged pull request a `merged` item cleans up after; `note` is what Harness's own clean-up left undone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergedPr {
+    pub number: i64,
+    pub title: String,
+    pub branch: String,
+    pub note: String,
+}
+
 /// An item Harness adds for a pull request: merged, failed checks or a change asked for (queue.rs `add_finishing`).
 pub struct NewFinishing<'a> {
     pub project: &'a str,
@@ -920,6 +936,8 @@ pub struct NewFinishing<'a> {
     pub folder: &'a str,
     /// Set for an item that goes through triage first, as its triager's session; None queues it as written.
     pub triager: Option<&'a str>,
+    /// For a `merged` item, the pull request it cleans up after.
+    pub merged: Option<&'a MergedPr>,
 }
 
 /// Inserts the item at `position`, moving the items there and below down one; returns its id.
@@ -930,16 +948,41 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
         .query_row(
             &format!(
                 "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, overlaps,
-                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, created_at, updated_at)
+                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, merged_prs, created_at, updated_at)
                  VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, 'coder', ?4, 'small', '[]',
-                    ?5, ?6, ?7, ?8, ?9, ?10, {NOW}, {NOW}) RETURNING id"
+                    ?5, ?6, ?7, ?8, ?9, ?10, ?11, {NOW}, {NOW}) RETURNING id"
             ),
-            params![n.project, n.position, n.text, n.model, n.branch, n.worktree, n.kind, n.number, n.folder, n.triager],
+            params![
+                n.project,
+                n.position,
+                n.text,
+                n.model,
+                n.branch,
+                n.worktree,
+                n.kind,
+                n.number,
+                n.folder,
+                n.triager,
+                n.merged.map(|m| serde_json::to_string(&[m]).unwrap_or_default())
+            ],
             |r| r.get(0),
         )
         .map_err(err)?;
     tx.commit().map_err(err)?;
     Ok(id)
+}
+
+/// Sets the text, brief text and pull requests of a `merged` item that has not started; false when it has (or is gone),
+/// so a worker that started in between keeps the item it was given.
+pub fn update_merged_item(conn: &Connection, id: i64, text: &str, prs: &[MergedPr]) -> Result<bool, String> {
+    let prs = serde_json::to_string(prs).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute(
+            &format!("UPDATE queue_items SET text = ?2, description = ?2, merged_prs = ?3, updated_at = {NOW} WHERE id = ?1 AND state = 'queued' AND worker_pane IS NULL"),
+            params![id, text, prs],
+        )
+        .map_err(err)?;
+    Ok(n > 0)
 }
 
 /// Moves an item before `before` (an item of the same project), or to the bottom when None.
