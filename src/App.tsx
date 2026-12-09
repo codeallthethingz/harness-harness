@@ -6236,6 +6236,7 @@ function QueueColumn({
   ahead,
   paused,
   call,
+  added,
   onOpen,
   onDelete,
   onPr,
@@ -6252,6 +6253,8 @@ function QueueColumn({
   ahead: [string, number] | null;
   paused: boolean;
   call: QueueCall;
+  // Bumped once per item the user adds: the list scrolls to the bottom when the new item arrives.
+  added: number;
   onOpen: (id: number, brief?: boolean) => void;
   onDelete: (item: QueueItem) => void;
   onPr: (number: number, cwd: string) => void;
@@ -6261,6 +6264,20 @@ function QueueColumn({
   const dragStart = useRef<{ id: number; y: number } | null>(null);
   const verdicts = useVerdicts();
   const dragged = useRef(false);
+  const listEl = useRef<HTMLElement>(null);
+  const seenAdded = useRef(added);
+  // The list length when an add happened, until the new item arrives and the list has scrolled to it.
+  const pendingLen = useRef<number | null>(null);
+  useEffect(() => {
+    if (seenAdded.current !== added) {
+      seenAdded.current = added;
+      pendingLen.current = items.length;
+    }
+    if (pendingLen.current !== null && items.length > pendingLen.current && listEl.current) {
+      listEl.current.scrollTop = listEl.current.scrollHeight;
+      pendingLen.current = null;
+    }
+  }, [added, items.length]);
   // The pointer during a drag and the frame that scrolls the pane while it is near the top or bottom edge.
   const edge = useRef<{ el: HTMLElement; x: number; y: number; frame: number }>({ el: null!, x: 0, y: 0, frame: 0 });
   useEffect(() => () => cancelAnimationFrame(edge.current.frame), []);
@@ -6349,7 +6366,12 @@ function QueueColumn({
         data-id={item.id}
         data-to={into ? "next" : undefined}
         data-movable={movable || undefined}
-        onClick={() => item.state === "queued" && setHeld(item.id)}
+        onClick={(e) => {
+          if (item.state !== "queued") return;
+          // On the phone a second tap releases; taps on the row's buttons and links do not count.
+          const release = phone && !(e.target as Element).closest("button, a");
+          setHeld((h) => (release && h === item.id ? null : item.id));
+        }}
       >
         {hasWorker(item) ? (
           <div className="queue-meta">
@@ -6456,6 +6478,7 @@ function QueueColumn({
   return (
     <aside
       id="queue"
+      ref={listEl}
       className="queue"
       aria-label={`Queue of ${name}`}
       tabIndex={-1}
@@ -7281,6 +7304,7 @@ export default function App() {
   navNow.current = navOpen;
   // The phone's queue panel, from the right; a history entry like the drawer's, so Back closes it.
   const [queueOpen, setQueueOpen] = useState(false);
+  const [queueAdded, setQueueAdded] = useState(0);
   const queueNow = useRef(queueOpen);
   queueNow.current = queueOpen;
   const entry = useRef(0);
@@ -8496,6 +8520,7 @@ export default function App() {
             ahead={queueAhead}
             paused={queuePaused}
             call={queueCall}
+            added={queueAdded}
             onOpen={(id, brief = false) => {
               selectContext();
               setBriefId(id);
@@ -8514,7 +8539,15 @@ export default function App() {
           name={context.name}
           talk={newItemOpen === "talk"}
           error={queueError}
-          onAdd={(text, images) => (newItemOpen === "talk" ? startConversation(context, text, images) : queueCall("add_queue_item", { project: context.id, text, images }))}
+          onAdd={async (text, images) => {
+            if (newItemOpen === "talk") return startConversation(context, text, images);
+            const ok = await queueCall("add_queue_item", { project: context.id, text, images });
+            if (ok) {
+              if (phoneLayout.matches) openQueue();
+              setQueueAdded((n) => n + 1);
+            }
+            return ok;
+          }}
           onClose={() => setNewItemOpen(null)}
         />
       )}
