@@ -2116,13 +2116,14 @@ const workingOn = (a: Agent) => `Sub-agent ${a.name} is working on this${a.inten
 
 // Queue workers are their own Claude sessions, never in a session's agents: those whose worker runs on `branch`, checked out
 // in a linked working tree of this repository. An item without a branch works in the repository's own folder and never counts.
+// "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the Sub-agents list shows.
 const workersOn = (workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
-  workers.filter((i) => i.state === "working" && i.branch === branch && worktrees.some((w) => w.path !== cwd && w.branch === branch));
+  workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch && worktrees.some((w) => w.path !== cwd && w.branch === branch));
 
 // One line for each sub-agent and queue worker working on a pull request's branch.
 const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string) => [
   ...agentsOn(agents, cwd, worktrees, branch).map(workingOn),
-  ...workersOn(workers, cwd, worktrees, branch).map((i) => `A queue worker is working on this: ${itemTitle(i)}`),
+  ...workersOn(workers, cwd, worktrees, branch).map((i) => `A queue worker is working on this: ${itemTitle(i)}${i.step ? ` (${i.step})` : ""}`),
 ];
 
 // Each repository's working trees as the open session panel last polled them, so the pull request
@@ -3002,7 +3003,7 @@ function SessionPanel({
             {/* Queue workers, from Harness's own record of each item's pane and transcript. */}
             {workers.map((w) => (
               <li key={`worker-${w.id}`} className="agent-row">
-                <AgentLine name={w.label} working selected={openWorker === w.id} onSelect={() => onWorker?.(w.id)} />
+                <AgentLine name={w.label} intent={w.step ?? undefined} working selected={openWorker === w.id} onSelect={() => onWorker?.(w.id)} />
                 {w.worker_pane && (
                   <button
                     className="remove"
@@ -5776,7 +5777,7 @@ type QueueItem = {
   note: string | null;
   error: string | null;
   updated_at: string;
-  // While triaging, what the triager is doing.
+  // While triaging, what the triager is doing; while a worker or conversation runs, its newest tool call.
   step: string | null;
   worker_pane: string | null;
   worker_session_id: string | null;
