@@ -6197,6 +6197,12 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
     return () => void (live = false);
   }, [item.id, item.updated_at]);
   const overlaps = items.filter((i) => item.overlaps.includes(i.id));
+  const send = async () => {
+    if (!note.trim() || sending) return;
+    setSending(true);
+    if (await call("revise_queue_item", { id: item.id, note: note.trim() })) setNote("");
+    setSending(false);
+  };
 
   return (
     <div className="brief">
@@ -6217,11 +6223,7 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
             </button>
             <button
               disabled={!note.trim() || sending}
-              onClick={async () => {
-                setSending(true);
-                if (await call("revise_queue_item", { id: item.id, note: note.trim() })) setNote("");
-                setSending(false);
-              }}
+              onClick={send}
             >
               {sending ? "Sending…" : "Send"}
             </button>
@@ -6236,6 +6238,19 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
         <button className="close" onClick={onDelete}>Delete</button>
       </div>
+      {item.state === "hold" && (
+        <div className="brief-change">
+          <label htmlFor="brief-note">What should change?</label>
+          <textarea id="brief-note" value={note} autoFocus readOnly={sending} onChange={(e) => setNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                send();
+              }
+            }}
+          />
+        </div>
+      )}
       <h3>{item.added_by ? "What a conversation added" : "What you asked for"}</h3>
       {item.added_by && <p className="muted">Added without asking you, by the conversation “{item.added_by}”.</p>}
       {item.text && <p className="brief-text">{item.text}</p>}
@@ -6276,12 +6291,6 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
             </>
           )}
         </>
-      )}
-      {item.state === "hold" && (
-        <div className="brief-change">
-          <label htmlFor="brief-note">What should change?</label>
-          <textarea id="brief-note" value={note} autoFocus readOnly={sending} onChange={(e) => setNote(e.target.value)} />
-        </div>
       )}
       {error && (
         <p className="error" role="alert">
