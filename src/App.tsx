@@ -619,7 +619,7 @@ function PrImage({ cwd, src, alt }: { cwd: string; src?: string; alt?: string })
     entry.image.then((url) => live && setShown({ url }), (e) => live && setShown({ error: String(e) }));
     return () => void (live = false);
   }, [cwd, src, key]);
-  if (shown.url) return <img src={shown.url} alt={alt} loading="lazy" />;
+  if (shown.url) return <ZoomImage src={shown.url} alt={alt} loading="lazy" />;
   if (!shown.error) return <>{alt}</>;
   return (
     <>
@@ -661,7 +661,7 @@ function AttachmentImage({ name }: { name: string }) {
     image.then((url) => live && setShown({ url }), (e) => live && setShown({ error: String(e) }));
     return () => void (live = false);
   }, [name]);
-  if (shown.url) return <img className="log-image" src={shown.url} alt="Sent image" />;
+  if (shown.url) return <ZoomImage className="log-image" src={shown.url} alt="Sent image" />;
   return <span className="muted">{shown.error ? `Image not shown: ${shown.error}` : "Image"}</span>;
 }
 
@@ -920,6 +920,30 @@ function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   };
 }
 
+// An image that opens full-window on click; a click outside it, the X or Escape closes it.
+function ZoomImage({ src, alt, className, loading }: { src: string; alt?: string; className?: string; loading?: "lazy" }) {
+  const [open, setOpen] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (open) dialog.current?.showModal();
+  }, [open]);
+  return (
+    <>
+      <button type="button" className="zoom-open" aria-label="Show image full size" onClick={() => setOpen(true)}>
+        <img className={className} src={src} alt={alt} loading={loading} />
+      </button>
+      {open && (
+        <dialog ref={dialog} className="zoom" aria-label={alt} onClose={() => setOpen(false)} onClick={(e) => e.target === e.currentTarget && dialog.current?.close()}>
+          <img src={src} alt={alt} onClick={(e) => e.stopPropagation()} />
+          <button type="button" className="zoom-close" aria-label="Close" onClick={() => dialog.current?.close()}>
+            ×
+          </button>
+        </dialog>
+      )}
+    </>
+  );
+}
+
 // The images added to a message, above its field; AddImageButton adds them.
 function ImageField({ state, disabled }: { state: ReturnType<typeof useImages>; disabled?: boolean }) {
   if (!state.images.length && !state.note) return null;
@@ -927,7 +951,7 @@ function ImageField({ state, disabled }: { state: ReturnType<typeof useImages>; 
     <div className="images">
       {state.images.map((i, n) => (
         <div key={i.id} className="image">
-          {i.url && !i.error ? <img src={i.url} alt={`Image ${n + 1}: ${i.name}`} /> : <span className="image-empty" role="img" aria-label={`Image ${n + 1}: ${i.name}`} />}
+          {i.url && !i.error ? <ZoomImage src={i.url} alt={`Image ${n + 1}: ${i.name}`} /> : <span className="image-empty" role="img" aria-label={`Image ${n + 1}: ${i.name}`} />}
           <span className={i.error ? "error" : "muted"} role={i.error ? "alert" : undefined}>
             {i.error ? `Not added: ${i.error}` : i.path ? "Ready" : "Uploading…"}
           </span>
@@ -6223,7 +6247,7 @@ function QueueImage({ path, n }: { path: string; n: number }) {
     invoke<string>("queue_image", { path }).then((url) => live && setShown({ url }), (e) => live && setShown({ error: String(e) }));
     return () => void (live = false);
   }, [path]);
-  if (shown.url) return <img src={shown.url} alt={`Image ${n}`} />;
+  if (shown.url) return <ZoomImage src={shown.url} alt={`Image ${n}`} />;
   return <p className={shown.error ? "error" : "muted"}>{shown.error ? `Image ${n} not shown: ${shown.error}` : `Loading image ${n}…`}</p>;
 }
 
