@@ -2367,11 +2367,6 @@ li.muted,
   overflow-wrap: anywhere;
 }
 
-.judged .queue-state,
-.queue-state.judged {
-  color: var(--warn);
-}
-
 .queue-ahead {
   margin: 0;
   padding: 6px 12px;

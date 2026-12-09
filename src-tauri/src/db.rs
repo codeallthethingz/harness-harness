@@ -154,6 +154,8 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE queue_items ADD COLUMN verdict_reason TEXT;",
     // The conversation that added an item without the user (`harness queue cleanup`, main.rs), by its first line.
     "ALTER TABLE queue_items ADD COLUMN added_by TEXT;",
+    // Judge items that cannot merge by themselves are deleted now; drop those left from before (their brief files stay).
+    "DELETE FROM queue_items WHERE state = 'judged';",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -457,8 +459,8 @@ pub struct QueueItem {
     pub position: i64,
     /// `triaging`, `queued`, `hold` (changes being written), `failed` (the triager failed; `error` says why),
     /// `working` (a worker has it), `checks` (its pull request is open and its worker kept while the checks run),
-    /// `merging` (a judge said yes: Harness merges its pull request once the checks pass), `judged` (a judge said no, or
-    /// the merge was refused; `error` says why), `work_failed` (its worker failed to start or died twice; `error` says why) or
+    /// `merging` (a judge said yes: Harness merges its pull request once the checks pass; a judge's no, or a merge
+    /// that cannot happen, deletes the item), `work_failed` (its worker failed to start or died twice; `error` says why) or
     /// `stopped` (the user ended its worker), or `proposed` (a conversation proposed it; nothing happens until the user
     /// adds or discards it).
     pub state: String,
@@ -851,25 +853,17 @@ pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> 
     .map_err(err)
 }
 
-/// A judge's report on a working judge item: `yes` waits to merge the head `head` it read (kept in `checks_head`),
-/// anything else is left for the user.
-pub fn judge(conn: &Connection, id: i64, yes: bool, reason: &str, head: &str) -> Result<(), String> {
+/// A judge's yes on a working judge item: it waits to merge the head `head` it read (kept in `checks_head`).
+pub fn judge(conn: &Connection, id: i64, reason: &str, head: &str) -> Result<(), String> {
     conn.execute(
         &format!(
-            "UPDATE queue_items SET state = CASE WHEN ?2 THEN 'merging' ELSE 'judged' END, verdict = CASE WHEN ?2 THEN 'yes' ELSE 'no' END,
-                verdict_reason = ?3, checks_head = ?4, worker_pane = NULL, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'working'"
+            "UPDATE queue_items SET state = 'merging', verdict = 'yes',
+                verdict_reason = ?2, checks_head = ?3, worker_pane = NULL, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'working'"
         ),
-        params![id, yes, reason, head],
+        params![id, reason, head],
     )
     .map(|_| ())
     .map_err(err)
-}
-
-/// A merge a judge said yes to did not happen, for `why`: the item stays for the user.
-pub fn refuse_merge(conn: &Connection, id: i64, why: &str) -> Result<(), String> {
-    conn.execute(&format!("UPDATE queue_items SET state = 'judged', error = ?2, updated_at = {NOW} WHERE id = ?1 AND state = 'merging'"), params![id, why])
-        .map(|_| ())
-        .map_err(err)
 }
 
 /// An item Harness adds for a pull request: merged, failed checks or a change asked for (queue.rs `add_finishing`).

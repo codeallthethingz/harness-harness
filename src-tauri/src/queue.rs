@@ -833,7 +833,13 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
     if item.kind.as_deref() == Some("judge") {
         let _ = tmux::kill_pane(&pane);
         let (yes, reason, head) = judge_report(&report);
-        with_db(&db, |c| db::judge(c, item.id, yes, &reason, &head))?;
+        if yes {
+            with_db(&db, |c| db::judge(c, item.id, &reason, &head))?;
+        } else {
+            // The pull request stays open for the user in the pull request list.
+            with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+            remove_brief(app, item.id);
+        }
         return Ok(());
     }
     let done = report.lines().next().is_some_and(|l| l.trim() == "done");
@@ -916,7 +922,8 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
 
 /// A judge item that said yes: once the pull request's checks pass, turns on GitHub's auto-merge for the head the judge
 /// read, or, where the repository does not allow auto-merge, merges it then. Leaves the queue once the pull request is
-/// no longer open; new commits since the verdict, failed checks or a refused merge leave it for the user.
+/// no longer open, or on new commits since the verdict, failed checks or a refused merge, which leave the pull request
+/// for the user.
 fn merge_when_ready(app: &AppHandle, item: &QueueItem) -> Result<(), String> {
     {
         let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -925,20 +932,19 @@ fn merge_when_ready(app: &AppHandle, item: &QueueItem) -> Result<(), String> {
         }
         checked.insert(item.id, Instant::now());
     }
-    let (Some(number), Some(folder), Some(judged)) = (item.pr_number, item.pr_folder.as_deref(), item.checks_head.as_deref()) else { return Ok(()) };
+    let (Some(number), Some(folder), Some(read)) = (item.pr_number, item.pr_folder.as_deref(), item.checks_head.as_deref()) else { return Ok(()) };
     let (cwd, n) = (Path::new(folder), number.to_string());
     let out = crate::git::run("gh", cwd, &["pr", "view", &n, "--json", "state,title,headRefName,headRefOid,statusCheckRollup,autoMergeRequest"])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let db = app.state::<Db>();
-    let refuse = |why: &str| with_db(&db, |c| db::refuse_merge(c, item.id, why));
-    if pr["state"] != "OPEN" {
+    let leave = || {
         with_db(&db, |c| db::delete_queue_item(c, item.id))?;
         remove_brief(app, item.id);
         CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
-        return Ok(());
-    }
-    if pr["headRefOid"] != judged {
-        return refuse("The branch has new commits since the judge read it; merge it yourself.");
+        Ok(())
+    };
+    if pr["state"] != "OPEN" || pr["headRefOid"] != read {
+        return leave();
     }
     if !pr["autoMergeRequest"].is_null() {
         return Ok(());
@@ -946,14 +952,14 @@ fn merge_when_ready(app: &AppHandle, item: &QueueItem) -> Result<(), String> {
     let checks = crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"]);
     match checks["state"].as_str() {
         Some("passed" | "none") => {}
-        Some("failed") => return refuse("Its checks failed."),
+        Some("failed") => return leave(),
         _ => return Ok(()),
     }
-    let Ok(number32) = u32::try_from(number) else { return refuse("Its number is out of range.") };
-    match crate::git::enable_auto_merge(cwd, number32, judged) {
+    let Ok(number32) = u32::try_from(number) else { return leave() };
+    match crate::git::enable_auto_merge(cwd, number32, read) {
         Ok(()) => Ok(()),
         // GraphQL: "Auto merge is not allowed for this repository". The checks have passed, so merge now.
-        Err(e) if e.to_lowercase().contains("auto") && e.to_lowercase().contains("not allowed") => match crate::git::merge_pull_request(cwd, number32, judged) {
+        Err(e) if e.to_lowercase().contains("auto") && e.to_lowercase().contains("not allowed") => match crate::git::merge_pull_request(cwd, number32, read) {
             Ok(v) => {
                 let (title, branch) = (pr["title"].as_str().unwrap_or_default(), pr["headRefName"].as_str().unwrap_or_default());
                 add_finishing(app, folder, "merged", number, title, branch, v["note"].as_str().unwrap_or_default())?;
@@ -962,9 +968,9 @@ fn merge_when_ready(app: &AppHandle, item: &QueueItem) -> Result<(), String> {
                 remove_brief(app, item.id);
                 Ok(())
             }
-            Err(e) => refuse(&e),
+            Err(_) => leave(),
         },
-        Err(e) => refuse(&e),
+        Err(_) => leave(),
     }
 }
 
