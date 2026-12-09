@@ -2508,7 +2508,7 @@ function ColdWarning({ cold, answer }: { cold: Cold; answer: (send: boolean) => 
         <button type="button" className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button type="button" className="close" onClick={() => ((send.current = true), dialog.current?.close())}>
+        <button type="button" className="close" data-primary onClick={() => ((send.current = true), dialog.current?.close())}>
           Send anyway
         </button>
       </div>
@@ -2580,7 +2580,7 @@ function SecretPaste({ request, onDone }: { request: SecretRequest; onDone: (sen
       </p>
       <form className="settings-row accounts-form" onSubmit={save}>
         <input ref={value} type="password" aria-label="Secret" placeholder="Paste the secret" autoComplete="off" spellCheck={false} autoFocus />
-        <button className="close" type="submit" disabled={busy}>
+        <button className="close" type="submit" disabled={busy} data-primary>
           Save
         </button>
         <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
@@ -2599,7 +2599,7 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
       <h2 id="secret-saved-title">Secret sent to the Mac</h2>
       <p>Now clear it from this phone's clipboard: copy some other text, so the secret is not pasted somewhere by mistake.</p>
       <div className="settings-row settings-actions">
-        <button type="button" className="close" onClick={() => dialog.current?.close()}>
+        <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
           OK
         </button>
       </div>
@@ -3359,7 +3359,7 @@ function ConnectDialog({
         </ul>
       )}
       {error && <p className="error">{error}</p>}
-      <button className="close" onClick={() => dialog.current?.close()}>
+      <button className="close" data-primary onClick={() => dialog.current?.close()}>
         Close
       </button>
     </dialog>
@@ -3533,7 +3533,7 @@ function RepoDialog({ onAdd, onClose }: { onAdd: (repo: string) => Promise<strin
           <button type="button" className="close" disabled={cloning} onClick={() => dialog.current?.close()}>
             Cancel
           </button>
-          <button className="close" disabled={!repo.trim() || cloning}>
+          <button className="close" disabled={!repo.trim() || cloning} data-primary>
             {cloning ? "Cloning…" : "Add"}
           </button>
         </div>
@@ -3857,7 +3857,7 @@ function CloudDialog({
           <button type="button" className="close" disabled={starting} onClick={() => dialog.current?.close()}>
             Cancel
           </button>
-          <button className="close" disabled={!text.trim() || starting}>
+          <button className="close" disabled={!text.trim() || starting} data-primary>
             {starting ? "Starting…" : "Start"}
           </button>
         </div>
@@ -3949,12 +3949,6 @@ function SettingsForm<T>({
       className="connect settings"
       aria-labelledby={titleId}
       onClose={onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-          e.preventDefault();
-          submit();
-        }
-      }}
     >
       <h2 id={titleId}>{title}</h2>
       {children(values, setValues)}
@@ -3964,7 +3958,7 @@ function SettingsForm<T>({
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button className="close" disabled={!values} onClick={submit}>
+        <button className="close" disabled={!values} data-primary onClick={submit}>
           Save
         </button>
       </div>
@@ -4686,7 +4680,7 @@ function PhoneWelcome() {
                 Install
               </button>
             )}
-            <button type="button" className="close" onClick={next}>
+            <button type="button" className="close" data-primary onClick={next}>
               {skipNotify ? "Done" : "Next"}
             </button>
           </>
@@ -4696,7 +4690,7 @@ function PhoneWelcome() {
             <button type="button" className="close" onClick={() => setStep("home")}>
               Back
             </button>
-            <button type="button" className="close" onClick={() => dialog.current?.close()}>
+            <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
               Done
             </button>
           </>
@@ -4706,13 +4700,13 @@ function PhoneWelcome() {
             <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
               Not now
             </button>
-            <button type="button" className="close" disabled={busy} onClick={turnOn}>
+            <button type="button" className="close" disabled={busy} data-primary onClick={turnOn}>
               Turn on notifications
             </button>
           </>
         )}
         {step === "notify" && push === "blocked" && (
-          <button type="button" className="close" onClick={() => dialog.current?.close()}>
+          <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
             Done
           </button>
         )}
@@ -4952,7 +4946,7 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
         <p className="muted">Loading release notes…</p>
       )}
       <div className="settings-row settings-actions">
-        <button className="close" onClick={() => dialog.current?.close()}>
+        <button className="close" data-primary onClick={() => dialog.current?.close()}>
           Close
         </button>
       </div>
@@ -5093,7 +5087,7 @@ function StatusDialog({ warnings, onClose }: { warnings: Warning[] | string | un
         ))
       )}
       <div className="settings-row settings-actions">
-        <button className="close" onClick={() => dialog.current?.close()}>
+        <button className="close" data-primary onClick={() => dialog.current?.close()}>
           Close
         </button>
       </div>
@@ -5239,7 +5233,7 @@ function PairPhoneDialog({ onClose }: { onClose: () => void }) {
       <p>Use Harness from your phone. Both need Tailscale on, signed in to the same network.</p>
       {status && !status.on && (
         <div className="pair-main">
-          <button className="primary" onClick={() => run(invoke<RemoteStatus>("set_remote_access", { on: true }))}>
+          <button className="primary" data-primary onClick={() => run(invoke<RemoteStatus>("set_remote_access", { on: true }))}>
             Turn on phone access
           </button>
         </div>
@@ -5336,7 +5330,7 @@ function PairPhoneDialog({ onClose }: { onClose: () => void }) {
         )}
       </div>
       <div className="settings-row settings-actions">
-        <button className="close" onClick={() => dialog.current?.close()}>
+        <button className="close" data-primary onClick={() => dialog.current?.close()}>
           Close
         </button>
       </div>
@@ -5654,12 +5648,6 @@ function RequestDialog({
       className="connect settings request"
       aria-labelledby="request-title"
       onClose={onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-          e.preventDefault();
-          send();
-        }
-      }}
     >
       <h2 id="request-title">{label}</h2>
       <textarea aria-labelledby="request-title" value={text} onChange={(e) => setText(e.target.value)} />
@@ -5668,7 +5656,7 @@ function RequestDialog({
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button className="close" disabled={!instruction || sending} onClick={send}>
+        <button className="close" disabled={!instruction || sending} data-primary onClick={send}>
           {sending ? "Sending…" : "Send to Orchestrator"}
         </button>
       </div>
@@ -5883,12 +5871,6 @@ function AskDialog({
       aria-labelledby="ask-title"
       aria-describedby="ask-note"
       onClose={onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-          e.preventDefault();
-          send();
-        }
-      }}
     >
       <h2 id="ask-title">{a.title}</h2>
       <p id="ask-note" className="muted">
@@ -5938,7 +5920,7 @@ function AskDialog({
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button className="close" disabled={!canSend || sending} onClick={send}>
+        <button className="close" disabled={!canSend || sending} data-primary onClick={send}>
           {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
         </button>
       </div>
@@ -5995,7 +5977,7 @@ function DeleteDialog({ project, onDelete, onClose }: { project: Project; onDele
         <button type="button" className="close" disabled={deleting} onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button type="button" className="close" disabled={deleting} onClick={remove}>
+        <button type="button" className="close" disabled={deleting} data-primary onClick={remove}>
           {deleting ? "Deleting…" : "Delete project"}
         </button>
       </div>
@@ -6036,7 +6018,7 @@ function ArchiveDialog({ project, onArchive, onClose }: { project: Project; onAr
         <button type="button" className="close" disabled={archiving} onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button type="button" className="close" disabled={archiving} onClick={archive}>
+        <button type="button" className="close" disabled={archiving} data-primary onClick={archive}>
           {archiving ? "Archiving…" : "Archive"}
         </button>
       </div>
@@ -6068,6 +6050,7 @@ function MakeOrchestratorDialog({ name, onConfirm, onClose }: { name: string; on
           type="button"
           className="close"
           disabled={busy}
+          data-primary
           onClick={async () => {
             setBusy(true);
             await onConfirm();
