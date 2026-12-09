@@ -107,37 +107,52 @@ changes and no commits that are not in the pull request. Never use `--force` on 
 3. Delete the branch locally (`git branch -D {branch}`) and on the remote (`git push origin --delete {branch}`) if they still exist. First \
 compare the branch tip with the pull request's `headRefOid`; if the branch has commits that are not in the pull request, leave it and say so.\n\
 4. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\
-5. Bring your other open pull requests in this repository up to date (`gh pr list --author @me`): in each one's working tree (add one under \
-`~/harness-harness/worktrees/` if it has none), `git fetch origin`, `git merge origin/<default branch>`, run the project's checks, and push. \
-Merge, never rebase, never force push. Skip one whose branch a queue worker is working on (its working tree has uncommitted changes). If a \
-merge has conflicts you cannot resolve keeping both sides' behaviour, abort it and list it in your report.\n\
-6. Read the project's instructions (CLAUDE.md and AGENTS.md in the main checkout). If they say to release after a merge, do it as they say \
+5. Read the project's instructions (CLAUDE.md and AGENTS.md in the main checkout). If they say to release after a merge, do it as they say \
 (choose the version, tag the default branch, push the tag), then watch the release run to its end with `gh run watch` and give its result \
 in your report. If they say nothing about releases, skip this step.\n\n\
-Report `done` with no number, listing what each step did, which pull requests were updated and which had conflicts.\n"
+Report `done` with no number, listing what each step did.\n"
+    )
+}
+
+/// How a worker on an open pull request's branch gets a working tree of its own: detached, because git checks a branch out
+/// in only one tree and another tree (the user's, running the app) may have it.
+fn detached(branch: &str) -> String {
+    format!(
+        "The branch `{branch}` is on GitHub already: instead of creating it, `git fetch origin {branch}`, then \
+`git worktree add --detach <working tree> origin/{branch}`. Work only in that working tree, never in another one that has the branch \
+checked out. Once the push succeeds, remove it with `git worktree remove <working tree>`."
     )
 }
 
 /// What the item's worker does to fix the failed checks `failing` on pull request `number`.
 fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String {
     format!(
-        "## Files\n\n## Approach\nThe checks of pull request #{number} ({title}) failed: {failing}. The branch `{branch}` is on GitHub already: \
-instead of creating it, `git fetch origin {branch}` and `git worktree add <working tree> {branch}`. If `git worktree list` shows the branch \
-in another working tree, work there instead.\n\n\
-Read the failed runs with `gh pr checks {number}`, then `gh run view <run id> --log-failed`, find the cause, fix it on the branch, run the \
-check locally, and push. If the pull request did not cause the failure (a flaky run, an outage, or a failure also on the default branch), \
+        "## Files\n\n## Approach\nThe checks of pull request #{number} ({title}) failed: {failing}. {}\n\n\
+Read the failed runs with `gh pr checks {number}`, then `gh run view <run id> --log-failed`, find the cause, fix it, run the \
+check locally, commit, and push with `git push origin HEAD:{branch}`. If the pull request did not cause the failure (a flaky run, an outage, or a failure also on the default branch), \
 change no code: re-run it once with `gh run rerun <run id> --failed` and say so in the report. Never weaken or skip a check. Open no new \
-pull request; report `done` with #{number}.\n"
+pull request; report `done` with #{number}.\n",
+        detached(branch)
+    )
+}
+
+/// What the item's worker does to resolve the conflicts of pull request `number` with its base branch `base`.
+fn conflict_brief(number: i64, title: &str, branch: &str, base: &str) -> String {
+    format!(
+        "## Files\n\n## Approach\nPull request #{number} ({title}) conflicts with its base branch `{base}`. {}\n\n\
+`git fetch origin`, then `git merge origin/{base}`. Resolve each conflict keeping the behaviour of both sides, run the \
+project's checks, commit the merge and push with `git push origin HEAD:{branch}`. Merge only: never rebase, never force push. Open no new pull request; report `done` with \
+#{number}.\n",
+        detached(branch)
     )
 }
 
 /// What the item's worker does to make the change `instruction` on pull request `number`.
 fn change_brief(number: i64, title: &str, branch: &str, instruction: &str) -> String {
     format!(
-        "## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\nThe branch `{branch}` is on GitHub already: instead of \
-creating it, `git fetch origin {branch}` and `git worktree add <working tree> {branch}`. If `git worktree list` shows the branch in another \
-working tree, work there instead. To resolve conflicts, merge the default branch into it; never rebase or force push. Run the project's \
-checks and push. Open no new pull request; report `done` with #{number}.\n"
+        "## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\n{} To resolve conflicts, merge the default branch in; never rebase or force push. Run the project's \
+checks, commit, and push with `git push origin HEAD:{branch}`. Open no new pull request; report `done` with #{number}.\n",
+        detached(branch)
     )
 }
 
@@ -174,27 +189,25 @@ fn judge_report(report: &str) -> (bool, String, String) {
 
 /// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there (a
 /// `change` goes through triage there first, which holds back the items below it: see `to_start`):
-/// `kind` is `merged` (clean up and release), `checks` (fix its failed checks, `note` naming them) or `change` (make the
+/// `kind` is `merged` (clean up and release), `checks` (fix its failed checks, `note` naming them), `conflict` (merge
+/// its base branch `note` in and resolve the conflicts), `change` (make the
 /// change `note` asks for) or `judge` (decide whether it may merge without the user); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
-/// project's, when an item for the same pull request and event exists, or, for checks, when any item has the pull
-/// request (a worker kept for it gets the failure from `check_pr`). Every `change` is added.
+/// project's, when an item for the same pull request and event exists, or, for checks and conflicts, when any item has the pull
+/// request or its branch (a worker kept for it gets a checks failure from `check_pr`). Every `change` is added.
 pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
     let db = app.state::<Db>();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
+    // Named for the pull request, not the branch: `worktrees/<repo>/<branch>` may be the user's own tree with the branch checked out.
+    let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(format!("pr-{number}-{kind}")).to_string_lossy().into_owned();
     let (text, md, model, worktree) = match kind {
         "merged" => (format!("Clean up after merged pull request #{number}: {title}"), merged_brief(folder, number, title, branch, note), "sonnet", None),
-        "checks" => {
-            let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
-            // Opus, not sonnet: the cause of a failed check is not known yet.
-            (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree))
-        }
-        "change" => {
-            let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
-            (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus", Some(worktree))
-        }
+        // Opus, not sonnet: the cause of a failed check is not known yet.
+        "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree)),
+        // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
+        "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus", Some(worktree)),
+        "change" => (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus", Some(worktree)),
         // Fable, not triaged: a wrong yes merges unreviewed code.
         "judge" => (format!("Judge whether pull request #{number} may merge by itself: {title}"), judge_brief(number, title), "fable", None),
         _ => return Err(format!("No item is added for {kind}.")),
@@ -206,8 +219,8 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
         let items = db::queue_items(c, &project.id)?;
         let same_pr = |i: &&QueueItem| i.pr_number == Some(number) && i.pr_folder.as_deref() == Some(folder);
         let taken = kind != "change"
-            && (items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || kind == "checks")
-                || (kind == "checks" && items.iter().any(|i| i.branch.as_deref() == Some(branch))));
+            && (items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || matches!(kind, "checks" | "conflict"))
+                || (matches!(kind, "checks" | "conflict") && items.iter().any(|i| i.branch.as_deref() == Some(branch))));
         if taken {
             return Ok(None);
         }
@@ -234,6 +247,15 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             Some(session) => crate::start_triager(app, id, session)?,
             None => nudge(),
         }
+    }
+    Ok(())
+}
+
+/// A `conflict` item for each pull request in `conflicts`, as a merge's clean-up returns them (see `git::update_open`).
+fn add_conflicts(app: &AppHandle, folder: &str, conflicts: &Value) -> Result<(), String> {
+    for c in conflicts.as_array().map_or(&[][..], |v| v) {
+        let s = |k: &str| c[k].as_str().unwrap_or_default();
+        add_finishing(app, folder, "conflict", c["number"].as_i64().unwrap_or_default(), s("title"), s("headRefName"), s("baseRefName"))?;
     }
     Ok(())
 }
@@ -662,30 +684,23 @@ fn night_runs(app: &AppHandle, projects: &[db::Project], items: &[QueueItem]) ->
 
 /// Which queued items start now, given every item (each project's in queue order), the projects in the order of the
 /// left-hand list, and the limit on workers. Only the first project with waiting items starts any: spare places do
-/// not pass to a lower project. Within it, items start top to bottom, skipping one that touches the same files as a
-/// running or starting item, and one that is not `ready` (held, or newly briefed), and stopping at an item still in
-/// triage. Also returns that first project and its count of waiting items.
+/// not pass to a lower project. Within it, items go strictly in the user's order: only its top item may start, once it
+/// runs now, is `ready` (not held, nor newly briefed) and touches no file a running item does. Any item, whatever its
+/// state, stops every item below it until it leaves the queue. Also returns that first project and its count of
+/// waiting items.
 /// `tonight` lists the projects whose night run is on, where tonight items count as queued for now.
 /// shortcut: workers kept while their checks run (`checks`) take no place, so more panes than the limit may be open;
 /// count them if memory runs short.
 pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize, tonight: &[String], ready: &dyn Fn(i64) -> bool) -> (Vec<i64>, Option<(String, usize)>) {
-    let mut busy: Vec<&QueueItem> = items.iter().filter(|i| i.state == "working").collect();
+    let busy: Vec<&QueueItem> = items.iter().filter(|i| i.state == "working").collect();
     let Some(first) = projects.iter().find(|p| items.iter().any(|i| &i.project_id == *p && waiting(i, tonight))) else {
         return (Vec::new(), None);
     };
     let count = items.iter().filter(|i| &i.project_id == first && waiting(i, tonight)).count();
-    let mut start = Vec::new();
-    // An item still in triage stops the items below it, so a follow-up put at the top is the next to start.
-    for i in items.iter().filter(|i| &i.project_id == first).take_while(|i| i.state != "triaging").filter(|i| runs_now(i, tonight)) {
-        if busy.len() >= limit {
-            break;
-        }
-        if ready(i.id) && !busy.iter().any(|b| b.overlaps.contains(&i.id) || i.overlaps.contains(&b.id)) {
-            start.push(i.id);
-            busy.push(i);
-        }
-    }
-    (start, Some((first.clone(), count)))
+    // A conversation, and an item it proposed that the user has not added yet, take no place in the order.
+    let top = items.iter().find(|i| &i.project_id == first && !matches!(i.state.as_str(), "talking" | "proposed"));
+    let start = top.filter(|i| runs_now(i, tonight) && busy.len() < limit && ready(i.id) && !busy.iter().any(|b| b.overlaps.contains(&i.id) || i.overlaps.contains(&b.id)));
+    (start.map(|i| i.id).into_iter().collect(), Some((first.clone(), count)))
 }
 
 /// For project `project`'s column: the project ahead of it whose queue must empty first, with its count of waiting
@@ -942,6 +957,7 @@ fn merge_when_ready(app: &AppHandle, item: &QueueItem) -> Result<(), String> {
             Ok(v) => {
                 let (title, branch) = (pr["title"].as_str().unwrap_or_default(), pr["headRefName"].as_str().unwrap_or_default());
                 add_finishing(app, folder, "merged", number, title, branch, v["note"].as_str().unwrap_or_default())?;
+                add_conflicts(app, folder, &v["conflicts"])?;
                 with_db(&db, |c| db::delete_queue_item(c, item.id))?;
                 remove_brief(app, item.id);
                 Ok(())
@@ -1260,17 +1276,19 @@ mod tests {
     fn starts_only_the_first_waiting_project_top_to_bottom() {
         let projects = vec!["a".to_string(), "b".to_string()];
         let items = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
-        // Spare places do not pass down to b.
-        assert_eq!(to_start(&projects, &items, 5, &[], &|_| true), (vec![1, 2], Some(("a".into(), 2))));
+        // One item at a time, and spare places do not pass down to b.
+        assert_eq!(to_start(&projects, &items, 5, &[], &|_| true), (vec![1], Some(("a".into(), 2))));
         assert_eq!(to_start(&projects, &items, 1, &[], &|_| true), (vec![1], Some(("a".into(), 2))));
     }
 
     #[test]
-    fn running_workers_take_places_and_block_overlapping_items() {
+    fn running_workers_take_places_and_an_item_waits_for_the_ones_above_it() {
         let projects = vec!["a".to_string()];
-        let items = vec![item(1, "a", "working", "now", &[]), item(2, "a", "queued", "now", &[1]), item(3, "a", "queued", "now", &[]), item(4, "a", "queued", "now", &[3])];
-        assert_eq!(to_start(&projects, &items, 3, &[], &|_| true).0, vec![3]);
+        let items = vec![item(1, "b", "working", "now", &[]), item(2, "a", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &items, 2, &[], &|_| true).0, vec![2]);
         assert_eq!(to_start(&projects, &items, 1, &[], &|_| true).0, Vec::<i64>::new());
+        let below = vec![item(1, "a", "working", "now", &[]), item(2, "a", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &below, 4, &[], &|_| true).0, Vec::<i64>::new());
     }
 
     #[test]
@@ -1295,7 +1313,7 @@ mod tests {
         // A waiting item still counts as waiting, so lower projects do not start in its place.
         let projects = vec!["a".to_string(), "b".to_string()];
         let items = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(4, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &items, 4, &[], &|id| ready(id, &none, &waits, now)), (vec![2], Some(("a".into(), 2))));
+        assert_eq!(to_start(&projects, &items, 4, &[], &|id| ready(id, &none, &waits, now)), (vec![], Some(("a".into(), 2))));
     }
 
     #[test]
@@ -1311,12 +1329,23 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_top_item_stops_every_item_below_it() {
+        let projects = vec!["a".to_string()];
+        let overlap = vec![item(9, "b", "working", "now", &[]), item(1, "a", "queued", "now", &[9]), item(2, "a", "queued", "now", &[]), item(3, "a", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &overlap, 4, &[], &|_| true).0, Vec::<i64>::new());
+        let tonight = vec![item(1, "a", "queued", "tonight", &[]), item(2, "a", "queued", "now", &[]), item(3, "a", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &tonight, 4, &[], &|_| true).0, Vec::<i64>::new());
+        // Once the top item is done it leaves the queue, and the next one starts.
+        assert_eq!(to_start(&projects, &tonight[1..], 4, &[], &|_| true).0, vec![2]);
+    }
+
+    #[test]
     fn a_proposed_item_neither_starts_nor_counts_nor_holds_lower_items() {
         let projects = vec!["a".to_string(), "b".to_string()];
         let only = vec![item(1, "a", "proposed", "now", &[]), item(2, "b", "queued", "now", &[])];
         assert_eq!(to_start(&projects, &only, 4, &[], &|_| true), (vec![2], Some(("b".into(), 1))));
         let above = vec![item(1, "a", "proposed", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "a", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &above, 2, &[], &|_| true), (vec![2, 3], Some(("a".into(), 2))));
+        assert_eq!(to_start(&projects, &above, 2, &[], &|_| true), (vec![2], Some(("a".into(), 2))));
     }
 
     #[test]

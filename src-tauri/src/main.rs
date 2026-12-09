@@ -930,9 +930,16 @@ async fn disable_auto_merge(cwd: String, number: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn clean_up_merged(db: State<'_, Db>, cwd: String, number: u32) -> Result<Option<String>, String> {
+async fn clean_up_merged(db: State<'_, Db>, cwd: String, number: u32) -> Result<Option<serde_json::Value>, String> {
     let folders = all_folders(&db);
-    tauri::async_runtime::spawn_blocking(move || git::clean_up_merged(Path::new(&cwd), number).map(|n| n.map(|n| swept(&n, &folders))))
+    tauri::async_runtime::spawn_blocking(move || {
+        git::clean_up_merged(Path::new(&cwd), number).map(|r| {
+            r.map(|mut r| {
+                r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
+                r
+            })
+        })
+    })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1137,6 +1144,12 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Answers the AskUserQuestion showing in a teammate's own tmux pane (`%<number>`); see `tmux::answer`.
+#[tauri::command]
+async fn answer_question(pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || tmux::answer(&pane, &answers)).await.map_err(|e| e.to_string())?
 }
 
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
@@ -1662,6 +1675,7 @@ fn main() {
             send_to_pane,
             save_attachment,
             pane_prompting,
+            answer_question,
             end_teammate,
             open_terminal,
             write_terminal,

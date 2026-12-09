@@ -61,6 +61,7 @@ type Session = {
   working: boolean;
   // Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
   asking: boolean;
+  asked?: Asked | null;
   sessionId: string | null;
   // The tmux session Claude Code runs in, or null when it is not inside tmux.
   tmuxSession: string | null;
@@ -94,6 +95,13 @@ type Agent = {
   persona?: string | null;
   // Waiting on the user, as a session's `asking`.
   asking?: boolean;
+  asked?: Asked | null;
+};
+
+// An unanswered AskUserQuestion (sessions.rs `Asked`): when it was asked, and its questions with their choices.
+type Asked = {
+  time: string;
+  questions: { question: string; header: string; options: { label: string; description: string }[]; multiSelect: boolean }[];
 };
 
 // A line under a project: the project itself (`project`), which holds its folders, workers and pull requests; a
@@ -665,12 +673,106 @@ const Question = memo(function Question({ text }: { text: string }) {
   );
 });
 
+// Copies one transcript entry; the button says "Copied" for a second.
+function CopyButton({ text, pos }: { text: string; pos: "top" | "bottom" }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      className={`log-copy ${pos}`}
+      aria-label="Copy"
+      onClick={async (ev) => {
+        if (!(await copyText(text, ev.currentTarget.closest(".log-row") as HTMLElement))) return;
+        setDone(true);
+        setTimeout(() => setDone(false), 1000);
+      }}
+    >
+      {done ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
 function Time({ iso }: { iso: string }) {
   const d = new Date(iso);
   return (
     <time className="log-time" dateTime={iso} title={d.toLocaleString()}>
       {d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" })}
     </time>
+  );
+}
+
+// An agent's unanswered question at the end of its log: a button per choice and, for a single choice, a field for
+// another answer. Answering presses the keys in its terminal (`answer_question`); a lone single choice answers on click.
+function AskCard({ asked, pane }: { asked: Asked; pane: string | null | undefined }) {
+  const qs = asked.questions;
+  const [picks, setPicks] = useState<number[][]>(() => qs.map(() => []));
+  const [other, setOther] = useState<string[]>(() => qs.map(() => ""));
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const answer = (p: number[][], o: string[]) => {
+    if (!pane) return;
+    setSending(true);
+    setError(null);
+    // An answer typed in the field is the choice after the listed ones, Claude Code's "Type something." line.
+    const answers = qs.map((q, i) => (!q.multiSelect && o[i].trim() ? { picks: [q.options.length + 1], text: o[i] } : { picks: p[i], multi: q.multiSelect }));
+    // Stays disabled once answered, until the card goes with the next poll: a second answer could land on a later prompt.
+    invoke("answer_question", { pane, answers }).catch((e) => {
+      setError(String(e));
+      setSending(false);
+    });
+  };
+  const lone = qs.length === 1 && !qs[0].multiSelect;
+  const pick = (i: number, n: number) => {
+    const p = picks.map((x, j) => (j !== i ? x : qs[i].multiSelect ? (x.includes(n) ? x.filter((y) => y !== n) : [...x, n]) : [n]));
+    const o = other.map((x, j) => (j === i && !qs[i].multiSelect ? "" : x));
+    setPicks(p);
+    setOther(o);
+    if (lone) answer(p, o);
+  };
+  const ready = qs.every((q, i) => picks[i].length > 0 || (!q.multiSelect && other[i].trim()));
+  return (
+    <div className="log-message ask">
+      {qs.map((q, i) => (
+        <fieldset key={i} disabled={sending || !pane}>
+          <legend className="log-from">{q.header || "Question"}</legend>
+          <Markdown text={q.question} />
+          <div className="ask-choices">
+            {q.options.map((c, n) => (
+              <button key={n} className="close" aria-pressed={picks[i].includes(n + 1)} title={c.description || undefined} onClick={() => pick(i, n + 1)}>
+                {q.multiSelect && (picks[i].includes(n + 1) ? "☑ " : "☐ ")}
+                {c.label}
+                {c.description && <span className="muted"> — {c.description}</span>}
+              </button>
+            ))}
+          </div>
+          {!q.multiSelect && (
+            <input
+              aria-label={`Other answer to: ${q.question}`}
+              placeholder="Other"
+              value={other[i]}
+              onChange={(e) => {
+                setOther(other.map((x, j) => (j === i ? e.target.value : x)));
+                setPicks(picks.map((x, j) => (j === i ? [] : x)));
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && ready) answer(picks, other);
+              }}
+            />
+          )}
+        </fieldset>
+      ))}
+      {!lone && (
+        <button className="close" disabled={!ready || sending || !pane} onClick={() => answer(picks, other)}>
+          {sending ? "Answering…" : "Answer"}
+        </button>
+      )}
+      {lone && other[0].trim() && (
+        <button className="close" disabled={sending || !pane} onClick={() => answer(picks, other)}>
+          {sending ? "Answering…" : "Answer"}
+        </button>
+      )}
+      {!pane && <p className="muted">This agent has no terminal of its own, so the question cannot be answered here.</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+    </div>
   );
 }
 
@@ -842,6 +944,7 @@ function LogView({
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // shortcut: same localStorage store as showClosed.
+  const [tapped, setTapped] = useState<string | null>(null);
   const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
 
   useEffect(() => {
@@ -911,12 +1014,15 @@ function LogView({
     setSendError(null);
     try {
       // Typed text and Enter would answer the prompt instead.
-      if (await invoke<boolean>("pane_prompting", { pane }))
+      if (agent.asked) setSendError(`Not sent: ${who} is waiting for an answer to the question above. Answer it, then send again. Your text is kept.`);
+      else if (await invoke<boolean>("pane_prompting", { pane }))
         setSendError(`Not sent: ${who} is asking a question or for permission in its terminal. Answer it there, then send again. Your text is kept.`);
       else if (await confirmCold(pane)) {
         await invoke("send_to_pane", { pane, text: withImages(text, pictures.images) });
         setText("");
         pictures.clear();
+        atBottom.current = true;
+        if (el.current) el.current.scrollTop = el.current.scrollHeight;
       }
     } catch (e) {
       setSendError(`Not sent: ${String(e)} Your text is kept.`);
@@ -956,14 +1062,28 @@ function LogView({
         }}
       >
         {rows?.length
-          ? rows.map((e, i) => (
-              <div key={e.key} className="log-row">
+          ? rows.map((e, i) => {
+            const copy = e.kind === "gap" ? null : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}` : e.text;
+            return (
+              <div
+                key={e.key}
+                className={`log-row${tapped === e.key ? " tapped" : ""}${copy && /\n/.test(copy) ? " tall" : ""}`}
+                onClick={(ev) => !(ev.target as HTMLElement).closest("a, button") && setTapped(e.key)}
+              >
+                {copy != null && <CopyButton text={copy} pos="top" />}
+                {copy != null && <CopyButton text={copy} pos="bottom" />}
                 {times && e.time && <Time iso={e.time} />}
                 {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
               </div>
-            ))
+            );
+          })
           : (assistant?.intro ?? "No messages yet.")}
-        {research && working && (
+        {agent.asked && (
+          <div className="log-row">
+            <AskCard key={agent.asked.time} asked={agent.asked} pane={agent.pane} />
+          </div>
+        )}
+        {research && working && !agent.asked && (
           <div className="log-row" aria-live="off">
             <div className="log-live">
               <span className="spinner" role="img" aria-label="Working" />
@@ -995,7 +1115,6 @@ function LogView({
               aria-label={`Message to ${agent.name}`}
               aria-describedby={sendError ? "log-send-error" : undefined}
               autoFocus={!!assistant}
-              placeholder={`Message ${agent.name}`}
               value={text}
               readOnly={sending}
               spellCheck
@@ -1307,10 +1426,11 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
   const mergeAt = (head: string) => {
     setMerge("merging");
     setMergeError(null);
-    invoke<{ reviewer: string; note: string }>("merge_pull_request", { cwd, number, head }).then(
-      ({ reviewer, note }) => {
+    invoke<{ reviewer: string; note: string; conflicts: Conflict[] }>("merge_pull_request", { cwd, number, head }).then(
+      ({ reviewer, note, conflicts }) => {
         // The session is told only about the clean-up; the reviewer step is the user's.
         if (pr !== null && typeof pr === "object" && (pr.mine || pr.reviewRequested)) queueMergeNotice(cwd, number, pr.title, pr.headRefName, note);
+        queueConflicts(cwd, conflicts);
         setMergeNote([reviewer, note].filter(Boolean).join(" "));
         setMerge("merged");
       },
@@ -1386,10 +1506,11 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
     setMerge("updating");
     setMergeError(null);
     setUpdatedFrom(pr.headRefOid);
-    invoke<{ state: "merged" | "scheduled" | "wait"; note?: string }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
+    invoke<{ state: "merged" | "scheduled" | "wait"; note?: string; conflicts?: Conflict[] }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
       (r) => {
         if (r.state === "merged") {
           if (pr.mine || pr.reviewRequested) queueMergeNotice(cwd, number, pr.title, pr.headRefName, r.note ?? "");
+          queueConflicts(cwd, r.conflicts);
           setMergeNote(r.note ?? "");
           setMerge("merged");
         } else if (r.state === "wait") {
@@ -2144,6 +2265,16 @@ const checksTold: Record<string, string> = (() => {
 const queueMergeNotice = (cwd: string, number: number, title: string, branch: string, note: string) =>
   void invoke("add_finishing_item", { cwd, kind: "merged", number, title, branch, note }).catch(() => {});
 
+// The open pull requests a merge's clean-up found in conflict with their base branch (git.rs `update_open`); the others
+// it updated itself.
+type Conflict = { number: number; title: string; headRefName: string; baseRefName: string };
+
+// An item at the front of the queue for each conflicting pull request, to merge the base branch in and resolve it.
+const queueConflicts = (cwd: string, conflicts: Conflict[] | undefined) => {
+  for (const c of conflicts ?? [])
+    void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: c.baseRefName }).catch(() => {});
+};
+
 // The idle sessions and teammates of the last sessions poll, by pane, so every send button can warn without new props.
 let coldPanes = new Map<string, Cold>();
 function noteCold(sessions: Session[]) {
@@ -2207,7 +2338,7 @@ function ColdWarning({ cold, answer }: { cold: Cold; answer: (send: boolean) => 
         <button type="button" className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button type="button" className="close" onClick={() => ((send.current = true), dialog.current?.close())}>
+        <button type="button" className="close" data-primary onClick={() => ((send.current = true), dialog.current?.close())}>
           Send anyway
         </button>
       </div>
@@ -2279,7 +2410,7 @@ function SecretPaste({ request, onDone }: { request: SecretRequest; onDone: (sen
       </p>
       <form className="settings-row accounts-form" onSubmit={save}>
         <input ref={value} type="password" aria-label="Secret" placeholder="Paste the secret" autoComplete="off" spellCheck={false} autoFocus />
-        <button className="close" type="submit" disabled={busy}>
+        <button className="close" type="submit" disabled={busy} data-primary>
           Save
         </button>
         <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
@@ -2298,7 +2429,7 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
       <h2 id="secret-saved-title">Secret sent to the Mac</h2>
       <p>Now clear it from this phone's clipboard: copy some other text, so the secret is not pasted somewhere by mistake.</p>
       <div className="settings-row settings-actions">
-        <button type="button" className="close" onClick={() => dialog.current?.close()}>
+        <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
           OK
         </button>
       </div>
@@ -2488,9 +2619,11 @@ function SessionPanel({
               for (const old of prCache.get(cwd) ?? []) {
                 if (r.some((p) => p.number === old.number) || !relevantRef.current({ ...old, cwd })) continue;
                 // null: not merged (closed), so no notice.
-                invoke<string | null>("clean_up_merged", { cwd, number: old.number }).then(
-                  (note) => {
-                    if (note !== null) queueMergeNotice(cwd, old.number, old.title, old.headRefName, note);
+                invoke<{ note: string; conflicts: Conflict[] } | null>("clean_up_merged", { cwd, number: old.number }).then(
+                  (r) => {
+                    if (r === null) return;
+                    queueMergeNotice(cwd, old.number, old.title, old.headRefName, r.note);
+                    queueConflicts(cwd, r.conflicts);
                   },
                   (e) => !stopped && setError(cwd, String(e)),
                 );
@@ -2755,9 +2888,7 @@ function SessionPanel({
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => {
                     onView({ session: rowKey, agent: a.name });
-                    // On the desktop, type to the sub-agent at once; a phone would open its keyboard.
-                    if (!isRemote && !phoneLayout.matches)
-                      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".log-send textarea")?.focus());
+                    focusMessageBox();
                   }}
                 />
                 {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
@@ -3009,7 +3140,7 @@ function ConnectDialog({
         </ul>
       )}
       {error && <p className="error">{error}</p>}
-      <button className="close" onClick={() => dialog.current?.close()}>
+      <button className="close" data-primary onClick={() => dialog.current?.close()}>
         Close
       </button>
     </dialog>
@@ -3183,7 +3314,7 @@ function RepoDialog({ onAdd, onClose }: { onAdd: (repo: string) => Promise<strin
           <button type="button" className="close" disabled={cloning} onClick={() => dialog.current?.close()}>
             Cancel
           </button>
-          <button className="close" disabled={!repo.trim() || cloning}>
+          <button className="close" disabled={!repo.trim() || cloning} data-primary>
             {cloning ? "Cloning…" : "Add"}
           </button>
         </div>
@@ -3507,7 +3638,7 @@ function CloudDialog({
           <button type="button" className="close" disabled={starting} onClick={() => dialog.current?.close()}>
             Cancel
           </button>
-          <button className="close" disabled={!text.trim() || starting}>
+          <button className="close" disabled={!text.trim() || starting} data-primary>
             {starting ? "Starting…" : "Start"}
           </button>
         </div>
@@ -3597,12 +3728,6 @@ function SettingsForm<T>({
       className="connect settings"
       aria-labelledby={titleId}
       onClose={onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-          e.preventDefault();
-          submit();
-        }
-      }}
     >
       <h2 id={titleId}>{title}</h2>
       {children(values, setValues)}
@@ -3612,7 +3737,7 @@ function SettingsForm<T>({
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button className="close" disabled={!values} onClick={submit}>
+        <button className="close" disabled={!values} data-primary onClick={submit}>
           Save
         </button>
       </div>
@@ -4266,7 +4391,7 @@ function PhoneWelcome() {
                 Install
               </button>
             )}
-            <button type="button" className="close" onClick={next}>
+            <button type="button" className="close" data-primary onClick={next}>
               {skipNotify ? "Done" : "Next"}
             </button>
           </>
@@ -4276,7 +4401,7 @@ function PhoneWelcome() {
             <button type="button" className="close" onClick={() => setStep("home")}>
               Back
             </button>
-            <button type="button" className="close" onClick={() => dialog.current?.close()}>
+            <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
               Done
             </button>
           </>
@@ -4286,13 +4411,13 @@ function PhoneWelcome() {
             <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
               Not now
             </button>
-            <button type="button" className="close" disabled={busy} onClick={turnOn}>
+            <button type="button" className="close" disabled={busy} data-primary onClick={turnOn}>
               Turn on notifications
             </button>
           </>
         )}
         {step === "notify" && push === "blocked" && (
-          <button type="button" className="close" onClick={() => dialog.current?.close()}>
+          <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
             Done
           </button>
         )}
@@ -4532,7 +4657,7 @@ function AboutDialog({ version, onClose }: { version: string; onClose: () => voi
         <p className="muted">Loading release notes…</p>
       )}
       <div className="settings-row settings-actions">
-        <button className="close" onClick={() => dialog.current?.close()}>
+        <button className="close" data-primary onClick={() => dialog.current?.close()}>
           Close
         </button>
       </div>
@@ -4673,7 +4798,7 @@ function StatusDialog({ warnings, onClose }: { warnings: Warning[] | string | un
         ))
       )}
       <div className="settings-row settings-actions">
-        <button className="close" onClick={() => dialog.current?.close()}>
+        <button className="close" data-primary onClick={() => dialog.current?.close()}>
           Close
         </button>
       </div>
@@ -4819,7 +4944,7 @@ function PairPhoneDialog({ onClose }: { onClose: () => void }) {
       <p>Use Harness from your phone. Both need Tailscale on, signed in to the same network.</p>
       {status && !status.on && (
         <div className="pair-main">
-          <button className="primary" onClick={() => run(invoke<RemoteStatus>("set_remote_access", { on: true }))}>
+          <button className="primary" data-primary onClick={() => run(invoke<RemoteStatus>("set_remote_access", { on: true }))}>
             Turn on phone access
           </button>
         </div>
@@ -4916,7 +5041,7 @@ function PairPhoneDialog({ onClose }: { onClose: () => void }) {
         )}
       </div>
       <div className="settings-row settings-actions">
-        <button className="close" onClick={() => dialog.current?.close()}>
+        <button className="close" data-primary onClick={() => dialog.current?.close()}>
           Close
         </button>
       </div>
@@ -5225,12 +5350,6 @@ function RequestDialog({
       className="connect settings request"
       aria-labelledby="request-title"
       onClose={onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-          e.preventDefault();
-          send();
-        }
-      }}
     >
       <h2 id="request-title">{label}</h2>
       <p className="muted">{note}</p>
@@ -5240,7 +5359,7 @@ function RequestDialog({
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button className="close" disabled={!instruction || sending} onClick={send}>
+        <button className="close" disabled={!instruction || sending} data-primary onClick={send}>
           {sending ? "Sending…" : "Send"}
         </button>
       </div>
@@ -5409,7 +5528,7 @@ function DeleteDialog({ project, onDelete, onClose }: { project: Project; onDele
         <button type="button" className="close" disabled={deleting} onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button type="button" className="close" disabled={deleting} onClick={remove}>
+        <button type="button" className="close" disabled={deleting} data-primary onClick={remove}>
           {deleting ? "Deleting…" : "Delete project"}
         </button>
       </div>
@@ -5450,7 +5569,7 @@ function ArchiveDialog({ project, onArchive, onClose }: { project: Project; onAr
         <button type="button" className="close" disabled={archiving} onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button type="button" className="close" disabled={archiving} onClick={archive}>
+        <button type="button" className="close" disabled={archiving} data-primary onClick={archive}>
           {archiving ? "Archiving…" : "Archive"}
         </button>
       </div>
@@ -5583,12 +5702,6 @@ function NewItemDialog({ name, talk, error, onAdd, onClose }: { name: string; ta
       className="connect settings request ask"
       aria-labelledby="new-item-title"
       onClose={onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-          e.preventDefault();
-          add();
-        }
-      }}
     >
       <h2 id="new-item-title">{talk ? "New conversation" : "New item"}</h2>
       <p className="muted">{talk ? `${TALK_HINT} It works in ${name}.` : `Added to the bottom of the queue of ${name}. Harness then reads a little of the code and writes a brief for it.`}</p>
@@ -5614,7 +5727,7 @@ function NewItemDialog({ name, talk, error, onAdd, onClose }: { name: string; ta
         <button className="close" onClick={() => dialog.current?.close()}>
           Cancel
         </button>
-        <button className="close" disabled={!canAdd} onClick={add}>
+        <button className="close" disabled={!canAdd} data-primary onClick={add}>
           {sending ? (talk ? "Starting…" : "Adding…") : pictures.uploading ? "Uploading…" : talk ? "Start" : "Add"}
         </button>
       </div>
@@ -5640,6 +5753,7 @@ function DeleteItemDialog({ item, error, onDelete, onClose }: { item: QueueItem;
           type="button"
           className="close"
           disabled={deleting}
+          data-primary
           onClick={async () => {
             setDeleting(true);
             if (await onDelete()) dialog.current?.close();
@@ -5783,7 +5897,7 @@ function QueueColumn({
     return (
       <li
         key={item.id}
-        className={`queue-item ${item.state}${held === item.id ? " held" : item.state === "queued" && item.wait ? " waiting" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
+        className={`queue-item ${item.state}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
         data-id={item.id}
         data-when={into ? item.when : undefined}
         data-movable={movable || undefined}
@@ -6484,9 +6598,11 @@ function ProjectRow({
                     selected={selected}
                     expanded={s ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
-                    onSelect={() =>
-                      open && selected && !phoneLayout.matches ? setHidden(view) : onView({ session: r.key })
-                    }
+                    onSelect={() => {
+                      if (open && selected && !phoneLayout.matches) return setHidden(view);
+                      onView({ session: r.key });
+                      focusMessageBox();
+                    }}
                   />
                 </div>
                 {s && (
@@ -6558,6 +6674,12 @@ function readSelection(): { project: string | null; view: View | null } {
 
 // The phone layout (see styles.css) shows the main area full-screen, with the sidebar as a drawer over it.
 const phoneLayout = matchMedia("(max-width: 700px)");
+
+// On the desktop, type to the selected agent at once; a phone would open its keyboard.
+function focusMessageBox() {
+  if (!isRemote && !phoneLayout.matches)
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".log-send textarea")?.focus());
+}
 
 // What a tapped phone notification is about (public/sw.js): "project=…", plus "pr=…&repo=owner/name" for a pull
 // request; in the address of a page it opened, or in a message to a page already open. Kept in this tab's session

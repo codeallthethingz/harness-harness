@@ -29,6 +29,21 @@ document.addEventListener("click", (e) => {
   pressed = null;
 });
 
+// Cmd/Ctrl+Enter presses the main button (marked `data-primary`) of the topmost open dialog. Capture phase, so a
+// field's own Cmd+Enter inside the dialog does not fire as well. With no dialog open, the event goes on untouched.
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.isComposing) return;
+    const button = [...document.querySelectorAll("dialog:modal")].pop()?.querySelector<HTMLButtonElement>("[data-primary]");
+    if (!button) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!button.disabled) button.click();
+  },
+  true,
+);
+
 // On a phone, in place of the app while the Mac's first-start setup is not finished: the Mac refuses the phone until then.
 function Root() {
   const settingUp = useSyncExternalStore(connection.subscribe, connection.settingUp);
