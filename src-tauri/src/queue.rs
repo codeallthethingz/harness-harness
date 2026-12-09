@@ -65,6 +65,8 @@ tree; never change the main checkout.
 - Install the dependencies there (for example `npm ci`) before running checks.
 - Do what the brief says, check it works, commit, push the branch and open a pull request with `gh`. Title it as a \
 Conventional Commit (`feat: …`, `fix: …`). Do not merge it.
+- If your message says the item has no branch, skip the branch, working tree and pull request: do the brief in \
+the main checkout, as it says, and report `done` with no number.
 - Do not start sub-agents, teammates or Remote Control. Do not ask questions: there is nobody to answer. Decide, \
 and say what you decided in the pull request.
 - Last of all, write your report to the report file, then stop. Its first line is one of these words alone:
@@ -75,6 +77,93 @@ same branch and push. Do not write the report again.
 what is wrong and what you found, for whoever rewrites it.
   - `failed`: you could not finish for another reason. The rest says why and how far you got.
 - Write the report file once, as your last step: Harness reads it as soon as it appears.";
+
+/// Where an item Harness adds for a merged pull request or failed checks goes in its project's queue (in position
+/// order, each item's position and whether it is such an item): below the run of them at the top, above everything
+/// else.
+fn front_position(items: &[(i64, bool)]) -> i64 {
+    items.iter().find(|(_, front)| !front).or(items.last()).map_or(1, |&(p, front)| if front { p + 1 } else { p })
+}
+
+/// What the item's worker does after pull request `number` (`title`, branch `branch`, in `folder`) merged: the
+/// clean-up and release steps that were the Orchestrator's. `note` is what Harness's own clean-up left undone.
+fn merged_brief(folder: &str, number: i64, title: &str, branch: &str, note: &str) -> String {
+    let done = if note.is_empty() {
+        "Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.".to_string()
+    } else {
+        format!("Harness's own clean-up reported: {note}")
+    };
+    format!(
+        "## Files\n\n## Approach\nPull request #{number} ({title}, branch `{branch}`) in `{folder}` was merged. {done}\n\n\
+1. Confirm the merge: `gh pr view {number} --json state,headRefOid` must say MERGED. If it does not, change nothing and report `failed`.\n\
+2. Remove its working tree if `git worktree list` still shows one for `{branch}`: `git worktree remove <path>`, only if it has no uncommitted \
+changes and no commits that are not in the pull request. Never use `--force` on a working tree with changes; leave it and say so.\n\
+3. Delete the branch locally (`git branch -D {branch}`) and on the remote (`git push origin --delete {branch}`) if they still exist. First \
+compare the branch tip with the pull request's `headRefOid`; if the branch has commits that are not in the pull request, leave it and say so.\n\
+4. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\
+5. Bring your other open pull requests in this repository up to date (`gh pr list --author @me`): in each one's working tree (add one under \
+`~/harness-harness/worktrees/` if it has none), `git fetch origin`, `git merge origin/<default branch>`, run the project's checks, and push. \
+Merge, never rebase, never force push. Skip one whose branch a queue worker is working on (its working tree has uncommitted changes). If a \
+merge has conflicts you cannot resolve keeping both sides' behaviour, abort it and list it in your report.\n\
+6. Read the project's instructions (CLAUDE.md and AGENTS.md in the main checkout). If they say to release after a merge, do it as they say \
+(choose the version, tag the default branch, push the tag), then watch the release run to its end with `gh run watch` and give its result \
+in your report. If they say nothing about releases, skip this step.\n\n\
+Report `done` with no number, listing what each step did, which pull requests were updated and which had conflicts.\n"
+    )
+}
+
+/// What the item's worker does to fix the failed checks `failing` on pull request `number`.
+fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String {
+    format!(
+        "## Files\n\n## Approach\nThe checks of pull request #{number} ({title}) failed: {failing}. The branch `{branch}` is on GitHub already: \
+instead of creating it, `git fetch origin {branch}` and `git worktree add <working tree> {branch}`. If `git worktree list` shows the branch \
+in another working tree, work there instead.\n\n\
+Read the failed runs with `gh pr checks {number}`, then `gh run view <run id> --log-failed`, find the cause, fix it on the branch, run the \
+check locally, and push. If the pull request did not cause the failure (a flaky run, an outage, or a failure also on the default branch), \
+change no code: re-run it once with `gh run rerun <run id> --failed` and say so in the report. Never weaken or skip a check. Open no new \
+pull request; report `done` with #{number}.\n"
+    )
+}
+
+/// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there:
+/// `kind` is `merged` (clean up and release) or `checks` (fix its failed checks, `note` naming them; for a merge, `note`
+/// is what Harness's clean-up left). Nothing is added when the folder is no project's, when an item for the same pull
+/// request and event exists, or, for checks, when any item has the pull request (a worker kept for it gets the
+/// failure from `check_pr`).
+pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
+    let (text, md, model, worktree) = match kind {
+        "merged" => (format!("Clean up after merged pull request #{number}: {title}"), merged_brief(folder, number, title, branch, note), "sonnet", None),
+        "checks" => {
+            let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
+            // Opus, not sonnet: the cause of a failed check is not known yet.
+            (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree))
+        }
+        _ => return Err(format!("No item is added for {kind}.")),
+    };
+    let id = with_db(&db, |c| {
+        let items = db::queue_items(c, &project.id)?;
+        let same_pr = |i: &&QueueItem| i.pr_number == Some(number) && i.pr_folder.as_deref() == Some(folder);
+        let taken = items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || kind == "checks")
+            || (kind == "checks" && items.iter().any(|i| i.branch.as_deref() == Some(branch)));
+        if taken {
+            return Ok(None);
+        }
+        let at = front_position(&items.iter().map(|i| (i.position, i.kind.is_some())).collect::<Vec<_>>());
+        let item = db::NewFinishing { project: &project.id, position: at, kind, text: &text, model, branch: (kind == "checks").then_some(branch), worktree: worktree.as_deref(), number, folder };
+        db::add_finishing_item(c, &item).map(Some)
+    })?;
+    if let Some(id) = id {
+        let dir = brief_dir(app)?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save the brief: {e}"))?;
+        std::fs::write(brief_path(app, id)?, md).map_err(|e| format!("Could not save the brief: {e}"))?;
+        nudge();
+    }
+    Ok(())
+}
 
 /// The project's main folder, where its triagers start: its first folder, else its own folder under the home folder.
 fn main_folder(app: &AppHandle, project: &db::Project) -> Result<String, String> {
@@ -558,7 +647,10 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let token = accounts::token_for(&account)?;
 
     // A started item keeps its branch and working tree, so a worker that starts again continues the last one's work.
+    // A merged pull request's clean-up has neither: it works in the main checkout.
+    let merged = item.kind.as_deref() == Some("merged");
     let (branch, worktree) = match (item.branch.clone(), item.worktree.clone()) {
+        _ if merged => (String::new(), String::new()),
         (Some(b), Some(w)) => (b, w),
         _ => {
             let title = item.description.as_deref().unwrap_or(&item.text);
@@ -570,9 +662,11 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
             (branch, worktree)
         }
     };
-    let resumed = std::path::Path::new(&worktree).join(".git").exists();
+    let resumed = !merged && std::path::Path::new(&worktree).join(".git").exists();
     // Made now, empty, so `--add-dir` names a folder that exists; `git worktree add` accepts an empty folder.
-    std::fs::create_dir_all(&worktree).map_err(|e| format!("Could not make the working tree's folder: {e}"))?;
+    if !merged {
+        std::fs::create_dir_all(&worktree).map_err(|e| format!("Could not make the working tree's folder: {e}"))?;
+    }
     let report = report_path(app, id)?;
     std::fs::create_dir_all(report.parent().unwrap_or(&data)).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&report);
@@ -581,7 +675,11 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let global = with_db(&db, crate::read_settings)?.rules;
     let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), WORKER_RULES].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
-    let mut prompt = format!("Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display());
+    let mut prompt = if merged {
+        format!("Main checkout: {folder}\nThis item has no branch: work in the main checkout.\nReport file: {}\n", report.display())
+    } else {
+        format!("Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display())
+    };
     if resumed {
         prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
     }
@@ -627,12 +725,8 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         command += &format!(" --permission-mode {}", tmux::shell_quote(&mode));
     }
     // The prompt file is removed once read; `--add-dir` takes every word after it, so it comes last.
-    command += &format!(
-        " \"$(cat {f} && rm {f})\" --add-dir {} {}",
-        tmux::shell_quote(&worktree),
-        q(&data.join("attachments")),
-        f = q(&prompt_file)
-    );
+    let dirs = if merged { String::new() } else { format!("{} ", tmux::shell_quote(&worktree)) };
+    command += &format!(" \"$(cat {f} && rm {f})\" --add-dir {dirs}{}", q(&data.join("attachments")), f = q(&prompt_file));
 
     let pane = tmux::start_worker(&format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command)?;
     if !with_db(&db, |c| db::start_work(c, id, &pane, &session_id, &branch, &worktree))? {
@@ -645,7 +739,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{model_unavailable, report_pr, to_start};
+    use super::{front_position, model_unavailable, report_pr, to_start};
     use crate::db::QueueItem;
 
     fn item(id: i64, project: &str, state: &str, when: &str, overlaps: &[i64]) -> QueueItem {
@@ -708,6 +802,16 @@ mod tests {
         assert_eq!(to_start(&projects, &triaging, 4), (vec![], Some(("a".into(), 1))));
         let idle = vec![item(1, "a", "hold", "now", &[]), item(3, "a", "queued", "tonight", &[]), item(4, "a", "failed", "now", &[]), item(2, "b", "queued", "now", &[])];
         assert_eq!(to_start(&projects, &idle, 4), (vec![2], Some(("b".into(), 1))));
+    }
+
+    #[test]
+    fn finishing_items_go_below_the_front_run_and_above_the_rest() {
+        assert_eq!(front_position(&[]), 1);
+        assert_eq!(front_position(&[(1, false), (2, false)]), 1);
+        assert_eq!(front_position(&[(1, true), (2, true), (3, false)]), 3);
+        assert_eq!(front_position(&[(1, true), (2, true)]), 3);
+        // One dragged down the queue is not part of the front run.
+        assert_eq!(front_position(&[(1, true), (2, false), (3, true)]), 2);
     }
 
     #[test]

@@ -1328,7 +1328,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
     invoke<{ reviewer: string; note: string }>("merge_pull_request", { cwd, number, head }).then(
       ({ reviewer, note }) => {
         // The session is told only about the clean-up; the reviewer step is the user's.
-        if (pr !== null && typeof pr === "object" && (pr.mine || pr.reviewRequested)) queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, note);
+        if (pr !== null && typeof pr === "object" && (pr.mine || pr.reviewRequested)) queueMergeNotice(cwd, number, pr.title, pr.headRefName, note);
         setMergeNote([reviewer, note].filter(Boolean).join(" "));
         setMerge("merged");
       },
@@ -1399,7 +1399,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
     invoke<{ state: "merged" | "scheduled" | "wait"; note?: string }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
       (r) => {
         if (r.state === "merged") {
-          if (pr.mine || pr.reviewRequested) queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, r.note ?? "");
+          if (pr.mine || pr.reviewRequested) queueMergeNotice(cwd, number, pr.title, pr.headRefName, r.note ?? "");
           setMergeNote(r.note ?? "");
           setMerge("merged");
         } else if (r.state === "wait") {
@@ -2193,21 +2193,11 @@ const saveMergeNotices = (q: Notice[]) => {
     localStorage.setItem(MERGE_NOTICES_KEY, JSON.stringify(q));
   } catch {}
 };
-// Called by both the Merge button and the pull request list, for the session `to`; one outside tmux
-// gets no notice. `repo` is the pull request's folder, named in the notice, when the project has more
-// than one. `note` is what the clean-up left undone, empty if nothing.
-const queueMergeNotice = (
-  to: { cwd: string; pane: string | null },
-  repo: string | undefined,
-  number: number,
-  title: string,
-  branch: string,
-  note: string,
-) => {
-  const { cwd, pane } = to;
-  if (!pane || mergeNotices.some((n) => n.cwd === cwd && !n.kind && n.repo === repo && n.number === number)) return;
-  saveMergeNotices([...mergeNotices, { pane, cwd, ...(repo ? { repo } : {}), number, title, branch, ...(note ? { note } : {}), at: Date.now() }]);
-};
+// Called by both the Merge button and the pull request list for a merge in folder `cwd`: an item at the front of
+// its project's queue does the rest of the clean-up and the release (queue.rs `add_finishing`), once per pull
+// request. `note` is what Harness's clean-up left undone, empty if nothing.
+const queueMergeNotice = (cwd: string, number: number, title: string, branch: string, note: string) =>
+  void invoke("add_finishing_item", { cwd, kind: "merged", number, title, branch, note }).catch(() => {});
 // A one-line notice for a running Orchestrator; one outside tmux gets none.
 const queueTextNotice = (to: Session | undefined, text: string) => {
   if (to?.tmuxPane) saveMergeNotices([...mergeNotices, { kind: "text", pane: to.tmuxPane, cwd: to.cwd, text, at: Date.now() }]);
@@ -2729,7 +2719,6 @@ function SessionPanel({
   const cwdsKey = cwds.join("\n");
   useEffect(() => {
     if (!open) return;
-    const to = { cwd: session.cwd, pane: session.tmuxPane };
     const list = cwdsKey ? cwdsKey.split("\n") : [];
     let stopped = false;
     const timers: ReturnType<typeof setTimeout>[] = [];
@@ -2761,23 +2750,20 @@ function SessionPanel({
                 // null: not merged (closed), so no notice.
                 invoke<string | null>("clean_up_merged", { cwd, number: old.number }).then(
                   (note) => {
-                    if (note !== null) queueMergeNotice(to, list.length > 1 ? cwd : undefined, old.number, old.title, old.headRefName, note);
+                    if (note !== null) queueMergeNotice(cwd, old.number, old.title, old.headRefName, note);
                   },
                   (e) => !stopped && setError(cwd, String(e)),
                 );
               }
-              // Failed checks on a pull request I opened: the Orchestrator is asked to look at the failed runs.
+              // Failed checks on a pull request I opened: an item at the front of the queue fixes them, unless a queue
+              // worker already has the pull request (queue.rs `add_finishing`).
               // shortcut: only while a panel for the folder is fetching, like the merge clean-up above.
               const key = (n: number) => `${cwd}\n${n}`;
               for (const k of Object.keys(checksTold)) if (k.startsWith(`${cwd}\n`) && !r.some((p) => key(p.number) === k)) delete checksTold[k];
               for (const p of r) {
                 if (!p.mine || p.checks.state !== "failed" || !p.headRefOid || checksTold[key(p.number)] === p.headRefOid) continue;
                 checksTold[key(p.number)] = p.headRefOid;
-                const where = list.length > 1 ? `${baseName(cwd)} ` : "";
-                queueTextNotice(
-                  session,
-                  `Pull request ${where}#${p.number} (${p.title}, branch ${p.headRefName}) has failed checks: ${p.checks.failing.join(", ")}. Look at the failed GitHub Actions runs, find the cause and fix it on that branch.`,
-                );
+                void invoke("add_finishing_item", { cwd, kind: "checks", number: p.number, title: p.title, branch: p.headRefName, note: p.checks.failing.join(", ") }).catch(() => {});
               }
               try {
                 localStorage.setItem(CHECKS_TOLD_KEY, JSON.stringify(checksTold));

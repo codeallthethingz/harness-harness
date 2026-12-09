@@ -1855,6 +1855,13 @@ fn unhold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Adds an item at the front of a project's queue for pull request `number` in folder `cwd`: `kind` `merged` cleans
+/// up after its merge, `checks` fixes its failed checks (queue.rs `add_finishing`).
+#[tauri::command]
+async fn add_finishing_item(app: AppHandle, cwd: String, kind: String, number: i64, title: String, branch: String, note: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || queue::add_finishing(&app, &cwd, &kind, number, &title, &branch, &note)).await.map_err(|e| e.to_string())?
+}
+
 /// Deletes an item, closing its worker if it has one.
 #[tauri::command]
 fn delete_queue_item(app: AppHandle, db: State<Db>, id: i64) -> Result<(), String> {
@@ -2087,6 +2094,7 @@ fn main() {
             hold_queue_item,
             unhold_queue_item,
             delete_queue_item,
+            add_finishing_item,
             queue_brief,
             queue_image,
             move_queue_item,

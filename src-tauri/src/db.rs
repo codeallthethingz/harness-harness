@@ -732,6 +732,38 @@ pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> 
     .map_err(err)
 }
 
+/// An item Harness adds for a merged pull request or failed checks (queue.rs `add_finishing`), queued as written.
+pub struct NewFinishing<'a> {
+    pub project: &'a str,
+    pub position: i64,
+    pub kind: &'a str,
+    pub text: &'a str,
+    pub model: &'a str,
+    pub branch: Option<&'a str>,
+    pub worktree: Option<&'a str>,
+    pub number: i64,
+    pub folder: &'a str,
+}
+
+/// Inserts the item at `position`, moving the items there and below down one; returns its id.
+pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, String> {
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    tx.execute("UPDATE queue_items SET position = position + 1 WHERE project_id = ?1 AND position >= ?2", params![n.project, n.position]).map_err(err)?;
+    let id = tx
+        .query_row(
+            &format!(
+                "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, run_when, overlaps,
+                    branch, worktree, kind, pr_number, pr_folder, created_at, updated_at)
+                 VALUES (?1, ?2, 'queued', ?3, '[]', ?3, 'coder', ?4, 'small', 'now', '[]', ?5, ?6, ?7, ?8, ?9, {NOW}, {NOW}) RETURNING id"
+            ),
+            params![n.project, n.position, n.text, n.model, n.branch, n.worktree, n.kind, n.number, n.folder],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(id)
+}
+
 /// Moves an item before `before` (an item of the same project), or to the bottom when None, and sets when it runs.
 pub fn move_queue_item(conn: &Connection, id: i64, before: Option<i64>, when: &str) -> Result<(), String> {
     let item = queue_item(conn, id)?;

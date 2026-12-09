@@ -135,6 +135,7 @@ const REMOTE: &[&str] = &[
     "update_pull_request_branch",
     "disable_auto_merge",
     "clean_up_merged",
+    "add_finishing_item",
     "approve_pull_request",
     "add_reviewer_and_approve",
     "markdown_files",
