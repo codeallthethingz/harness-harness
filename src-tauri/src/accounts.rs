@@ -14,7 +14,7 @@ const SERVICE: &str = "dev.harness.desktop.claude-token";
 const SECURITY: &str = "/usr/bin/security";
 /// Settings key of the saved names, a JSON array in the order they were added.
 const NAMES: &str = "claude_accounts";
-/// The main login where an account name is expected (`tmux::Launch`, usage.rs); a name cannot hold `@`.
+/// The main login where an account name is expected (`tmux::start_worker`, usage.rs); a name cannot hold `@`.
 pub const MAIN: &str = "@main";
 /// The choice that means: the first account in `order` with usage left (see `pick`).
 pub const AUTO: &str = "@auto";
@@ -156,7 +156,7 @@ pub fn token(name: &str) -> Result<String, String> {
         .output()
         .map_err(|_| missing())?;
     let token = String::from_utf8(out.stdout).map_err(|_| missing())?;
-    // Checked again because it goes into a tmux command (see `tmux::start`) and the item may have been edited.
+    // Checked again because it goes into a tmux command (see `tmux::set_account`) and the item may have been edited.
     if !out.status.success() {
         return Err(missing());
     }

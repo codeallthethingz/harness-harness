@@ -20,8 +20,6 @@ type Project = {
   archived: boolean;
   created_at: string;
   updated_at: string;
-  // The tmux session the app last started the project's Orchestrator in (it may have ended).
-  tmux_session: string | null;
   session_ids: string[];
   folders: Folder[];
   // Files the user added under Important files, in the order added.
@@ -32,16 +30,10 @@ type Project = {
   account: string | null;
   // On Automatic: its own switch in the project menu if flipped, else the one in Settings.
   automatic: boolean;
-  // Its Orchestrator starts with the Production rules; the 💪 on the project heading.
+  // Its workers start with the Production rules; the 💪 on the project heading.
   production: boolean;
-  // Its Orchestrator is not running and an earlier conversation of it can be resumed, so Start reads Reconnect.
-  reconnect: boolean;
   // Its estimated percent of its Claude account's 5-hour and weekly limits; null when it has used none.
   usage: [number, number] | null;
-  // Replies from its Orchestrator and live research agents not yet seen on the Mac or the phone.
-  unread: number;
-  // Where those replies are: "orchestrator" or a research agent's name.
-  unread_places: string[];
   // Items waiting in its queue: triaging or queued.
   queue: number;
 };
@@ -56,8 +48,7 @@ function accountTag(project: Project): [string, string] | null {
   return !project.automatic && project.account ? [project.account, `On the Claude account ${project.account}`] : null;
 }
 
-// A folder added to a project, with the tmux session an older version of the app last started in it,
-// one Orchestrator per folder (it may have ended).
+// A folder added to a project, with the tmux session an older version of the app last started in it (it may have ended).
 type Folder = { path: string; tmux_session: string | null };
 
 // A Claude Code session on this computer with Remote Control on, or one of the app's cloud sessions.
@@ -97,7 +88,7 @@ type Agent = {
   // A teammate's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
   pane?: string | null;
   cold?: Cold | null;
-  // What the Orchestrator last gave it to do, in a few words.
+  // What it was last given to do, in a few words.
   intent?: string | null;
   // Its persona (coder, researcher, ...), from the agent type it was started with.
   persona?: string | null;
@@ -105,12 +96,11 @@ type Agent = {
   asking?: boolean;
 };
 
-// A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
-// any; one an older version of the app started in one of its folders (`old`), while it runs; a
-// running cloud session (`cloud`), or a hand-linked session. `tmux` is the tmux session its terminal
-// attaches to, if one is running. `cwds` are the folders whose pull requests stand for the row.
-// `adopted`: the Orchestrator row shows a hand-linked session, as Harness's own Orchestrator is not running.
-type Row = { key: string; orchestrator?: true; adopted?: boolean; old?: Folder; cloud?: Folder; session?: Session; tmux: string | null; cwds: string[] };
+// A line under a project: the project itself (`project`), which holds its folders, workers and pull requests; a
+// session an older version of the app started in one of its folders (`old`), while it runs; a running cloud session
+// (`cloud`), or a hand-linked session. `tmux` is the tmux session its terminal attaches to, if one is running. `cwds`
+// are the folders whose pull requests stand for the row.
+type Row = { key: string; project?: true; old?: Folder; cloud?: Folder; session?: Session; tmux: string | null; cwds: string[] };
 
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
 // the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
@@ -835,13 +825,11 @@ function LogView({
   transcript,
   agent,
   assistant,
-  projectId,
 }: {
   sessionId: string;
   transcript: string;
   agent: Agent;
   assistant?: AssistantParts;
-  projectId?: string;
 }) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -893,17 +881,8 @@ function LogView({
 
   // Follow new lines unless the reader has scrolled up.
   const atBottom = useRef(true);
-  // A research agent's page at the bottom has shown its last text: tell the Mac, which counts the replies not yet seen.
-  const seen = useRef<string | null>(null);
-  const markSeen = () => {
-    const time = log?.filter((e) => e.kind === "text").pop()?.time;
-    if (!research || assistant || !projectId || !atBottom.current || !time || time === seen.current) return;
-    seen.current = time;
-    invoke("research_seen", { id: projectId, name: agent.name, time }).catch(() => (seen.current = null));
-  };
   useEffect(() => {
     if (atBottom.current && el.current) el.current.scrollTop = el.current.scrollHeight;
-    markSeen();
   }, [log]);
   // The field growing, or a phone's keyboard opening, shortens the log: keep its last line in view.
   useEffect(() => {
@@ -970,7 +949,6 @@ function LogView({
         onScroll={(e) => {
           const p = e.currentTarget;
           atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
-          markSeen();
         }}
       >
         {rows?.length
@@ -1687,10 +1665,10 @@ const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
   <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
 );
 
-// A small dot on the row that needs the user: red where something waits on them, blue where a reply is unseen.
-const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge", unread: "A reply you have not seen" };
+// A small red dot on the row that needs the user.
+const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge" };
 const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
-  <span className={kind === "unread" ? "dot unread" : "dot"} role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
+  <span className="dot" role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
 );
 
 // A session or sub-agent line in the sidebar; the name truncates, the marks do not.
@@ -2146,8 +2124,8 @@ const prCache = new Map<string, PullRequest[]>(
   })(),
 );
 
-// Folder and pull request number -> the head commit whose failed checks the Orchestrator was told
-// about, so the 5 s poll tells it once per push. Entries go once their pull request leaves the list.
+// Folder and pull request number -> the head commit whose failed checks were last queued for fixing, so the 5 s
+// poll adds one item per push. Entries go once their pull request leaves the list.
 const CHECKS_TOLD_KEY = "checksTold";
 const checksTold: Record<string, string> = (() => {
   try {
@@ -2158,99 +2136,14 @@ const checksTold: Record<string, string> = (() => {
   }
 })();
 
-// Notices to type into the pane of a project's Orchestrator: that a pull request was merged, so it
-// shuts down the sub-agent it kept and updates its other pull requests, that its project's
-// Prototype / Production toggle flipped, or that a folder or session was added to the project (`text`). Stored, as a merge in this repository often
-// restarts the app; a sent merge notice stays (`sent`) so the second path that reports the same merge
-// does not queue it again. Unreadable or day-old entries are dropped.
-type Notice = { pane: string; cwd: string; at: number; sent?: true } & (
-  | { kind?: undefined; repo?: string; number: number; title: string; branch: string; note?: string }
-  | { kind: "quality"; production: boolean }
-  | { kind: "text"; text: string }
-);
-type MergeNotice = Extract<Notice, { number: number }>;
-const MERGE_NOTICES_KEY = "mergeNotices";
-const DAY = 24 * 60 * 60 * 1000;
-let mergeNotices: Notice[] = (() => {
-  try {
-    const v = JSON.parse(localStorage.getItem(MERGE_NOTICES_KEY) ?? "[]");
-    const ok = (n: any) =>
-      typeof n?.pane === "string" && typeof n.cwd === "string" && typeof n.at === "number" && Date.now() - n.at < DAY &&
-      (n.kind === "quality"
-        ? typeof n.production === "boolean"
-        : n.kind === "text"
-          ? typeof n.text === "string"
-          : typeof n.number === "number" && typeof n.title === "string" && typeof n.branch === "string" && (n.note === undefined || typeof n.note === "string") &&
-          (n.repo === undefined || typeof n.repo === "string"));
-    return Array.isArray(v) ? v.filter(ok) : [];
-  } catch {
-    return [];
-  }
-})();
-const saveMergeNotices = (q: Notice[]) => {
-  mergeNotices = q;
-  try {
-    localStorage.setItem(MERGE_NOTICES_KEY, JSON.stringify(q));
-  } catch {}
-};
 // Called by both the Merge button and the pull request list for a merge in folder `cwd`: an item at the front of
 // its project's queue does the rest of the clean-up and the release (queue.rs `add_finishing`), once per pull
 // request. `note` is what Harness's clean-up left undone, empty if nothing.
 const queueMergeNotice = (cwd: string, number: number, title: string, branch: string, note: string) =>
   void invoke("add_finishing_item", { cwd, kind: "merged", number, title, branch, note }).catch(() => {});
-// A one-line notice for a running Orchestrator; one outside tmux gets none.
-const queueTextNotice = (to: Session | undefined, text: string) => {
-  if (to?.tmuxPane) saveMergeNotices([...mergeNotices, { kind: "text", pane: to.tmuxPane, cwd: to.cwd, text, at: Date.now() }]);
-};
-// On a flip of the toggle, for each of the project's sessions in tmux. A session holds at most one
-// unsent quality notice, and it always says the opposite of what the session was last told (or of the
-// toggle's state before the first flip), so a second flip before it is sent cancels it.
-const flipQualityNotices = (targets: { cwd: string; pane: string }[], production: boolean) => {
-  const pending = (n: Notice, t: { cwd: string; pane: string }) => n.kind === "quality" && !n.sent && n.pane === t.pane && n.cwd === t.cwd;
-  const fresh = targets.filter((t) => !mergeNotices.some((n) => pending(n, t)));
-  saveMergeNotices([
-    ...mergeNotices.filter((n) => !targets.some((t) => pending(n, t))),
-    ...fresh.map((t): Notice => ({ kind: "quality", ...t, production, at: Date.now() })),
-  ]);
-};
-// Pane -> when the last notice was typed there; cleared once a later poll shows the session working.
-const mergeNoticeHolds = new Map<string, number>();
-
-// The notices to type now, by pane, judged from a sessions poll started at `asked`: unsent ones queued
-// before that poll started, for a session it shows neither working nor asking (typing into a question
-// or permission prompt could answer it), and no sooner than 30 s after the last notice to that pane.
-function mergeNoticesDue(queue: Notice[], sessions: Session[], asked: number, now: number, holds: Map<string, number>) {
-  const due = new Map<string, Notice[]>();
-  for (const n of queue) {
-    const s = sessions.find((s) => s.tmuxPane === n.pane && s.cwd === n.cwd);
-    if (n.sent || n.at >= asked || !s || s.working || s.asking || now - (holds.get(n.pane) ?? -Infinity) < 30000) continue;
-    due.set(n.pane, [...(due.get(n.pane) ?? []), n]);
-  }
-  return due;
-}
-
-const mergeNoticeText = (ns: MergeNotice[]) => {
-  const ref = (n: MergeNotice) => `${n.repo ? `${baseName(n.repo)} ` : ""}#${n.number}`;
-  const pr = (n: MergeNotice) => `${ref(n)} (${n.title}, branch ${n.branch})`;
-  const one = ns.length === 1;
-  // A pull request whose clean-up left something gets the app's note instead of the claim that all was removed.
-  const done = ns.every((n) => !n.note)
-    ? `The Harness app has already removed ${one ? "its branch and working tree" : "their branches and working trees"} and updated the default branch.`
-    : ns
-        .map((n) =>
-          !n.note
-            ? `The Harness app has removed the branch and working tree of ${ref(n)}.`
-            : one
-              ? `The app's clean-up reported: ${n.note}`
-              : `For ${ref(n)}, the app's clean-up reported: ${n.note}`,
-        )
-        .join(" ");
-  return `${one ? "Pull request" : "Pull requests"} ${ns.map(pr).join("; ")} ${one ? "was" : "were"} merged. ${done} Do the rest of your clean-up after a merge now: shut down the ${one ? "sub-agent kept for that pull request" : "sub-agents kept for those pull requests"}, then bring your other open pull requests up to date with the default branch.`;
-};
-
-// Messages for a project's Orchestrator from its Conversation button. Their drafts are saved on every keystroke on this
+// First messages of conversations from the Conversation button. Their drafts are saved on every keystroke on this
 // device, as a reload or a lost connection must lose nothing, and cleared only once the Mac has them. An Ask is the
-// kind of message: "research"; a draft or held message saved while projects had other request buttons keeps its kind.
+// kind of message: "research"; a draft saved while projects had other request buttons keeps its kind.
 type Ask = string;
 const ASKS: Record<string, { title: string; button: string; menu: string; noun: string; prefix: string; placeholder: string; hint?: string }> = {
   research: { title: "New conversation", button: "Conversation", menu: "New conversation…", noun: "conversation", prefix: "Research", placeholder: "What do you want to talk through?", hint: "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it." },
@@ -2274,12 +2167,6 @@ const saveDraft = (project: string, kind: Ask, text: string) => {
     else localStorage.removeItem(draftKey(project, kind));
   } catch {}
 };
-const addToDraft = (project: string, kind: Ask, text: string) => {
-  const draft = readDraft(project, kind);
-  saveDraft(project, kind, draft.trim() ? `${draft}\n\n${text}` : text);
-};
-// The prefix goes on the text alone, so each image path stays a line of its own that attachments.rs sends as an image.
-const askText = (kind: Ask, text: string, images: string[] = []) => [`${askInfo(kind).prefix}: ${text}`, ...images].join("\n\n");
 
 // The open Conversation dialog, with its caret, scroll and focus, so a reload opens it again as it was.
 type AskOpen = { project: string; kind: Ask; start?: number; end?: number; scroll?: number; focused?: boolean };
@@ -2302,38 +2189,6 @@ const saveAskOpen = (a: AskOpen | null) => {
   } catch {}
 };
 
-// Messages held while the Orchestrator showed a question or permission prompt, where typed text and Enter
-// would answer it. Kept in this device's storage and sent only from here, so a Mac window and a phone that
-// are both open never send one twice. `gone`: its pane closed first, and the text went back to the draft.
-// `images`: the saved paths of its images.
-type Held = { project: string; kind: Ask; pane: string; text: string; images?: string[]; at: number; gone?: true };
-const HELD_KEY = "heldMessages";
-let heldMessages: Held[] = (() => {
-  try {
-    const v = JSON.parse(localStorage.getItem(HELD_KEY) ?? "[]");
-    const ok = (h: any) => typeof h?.project === "string" && isAsk(h.kind) && typeof h.pane === "string" && typeof h.text === "string" && (h.images === undefined || Array.isArray(h.images) && h.images.every((i: unknown) => typeof i === "string")) && typeof h.at === "number";
-    return Array.isArray(v) ? v.filter(ok) : [];
-  } catch {
-    return [];
-  }
-})();
-const heldListeners = new Set<() => void>();
-const subscribeHeld = (l: () => void) => (heldListeners.add(l), () => void heldListeners.delete(l));
-const saveHeld = (q: Held[]) => {
-  heldMessages = q;
-  try {
-    localStorage.setItem(HELD_KEY, JSON.stringify(q));
-  } catch {}
-  heldListeners.forEach((l) => l());
-};
-// Back in the draft, the images' paths are lines of its text, so a send from there still carries them.
-const heldDraft = (h: Held) => [h.text, ...(h.images ?? [])].filter(Boolean).join("\n\n");
-const cancelHeld = (h: Held) => {
-  if (heldDraft(h)) addToDraft(h.project, h.kind, heldDraft(h));
-  saveHeld(heldMessages.filter((m) => m.at !== h.at));
-};
-// The held messages being sent now, so a poll that comes while a send is answering does not send it again.
-const delivering = new Set<number>();
 // The idle sessions and teammates of the last sessions poll, by pane, so every send button can warn without new props.
 let coldPanes = new Map<string, Cold>();
 function noteCold(sessions: Session[]) {
@@ -2496,72 +2351,6 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
   );
 }
 
-// Run with each sessions poll that answered: per pane, the oldest held message is sent once the prompt is gone.
-function deliverHeld(sessions: Session[]) {
-  const panes = new Set<string>();
-  for (const h of heldMessages) {
-    if (h.gone || panes.has(h.pane)) continue;
-    panes.add(h.pane);
-    if (delivering.has(h.at)) continue;
-    if (!sessions.some((s) => s.tmuxPane === h.pane)) {
-      addToDraft(h.project, h.kind, heldDraft(h));
-      saveHeld(heldMessages.map((m) => (m.at === h.at ? { ...m, text: "", images: undefined, gone: true as const } : m)));
-      continue;
-    }
-    delivering.add(h.at);
-    invoke<boolean>("pane_prompting", { pane: h.pane })
-      .then((prompting) => prompting ? undefined : invoke("send_to_pane", { pane: h.pane, text: askText(h.kind, h.text, h.images) }).then(() => saveHeld(heldMessages.filter((m) => m.at !== h.at))))
-      .catch(() => {})
-      .finally(() => delivering.delete(h.at));
-  }
-}
-
-// The bullets of the Production rules, read from the backend so the text lives only there; asked
-// again after a failure.
-let productionBullets: Promise<string> | null = null;
-const getProductionBullets = () =>
-  (productionBullets ??= invoke<Settings>("get_settings").then(
-    (s) => s.production_rules.split("\n").filter((l) => l.startsWith("- ")).join("\n"),
-    (e) => {
-      productionBullets = null;
-      throw e;
-    },
-  ));
-
-// Merge notices, a quality notice and added folders or sessions for the same pane go as one message.
-async function noticeText(ns: Notice[]) {
-  const merges = ns.filter((n): n is MergeNotice => !n.kind);
-  const quality = ns.find((n) => n.kind === "quality");
-  return [
-    merges.length ? mergeNoticeText(merges) : "",
-    !quality
-      ? ""
-      : quality.production
-        ? `This project is now in Production mode. From now on, follow these rules for everything new you build:\n${await getProductionBullets()}`
-        : "This project is back in Prototype mode. The Production quality rules no longer apply.",
-    ...ns.flatMap((n) => (n.kind === "text" ? [n.text] : [])),
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-// Run with each sessions poll that answered. A notice whose session is gone is dropped; one whose
-// send failed is kept for a later poll. A sent quality or text notice is dropped, as nothing checks it again.
-function sendMergeNotices(sessions: Session[], asked: number) {
-  for (const s of sessions) if (s.working && s.tmuxPane && (mergeNoticeHolds.get(s.tmuxPane) ?? Infinity) < asked) mergeNoticeHolds.delete(s.tmuxPane);
-  const now = Date.now();
-  saveMergeNotices(mergeNotices.filter((n) => now - n.at < DAY && (n.sent || sessions.some((s) => s.tmuxPane === n.pane && s.cwd === n.cwd))));
-  for (const [pane, ns] of mergeNoticesDue(mergeNotices, sessions, asked, now, mergeNoticeHolds)) {
-    mergeNoticeHolds.set(pane, now);
-    noticeText(ns)
-      .then((text) => invoke("send_to_pane", { pane, text }))
-      .then(
-        () => saveMergeNotices(mergeNotices.flatMap((n) => (!ns.includes(n) ? [n] : n.kind ? [] : [{ ...n, sent: true as const }]))),
-        () => mergeNoticeHolds.delete(pane),
-      );
-  }
-}
-
 const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
 // Pull requests (`cwd#number`) that have been ready to merge, with the head commit they had then. After a merge the
@@ -2641,7 +2430,7 @@ function usePolls<T>(cmd: string, cwds: string[], open: boolean, ms: number) {
   return [results, fetches, inFlight > 0] as const;
 }
 
-// Slides open under the selected session: its agents, the project's folders (for its Orchestrator),
+// Slides open under the selected row: its session's agents, the project's folders (for the project row),
 // then, merged across `cwds`, the pull requests of their repositories, their Markdown and CLAUDE.md
 // files, the repositories' branches (less those with an open pull request) and linked working trees.
 // With more than one folder each row starts with its repository's folder name.
@@ -2663,7 +2452,6 @@ function SessionPanel({
   view,
   onView,
   onPrs,
-  unreadPlaces,
   workers = [],
   openWorker,
   onWorker,
@@ -2673,11 +2461,10 @@ function SessionPanel({
   onWorker?: (id: number) => void;
   // Its project's id, for the groups' collapsed state.
   project: string;
-  // The research agents with a reply not yet seen, for its Orchestrator.
-  unreadPlaces?: string[];
-  session: Session;
+  // None for the project row.
+  session?: Session;
   rowKey: string;
-  // The project's folders, listed for its Orchestrator.
+  // The project's folders, listed for the project row.
   folders?: string[];
   onRemoveFolder?: (path: string) => void;
   // The files added under Important files, listed after the ones found in the folders.
@@ -2742,7 +2529,7 @@ function SessionPanel({
               // is cleaned up on the folder's first fetch. shortcut: only for pull requests in the last list
               // stored for the folder, and only once a panel for it is fetching; a merge from the app's own
               // button also comes through here once and finds nothing left. Only pull requests I am involved in, as the
-              // list's filter decides: a colleague's merge is no news to the Orchestrator and its branches are not mine to delete.
+              // list's filter decides: a colleague's merge is no news to the queue and its branches are not mine to delete.
               for (const old of prCache.get(cwd) ?? []) {
                 if (r.some((p) => p.number === old.number) || !relevantRef.current({ ...old, cwd })) continue;
                 // null: not merged (closed), so no notice.
@@ -2802,12 +2589,13 @@ function SessionPanel({
   // Relaxed: a first scan reads the whole transcript, and artifacts are published rarely.
   const [artifactsResult, artifactsFetches, artifactsBusy] = usePoll<{ title: string; url: string }[]>(
     "session_artifacts",
-    session.sessionId ?? "",
-    open && !!session.sessionId,
+    session?.sessionId ?? "",
+    open && !!session?.sessionId,
     15000,
   );
   const artifacts = Array.isArray(artifactsResult) ? artifactsResult : [];
-  const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
+  const allAgents = session?.agents ?? [];
+  const agents = showClosed ? allAgents : allAgents.filter((a) => !a.closed);
   const row = (key: string | number, label: ReactNode, title?: string, className = "item", mark?: ReactNode) => (
     <li key={key} className={className} title={title}>
       {mark}
@@ -2851,10 +2639,10 @@ function SessionPanel({
   useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
   const agentsOnPr = (p: FolderPr) => {
     const r = repoList.find((r) => r.cwd === p.cwd);
-    return r ? agentsOn(session.agents, r.cwd, r.worktrees, p.headRefName) : [];
+    return r ? agentsOn(allAgents, r.cwd, r.worktrees, p.headRefName) : [];
   };
   const agentOn = (p: FolderPr) => agentsOnPr(p).length > 0;
-  const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, session.agents, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []);
+  const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, allAgents, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []);
   const spinnerLabel = (p: FolderPr) => {
     const on = agentsOnPr(p);
     return on.length === 1 && on[0].intent ? workingOn(on[0]) : "A sub-agent is working on this";
@@ -2887,7 +2675,7 @@ function SessionPanel({
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
-        {session.cold && <p className="muted">{coldNote(session.cold)}</p>}
+        {session?.cold && <p className="muted">{coldNote(session.cold)}</p>}
         {/* Always rendered, so collapsing it also hides a folder's error or the loading note. */}
         <Group
           project={project}
@@ -3008,7 +2796,7 @@ function SessionPanel({
               <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
-                  dot={a.asking && !a.closed ? <Dot kind="asking" /> : unreadPlaces?.includes(a.name) && <Dot kind="unread" />}
+                  dot={a.asking && !a.closed && <Dot kind="asking" />}
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => {
                     onView({ session: rowKey, agent: a.name });
@@ -5547,7 +5335,7 @@ function RequestDialog({
 }
 
 const QUALITY_HELP =
-  "Production adds three rules for new work: run the code clean-up skill (deklonk) on it, keep pull request descriptions short and factual, and attach before and after screenshots of screen changes. Orchestrators already running are told when the switch flips, once they are idle.";
+  "Production adds three rules for new work: run the code clean-up skill (deklonk) on it, keep pull request descriptions short and factual, and attach before and after screenshots of screen changes.";
 
 // Prototype, the drawn switch, Production; the word for the state that is not chosen is muted.
 function QualityLabel({ production }: { production: boolean }) {
@@ -5564,11 +5352,8 @@ function QualityLabel({ production }: { production: boolean }) {
 type AskProps = { project: string; onOpen: (kind: Ask) => void; onNewItem: () => void; production: boolean; onToggleProduction: () => void };
 
 // The selected project's name, its New item and Conversation buttons and the Production switch, over every view of the
-// project (the phone layout hides all three for AskMenu), and any message of the project waiting to be sent, or back in
-// its draft as the Orchestrator closed.
+// project (the phone layout hides all three for AskMenu).
 function AskControls({ project, name, onOpen, onNewItem, production, onToggleProduction }: AskProps & { name: string }) {
-  const held = useSyncExternalStore(subscribeHeld, () => heldMessages).filter((h) => h.project === project);
-  const waiting = held.filter((h) => !h.gone);
   const draft = !!readDraft(project, "research");
   return (
     <div className="ask-bar" role="group" aria-label="New item or conversation">
@@ -5591,27 +5376,6 @@ function AskControls({ project, name, onOpen, onNewItem, production, onTogglePro
           {QUALITY_HELP}
         </span>
       </div>
-      {waiting.length > 0 && (
-        <div className="ask-status" role="status">
-          <p>
-            {waiting.length === 1 ? "1 message is" : `${waiting.length} messages are`} waiting to be sent: the Orchestrator is
-            showing a question or a permission prompt. {waiting.length === 1 ? "It goes" : "They go"} as soon as that is answered.
-          </p>
-          {waiting.map((h) => (
-            <button key={h.at} onClick={() => cancelHeld(h)}>
-              Cancel {askInfo(h.kind).noun}
-            </button>
-          ))}
-        </div>
-      )}
-      {held
-        .filter((h) => h.gone)
-        .map((h) => (
-          <div key={h.at} className="ask-status" role="alert">
-            <p className="error">The Orchestrator closed before your {askInfo(h.kind).noun} was sent. Its text is back in the draft.</p>
-            <button onClick={() => cancelHeld(h)}>Dismiss</button>
-          </div>
-        ))}
     </div>
   );
 }
@@ -5966,7 +5730,6 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
     .join(", ")}`;
 
 const queueLabel = (n: number) => `${n} ${n === 1 ? "item waits" : "items wait"} in the queue`;
-const unreadLabel = (n: number) => `Replies you have not seen in ${n} ${n === 1 ? "place" : "places"}`;
 
 // An item of a project's queue (queue.rs): the user's text and images, and the brief its triager wrote.
 type QueueItem = {
@@ -6649,16 +6412,10 @@ function ProjectRow({
               rows.some((r) => r.session) && <Orb state="connected" />
             )}
             {project.name}
-            {waiting.questions + waiting.prs > 0 ? (
+            {waiting.questions + waiting.prs > 0 && (
               <span className="waiting" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)}>
                 {waiting.questions + waiting.prs}
               </span>
-            ) : (
-              project.unread > 0 && (
-                <span className="waiting unread" role="img" aria-label={unreadLabel(project.unread)} title={unreadLabel(project.unread)}>
-                  {project.unread > 9 ? "9+" : project.unread}
-                </span>
-              )
             )}
             {project.queue > 0 && (
               <span className="queue-count" role="img" aria-label={queueLabel(project.queue)} title={queueLabel(project.queue)}>
@@ -7069,8 +6826,6 @@ export default function App() {
   });
   const openAsk = (project: string, kind: Ask) => {
     saveAskOpen({ project, kind });
-    // Opening the draft is where a text that came back from a closed Orchestrator is seen.
-    saveHeld(heldMessages.filter((h) => !(h.gone && h.project === project && h.kind === kind)));
     setAsk({ project, kind });
   };
   const [pairOpen, setPairOpen] = useState(false);
@@ -7282,17 +7037,14 @@ export default function App() {
     } catch {}
   }, []);
 
-  // Both fail only when the phone loses the Mac: the last lists stay, so the Orchestrator's terminal stays on screen.
+  // Both fail only when the phone loses the Mac: the last lists stay, so the terminal on screen stays.
   const loadSessions = useCallback(
     () => {
       setSessionsFetches((n) => n + 1);
-      const asked = Date.now();
       return invoke<Session[]>("list_remote_sessions")
         .then((s) => {
           setSessions(s);
           noteCold(s);
-          sendMergeNotices(s, asked);
-          deliverHeld(s);
         }, () => {})
         .finally(() => setSessionsDone((n) => n + 1));
     },
@@ -7307,11 +7059,9 @@ export default function App() {
   // Only the latest call's answer is shown, so a poll that answers after a change cannot put back the list from before it.
   // The poll's (quiet) keeps the last list and shows no error when the Mac cannot be reached.
   const loads = useRef(0);
-  // The project id and place (the Orchestrator or a research agent) on screen, whose replies the Mac counts as seen.
-  const looking = useRef<[string, string] | null>(null);
   const load = useCallback((quiet = false) => {
     const n = ++loads.current;
-    return invoke<Project[]>("list_projects", { includeArchived: true, looking: looking.current }).then(
+    return invoke<Project[]>("list_projects", { includeArchived: true }).then(
       (p) => {
         if (n !== loads.current) return;
         setProjects(p);
@@ -7344,7 +7094,7 @@ export default function App() {
     ).then(() => load());
   }, [load]);
 
-  // Poll so the orb goes out when a linked session ends, and the Orchestrator's start button returns when its tmux session does.
+  // Poll so the orb goes out when a linked session ends.
   useEffect(() => {
     let busy = false;
     // Skipped while the last one still waits: for the page to be shown again, or for a slow answer.
@@ -7394,33 +7144,6 @@ export default function App() {
     setCreating(false);
   }
 
-  // Restarts a linked session as the project's Orchestrator, then shows it in the Orchestrator row.
-  async function makeOrchestrator(p: Project, s: Session): Promise<string | null> {
-    try {
-      await invoke("make_orchestrator", { id: p.id, sessionId: s.sessionId });
-      await Promise.all([load(), loadTmux(), loadSessions()]);
-      setSelectedId(p.id);
-      setView({ session: "orchestrator" });
-      return null;
-    } catch (e) {
-      return String(e);
-    }
-  }
-
-  // Starts the project's Orchestrator, then shows its terminal straight away, before Claude Code has
-  // written the session record that sessions are otherwise found by.
-  async function startOrchestrator(p: Project): Promise<string | null> {
-    try {
-      await invoke<string>("start_orchestrator", { id: p.id });
-      await Promise.all([load(), loadTmux()]);
-      setSelectedId(p.id);
-      setView({ session: "orchestrator" });
-      return null;
-    } catch (e) {
-      return String(e);
-    }
-  }
-
   async function startCloud(p: Project, path: string, text: string): Promise<string | null> {
     try {
       const started = await invoke<{ name: string; teleport: boolean }>("start_cloud", { id: p.id, path, text });
@@ -7458,7 +7181,7 @@ export default function App() {
         if (!dir) {
           setCloudNote({ id: p.id, message: `Cloning ${repo} to open the cloud session in it…` });
           dir = await invoke<string>("clone_repo", { id: p.id, repo });
-          const err = await addPath(p, dir, false);
+          const err = await addPath(p, dir);
           if (err) throw err;
         }
         if (viewNow.current?.session !== key) return setCloudNote(null);
@@ -7494,37 +7217,21 @@ export default function App() {
     }
   }
 
-  // Adds the folder to the project and tells its running Orchestrator, or starts the Orchestrator (unless `start` is
-  // false), which then gets the folder with the others; a folder already there is left alone.
-  // `/add-dir` is not typed: it asks whether to remember the folder, and typing could answer that.
-  async function addPath(p: Project, path: string, start = true): Promise<string | null> {
-    const added = await invoke<boolean>("add_folder", { id: p.id, path });
+  // Adds the folder to the project; a folder already there is left alone. Workers started from then on get it.
+  async function addPath(p: Project, path: string): Promise<string | null> {
+    await invoke<boolean>("add_folder", { id: p.id, path });
     await load();
-    if (!added) return null;
-    const o = orchestrator(p);
-    if (!o.tmux) return start ? await startOrchestrator(p) : null;
-    queueTextNotice(
-      o.session,
-      `The user added the folder ${path} to this project. It becomes one of your working directories the next time the Orchestrator is started; until then, use its full path.`,
-    );
     return null;
   }
 
-  // Takes the folder off the project only; nothing on disk changes. A running Orchestrator keeps it as a
-  // working directory until restarted, so it is told; an Orchestrator started in it by an older version keeps running.
+  // Takes the folder off the project only; nothing on disk changes, and running workers keep it.
   async function removePath(p: Project, path: string): Promise<string | null> {
     try {
       const removed = await invoke<boolean>("remove_folder", { id: p.id, path });
       await load();
       if (!removed) return null;
-      // A pull request or file of the folder open from the Orchestrator's panel would stay on screen.
-      setView((v) => (v?.session === "orchestrator" && v.cwd === path ? { session: v.session } : v));
-      const o = orchestrator(p);
-      if (o.tmux)
-        queueTextNotice(
-          o.session,
-          `The user removed the folder ${path} from this project. It stays on disk, and stays one of your working directories until the Orchestrator is restarted; do not start new work in it.`,
-        );
+      // A pull request or file of the folder open from the project's panel would stay on screen.
+      setView((v) => (v?.session === "project" && v.cwd === path ? null : v));
       return null;
     } catch (e) {
       return String(e);
@@ -7562,10 +7269,9 @@ export default function App() {
   // The setup-finished message stays until a project is picked or created.
   useEffect(() => setSetup((s) => (s?.done ? null : s)), [selectedId]);
   const dialogProject = active.find((p) => p.id === dialog?.id);
-  // The Orchestrator first, then the other Orchestrators an older version started per folder while they run,
-  // then running cloud sessions, then hand-linked running sessions. A row whose tmux session is
-  // running matches the Claude session in it; an Orchestrator that is not matches a session in the
-  // project's first folder. A session matched to a row is not listed again.
+  // The project's own row first, then the sessions an older version started per folder while they run, then running
+  // cloud sessions, then hand-linked running sessions. A row's tmux session matches the Claude session in it. A
+  // session matched to a row is not listed again.
   function projectRows(p: Project): Row[] {
     const claimed = new Set<Session>();
     const claim = (match: (s: Session) => boolean) => {
@@ -7574,39 +7280,17 @@ export default function App() {
       return session;
     };
     const live = (t: string | null) => (t && tmuxSessions.includes(t) ? t : null);
-    // An old session's name may since have been taken by an Orchestrator of this version.
     const old = p.folders.flatMap((f): Row[] => {
       const alive = live(f.tmux_session);
-      if (!alive || projects.some((q) => q.tmux_session === alive)) return [];
-      return [{ key: `old:${alive}`, old: f, session: claim((s) => s.tmuxSession === alive), tmux: alive, cwds: [f.path] }];
+      return alive ? [{ key: `old:${alive}`, old: f, session: claim((s) => s.tmuxSession === alive), tmux: alive, cwds: [f.path] }] : [];
     });
-    // Before the Orchestrator, whose fallback match by folder could otherwise take a cloud session.
     const cloud = p.cloud_sessions
       .filter((c) => live(c.tmux_session))
       .map((c): Row => {
         const session = claim((s) => s.tmuxSession === c.tmux_session);
         return { key: `cloud:${c.tmux_session}`, cloud: c, session, tmux: c.tmux_session, cwds: session ? [session.cwd] : [] };
       });
-    // With none of its own running, the first old one is the project's Orchestrator, so no second one is started beside it.
-    const adopted = live(p.tmux_session) ? undefined : old.shift();
-    // With neither running, the first linked session in tmux on this Mac, outside Harness's own tmux sessions, as
-    // `running_orchestrator` in main.rs finds it.
-    const linkedOrch = live(p.tmux_session) || adopted
-      ? undefined
-      : p.session_ids
-          .map((id) => sessions.find((s) => s.bridgeSessionId === id))
-          .find((s) => s?.tmuxPane && live(s.tmuxSession) && !s.tmuxSession!.startsWith("harness-") && !projects.some((q) => q.id !== p.id && q.tmux_session === s.tmuxSession));
-    if (linkedOrch) claimed.add(linkedOrch);
-    const alive = live(p.tmux_session) ?? adopted?.tmux ?? linkedOrch?.tmuxSession ?? null;
-    // In a tmux session the user started, the Orchestrator is the session named `-orchestrator` by its restart.
-    const session = adopted
-      ? adopted.session
-      : linkedOrch ??
-        (alive
-          ? claim((s) => s.tmuxSession === alive && !!s.name?.endsWith("-orchestrator")) ?? claim((s) => s.tmuxSession === alive)
-          : claim((s) => s.cwd === p.folders[0]?.path));
-    const cwds = p.folders.length ? p.folders.map((f) => f.path) : session ? [session.cwd] : [];
-    const own: Row = { key: "orchestrator", orchestrator: true, adopted: !!linkedOrch, session, tmux: alive ?? session?.tmuxSession ?? null, cwds };
+    const own: Row = { key: "project", project: true, tmux: null, cwds: p.folders.map((f) => f.path) };
     const linked = sessions
       .flatMap((s): Row[] =>
         !claimed.has(s) && s.bridgeSessionId && p.session_ids.includes(s.bridgeSessionId)
@@ -7615,8 +7299,6 @@ export default function App() {
       );
     return [own, ...old, ...cloud, ...linked];
   }
-  // Always the first row.
-  const orchestrator = (p: Project) => projectRows(p)[0];
   const waiting = (p: Project) => {
     const sessions = projectRows(p).flatMap((r) => (r.session ? [r.session] : []));
     const agents = sessions.flatMap((s) => s.agents);
@@ -7629,12 +7311,6 @@ export default function App() {
       return list.filter((pr) => involved(pr) && readyToMerge(pr, agents, c, trees));
     });
     return { questions: sessions.filter((s) => s.asking).length + agents.filter((a) => a.asking && !a.closed).length, prs: prs.length };
-  };
-  // The rows the sidebar lists: an Orchestrator that is not running is left out beside a running
-  // cloud session, and is started from the project's menu instead.
-  const shownRows = (p: Project) => {
-    const [own, ...rest] = projectRows(p);
-    return !own.tmux && !own.session && rest.some((r) => r.cloud) ? rest : [own, ...rest];
   };
   // Every sidebar project's folders, checked one after another every 5 minutes, from when the
   // projects have loaded, for open pull requests (a Dependabot one, and those ready to merge); kept in memory.
@@ -7663,7 +7339,7 @@ export default function App() {
       clearTimeout(timer);
     };
   }, [projectsLoaded]);
-  // A tapped notification's target, once the projects have loaded: its project's Orchestrator, or the pull request
+  // A tapped notification's target, once the projects have loaded: its project's queue, or the pull request
   // in the project's checkout of its repository; only the project when that is not found, nothing when the project is not.
   const [target, setTarget] = useState(readTarget);
   useEffect(() => {
@@ -7685,7 +7361,7 @@ export default function App() {
             ? await invoke<string | null>("checkout_folder", { paths: p.folders.map((f) => f.path), repo }).catch(() => null)
             : null;
         setSelectedId(p.id);
-        setView(cwd ? { session: "orchestrator", pr, cwd } : { session: "orchestrator" });
+        setView(cwd ? { session: "project", pr, cwd } : null);
         setAssistantShown(false);
         if (navNow.current) history.back();
       }
@@ -7711,7 +7387,7 @@ export default function App() {
     invoke("open_url", { url }).catch(() => {});
   }
   const askProject = active.find((p) => p.id === ask?.project);
-  // Ignores a second click until the first is saved, so both cannot send the same value and cancel each other's notices.
+  // Ignores a second click until the first is saved, so both cannot send the same value.
   const qualitySaving = useRef(new Set<string>());
   async function toggleQuality(p: Project) {
     if (qualitySaving.current.has(p.id)) return;
@@ -7719,11 +7395,8 @@ export default function App() {
     const production = !p.production;
     const err = await mutate("set_project_production", { id: p.id, production });
     qualitySaving.current.delete(p.id);
+    // shortcut: workers already running keep the rules they started with; tell them if a mid-task switch matters.
     if (err) return setLoadError(err);
-    flipQualityNotices(
-      projectRows(p).flatMap((r) => (r.session?.tmuxPane ? [{ cwd: r.session.cwd, pane: r.session.tmuxPane }] : [])),
-      production,
-    );
   }
   // Starts a conversation agent in its own tmux session, outside the queue, and opens its page.
   async function sendAsk(p: Project, kind: Ask, text: string, images: string[]) {
@@ -7734,31 +7407,11 @@ export default function App() {
     else {
       // Selecting the project resets the open item, so the conversation opens after it.
       pendingWorker.current = item.id;
-      const first = shownRows(p)[0];
       setSelectedId(p.id);
-      setView(first ? { session: first.key } : null);
+      setView(null);
     }
   }
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
-  // While the selected project's Orchestrator terminal is shown, the Mac checks every 3 s whether its newest reply is on
-  // the screen. Never for a project not shown: Claude Code draws its newest reply in its pane whether or not anyone looks.
-  const onScreen =
-    selected && !setup && viewRow?.tmux && viewRow.key === orchestrator(selected).key && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined
-      ? selected.id
-      : null;
-  looking.current = onScreen
-    ? [onScreen, "orchestrator"]
-    : selected && viewAgent?.name.startsWith("research-") && view?.session === orchestrator(selected).key
-      ? [selected.id, viewAgent.name]
-      : null;
-  useEffect(() => {
-    if (!onScreen) return;
-    const check = () => document.visibilityState === "visible" && invoke("orchestrator_on_screen", { id: onScreen }).catch(() => {});
-    check();
-    const timer = setInterval(check, 3000);
-    return () => clearInterval(timer);
-  }, [onScreen]);
-
   // The project menu's Add items, shared with the buttons shown for an empty project.
   function adds(p: Project) {
     return {
@@ -7803,8 +7456,8 @@ export default function App() {
       ) : (
         <p className="muted">This item is no longer in the queue.</p>
       );
-    // Nothing in it: no folder, and no session running but perhaps the Orchestrator's row.
-    if (selected && !selected.folders.length && projectRows(selected).every((r) => r.orchestrator && !r.tmux)) {
+    // Nothing in it: no folder and no session running.
+    if (selected && !selected.folders.length && projectRows(selected).every((r) => r.project)) {
       const a = adds(selected);
       const id = selected.id;
       return (
@@ -7870,7 +7523,7 @@ export default function App() {
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
     if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
-      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} projectId={selected?.id} />;
+      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} />;
     return (
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}
@@ -7924,16 +7577,16 @@ export default function App() {
               key={p.id}
               project={p}
               selected={p.id === (navProject ?? selectedId)}
-              rows={shownRows(p)}
+              rows={projectRows(p)}
               dependabot={projectRows(p).some((r) => r.cwds.some((c) => !!swept[c]?.prs.some(isDependabot) || !!prCache.get(c)?.some(isDependabot)))}
               waiting={waiting(p)}
               onSelect={() => {
                 // On the phone a tap only opens the project in the drawer; choosing one of its rows selects it.
                 if (navOpen) return setNavProject(p.id);
                 if (p.id === selectedId) return;
-                const first = shownRows(p)[0];
+                // A project opens on its queue.
                 setSelectedId(p.id);
-                setView(first ? { session: first.key } : null);
+                setView(null);
               }}
               view={p.id === selectedId ? view : null}
               onPrs={onPrs}
@@ -7945,9 +7598,8 @@ export default function App() {
                 if (owner && owner.id !== selectedId) {
                   // Selecting the project resets the open item, so the worker opens after it.
                   pendingWorker.current = id;
-                  const first = shownRows(owner)[0];
                   setSelectedId(owner.id);
-                  setView(first ? { session: first.key } : null);
+                  setView(null);
                 } else setBriefId(id);
                 closeNav();
               }}
@@ -7975,8 +7627,6 @@ export default function App() {
                 }
               }}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
-              onStart={() => startOrchestrator(p)}
-              onMakeOrchestrator={(s) => makeOrchestrator(p, s)}
               showClosed={showClosed.includes(p.id)}
               worktreePrsOnly={relevantPrsOnly}
               sessionsFetches={sessionsFetches}
@@ -8091,14 +7741,7 @@ export default function App() {
             sessions={sessions.filter((s): s is Session & { bridgeSessionId: string } => !!s.bridgeSessionId)}
             linked={dialogProject.session_ids}
             onToggle={(sessionId, connected) =>
-              mutate("set_project_session", { id: dialogProject.id, sessionId, connected }, () => {
-                const s = sessions.find((s) => s.bridgeSessionId === sessionId);
-                if (connected && s)
-                  queueTextNotice(
-                    orchestrator(dialogProject).session,
-                    `The user linked the session "${s.name ?? "Untitled session"}" in ${s.cwd} to this project.`,
-                  );
-              })
+              mutate("set_project_session", { id: dialogProject.id, sessionId, connected })
             }
             onClose={closeDialog}
           />

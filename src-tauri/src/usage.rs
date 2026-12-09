@@ -1,7 +1,7 @@
 //! Each Claude account's usage limits, as Claude Code reports them, in one file per account in a folder of the app's
 //! data folder. The app binary itself is the status line and the `StopFailure` hook of every Orchestrator it starts
 //! (`harness statusline <folder>` and `harness limit-hit <folder>`, see `settings`); the account comes from the
-//! session's `HARNESS_ACCOUNT` (see `tmux::Launch`). The files hold percentages and times only. No Tauri.
+//! session's `HARNESS_ACCOUNT` (see `tmux::set_account`). The files hold percentages and times only. No Tauri.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -240,8 +240,6 @@ pub struct TokenScan {
     messages: HashMap<String, (String, String, [u64; 4])>,
     /// Working-tree paths in the session's own folders, tool calls and text.
     trees: HashSet<String>,
-    /// Whether this is an Orchestrator's own conversation, started with `--name <project>-orchestrator`.
-    orchestrator: bool,
 }
 
 /// Scans by transcript path, so a poll reads only what was written since the last one.
@@ -250,7 +248,7 @@ pub type TokenScans = Mutex<HashMap<PathBuf, TokenScan>>;
 /// The input, output, cache read and cache write tokens of the sessions in Claude Code's folders `dirs` that worked
 /// on `branch` of the repository at `repo`: every message written on that branch in the repository or in its working
 /// tree `tree`, and every message of a session that named `tree` in its own tool calls or text, as a teammate that
-/// works there by `cd` keeps the lead's folder and branch. Orchestrators' own conversations are left out.
+/// works there by `cd` keeps the lead's folder and branch.
 // shortcut: a session that worked in several working trees counts whole toward each; split by record if one agent
 // takes on several pull requests.
 pub fn pull_request_tokens(scans: &TokenScans, dirs: &[PathBuf], repo: &str, branch: &str, tree: Option<&str>) -> Result<[u64; 4], String> {
@@ -263,14 +261,11 @@ pub fn pull_request_tokens(scans: &TokenScans, dirs: &[PathBuf], repo: &str, bra
         if std::fs::metadata(path).map_or(0, |m| m.len()) < scan.offset {
             *scan = TokenScan::default();
         }
-        let TokenScan { offset, messages, trees, orchestrator } = scan;
-        each_new_line(path, offset, |line| read_tokens(line, messages, trees, orchestrator));
+        let TokenScan { offset, messages, trees } = scan;
+        each_new_line(path, offset, |line| read_tokens(line, messages, trees));
     }
     for path in &paths {
         let scan = &scans[path];
-        if scan.orchestrator {
-            continue;
-        }
         let tied = tree.is_some_and(|t| scan.trees.iter().any(|p| under(p, t)));
         for (id, (cwd, b, tokens)) in &scan.messages {
             if tied || (b == branch && (under(cwd, repo) || tree.is_some_and(|t| under(cwd, t)))) {
@@ -282,14 +277,13 @@ pub fn pull_request_tokens(scans: &TokenScans, dirs: &[PathBuf], repo: &str, bra
 }
 
 /// Adds one transcript line to a `TokenScan`'s parts.
-fn read_tokens(line: &[u8], messages: &mut HashMap<String, (String, String, [u64; 4])>, trees: &mut HashSet<String>, orchestrator: &mut bool) {
+fn read_tokens(line: &[u8], messages: &mut HashMap<String, (String, String, [u64; 4])>, trees: &mut HashSet<String>) {
     let path = has(line, b"/worktrees/");
     // Most lines carry none of these, so they skip the JSON parser.
-    if !path && !has(line, b"\"usage\"") && !has(line, b"\"customTitle\"") {
+    if !path && !has(line, b"\"usage\"") {
         return;
     }
     let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
-    *orchestrator |= v["customTitle"].as_str().is_some_and(|t| t.ends_with("-orchestrator"));
     let cwd = v["cwd"].as_str().unwrap_or_default();
     if path {
         let mut texts = vec![cwd];

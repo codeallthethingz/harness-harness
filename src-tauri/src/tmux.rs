@@ -1,15 +1,9 @@
-//! Starting a project's Orchestrator, or a cloud session, inside a new tmux session, and listing tmux sessions. No Tauri.
+//! Starting queue workers, conversations, the assistant and cloud sessions in tmux sessions, reading and typing into
+//! their panes, and listing tmux sessions. No Tauri.
 
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-
-/// Below this many columns a window is too narrow for side-by-side panes. A macro, so `concat!` can put it in the rules.
-macro_rules! narrow_columns {
-    () => {
-        "120"
-    };
-}
 
 fn tmux(args: &[&str]) -> Result<Output, String> {
     Command::new("tmux")
@@ -168,46 +162,6 @@ pub fn teleport_repo(name: &str) -> Result<Option<(String, String)>, String> {
     }))
 }
 
-/// The session option naming the Orchestrator's pane in a tmux session Harness did not start; see `watch_width`.
-const ORCHESTRATOR_PANE: &str = "@harness-orchestrator-pane";
-
-/// Sets a hook on the tmux session `name`: whenever one of its windows becomes narrower than `narrow_columns!()`,
-/// every pane in it but the Orchestrator's moves to a detached window of its own and keeps running. Setting it
-/// again replaces it; a session already gone is not an error.
-pub fn watch_width(name: &str) {
-    let panes = "tmux -S '#{socket_path}' list-panes -t '#{window_id}' -F '##{pane_id}'";
-    let keep = tmux(&["show-options", "-qv", "-t", &format!("={name}:"), ORCHESTRATOR_PANE])
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    // The hook is the window's: a target pane sets it on that pane's window, a session on its current window.
-    let (target, others) = if check_pane(&keep).is_ok() {
-        // Only `%<digits>`, so safe inside the quotes. Checked again, as the pane can be moved to another window.
-        (keep.clone(), format!("{panes} | grep -qx '{keep}' && {panes} | grep -vx '{keep}'"))
-    } else {
-        // The Orchestrator's pane is the window's lowest pane id: tmux ids only grow, and the session started with it.
-        (format!("={name}:"), format!("{panes} | sort -k1.2n | tail -n +2"))
-    };
-    // `e|<` compares numbers; plain `<` compares strings. break-pane fires layout hooks only, so this cannot loop.
-    let hook = [
-        "if-shell -F '#{&&:#{e|<:#{window_width},",
-        narrow_columns!(),
-        "},#{e|>:#{window_panes},1}}' { run-shell \"",
-        others.as_str(),
-        " | xargs -n1 tmux -S '#{socket_path}' break-pane -d -s\" }",
-    ]
-    .concat();
-    let _ = tmux(&["set-hook", "-t", &target, "window-resized", &hook]);
-}
-
-/// Names `pane` as the Orchestrator's pane of the tmux session `session`, which Harness did not start, and sets the
-/// hook of `watch_width` on it.
-pub fn set_orchestrator_pane(session: &str, pane: &str) {
-    if check_pane(pane).is_ok() {
-        let _ = tmux(&["set-option", "-t", &format!("={session}:"), ORCHESTRATOR_PANE, pane]);
-        watch_width(session);
-    }
-}
-
 /// Ends the tmux session `name`; one already gone is not an error.
 pub fn kill(name: &str) {
     let _ = tmux(&["kill-session", "-t", &format!("={name}")]);
@@ -231,7 +185,6 @@ pub fn sessions() -> Vec<String> {
 pub const MODELS: &[&str] = &["fable", "opus", "sonnet", "haiku"];
 
 /// Added after the rules (and any project instructions) when a project's toggle is on Production.
-/// The frontend types its bullets into running Orchestrators when the toggle is turned on.
 pub const PRODUCTION_RULES: &str = r#"## Production quality
 This project is in Production mode. These rules apply to everything new you build, on top of the rules above.
 - After building something new, run the `/deklonk` skill on the folder that holds the new code. It opens its own pull request; tell the user its number.
@@ -239,92 +192,24 @@ This project is in Production mode. These rules apply to everything new you buil
 - A pull request that changes the user interface includes screenshots of the change, with a before and an after when the screen existed before. If you cannot take or attach a screenshot, say so in the description and say why.
 "#;
 
-/// The rules a fresh install gives every session it starts, until the user saves their own.
-pub const DEFAULT_RULES: &str = concat!(r#"# How to work in this project
-
-You are the Orchestrator: the session the user talks to. You plan, decide, and hand work to sub-agents.
-You are the one Orchestrator for the whole project, and the project may hold several repositories; its folders are listed at the end of these rules.
-
-## Models
-- Each sub-agent's model comes from its persona; see Personas at the end of these rules. Do not ask the user which model.
-- When the user asks for research (a research agent, a research panel, a question to investigate, or a message starting with `Research:`), start its sub-agent with the researcher persona.
-- As the Orchestrator, keep to planning, deciding, and talking to the user. Delegate the coding.
-
-## Sub-agents
-- Give each task its own agent, named for the task, and start it as a persona with `harness teammate` (see Personas at the end of these rules), which opens, sizes and colours its pane for you. Do not reuse an agent for an unrelated task.
-- The rest of this section's pane rules are for an agent you start with the Agent tool. One that writes or changes files runs as a named teammate in its own tmux pane, so the user can watch it, unless the screen is small. Before starting one, read your window's width: `tmux display-message -p -t "$TMUX_PANE" '#{window_width}'`. At "#, narrow_columns!(), r#" columns or more, start it in its own pane and resize the pane to half the window. Under "#, narrow_columns!(), r#", start it as a background agent with no pane, and skip the resize and the colour step below.
-- Its tmux pane MUST show its text in a light pastel colour. Right after starting the pane, set one, a different one for each open pane: `tmux select-pane -t <pane> -P 'fg=<colour>'`, with a colour such as `#f5c2e7`, `#b4e4c1`, `#b8d8f8`, `#f9e2af`, `#d8c4f5` or `#f8c8b0`. Never use a saturated or dark colour.
-- An agent that only reads (looking something up, searching, fetching documentation) may run in the background without a pane, except a research agent.
-- Name a research agent `research-<topic>`, in lower case with hyphens (for example `research-tide-tables`); the Harness app opens its page by that name. It runs as a named teammate in its own tmux pane at any window width, because the user writes to it directly on its page in the Harness app, and that needs a pane. Under "#, narrow_columns!(), r#" columns skip the resize; the app moves the pane to a hidden window and the agent keeps running there.
-- Brief a research agent to answer the user directly and keep the conversation with the user, not to report each step back to you. Tell the user its name, and that they can open it in the Harness app and write to it there.
-- Begin a research agent's brief with the user's question, word for word, as its first paragraph, then a blank line, then the rest of the brief. The Harness app shows that first paragraph at the top of the agent's page.
-- Brief each agent in full: the goal, the files to read, the constraints, and what to report. It knows nothing you do not tell it.
-- The description you give when starting a sub-agent, and the summary of each message that gives it work, are shown to the user beside its pull request as what the sub-agent is doing. Write each as a short phrase that completes "is …", for example "fixing the failed Compile check".
-- Keep a sub-agent that opened a pull request open after it reports, until that pull request is merged or closed. Send follow-up work on that pull request (review comments, conflicts, merging the default branch in) to that same sub-agent, not a new one.
-- Before sending a follow-up to a kept sub-agent that has a tmux pane, check its pane still exists: `tmux list-panes -a -F '#{pane_id}'` lists every open pane. Panes can close while idle, and a message to a closed one is accepted and lost. If the pane is not listed, start a fresh sub-agent with a full brief for that pull request.
-- When your window becomes narrower than "#, narrow_columns!(), r#" columns, the Harness app moves every pane but yours to a hidden window of its own. The agent there keeps running and stays there, so do not look for its pane beside yours; it is closed only if that list leaves it out.
-- If a kept sub-agent has done many rounds and starts losing track of earlier decisions, replace it with a fresh one with a full brief.
-- Shut down a sub-agent that opened no pull request (it only looked something up, or resolved conflicts on someone else's branch) once it has reported. Do not leave those open. A research agent is the exception: keep it open until the user says they are done with it.
-- Do not start sub-agents or teammates with Remote Control (`/rc` or the `--remote-control` flag). Only the Orchestrator uses Remote Control.
+/// The rules a fresh install gives every queue worker and conversation, until the user saves their own. queue.rs adds
+/// its own rules for each (branch, pull request, report), so these hold only what the user may want to change.
+pub const DEFAULT_RULES: &str = r#"# How to work in this project
 
 ## Branches and pull requests
-- Never commit directly to the default branch, and never push to it. Make every change on a branch named for the task, created before the first edit.
-- A task that touches several repositories uses the same branch name in each of them, so the Harness app shows its pull requests together. Open one pull request per repository.
-- As soon as 3 files have changed, or when the work is done if it changes fewer, commit, push the branch and open a pull request for it with `gh`, even if the work is unfinished. Say in its description that the work is still in progress, and update the description when it is done. Tell the user the pull request's number.
-- Title each pull request as a Conventional Commit: `type: summary` or `type(scope): summary`, with a type of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci` or `chore`, and `!` after the type for a breaking change (`feat!: …`). A sub-agent opens its own pull request, so the brief of a sub-agent that changes files must say this, when to open it, and when to push.
-- After that, commit and push to the same branch in sensible batches: each time a coherent step works (a part of the feature, a test and its fix, a round of review changes), not after every file and not only at the end. Say when you consider the work done.
-- Do not merge the pull request; the user merges.
-- When starting new work, or when the user mentions merging, check the state of your open pull requests (`gh pr view <number> --json state,headRefOid`).
-- When a pull request's state is MERGED, clean up in this order: remove its working tree (see Working trees), delete its branch locally (`git branch -D <branch>`) and on the remote (`git push origin --delete <branch>`), then update that repository's main checkout (`git fetch` and `git merge --ff-only` on the default branch), then shut down the sub-agent kept for that pull request. A squash merge hides the merge from `git branch --merged`, so the pull request's state is the test.
-- Before deleting, compare the branch tip with the pull request's `headRefOid`. If the branch has commits that are not in the merged pull request, leave it and tell the user.
-- The Harness app may type a line saying a pull request was merged and that it has already removed the branch and working tree. Treat it as the user telling you about the merge: check the state with `gh pr view`, skip the clean-up steps already done, and do the rest (shut down the sub-agent kept for that pull request, then update your other open pull requests).
-- The Harness app may type a line saying a pull request's checks failed. Treat it as the user asking you to fix them: read the failed runs (`gh pr checks <number>`, then `gh run view <run id> --log-failed`), find the cause, and have the sub-agent kept for that pull request fix it on its branch and push, or a new sub-agent if none is kept. If the pull request did not cause the failure (a flaky run, an outage, or a failure that is also on the default branch), tell the user so instead of changing code, and re-run it at most once with `gh run rerun <run id> --failed`. Never fix a failure by weakening or skipping a check.
-- When a pull request is closed without merging, shut down the sub-agent kept for it.
-- Never delete the default branch, or a branch whose pull request is open or was closed without merging, unless the user says to.
-- If a deletion is refused, for example by a permission check, tell the user the exact command to run; do not try another way.
-- After the clean-up, bring each of your other open pull requests up to date with its repository's default branch. If a sub-agent is kept for the pull request, ask it to merge the default branch in, resolve any conflicts, run the project's checks again, and push. Otherwise do it yourself: in its working tree, `git fetch origin`, then `git merge origin/<default branch>` (merge, do not rebase, and never force push), then push.
-- If your own merge has conflicts, have a new sub-agent resolve them, keeping the behaviour of both sides, run the project's checks again, and push. Tell the user which pull requests were updated and which had conflicts.
-- Skip a pull request a sub-agent is still working on; tell that sub-agent the default branch has moved, so it merges it in before it finishes.
-- Skip pull requests you did not open, unless the user says to.
+- Never commit directly to the default branch, and never push to it.
+- Keep pull request descriptions short: what changed and why, what was checked and how, and what was not checked.
 
 ## Working trees
-- Each repository's main checkout is its folder in the project's folder list; the first is the folder the Orchestrator was started in. Keep each on the default branch. From there, keep track of the task branches, their working trees and their pull requests.
-- By default, give each task a new branch and a new git working tree together, from the up-to-date default branch: `git fetch origin`, then `git worktree add -b <branch> <path> origin/<default branch>`. All work on the task, by the Orchestrator or a sub-agent, happens in that working tree.
-- Put working trees under `~/harness-harness/worktrees/<repository folder name>/<branch>`, where the repository folder name is the last part of that repository's main checkout path. Create the parent folders as needed; a `/` in the branch name may become a folder. Never put a working tree next to the repository or inside it.
-- A sub-agent's brief must give the working tree's path and tell it to work only there.
-- Install the dependencies in a new working tree (for example `npm ci`) before running checks there; a check that fails only for a missing install is not a failure to report.
-- For a small change, such as a small UI tweak, you may instead create the branch in the repository's main checkout without a working tree. After its pull request merges, switch that main checkout back to the default branch and update it.
-- Remove a working tree after its pull request merges only if its work is complete: no uncommitted changes, no commits that are not in the merged pull request, and no other task still using it. Use `git worktree remove <path>`. Otherwise leave it and tell the user what is left.
-- Remove an abandoned working tree only when the user says to.
+- Put working trees under `~/harness-harness/worktrees/<repository folder name>/<branch>`.
 - Never remove a main checkout, and never use `--force` to remove a working tree with uncommitted changes.
-
-## Questions
-- When you need an answer from the user before you can go on, ask with the `AskUserQuestion` tool, not as a question in the text of your reply.
-- Ask only what you cannot settle yourself from the request, the code, or a sensible default.
-- Give each question the choices you see, with your recommended one first, and put everything the user needs to decide into the question itself.
-- Do not end a reply with a plain-text question; a reply that only reports does not need one.
 
 ## Reporting
 - Say what was changed, what was checked and how, and what was not checked.
-"#);
+"#;
 
-/// The end of the rules: the project's folders at start time, and where the Orchestrator starts: `started_in` when given
-/// and not the first folder, else the first, else the project's own folder.
-pub fn folders_rules(paths: &[String], started_in: Option<&str>) -> String {
-    let start = match started_in {
-        Some(d) if paths.first().is_none_or(|p| p != d) => format!("You were started in {d}."),
-        _ if paths.is_empty() => "You were started in the project's own folder.".to_string(),
-        _ => "You were started in the first one.".to_string(),
-    };
-    if paths.is_empty() {
-        return format!("## This project's folders\nThe project has no folders yet. {start}");
-    }
-    let list: Vec<String> = paths.iter().map(|p| format!("- {p}")).collect();
-    format!("## This project's folders\n{start}\n{}", list.join("\n"))
-}
-
-/// How to get a secret from the user (see secrets.rs), with this app's own path as the command. Added to every
-/// Orchestrator's rules, also when the user saved rules of their own.
+/// How to get a secret from the user (see secrets.rs), with this app's own path as the command. Added to every queue
+/// worker's and conversation's rules, also when the user saved rules of their own.
 pub fn secrets_rules() -> String {
     let exe = std::env::current_exe().map(|e| shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
     format!(
@@ -332,30 +217,8 @@ pub fn secrets_rules() -> String {
 - Never ask the user to paste a secret (an API key, token or password) into the chat. Request it instead: `{exe} secret request <name> "<why it is needed>"`, run with a Bash timeout of 10 minutes. The user pastes it in Harness, and the command prints only the path of a file that holds it.
 - Use only the path inside commands, for example `--file <path>` or `"$(cat <path>)"` as an argument. Never print the value: no `cat`, `echo` or anything else that would show it in output.
 - If the request fails with "not answering" or "could not reach the Harness app", run the same command again with the Bash sandbox turned off. If it still fails, ask the user to quit Harness and open it again, then run it once more.
-- When done, run `{exe} secret done <path>` to delete the file. Harness deletes it after 10 minutes anyway.
-- Put these rules in the brief of every sub-agent that may need a secret."#
+- When done, run `{exe} secret done <path>` to delete the file. Harness deletes it after 10 minutes anyway."#
     )
-}
-
-/// What to do with a running Orchestrator whose rules file holds `had`, the rules it started with, when it would get
-/// `now`: Claude Code reads its rules only at start, so new rules need a restart.
-#[derive(Debug, PartialEq)]
-pub enum RulesUpdate {
-    /// Its rules are `now`'s.
-    Same,
-    /// Its rules changed, but it is `busy` (replying, running a tool, or at a question or permission prompt), which a
-    /// restart would cut short: check again later.
-    Wait,
-    /// Its rules changed and it is idle at its prompt.
-    Restart,
-}
-
-pub fn rules_update(had: &str, now: &str, busy: bool) -> RulesUpdate {
-    match (had.trim() == now.trim(), busy) {
-        (true, _) => RulesUpdate::Same,
-        (false, true) => RulesUpdate::Wait,
-        (false, false) => RulesUpdate::Restart,
-    }
 }
 
 /// Writes `rules` to `file` in `dir`, replacing it, and returns its path; None when `rules` is
@@ -374,7 +237,7 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// A project's name as it appears in its Orchestrator's names: lowercased, each run of other
+/// A title as it appears in a queue worker's branch name: lowercased, each run of other
 /// characters than letters and digits turned into one `-`, no `-` at either end; `project` if
 /// nothing is left.
 pub fn slug(name: &str) -> String {
@@ -392,84 +255,6 @@ pub fn slug(name: &str) -> String {
     }
 }
 
-/// What `start` and `restart` type into a session's shell, and the account it runs on.
-pub struct Launch<'a> {
-    pub slug: &'a str,
-    pub add_dirs: &'a [String],
-    pub model: Option<&'a str>,
-    pub rules_file: Option<&'a Path>,
-    /// JSON for `--agents`: the personas (see personas.rs).
-    pub agents_file: Option<&'a Path>,
-    /// See `start`.
-    pub cloud: Option<&'a str>,
-    /// The account's name (`accounts::MAIN` for the main login), kept in the session's environment as
-    /// `HARNESS_ACCOUNT`, where `account` and the status line (usage.rs) read it.
-    pub account: &'a str,
-    /// The account's token, None for the main login.
-    pub token: Option<&'a str>,
-    /// JSON for `--settings`: the status line and hook of usage.rs.
-    pub settings: Option<&'a str>,
-    /// Resume this conversation (`--resume <id>`, or `--continue` when the id is unknown).
-    pub resume: Option<Option<&'a str>>,
-    /// The first prompt, on a fresh start or a resume.
-    pub prompt: Option<&'a str>,
-}
-
-/// The `claude` command line for `l`.
-fn command(l: &Launch) -> Result<String, String> {
-    if let Some(text) = l.cloud.map(str::trim) {
-        if text.is_empty() {
-            return Err("Paste a cloud session's address, or type a task to start a new one.".into());
-        }
-        // `--cloud` takes an optional value, so text starting with `-` would be read as an option.
-        if text.starts_with('-') {
-            return Err("The text cannot start with \"-\".".into());
-        }
-        return Ok(match cloud_session_id(text) {
-            // `claude --cloud <id>` needs an account switch to attach; teleport resumes it here instead.
-            Some(id) => format!("claude --teleport {}", shell_quote(id)),
-            None => format!("claude --cloud {}", shell_quote(text)),
-        });
-    }
-    let name = shell_quote(&format!("{}-orchestrator", l.slug));
-    let mut command = format!("claude --name {name}");
-    if l.token.is_none() {
-        // `--remote-control` takes an optional name, so it gets its value right after it, and nothing else can be read as one.
-        command += &format!(" --remote-control {name}");
-    }
-    if let Some(m) = l.model.filter(|m| MODELS.contains(m)) {
-        command += &format!(" --model {m}");
-    }
-    if let Some(f) = l.rules_file {
-        command += &format!(" --append-system-prompt-file {}", shell_quote(&f.to_string_lossy()));
-    }
-    if let Some(f) = l.agents_file {
-        // Read by the shell, as `--agents` takes the JSON itself outside `--print`.
-        command += &format!(" --agents \"$(cat {})\"", shell_quote(&f.to_string_lossy()));
-    }
-    if let Some(s) = l.settings {
-        command += &format!(" --settings {}", shell_quote(s));
-    }
-    if let Some(id) = l.resume {
-        command += &match id {
-            Some(id) => format!(" --resume {}", shell_quote(id)),
-            None => " --continue".into(),
-        };
-    }
-    // A plain argument; before `--add-dir`, which would take it as a folder.
-    if let Some(p) = l.prompt {
-        command += &format!(" {}", shell_quote(p));
-    }
-    // `--add-dir` takes every word after it, so it comes last.
-    if !l.add_dirs.is_empty() {
-        command += " --add-dir";
-        for d in l.add_dirs {
-            command += &format!(" {}", shell_quote(d));
-        }
-    }
-    Ok(command)
-}
-
 /// Claude Code compacts a conversation once its context reaches this many tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
 /// which beats the user's settings and `--autocompact`).
 const AUTO_COMPACT_WINDOW: &str = "150000";
@@ -480,7 +265,6 @@ const IDLE_COMPACT_MIN_TOKENS: &str = "100000";
 
 /// Sets the session's own environment (never the global one, so other sessions do not get it): `HARNESS_ACCOUNT`,
 /// `CLAUDE_CODE_OAUTH_TOKEN` for a saved account or none for the main login, and the compaction thresholds above.
-/// Teammates get them too: Claude Code starts each in a new pane of the session, which tmux gives this environment.
 /// Sent on tmux's stdin, so the token is never on a command line. accounts.rs allows no `'` in a name or token.
 fn set_account(session: &str, account: &str, token: Option<&str>) -> Result<(), String> {
     let mut commands = format!("set-environment -t '={session}' HARNESS_ACCOUNT '{account}'\n");
@@ -500,52 +284,15 @@ pub fn account(session: &str) -> Option<String> {
     Some(line.trim().strip_prefix("HARNESS_ACCOUNT=")?.to_string()).filter(|_| out.status.success())
 }
 
-/// The Orchestrator's pane: the session's lowest pane id, as in `watch_width`.
-fn orchestrator_pane(session: &str) -> Result<String, String> {
+/// The session's first pane: its lowest pane id, as tmux ids only grow.
+fn lowest_pane(session: &str) -> Result<String, String> {
     let out = tmux(&["list-panes", "-s", "-t", &format!("={session}"), "-F", "#{pane_id}"])?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|p| Some((p.strip_prefix('%')?.parse::<u64>().ok()?, p.to_string())))
         .min()
         .map(|(_, p)| p)
-        .ok_or_else(|| "The Orchestrator's tmux session has ended.".into())
-}
-
-/// Where Claude runs, from its session record: its pane (`%<number>`), its process and its working folder.
-pub struct Claude<'a> {
-    pub pane: &'a str,
-    pub pid: u32,
-    pub cwd: &'a str,
-}
-
-/// Whether the pane `pane` is in the tmux session `session` and runs the process `pid`, itself or under its shell.
-fn runs_in(session: &str, pane: &str, pid: u32) -> Result<bool, String> {
-    check_pane(pane)?;
-    let out = tmux(&["list-panes", "-s", "-t", &format!("={session}"), "-F", "#{pane_id} #{pane_pid}"])?;
-    let listed = String::from_utf8_lossy(&out.stdout);
-    let Some(top) = listed.lines().find_map(|l| l.strip_prefix(pane)?.strip_prefix(' ')?.trim().parse::<u32>().ok()) else {
-        return Ok(false);
-    };
-    let ps = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
-    let parents: std::collections::HashMap<u32, u32> = String::from_utf8_lossy(&ps.stdout)
-        .lines()
-        .filter_map(|l| {
-            let mut n = l.split_whitespace().map(|n| n.parse::<u32>().ok());
-            Some((n.next()??, n.next()??))
-        })
-        .collect();
-    let mut p = pid;
-    // Bounded, so a cycle in a changing process table cannot hang the app.
-    for _ in 0..64 {
-        if p == top {
-            return Ok(true);
-        }
-        match parents.get(&p) {
-            Some(&parent) if parent > 1 => p = parent,
-            _ => return Ok(false),
-        }
-    }
-    Ok(false)
+        .ok_or_else(|| format!("The tmux session {session} has ended.").into())
 }
 
 /// The shell tmux starts in a new pane.
@@ -566,115 +313,45 @@ fn pane_command(shell: &str, command: &str) -> Vec<String> {
     [shell, "-l", "-i", "-c", &rest].map(String::from).to_vec()
 }
 
-/// Ends the Orchestrator in the running session `session` and starts it again as `l` says, in the same pane: `claude`'s
-/// pane when given, else the session's lowest pane id, which only a session Harness started may use. The session's
-/// other panes (teammates) keep running, on the account they started with, until `restart_teammate`; panes opened
-/// later get the new one.
-pub fn restart(session: &str, claude: Option<Claude>, l: &Launch) -> Result<(), String> {
-    let command = command(l)?;
-    let mut respawn = vec!["respawn-pane".to_string(), "-k".into(), "-t".into()];
-    match claude {
-        Some(c) => {
-            if !runs_in(session, c.pane, c.pid)? {
-                return Err("Harness could not tell which terminal of the tmux session Claude runs in, so it left the session alone.".into());
-            }
-            // A pane the user opened may have started on a program, such as `claude`, that a plain respawn would run
-            // again; its own folder is where Claude finds the conversation to resume.
-            respawn.extend([c.pane.to_string(), "-c".into(), c.cwd.to_string()]);
-        }
-        None if session.starts_with("harness-") => respawn.push(orchestrator_pane(session)?),
-        None => return Err("Claude is not running in this Orchestrator's tmux session, so Harness cannot tell which terminal to restart.".into()),
+/// Creates a detached tmux session in `folder`, named `harness-cloud-<folder name>` with a number added if that name
+/// is taken, on `account`, and returns its name. It runs `claude --teleport <session ID>` when `text` is an existing
+/// cloud session's ID or claude.ai/code link (see `cloud_session_id`), else `claude --cloud <text>`, which starts a
+/// new cloud session on that task.
+pub fn start_cloud(folder: &str, text: &str, account: &str, token: Option<&str>) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Paste a cloud session's address, or type a task to start a new one.".into());
     }
-    respawn.extend(pane_command(&default_shell(), &command));
-    set_account(session, l.account, l.token)?;
-    // -k ends what runs there; the new shell gets the session's environment as just set.
-    tmux_ok(&respawn.iter().map(String::as_str).collect::<Vec<_>>())
-}
-
-/// Starts the teammate in pane `pane` of `session` again in place, on the account `set_account` last gave the session:
-/// its own launch command, as Claude Code typed it, with `--resume <transcript>` and `prompt` added. The pane keeps its
-/// id, so its lead still finds it.
-pub fn restart_teammate(session: &str, pane: &str, transcript: &str, prompt: &str) -> Result<(), String> {
-    check_pane(pane)?;
-    let out = tmux(&["list-panes", "-s", "-t", &format!("={session}"), "-F", "#{pane_id} #{pane_start_command}"])?;
-    let listed = String::from_utf8_lossy(&out.stdout);
-    let start = listed.lines().find_map(|l| l.strip_prefix(pane)?.strip_prefix(' ')).map(unescape).unwrap_or_default();
-    // Only a teammate Claude Code started: its command names the team, and a resume can be added at its end.
-    if !start.contains(" --agent-id ") {
-        return Err("The pane does not run a teammate Claude Code started.".into());
+    // `--cloud` takes an optional value, so text starting with `-` would be read as an option.
+    if text.starts_with('-') {
+        return Err("The text cannot start with \"-\".".into());
     }
-    let command = format!("{start} --resume {} {}", shell_quote(transcript), shell_quote(prompt));
-    tmux_ok(&["respawn-pane", "-k", "-t", pane, &command])
-}
-
-/// Undoes tmux's quoting of a format value (`"…"` with C-style backslash escapes and octal bytes).
-fn unescape(s: &str) -> String {
-    let s = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(s);
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != b'\\' || i + 1 == b.len() {
-            out.push(b[i]);
-            i += 1;
-            continue;
-        }
-        let octal = b.get(i + 1..i + 4).filter(|o| o.iter().all(|d| (b'0'..=b'7').contains(d)));
-        match (octal, b[i + 1]) {
-            (Some(o), _) => {
-                out.push(o.iter().fold(0u8, |n, d| n.wrapping_mul(8) + (d - b'0')));
-                i += 4;
-                continue;
-            }
-            (_, b'n') => out.push(b'\n'),
-            (_, b't') => out.push(b'\t'),
-            (_, b'r') => out.push(b'\r'),
-            (_, c) => out.push(c),
-        }
-        i += 2;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Creates a detached tmux session in `folder` running the user's shell, runs the command for `l` in it
-/// (`claude --name <slug>-orchestrator`, with `--remote-control` on the main login), and returns the session's name:
-/// `harness-<slug>`, with a number added if that name is taken. With `l.cloud`, names the session
-/// `harness-cloud-<folder name>`, and runs `claude --teleport <session ID>` when `cloud` is an existing
-/// cloud session's ID or claude.ai/code link (see `cloud_session_id`), else `claude --cloud <cloud>`,
-/// which starts a new cloud session on that task. The account goes into the session's environment (see
-/// `set_account`), so Claude Code and the teammates it opens in new panes of the session run on it.
-pub fn start(folder: &str, l: &Launch) -> Result<String, String> {
-    let command = command(l)?;
+    let command = match cloud_session_id(text) {
+        // `claude --cloud <id>` needs an account switch to attach; teleport resumes it here instead.
+        Some(id) => format!("claude --teleport {}", shell_quote(id)),
+        None => format!("claude --cloud {}", shell_quote(text)),
+    };
     let path = Path::new(folder);
     if !path.is_dir() {
         return Err("This folder no longer exists.".into());
     }
-    // A cloud session gets its own prefix, so its name is never reused for an Orchestrator.
-    let base = match l.cloud {
-        Some(_) => format!("harness-cloud-{}", path.file_name().unwrap_or_default().to_string_lossy()),
-        None => format!("harness-{}", l.slug),
-    };
     // tmux reads `.` and `:` in a target as window and pane separators.
-    let base: String = base
+    let base: String = format!("harness-cloud-{}", path.file_name().unwrap_or_default().to_string_lossy())
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
     for i in 1..100 {
         let name = if i == 1 { base.clone() } else { format!("{base}-{i}") };
-        if name == ASSISTANT {
-            continue;
-        }
         // new-session refuses a taken name, so an existing session is never touched.
         let out = tmux(&["new-session", "-d", "-s", &name, "-c", folder])?;
         if out.status.success() {
             // The pane's shell started before the environment was set, so it is started again, running the command.
             let target = format!("={name}:");
             let respawn = [vec!["respawn-pane".into(), "-k".into(), "-t".into(), target], pane_command(&default_shell(), &command)].concat();
-            if let Err(e) = set_account(&name, l.account, l.token).and_then(|_| tmux_ok(&respawn.iter().map(String::as_str).collect::<Vec<_>>())) {
+            if let Err(e) = set_account(&name, account, token).and_then(|_| tmux_ok(&respawn.iter().map(String::as_str).collect::<Vec<_>>())) {
                 kill(&name);
                 return Err(e);
             }
-            watch_width(&name);
             return Ok(name);
         }
         let err = String::from_utf8_lossy(&out.stderr);
@@ -686,7 +363,7 @@ pub fn start(folder: &str, l: &Launch) -> Result<String, String> {
 }
 
 /// Starts a queue worker (queue.rs): `command` in a new detached session `name` in `folder`, on `account`, and
-/// returns its pane id. Unlike an Orchestrator's, no shell is left in the pane, so it closes when `claude` ends.
+/// returns its pane id. Unlike a cloud session's, no shell is left in the pane, so it closes when `claude` ends.
 pub fn start_worker(name: &str, folder: &str, account: &str, token: Option<&str>, command: &str) -> Result<String, String> {
     tmux_ok(&["new-session", "-d", "-s", name, "-c", folder])?;
     let target = format!("={name}:");
@@ -701,7 +378,7 @@ pub fn start_worker(name: &str, folder: &str, account: &str, token: Option<&str>
     run().inspect_err(|_| kill(name))
 }
 
-/// The assistant's tmux session (see `assistant`); never given to an Orchestrator.
+/// The assistant's tmux session (see `assistant`).
 pub const ASSISTANT: &str = "harness-assistant";
 /// The session option holding the app start (`tools::Tools::start`) the assistant's Claude was started under.
 const ASSISTANT_START: &str = "@harness-assistant-start";
@@ -712,7 +389,7 @@ const ASSISTANT_START: &str = "@harness-assistant-start";
 pub fn assistant(folder: &str, start: &str, command: &str) -> Result<(), String> {
     let target = format!("={ASSISTANT}:");
     let respawn = |command: &str| {
-        let args = [vec!["respawn-pane".into(), "-k".into(), "-t".into(), orchestrator_pane(ASSISTANT)?], pane_command(&default_shell(), command)].concat();
+        let args = [vec!["respawn-pane".into(), "-k".into(), "-t".into(), lowest_pane(ASSISTANT)?], pane_command(&default_shell(), command)].concat();
         tmux_ok(&args.iter().map(String::as_str).collect::<Vec<_>>())
     };
     if sessions().iter().any(|s| s == ASSISTANT) {
@@ -739,19 +416,6 @@ pub fn assistant(folder: &str, start: &str, command: &str) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rules_update_restarts_an_idle_orchestrator_only_when_its_rules_changed() {
-        use RulesUpdate::*;
-        assert_eq!(rules_update("## A\nold\n", "## A\nold\n", false), Same);
-        assert_eq!(rules_update("## A\nold\n", "## A\nold\n", true), Same);
-        // The file ends in a newline; the text built now may not.
-        assert_eq!(rules_update("## A\nold\n", "## A\nold", false), Same);
-        assert_eq!(rules_update("## A\nold\n", "## A\nold\n\n## Secrets\nnew\n", false), Restart);
-        assert_eq!(rules_update("## A\nold\n", "## A\nold\n\n## Secrets\nnew\n", true), Wait);
-        // An Orchestrator started with no rules file.
-        assert_eq!(rules_update("", "## Secrets\nnew", false), Restart);
-    }
 
     #[test]
     fn the_add_directory_dialog_counts_as_a_prompt() {

@@ -13,8 +13,6 @@ pub struct Project {
     pub archived: bool,
     pub created_at: String,
     pub updated_at: String,
-    /// The tmux session the app last started the project's Orchestrator in; it may have ended since.
-    pub tmux_session: Option<String>,
     /// Remote Control sessions this project is linked to.
     pub session_ids: Vec<String>,
     /// Folders added to this project, in the order they were added.
@@ -27,16 +25,10 @@ pub struct Project {
     pub account: Option<String>,
     /// On Automatic (see `accounts::pick`): its own switch in the project menu if flipped, else the app-wide one in Settings.
     pub automatic: bool,
-    /// Its Orchestrator starts with the Production rules (tmux::PRODUCTION_RULES).
+    /// Its queue workers and conversations start with the Production rules (tmux::PRODUCTION_RULES).
     pub production: bool,
-    /// Its Orchestrator is not running and an earlier conversation of it can be resumed; set by the `list_projects` command only.
-    pub reconnect: bool,
     /// Its estimated percent of its account's five-hour and weekly limits (see `usage::shares`); set by `list_projects` only.
     pub usage: Option<[f64; 2]>,
-    /// How many of its Orchestrator and live research agents hold a reply not yet seen on a screen; set by `list_projects` only.
-    pub unread: usize,
-    /// Those places: `orchestrator` or a research agent's name; set by `list_projects` only.
-    pub unread_places: Vec<String>,
     /// Its queue items still triaging or waiting to be worked on now; tonight's are left out.
     pub queue: usize,
 }
@@ -153,7 +145,7 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE queue_items ADD COLUMN pr_failure TEXT;",
 ];
 
-const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
+const COLUMNS: &str = "id, name, archived, created_at, updated_at";
 
 // ISO 8601 UTC with milliseconds, e.g. 2026-12-05T14:03:07.412Z.
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -336,16 +328,6 @@ pub fn added_files(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn.prepare("SELECT path FROM project_files").map_err(err)?;
     let paths = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
     Ok(paths)
-}
-
-/// Remembers the project's Orchestrator. Leaves `updated_at` alone.
-pub fn set_project_tmux(conn: &Connection, id: &str, tmux_session: Option<&str>) -> Result<(), String> {
-    conn.execute(
-        "UPDATE projects SET tmux_session = ?2 WHERE id = ?1",
-        params![id, tmux_session],
-    )
-    .map(drop)
-    .map_err(err)
 }
 
 // shortcut: a row stays after its tmux session ends (the sidebar skips it); prune if the table grows.
@@ -885,7 +867,6 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         archived: row.get(2)?,
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
-        tmux_session: row.get(5)?,
         session_ids: Vec::new(),
         folders: Vec::new(),
         files: Vec::new(),
@@ -893,10 +874,7 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         account: None,
         automatic: false,
         production: false,
-        reconnect: false,
         usage: None,
-        unread: 0,
-        unread_places: Vec::new(),
         queue: 0,
     })
 }
