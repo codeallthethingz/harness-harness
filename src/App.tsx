@@ -80,8 +80,9 @@ type Agent = {
   name: string;
   working: boolean;
   closed?: boolean;
-  // Whether its last assistant turn ran on Fable.
-  fable?: boolean;
+  // The model of its last assistant turn, and the tokens that turn sent; null with no transcript.
+  model?: string | null;
+  tokens?: number | null;
   // Passed back to transcript_log to read the agent's transcript.
   transcript?: string | null;
   // While working: the working tree (or a folder in it) its transcript last named.
@@ -1907,11 +1908,15 @@ const unreadKey = {
   pr: (cwd: string, number: number) => `pr\n${cwd}\n${number}`,
 };
 
-// A session or sub-agent line in the sidebar; the name truncates, the marks do not.
+// A session or sub-agent line in the sidebar; the name truncates, the marks do not. A sub-agent's persona, model
+// and tokens sit after its name on the top row.
 function AgentLine({
   name,
   working,
   fable,
+  persona,
+  model,
+  tokens,
   closed,
   intent,
   waiting,
@@ -1921,7 +1926,8 @@ function AgentLine({
   icon,
   mark,
   dot,
-}: Pick<Agent, "name" | "working" | "closed" | "fable" | "intent"> & {
+}: Pick<Agent, "name" | "working" | "closed" | "intent" | "persona" | "model" | "tokens"> & {
+  fable?: boolean;
   waiting?: boolean;
   selected: boolean;
   // Whether the panel under a session line is open; left out for sub-agent lines.
@@ -1951,7 +1957,12 @@ function AgentLine({
         <span className="orb" role="img" aria-label="Ready" />
       ))}
       <span className="label">
-        {name}
+        <span className="top">
+          <span className="who">{name}</span>
+          {persona && <span className="mark">{persona}</span>}
+          {model && <span className="mark">{model.replace(/^claude-/, "")}</span>}
+          {tokens != null && <span className="mark">{Math.round(tokens / 1000)}k</span>}
+        </span>
         {/* An idle or closed sub-agent's intent is stale, so the grey line shows only while it works. */}
         {intent && working && !closed && (
           <span className="intent" title={intent}>

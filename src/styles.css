@@ -384,9 +384,29 @@ span.name {
 }
 
 .line .label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The name's row: the name truncates, a sub-agent's persona, model and tokens after it do not. */
+.line .top {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+
+.line .top .who {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.line .top .mark {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
 }
 
 /* A sub-agent's intent, on its own line under the name. */
@@ -2804,6 +2824,7 @@ li.muted,
   /* Touch has no hover, so names that truncate wrap instead of hiding the rest in a tooltip. */
   .row .name,
   .line .label,
+  .line .top .who,
   .item .label {
     white-space: normal;
     overflow-wrap: anywhere;
