@@ -241,15 +241,14 @@ You are the Orchestrator: the session the user talks to. You plan, decide, and h
 You are the one Orchestrator for the whole project, and the project may hold several repositories; its folders are listed at the end of these rules.
 
 ## Models
-- Do coding work on Opus: writing, changing or refactoring code, and fixing bugs.
-- Use Sonnet for mechanical work that needs little judgement: bulk renames, formatting, running checks and summarising their output, searching the codebase.
-- Do research on Fable: when the user asks for research (a research agent, a research panel, a question to investigate, or a message starting with `Research:`), start its sub-agent with `model: "fable"`. Do not ask the user which model.
+- Each sub-agent's model comes from its persona; see Personas at the end of these rules. Do not ask the user which model.
+- When the user asks for research (a research agent, a research panel, a question to investigate, or a message starting with `Research:`), start its sub-agent with the researcher persona.
 - As the Orchestrator, keep to planning, deciding, and talking to the user. Delegate the coding.
 
 ## Sub-agents
-- Give each task its own agent, named for the task. Do not reuse an agent for an unrelated task.
-- An agent that writes or changes files runs as a named teammate in its own tmux pane, so the user can watch it, unless the screen is small. Before starting one, read your window's width: `tmux display-message -p -t "$TMUX_PANE" '#{window_width}'`. At "#, narrow_columns!(), r#" columns or more, start it in its own pane and resize the pane to half the window. Under "#, narrow_columns!(), r#", start it as a background agent with no pane, and skip the resize and the colour step below.
-- A sub-agent's tmux pane MUST show its text in a light pastel colour. Right after starting the pane, set one, a different one for each open pane: `tmux select-pane -t <pane> -P 'fg=<colour>'`, with a colour such as `#f5c2e7`, `#b4e4c1`, `#b8d8f8`, `#f9e2af`, `#d8c4f5` or `#f8c8b0`. Never use a saturated or dark colour.
+- Give each task its own agent, named for the task, and start it as a persona with `harness teammate` (see Personas at the end of these rules), which opens, sizes and colours its pane for you. Do not reuse an agent for an unrelated task.
+- The rest of this section's pane rules are for an agent you start with the Agent tool. One that writes or changes files runs as a named teammate in its own tmux pane, so the user can watch it, unless the screen is small. Before starting one, read your window's width: `tmux display-message -p -t "$TMUX_PANE" '#{window_width}'`. At "#, narrow_columns!(), r#" columns or more, start it in its own pane and resize the pane to half the window. Under "#, narrow_columns!(), r#", start it as a background agent with no pane, and skip the resize and the colour step below.
+- Its tmux pane MUST show its text in a light pastel colour. Right after starting the pane, set one, a different one for each open pane: `tmux select-pane -t <pane> -P 'fg=<colour>'`, with a colour such as `#f5c2e7`, `#b4e4c1`, `#b8d8f8`, `#f9e2af`, `#d8c4f5` or `#f8c8b0`. Never use a saturated or dark colour.
 - An agent that only reads (looking something up, searching, fetching documentation) may run in the background without a pane, except a research agent.
 - Name a research agent `research-<topic>`, in lower case with hyphens (for example `research-tide-tables`); the Harness app opens its page by that name. It runs as a named teammate in its own tmux pane at any window width, because the user writes to it directly on its page in the Harness app, and that needs a pane. Under "#, narrow_columns!(), r#" columns skip the resize; the app moves the pane to a hidden window and the agent keeps running there.
 - Brief a research agent to answer the user directly and keep the conversation with the user, not to report each step back to you. Tell the user its name, and that they can open it in the Harness app and write to it there.
@@ -373,6 +372,8 @@ pub struct Launch<'a> {
     pub add_dirs: &'a [String],
     pub model: Option<&'a str>,
     pub rules_file: Option<&'a Path>,
+    /// JSON for `--agents`: the personas (see personas.rs).
+    pub agents_file: Option<&'a Path>,
     /// See `start`.
     pub cloud: Option<&'a str>,
     /// The account's name (`accounts::MAIN` for the main login), kept in the session's environment as
@@ -415,6 +416,10 @@ fn command(l: &Launch) -> Result<String, String> {
     }
     if let Some(f) = l.rules_file {
         command += &format!(" --append-system-prompt-file {}", shell_quote(&f.to_string_lossy()));
+    }
+    if let Some(f) = l.agents_file {
+        // Read by the shell, as `--agents` takes the JSON itself outside `--print`.
+        command += &format!(" --agents \"$(cat {})\"", shell_quote(&f.to_string_lossy()));
     }
     if let Some(s) = l.settings {
         command += &format!(" --settings {}", shell_quote(s));

@@ -2247,18 +2247,33 @@ const mergeNoticeText = (ns: MergeNotice[]) => {
   return `${one ? "Pull request" : "Pull requests"} ${ns.map(pr).join("; ")} ${one ? "was" : "were"} merged. ${done} Do the rest of your clean-up after a merge now: shut down the ${one ? "sub-agent kept for that pull request" : "sub-agents kept for those pull requests"}, then bring your other open pull requests up to date with the default branch.`;
 };
 
-// Bug, Feature and Research messages for a project's Orchestrator. Their drafts are saved on every keystroke on
-// this device, as a reload or a lost connection must lose nothing, and cleared only once the Mac has them.
-type Ask = "bug" | "feature" | "research";
-const ASKS: Record<Ask, { title: string; button: string; menu: string; noun: string; prefix: string; placeholder: string; hint?: string }> = {
+// Messages from a project's nav buttons (Bug, Feature, Conversation and those the user adds in Settings) for its
+// Orchestrator. Their drafts are saved on every keystroke on this device, as a reload or a lost connection must lose
+// nothing, and cleared only once the Mac has them. An Ask is a button's id.
+type Ask = string;
+// The wording of the shipped buttons, used while the button keeps its shipped label.
+const ASKS: Record<string, { title: string; button: string; menu: string; noun: string; prefix: string; placeholder: string; hint?: string }> = {
   bug: { title: "Report a bug", button: "Bug", menu: "Report a bug…", noun: "bug report", prefix: "Bug", placeholder: "What happened, and what did you expect to happen?" },
   feature: { title: "Request a feature", button: "Feature", menu: "Request a feature…", noun: "feature request", prefix: "Feature", placeholder: "What should it do, and why?" },
   research: { title: "New conversation", button: "Conversation", menu: "New conversation…", noun: "conversation", prefix: "Research", placeholder: "What do you want to talk through?", hint: "A focused conversation in its own tab that stays open, without the noise of the Orchestrator." },
 };
-const ASK_KINDS = Object.keys(ASKS) as Ask[];
+const ASK_KINDS = Object.keys(ASKS);
+// A button that sends a request to the Orchestrator (see personas.rs); the user's list, in nav bar order.
+type Button = { id: string; label: string };
+// The buttons as last loaded or saved; null until loaded.
+let buttonsNow: Button[] | null = null;
+// A button's wording. One the user added or renamed sends its label as the kind of request; Research keeps its
+// prefix, as the Orchestrator's rules name it.
+const askInfo = (kind: Ask) => {
+  const label = buttonsNow?.find((b) => b.id === kind)?.label ?? ASKS[kind]?.button ?? kind;
+  const shipped = ASKS[kind]?.button === label ? ASKS[kind] : undefined;
+  return (
+    shipped ?? { title: label, button: label, menu: `${label}…`, noun: `${label} request`, prefix: kind === "research" ? "Research" : label, placeholder: "", hint: undefined }
+  );
+};
 // How long after a Research request is sent the app waits for its sub-agent before it stops looking.
 const RESEARCH_WAIT = 5 * 60 * 1000;
-const isAsk = (k: unknown): k is Ask => ASK_KINDS.includes(k as Ask);
+const isAsk = (k: unknown): k is Ask => typeof k === "string";
 const draftKey = (project: string, kind: Ask) => `draft:${project}:${kind}`;
 const readDraft = (project: string, kind: Ask) => {
   try {
@@ -2278,7 +2293,11 @@ const addToDraft = (project: string, kind: Ask, text: string) => {
   saveDraft(project, kind, draft.trim() ? `${draft}\n\n${text}` : text);
 };
 // The prefix goes on the text alone, so each image path stays a line of its own that attachments.rs sends as an image.
-const askText = (kind: Ask, text: string, images: string[] = []) => [`${ASKS[kind].prefix}: ${text}`, ...images].join("\n\n");
+const askText = (kind: Ask, text: string, images: string[] = []) => {
+  const names = personasFor(kind);
+  const persona = names.length ? `(Start its sub-agent with ${names.length === 1 ? "the persona" : "one of the personas"} ${names.join(" or ")}.)` : "";
+  return [`${askInfo(kind).prefix}: ${text}`, persona, ...images].filter(Boolean).join("\n\n");
+};
 
 // The open Bug or Feature dialog, with its caret, scroll and focus, so a reload opens it again as it was.
 type AskOpen = { project: string; kind: Ask; start?: number; end?: number; scroll?: number; focused?: boolean };
@@ -3764,7 +3783,24 @@ type Settings = {
   automatic: boolean;
   default_rules: string;
   production_rules: string;
+  personas: PersonaStore;
+  default_personas: Persona[];
+  default_buttons: Button[];
+  default_persona_guide: string;
 };
+
+// A teammate type the Orchestrator starts sub-agents as (see personas.rs). tools: comma-separated, empty for all.
+// buttons: the project nav buttons whose requests it takes.
+type Persona = { name: string; description: string; model: string; tools: string; buttons: Ask[]; body: string };
+// The user's personas and guide as saved. newer: defaults that changed in an update after the user edited their copy,
+// by name, kept until the user chooses; newer_guide likewise.
+type PersonaStore = { personas: Persona[]; guide: string; newer: Record<string, Persona>; newer_guide: string | null; buttons: Button[] };
+
+// The personas as last loaded or saved, for the line askText adds; null until loaded.
+let personasNow: Persona[] | null = null;
+const personasFor = (kind: Ask) => (personasNow ?? []).filter((p) => p.buttons.includes(kind)).map((p) => p.name);
+// The buttons a persona takes requests from, in the list's order; the shipped ones until the personas are loaded.
+const askKindsShown = (personas: Persona[] | null) => (buttonsNow?.map((b) => b.id) ?? ASK_KINDS).filter((k) => !personas || personas.some((p) => p.buttons.includes(k)));
 
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
 const isMac = navigator.platform.startsWith("Mac");
@@ -3856,6 +3892,11 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           relevantPrsOnly: s.relevant_prs_only,
           foldersLocation: s.folders_location,
           notifyMac: s.notify_mac,
+          personas: s.personas.personas,
+          personaGuide: s.personas.guide,
+          buttons: s.personas.buttons,
+          newerPending: Object.keys(s.personas.newer),
+          newerGuidePending: s.personas.newer_guide !== null,
         }).then(() => onSaved(s))
       }
       onClose={onClose}
@@ -3951,10 +3992,281 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           <p id="folders-location-help" className="muted">
             Add context on your phone lists the folders inside this one.
           </p>
+          <Personas settings={settings} setSettings={setSettings} />
           <ClaudeAccounts />
         </>
       )}
     </SettingsForm>
+  );
+}
+
+// A persona's fields as text, to show a newer default next to the user's copy.
+const personaText = (p: Persona) =>
+  [
+    `Description: ${p.description}`,
+    `Model: ${p.model || "Same as the Orchestrator"}`,
+    `Tools: ${p.tools || "Every tool"}`,
+    `Takes requests from: ${p.buttons.map((k) => askInfo(k).button).join(", ") || "None"}`,
+    "",
+    p.body,
+  ].join("\n");
+
+// The default that came with an update, below the user's own copy, with the choice between them.
+function NewerDefault({ what, text, useNew, keep }: { what: string; text: string; useNew: () => void; keep: () => void }) {
+  return (
+    <>
+      <div className="settings-row">
+        <span>An update to Harness brought a new default for {what}. You have changed your copy above, so it was kept. The new default:</span>
+      </div>
+      <textarea className="rules" aria-label="The new default" readOnly spellCheck={false} value={text} />
+      <div className="settings-row">
+        <button className="close" onClick={useNew}>
+          Use the new default
+        </button>
+        <button className="close" onClick={keep}>
+          Keep mine
+        </button>
+      </div>
+    </>
+  );
+}
+
+// The Personas section of Settings. Edits are kept with the other settings and stored by the dialog's Save.
+function Personas({ settings, setSettings }: { settings: Settings | null; setSettings: (s: Settings) => void }) {
+  const [open, setOpen] = useState<number | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [confirming, setConfirming] = useState<number | null>(null);
+  if (!settings) return null;
+  const store = settings.personas;
+  const setStore = (change: Partial<PersonaStore>) => setSettings({ ...settings, personas: { ...store, ...change } });
+  const list = store.personas;
+  const setList = (personas: Persona[]) => setStore({ personas });
+  // Either choice settles the newer default: it is dropped from newer, and the save records the choice.
+  const settle = (name: string) => Object.fromEntries(Object.entries(store.newer).filter(([n]) => n !== name));
+  const edit = (i: number, change: Partial<Persona>) => setList(list.map((p, j) => (j === i ? { ...p, ...change } : p)));
+  const missing = settings.default_personas.filter((d) => !list.some((p) => p.name === d.name));
+  const buttons = store.buttons;
+  // Keeps only the buttons that are in the list, so no persona names a deleted one.
+  const known = (p: Persona) => ({ ...p, buttons: p.buttons.filter((id) => buttons.some((b) => b.id === id)) });
+  const setButtons = (next: Button[]) => setStore({ buttons: next });
+  const moveButton = (i: number, by: number) => {
+    const next = [...buttons];
+    [next[i], next[i + by]] = [next[i + by], next[i]];
+    setButtons(next);
+  };
+  const missingButtons = settings.default_buttons.filter((d) => !buttons.some((b) => b.id === d.id));
+  const p = open === null ? null : list[open];
+  return (
+    <div className="accounts">
+      <div className="settings-row rules-head">
+        <h3 id="personas-title">Personas</h3>
+        <button className="close" aria-expanded={guideOpen} onClick={() => setGuideOpen(!guideOpen)}>
+          When to use each persona
+        </button>
+      </div>
+      <p className="muted">
+        The kinds of agent the Orchestrator starts for a task. Each has its own model, its own instructions and a short list
+        of tools, so it starts with less in its context than an agent with every tool. Changes take effect when an
+        Orchestrator next starts.
+      </p>
+      {guideOpen && (
+        <>
+          <div className="settings-row">
+            <span className="muted">The Orchestrator reads this to choose a persona for each task.</span>
+            <button className="close" onClick={() => setStore({ guide: settings.default_persona_guide })}>
+              Reset to default
+            </button>
+          </div>
+          <textarea
+            className="rules"
+            aria-label="When to use each persona"
+            spellCheck={false}
+            value={store.guide}
+            onChange={(e) => setStore({ guide: e.target.value })}
+          />
+          {store.newer_guide !== null && (
+            <NewerDefault
+              what="this text"
+              text={store.newer_guide}
+              useNew={() => setStore({ guide: store.newer_guide ?? store.guide, newer_guide: null })}
+              keep={() => setStore({ newer_guide: null })}
+            />
+          )}
+        </>
+      )}
+      <ul className="list accounts-list" aria-labelledby="personas-title">
+        {list.map((q, i) => (
+          <li key={i} className="settings-row">
+            {confirming === i ? (
+              <>
+                <span>Delete the persona {q.name || "with no name"}?</span>
+                <span className="accounts-confirm">
+                  <button
+                    className="close"
+                    onClick={() => {
+                      setList(list.filter((_, j) => j !== i));
+                      setConfirming(null);
+                      setOpen(null);
+                    }}
+                  >
+                    Delete
+                  </button>
+                  <button className="close" autoFocus onClick={() => setConfirming(null)}>
+                    Cancel
+                  </button>
+                </span>
+              </>
+            ) : (
+              <>
+                <span>
+                  <strong>{q.name || "(no name)"}</strong> <span className="muted">{q.description}</span>
+                  {store.newer[q.name] && <span className="muted"> (a newer default is available)</span>}
+                </span>
+                <span className="accounts-confirm">
+                  <button className="close" aria-expanded={open === i} onClick={() => setOpen(open === i ? null : i)}>
+                    {open === i ? "Close" : "Open"}
+                  </button>
+                  <button className="close" aria-label={`Delete ${q.name}`} onClick={() => setConfirming(i)}>
+                    Delete
+                  </button>
+                </span>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+      {p && open !== null && (
+        <div className="persona-edit">
+          <div className="settings-row">
+            <label className="folders-location">
+              Name{" "}
+              <input aria-describedby="persona-name-help" autoComplete="off" spellCheck={false} value={p.name} onChange={(e) => edit(open, { name: e.target.value })} />
+            </label>
+            <label>
+              Model{" "}
+              <select value={p.model} onChange={(e) => edit(open, { model: e.target.value })}>
+                <option value="">Same as the Orchestrator</option>
+                {MODELS.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <p id="persona-name-help" className="muted">
+            Lower-case letters, digits and hyphens.
+          </p>
+          <div className="settings-row">
+            <label className="folders-location">
+              Description <input autoComplete="off" value={p.description} onChange={(e) => edit(open, { description: e.target.value })} />
+            </label>
+          </div>
+          <div className="settings-row">
+            <label className="folders-location">
+              Tools{" "}
+              <input aria-describedby="persona-tools-help" autoComplete="off" spellCheck={false} value={p.tools} onChange={(e) => edit(open, { tools: e.target.value })} />
+            </label>
+          </div>
+          <p id="persona-tools-help" className="muted">
+            Claude Code tool names, separated by commas, for example Bash, Read, Edit. Leave empty for every tool.
+          </p>
+          <div className="settings-row">
+            <span>Takes requests from</span>
+            {buttons.map(({ id, label }) => (
+              <label key={id}>
+                <input
+                  type="checkbox"
+                  checked={p.buttons.includes(id)}
+                  onChange={(e) => edit(open, { buttons: e.target.checked ? [...p.buttons, id] : p.buttons.filter((b) => b !== id) })}
+                />{" "}
+                {label || "(no label)"}
+              </label>
+            ))}
+          </div>
+          <p className="muted">A project's button shows only when a persona takes its requests. Add buttons under Buttons below.</p>
+          <textarea
+            className="rules"
+            aria-label={`Instructions for ${p.name}`}
+            spellCheck={false}
+            value={p.body}
+            onChange={(e) => edit(open, { body: e.target.value })}
+          />
+          {store.newer[p.name] && (
+            <NewerDefault
+              what="this persona"
+              text={personaText(store.newer[p.name])}
+              useNew={() => setStore({ personas: list.map((q, j) => (j === open ? known(store.newer[p.name]) : q)), newer: settle(p.name) })}
+              keep={() => setStore({ newer: settle(p.name) })}
+            />
+          )}
+        </div>
+      )}
+      <div className="settings-row">
+        <button
+          className="close"
+          onClick={() => {
+            setList([...list, { name: "", description: "", model: "opus", tools: "Bash, Read, Edit, Write, SendMessage", buttons: [], body: "" }]);
+            setOpen(list.length);
+          }}
+        >
+          Add persona
+        </button>
+        {missing.length > 0 && (
+          <button className="close" onClick={() => setList([...list, ...missing.map(known)])}>
+            Restore {missing.map((d) => d.name).join(", ")}
+          </button>
+        )}
+      </div>
+      <h3 id="buttons-title">Buttons</h3>
+      <p className="muted">
+        The buttons on each project's bar that send a request to the Orchestrator, in the order shown there. A message
+        starts with the button's label, as in "Bug: the sign-in page is blank". A button shows only when a persona takes
+        its requests.
+      </p>
+      <ul className="list accounts-list" aria-labelledby="buttons-title">
+        {buttons.map((b, i) => (
+          <li key={b.id} className="settings-row">
+            <input
+              aria-label={`Label of button ${i + 1}`}
+              autoComplete="off"
+              value={b.label}
+              onChange={(e) => setButtons(buttons.map((c, j) => (j === i ? { ...c, label: e.target.value } : c)))}
+            />
+            <span className="accounts-confirm">
+              <button className="close" aria-label={`Move ${b.label} up`} disabled={i === 0} onClick={() => moveButton(i, -1)}>
+                Up
+              </button>
+              <button className="close" aria-label={`Move ${b.label} down`} disabled={i === buttons.length - 1} onClick={() => moveButton(i, 1)}>
+                Down
+              </button>
+              <button
+                className="close"
+                aria-label={`Delete ${b.label}`}
+                onClick={() =>
+                  setStore({
+                    buttons: buttons.filter((c) => c.id !== b.id),
+                    personas: list.map((q) => ({ ...q, buttons: q.buttons.filter((id) => id !== b.id) })),
+                  })
+                }
+              >
+                Delete
+              </button>
+            </span>
+          </li>
+        ))}
+      </ul>
+      <div className="settings-row">
+        <button className="close" onClick={() => setButtons([...buttons, { id: `b-${Date.now().toString(36)}`, label: "" }])}>
+          Add button
+        </button>
+        {missingButtons.length > 0 && (
+          <button className="close" onClick={() => setButtons([...buttons, ...missingButtons])}>
+            Restore {missingButtons.map((d) => d.label).join(", ")}
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -5208,22 +5520,23 @@ function QualityLabel({ production }: { production: boolean }) {
   );
 }
 
-type AskProps = { project: string; onOpen: (kind: Ask) => void; production: boolean; onToggleProduction: () => void };
+// kinds: the buttons to show, those a persona takes requests from.
+type AskProps = { project: string; onOpen: (kind: Ask) => void; production: boolean; onToggleProduction: () => void; kinds: Ask[] };
 
 // The selected project's name, its Bug and Feature buttons and the Production switch, over every view of the project
 // (the phone layout hides all three for AskMenu), and any message of the project waiting to be sent, or back in its
 // draft as the Orchestrator closed.
-function AskControls({ project, name, onOpen, production, onToggleProduction }: AskProps & { name: string }) {
+function AskControls({ project, name, onOpen, production, onToggleProduction, kinds }: AskProps & { name: string }) {
   const held = useSyncExternalStore(subscribeHeld, () => heldMessages).filter((h) => h.project === project);
   const waiting = held.filter((h) => !h.gone);
   return (
     <div className="ask-bar" role="group" aria-label="Send to the Orchestrator">
       <strong className="ask-project">{name}</strong>
-      {ASK_KINDS.map((kind) => {
+      {kinds.map((kind) => {
         const draft = !!readDraft(project, kind);
         return (
-          <button key={kind} className="ask-open" title={ASKS[kind].hint} aria-label={`${ASKS[kind].title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
-            {ASKS[kind].button}
+          <button key={kind} className="ask-open" title={askInfo(kind).hint} aria-label={`${askInfo(kind).title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
+            {askInfo(kind).button}
             {draft && <span className="muted" aria-hidden="true"> •</span>}
           </button>
         );
@@ -5247,7 +5560,7 @@ function AskControls({ project, name, onOpen, production, onToggleProduction }: 
           </p>
           {waiting.map((h) => (
             <button key={h.at} onClick={() => cancelHeld(h)}>
-              Cancel {ASKS[h.kind].noun}
+              Cancel {askInfo(h.kind).noun}
             </button>
           ))}
         </div>
@@ -5256,7 +5569,7 @@ function AskControls({ project, name, onOpen, production, onToggleProduction }: 
         .filter((h) => h.gone)
         .map((h) => (
           <div key={h.at} className="ask-status" role="alert">
-            <p className="error">The Orchestrator closed before your {ASKS[h.kind].noun} was sent. Its text is back in the draft.</p>
+            <p className="error">The Orchestrator closed before your {askInfo(h.kind).noun} was sent. Its text is back in the draft.</p>
             <button onClick={() => cancelHeld(h)}>Dismiss</button>
           </div>
         ))}
@@ -5266,11 +5579,10 @@ function AskControls({ project, name, onOpen, production, onToggleProduction }: 
 
 // The phone layout's Bug and Feature entries and Production switch: a "⋯" button at the right of the top bar, its
 // dot for a saved draft. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
-function AskMenu({ project, onOpen, production, onToggleProduction }: AskProps) {
+function AskMenu({ project, onOpen, production, onToggleProduction, kinds }: AskProps) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  const kinds = ASK_KINDS;
   const drafts = kinds.filter((k) => readDraft(project, k));
   useLayoutEffect(() => {
     if (!open) return;
@@ -5288,7 +5600,7 @@ function AskMenu({ project, onOpen, production, onToggleProduction }: AskProps) 
       <button
         ref={trigger}
         className="ask-menu-button"
-        aria-label={`Report a bug, request a feature or start a conversation${drafts.length ? ", draft saved" : ""}`}
+        aria-label={`Send to the Orchestrator${drafts.length ? ", draft saved" : ""}`}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(true)}
@@ -5309,7 +5621,7 @@ function AskMenu({ project, onOpen, production, onToggleProduction }: AskProps) 
                     onOpen(k);
                   }}
                 >
-                  {ASKS[k].menu}
+                  {askInfo(k).menu}
                   {drafts.includes(k) && <span className="muted"> (draft)</span>}
                 </button>
               ))}
@@ -5351,7 +5663,7 @@ function AskDialog({
   const [error, setError] = useState<string | null>(null);
   // Set at once, so a second click before the first re-render does not send again.
   const busy = useRef(false);
-  const a = ASKS[kind];
+  const a = askInfo(kind);
   const message = text.trim();
   const pictures = useImages(box);
   const canSend = (!!message || pictures.ready) && !pictures.uploading;
@@ -6244,6 +6556,7 @@ export default function App() {
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
+  const [personas, setPersonas] = useState<Persona[] | null>(null);
   const [view, setView] = useState<View | null>(saved.view);
   // The assistant's tmux session once opened, kept mounted while hidden; shown until a project is selected.
   const [assistant, setAssistant] = useState<string | null>(null);
@@ -6355,7 +6668,11 @@ export default function App() {
   }, [selectedId, view]);
 
   useEffect(() => {
-    invoke<Settings>("get_settings").then((s) => setRelevantPrsOnly(s.relevant_prs_only), () => {});
+    invoke<Settings>("get_settings").then((s) => {
+      setRelevantPrsOnly(s.relevant_prs_only);
+      buttonsNow = s.personas.buttons;
+      setPersonas((personasNow = s.personas.personas));
+    }, () => {});
     // The per-project ids of the "Only Relevant PRs" menu switch this setting replaced.
     try {
       localStorage.removeItem("worktreePrsOnly");
@@ -7107,7 +7424,11 @@ export default function App() {
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
         </button>
         {settingsOpen && (
-          <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={(s) => setRelevantPrsOnly(s.relevant_prs_only)} />
+          <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={(s) => {
+              setRelevantPrsOnly(s.relevant_prs_only);
+              buttonsNow = s.personas.buttons;
+      setPersonas((personasNow = s.personas.personas));
+            }} />
         )}
         <AccountUsageRows />
         <Updates />
@@ -7142,6 +7463,7 @@ export default function App() {
               onOpen={(k) => openAsk(selected.id, k)}
               production={selected.production}
               onToggleProduction={() => toggleQuality(selected)}
+              kinds={askKindsShown(personas)}
             />
           )}
         </div>
@@ -7252,6 +7574,7 @@ export default function App() {
             onOpen={(k) => openAsk(selected.id, k)}
             production={selected.production}
             onToggleProduction={() => toggleQuality(selected)}
+            kinds={askKindsShown(personas)}
           />
         )}
         {setup && !setup.done ? (

@@ -7,6 +7,7 @@ mod db;
 mod files;
 mod git;
 mod notify;
+mod personas;
 mod push;
 mod remote;
 mod secrets;
@@ -14,6 +15,7 @@ mod sessions;
 mod setup;
 mod shell_path;
 mod terminal;
+mod teammate;
 mod tmux;
 mod tools;
 mod update;
@@ -299,6 +301,10 @@ async fn folder_options(app: AppHandle, db: State<'_, Db>) -> Result<FolderOptio
     .map_err(|e| e.to_string())?
 }
 
+/// The personas as JSON for Claude Code's `--agents`, in the app's data folder; written at app start and on each
+/// Settings save, and read by each Orchestrator start.
+const AGENTS_FILE: &str = "agents.json";
+
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_data_dir().map_err(|e| e.to_string())
 }
@@ -315,6 +321,10 @@ struct Settings {
     automatic: bool,
     default_rules: &'static str,
     production_rules: &'static str,
+    personas: personas::Store,
+    default_personas: Vec<personas::Persona>,
+    default_buttons: Vec<personas::Button>,
+    default_persona_guide: &'static str,
 }
 
 fn read_settings(c: &Connection) -> Result<Settings, String> {
@@ -331,6 +341,10 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         automatic: db::get_setting(c, db::AUTOMATIC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
         production_rules: tmux::PRODUCTION_RULES,
+        personas: personas::load(c)?,
+        default_personas: personas::defaults(),
+        default_buttons: personas::default_buttons(),
+        default_persona_guide: personas::DEFAULT_GUIDE,
     })
 }
 
@@ -348,12 +362,21 @@ fn save_settings(
     relevant_prs_only: bool,
     folders_location: String,
     notify_mac: bool,
+    personas: Vec<personas::Persona>,
+    persona_guide: String,
+    buttons: Vec<personas::Button>,
+    // The newer defaults the user has not yet chosen for, by persona name, and whether the guide's is one.
+    newer_pending: Vec<String>,
+    newer_guide_pending: bool,
 ) -> Result<(), String> {
     if !model.is_empty() && !tmux::MODELS.contains(&model.as_str()) {
         return Err(format!("Unknown model {model}."));
     }
+    personas::validate(&personas, &buttons, tmux::MODELS)?;
+    std::fs::write(data_dir(&app)?.join(AGENTS_FILE), personas::agents_json(&personas)).map_err(|e| format!("Could not save the personas file: {e}"))?;
     tmux::write_rules(&data_dir(&app)?, "rules.md", &rules)?;
     with_db(&db, |c| {
+        personas::save(c, personas, persona_guide.trim(), buttons, &newer_pending, newer_guide_pending)?;
         db::set_setting(c, "rules", &rules)?;
         db::set_setting(c, "model", &model)?;
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
@@ -686,6 +709,7 @@ fn restart_orchestrator(
         }
     };
     let rules_file = data_dir(app)?.join(format!("rules-{}.md", project.id));
+    let agents_file = data_dir(app)?.join(AGENTS_FILE);
     let model = with_db(&app.state::<Db>(), read_settings)?.model;
     let folders = project.folders.iter().map(|f| f.path.clone());
     // An Orchestrator Harness started restarts as it always has; only a session the user started needs its pane found.
@@ -707,6 +731,7 @@ fn restart_orchestrator(
             add_dirs: &add_dirs,
             model: Some(model.as_str()).filter(|m| !m.is_empty()),
             rules_file: rules_file.exists().then_some(rules_file.as_path()),
+            agents_file: agents_file.exists().then_some(agents_file.as_path()),
             cloud: None,
             account,
             token,
@@ -919,6 +944,12 @@ fn write_project_rules(app: &AppHandle, project: &Project, started_in: Option<&s
     // Listed per start, which is why every project has its own rules file.
     rules = format!("{rules}\n\n{}", tmux::folders_rules(&paths, started_in));
     rules = format!("{rules}\n\n{}", tmux::secrets_rules());
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let start = format!("{} teammate {}", tmux::shell_quote(&exe.to_string_lossy()), tmux::shell_quote(&data_dir(app)?.to_string_lossy()));
+    let team = personas::rules(&settings.personas.personas, &settings.personas.guide, &start);
+    if !team.is_empty() {
+        rules = format!("{rules}\n\n{team}");
+    }
     // Each project gets its own file, so two projects starting at once never share one.
     let file = format!("rules-{}.md", project.id);
     let rules = format!("{}\n", rules.trim_start());
@@ -966,11 +997,13 @@ fn launch_orchestrator(app: &AppHandle, id: &str, prompt: Option<&str>) -> Resul
     };
     let rules_file = write_project_rules(app, &project, Some(dir.as_str()).filter(|_| !paths.is_empty()))?;
     let settings = usage::settings(&usage)?;
+    let agents_file = data_dir(app)?.join(AGENTS_FILE);
     let launch = tmux::Launch {
         slug: &tmux::slug(&project.name),
         add_dirs: &add_dirs,
         model,
         rules_file: rules_file.as_deref(),
+        agents_file: agents_file.exists().then_some(agents_file.as_path()),
         cloud: None,
         account: &account,
         token: token.as_deref(),
@@ -1131,6 +1164,7 @@ fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: St
         add_dirs: &[],
         model: None,
         rules_file: None,
+        agents_file: None,
         cloud: Some(&text),
         account: &account,
         token: token.as_deref(),
@@ -1626,6 +1660,10 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "secret") {
         std::process::exit(secrets::run(&args[2..]));
     }
+    // An Orchestrator starting a persona as a teammate (see teammate.rs): no window then.
+    if args.get(1).is_some_and(|a| a == "teammate") {
+        std::process::exit(teammate::run(&args[2..]));
+    }
     // First, while this is the only thread: it sets PATH, which other threads may be reading.
     shell_path::fix();
     tauri::Builder::default()
@@ -1643,6 +1681,10 @@ fn main() {
                 }
             }
             let _ = setup::install_skill();
+            // Best effort, like the skill: the Orchestrator then starts with the personas last written.
+            if let (Ok(dir), Ok(s)) = (data_dir(app.handle()), personas::sync(&conn)) {
+                let _ = std::fs::write(dir.join(AGENTS_FILE), personas::agents_json(&s.personas));
+            }
             app.manage::<Db>(Mutex::new(conn));
             // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
             // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.
