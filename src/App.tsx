@@ -6843,8 +6843,6 @@ function ProjectRow({
 // projects to another machine; move it into the projects table if that matters.
 // Each holds the ids of the projects with that "…" menu option turned on.
 const SHOW_CLOSED_KEY = "showClosed";
-// What the user last saw of each thing that can turn blue (see `seen` in App).
-const SEEN_KEY = "unreadSeen";
 // Where an older version kept the ids of the projects set to production quality, now in the database.
 const PRODUCTION_QUALITY_KEY = "productionQuality";
 
@@ -7549,13 +7547,37 @@ export default function App() {
   // The rank the user last saw of each key, stored so what changed while the app was closed is still blue. A key seen
   // for the first time is taken as seen; a rank that falls (a sub-agent working again) is too, so its next rise shows.
   // shortcut: keys of things gone from the lists stay stored; prune them if the stored list grows large.
-  const [seen, setSeen] = useState<Record<string, number>>(() => {
-    try {
-      return JSON.parse(localStorage.getItem(SEEN_KEY) ?? "{}");
-    } catch {
-      return {};
-    }
-  });
+  // Kept in the database's settings table, so the Mac's window and the phone agree; null until the first load answers,
+  // so nothing is taken as seen for the first time before the stored ranks are known.
+  const [seen, setSeen] = useState<Record<string, number> | null>(null);
+  const [seenError, setSeenError] = useState<string | null>(null);
+  // Bumped by each save, so a load that started before it cannot put back the ranks from before it.
+  const seenSaves = useRef(0);
+  // Read again every 5 s, so what another device opened stops being blue here too.
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () => {
+      const n = seenSaves.current;
+      shown()
+        .then(() => invoke<Record<string, number> | null>("get_seen"))
+        .then(
+          (s) => {
+            if (stopped || n !== seenSaves.current) return;
+            const next = s ?? {};
+            setSeen((old) => (old && JSON.stringify(old) === JSON.stringify(next) ? old : next));
+            setSeenError((e) => (e?.startsWith("Could not load") ? null : e));
+          },
+          (e) => !stopped && e !== UNREACHABLE && setSeenError(`Could not load which items were already read: ${e}`),
+        )
+        .then(() => void (!stopped && (timer = setTimeout(load, 5000))));
+    };
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, []);
   // What is open now is seen as it changes: the selected session, sub-agent or pull request, and the open queue item.
   const opened = new Set<string>();
   if (briefId !== null) opened.add(unreadKey.item(briefId));
@@ -7567,14 +7589,20 @@ export default function App() {
   }
   const ranksKey = JSON.stringify([allRanks, [...opened]]);
   useEffect(() => {
-    const next = { ...seen };
-    for (const [k, r] of allRanks) if (next[k] === undefined || r < next[k] || (opened.has(k) && r !== next[k])) next[k] = r;
-    if (JSON.stringify(next) === JSON.stringify(seen)) return;
-    localStorage.setItem(SEEN_KEY, JSON.stringify(next));
-    setSeen(next);
-  }, [ranksKey]);
+    if (!seen) return;
+    const changed: Record<string, number> = {};
+    for (const [k, r] of allRanks) if (seen[k] === undefined || r < seen[k] || (opened.has(k) && r !== seen[k])) changed[k] = r;
+    if (!Object.keys(changed).length) return;
+    seenSaves.current++;
+    // Only the changed keys are sent; the back end merges them into the stored ranks.
+    invoke("save_seen", { changed }).then(
+      () => setSeenError(null),
+      (e) => setSeenError(`Could not save which items were already read: ${e}`),
+    );
+    setSeen({ ...seen, ...changed });
+  }, [ranksKey, seen]);
   const unread = (p: Project) => {
-    const keys = new Set(ranks(p).flatMap(([k, r]) => (r > 0 && seen[k] !== undefined && r > seen[k] ? [k] : [])));
+    const keys = new Set(ranks(p).flatMap(([k, r]) => (r > 0 && seen?.[k] !== undefined && r > seen[k] ? [k] : [])));
     // A queue item whose pull request is open marks that pull request's row too.
     for (const i of allQueue) if (i.state === "checks" && i.pr_folder && i.pr_number && keys.has(unreadKey.item(i.id))) keys.add(unreadKey.pr(i.pr_folder, i.pr_number));
     return keys;
@@ -7858,6 +7886,7 @@ export default function App() {
         </div>
         {loadError && <p className="error">{loadError}</p>}
         {collapsedFailed && <p className="error">{collapsedFailed}</p>}
+        {seenError && <p className="error">{seenError}</p>}
         <ul
           ref={projectList}
           className="list"

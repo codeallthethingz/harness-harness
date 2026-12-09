@@ -121,6 +121,8 @@ const REMOTE: &[&str] = &[
     "set_project_production",
     "get_collapsed_groups",
     "save_collapsed_groups",
+    "get_seen",
+    "save_seen",
     "tmux_sessions",
     "list_remote_sessions",
     "transcript_log",
