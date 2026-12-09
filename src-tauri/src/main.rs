@@ -973,8 +973,8 @@ fn project_rules(app: &AppHandle, project: &Project, started_in: Option<&str>) -
 }
 
 /// The rules an Orchestrator and a queue worker share: the project's instructions, and the Production rules when it
-/// is set to production quality. A worker gets these, the folders and secrets rules, and queue::WORKER_RULES, not the
-/// rules from Settings, which are written for the Orchestrator.
+/// is set to production quality. A worker gets the rules from Settings first, then these, then the secrets rules and
+/// queue::WORKER_RULES; not the folders rules, since it works only in its own working tree.
 fn worker_rules(app: &AppHandle, project: &Project) -> Result<String, String> {
     let instructions = with_db(&app.state::<Db>(), |c| db::get_setting(c, &instructions_key(&project.id)))?.unwrap_or_default();
     let mut rules = String::new();
@@ -1631,10 +1631,12 @@ fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
 async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
     let claude = home(&app)?.join(".claude");
     tauri::async_runtime::spawn_blocking(move || {
-        // A queue worker's item goes on hold, so it does not start again at once.
+        // A queue worker's item goes to Stopped, so it does not start again until the user says.
         let db = app.state::<Db>();
         if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| i.state == "working" && i.worker_pane.as_deref() == Some(pane.as_str())) {
-            with_db(&db, |c| db::stop_work(c, item.id, "hold"))?;
+            with_db(&db, |c| db::stop_work(c, item.id))?;
+            queue::remove_worker_files(&app, item.id);
+            queue::nudge();
             return tmux::kill_pane(&pane);
         }
         if !sessions::is_teammate_pane(&claude, &pane) {
@@ -1809,6 +1811,14 @@ async fn retry_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Starts the worker again on an item whose worker failed or was ended, without a new brief.
+#[tauri::command]
+fn retry_work(db: State<Db>, id: i64) -> Result<(), String> {
+    with_db(&db, |c| db::retry_work(c, id))?;
+    queue::nudge();
+    Ok(())
+}
+
 /// Gives the triager the user's note and the current brief; the new brief puts the item at the bottom of the queue.
 #[tauri::command]
 async fn revise_queue_item(app: AppHandle, id: i64, note: String) -> Result<(), String> {
@@ -1846,6 +1856,7 @@ fn delete_queue_item(app: AppHandle, db: State<Db>, id: i64) -> Result<(), Strin
     if let Some(p) = pane {
         let _ = tmux::kill_pane(&p);
     }
+    queue::remove_worker_files(&app, id);
     queue::remove_brief(&app, id);
     Ok(())
 }
@@ -2063,6 +2074,7 @@ fn main() {
             queue_ahead,
             add_queue_item,
             retry_queue_item,
+            retry_work,
             revise_queue_item,
             hold_queue_item,
             unhold_queue_item,

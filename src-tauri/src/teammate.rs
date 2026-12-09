@@ -139,7 +139,7 @@ fn start(args: &[String]) -> Result<String, String> {
 }
 
 /// The lead's `--permission-mode`, from its command line; a mode changed later in the session is not seen.
-fn permission_mode(pid: u32) -> Option<String> {
+pub(crate) fn permission_mode(pid: u32) -> Option<String> {
     let out = Command::new("ps").args(["-o", "args=", "-p", &pid.to_string()]).output().ok()?;
     let args = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut words = args.split_whitespace();

@@ -37,7 +37,7 @@ pub struct Project {
     pub unread: usize,
     /// Those places: `orchestrator` or a research agent's name; set by `list_projects` only.
     pub unread_places: Vec<String>,
-    /// Its queue items still triaging or waiting to be worked on.
+    /// Its queue items still triaging or waiting to be worked on now; tonight's are left out.
     pub queue: usize,
 }
 
@@ -139,6 +139,10 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE queue_items ADD COLUMN worker_session_id TEXT;
     ALTER TABLE queue_items ADD COLUMN branch TEXT;
     ALTER TABLE queue_items ADD COLUMN worktree TEXT;",
+    // Worker starts that failed or died without a report since the last brief, and the report of a worker that
+    // stopped without finishing, while the triager rewrites the brief from it.
+    "ALTER TABLE queue_items ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE queue_items ADD COLUMN worker_report TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
@@ -432,8 +436,9 @@ pub struct QueueItem {
     pub id: i64,
     pub project_id: String,
     pub position: i64,
-    /// `triaging`, `queued`, `hold` (changes being written), `failed` (the triager or the worker's start failed; `error`
-    /// says why) or `working` (a worker has it).
+    /// `triaging`, `queued`, `hold` (changes being written), `failed` (the triager failed; `error` says why),
+    /// `working` (a worker has it), `work_failed` (its worker failed to start or died twice; `error` says why) or
+    /// `stopped` (the user ended its worker).
     pub state: String,
     pub text: String,
     pub images: Vec<String>,
@@ -459,11 +464,14 @@ pub struct QueueItem {
     pub worker_session_id: Option<String>,
     pub branch: Option<String>,
     pub worktree: Option<String>,
+    pub attempts: i64,
+    /// The report of a worker that stopped without finishing, while the triager rewrites the brief from it.
+    pub worker_report: Option<String>,
     /// While triaging, the triager's newest step; set by the `list_queue` command only.
     pub step: Option<String>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -490,6 +498,8 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         worker_session_id: r.get(19)?,
         branch: r.get(20)?,
         worktree: r.get(21)?,
+        attempts: r.get(22)?,
+        worker_report: r.get(23)?,
         step: None,
     })
 }
@@ -544,7 +554,8 @@ pub fn start_triage(conn: &Connection, id: i64, triager_session_id: &str, note: 
 }
 
 /// The brief a triager wrote, saved unless a later run (Retry or Request changes) has taken the item since.
-/// A rewritten brief goes to the bottom of the queue.
+/// A brief rewritten at the user's request goes to the bottom of the queue; one rewritten from a worker's report
+/// keeps its place. Either way the worker's attempts start again from 0.
 pub struct Brief<'a> {
     pub description: &'a str,
     pub persona: &'a str,
@@ -562,7 +573,7 @@ pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &B
             run_when = ?8, overlaps = ?9, error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
-            note = NULL
+            note = NULL, worker_report = NULL, attempts = 0
          WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"
     );
     let n = conn
@@ -611,22 +622,56 @@ pub fn start_work(conn: &Connection, id: i64, pane: &str, session_id: &str, bran
     Ok(n > 0)
 }
 
-/// Takes a working item off its worker: back to `queued` (its pane is gone) or `hold` (the user ended it), in the
-/// same place. The worker's session id stays, so its page still opens.
-pub fn stop_work(conn: &Connection, id: i64, state: &str) -> Result<(), String> {
+/// How many worker starts that fail or die without a report an item gets before it goes to `work_failed`.
+pub const WORK_ATTEMPTS: i64 = 2;
+
+/// The user ended a working item's worker: `stopped`, in the same place. The worker's session id stays, so its page
+/// still opens.
+pub fn stop_work(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(&format!("UPDATE queue_items SET state = 'stopped', worker_pane = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'working'"), [id])
+        .map(|_| ())
+        .map_err(err)
+}
+
+/// A worker failed: its start (`from` is `queued`) or it died without a report (`from` is `working`). The item
+/// stays queued, to start again in the same place, until its last attempt, when it goes to `work_failed` with `error`.
+pub fn fail_work(conn: &Connection, id: i64, from: &str, error: &str) -> Result<(), String> {
     conn.execute(
-        &format!("UPDATE queue_items SET state = ?2, worker_pane = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'working'"),
-        params![id, state],
+        &format!(
+            "UPDATE queue_items SET attempts = attempts + 1, worker_pane = NULL, updated_at = {NOW},
+                state = CASE WHEN attempts + 1 >= {WORK_ATTEMPTS} THEN 'work_failed' ELSE 'queued' END,
+                error = CASE WHEN attempts + 1 >= {WORK_ATTEMPTS} THEN ?3 ELSE NULL END
+             WHERE id = ?1 AND state = ?2"
+        ),
+        params![id, from, error],
     )
     .map(|_| ())
     .map_err(err)
 }
 
-/// A queued item whose worker could not start.
-pub fn fail_work(conn: &Connection, id: i64, error: &str) -> Result<(), String> {
-    conn.execute(&format!("UPDATE queue_items SET state = 'failed', error = ?2, updated_at = {NOW} WHERE id = ?1 AND state = 'queued'"), params![id, error])
-        .map(|_| ())
-        .map_err(err)
+/// Retry or Start again on an item whose worker failed or was ended: queued again, in the same place, with its
+/// attempts from 0.
+pub fn retry_work(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(
+        &format!("UPDATE queue_items SET state = 'queued', attempts = 0, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state IN ('work_failed', 'stopped')"),
+        [id],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// A worker reported that it stopped without finishing: the item goes to the triager under `triager_session_id`
+/// with the report.
+pub fn report_work(conn: &Connection, id: i64, triager_session_id: &str, report: &str) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE queue_items SET state = 'triaging', worker_pane = NULL, triager_session_id = ?2, worker_report = ?3, error = NULL,
+                updated_at = {NOW} WHERE id = ?1 AND state = 'working'"
+        ),
+        params![id, triager_session_id, report],
+    )
+    .map(|_| ())
+    .map_err(err)
 }
 
 /// Moves an item before `before` (an item of the same project), or to the bottom when None, and sets when it runs.
@@ -716,7 +761,7 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
     };
     project.production = get_setting(conn, &production_key(&project.id))?.as_deref() == Some("1");
     project.queue = conn
-        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state IN ('triaging', 'queued')", [&project.id], |r| r.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state IN ('triaging', 'queued') AND run_when != 'tonight'", [&project.id], |r| r.get::<_, i64>(0))
         .map_err(err)? as usize;
     Ok(project)
 }

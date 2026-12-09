@@ -56,8 +56,11 @@ You are a worker: you do one item of a project's work queue, alone, with nobody 
 brief, the branch and working tree to use, and the file to write your report to.
 
 - Create the branch and working tree first, from the up-to-date default branch of the main checkout you were \
-started in: `git fetch origin`, then `git worktree add -b <branch> <working tree> origin/<default branch>`. Make \
-the parent folders as needed. Work only in the working tree; never change the main checkout.
+started in: `git fetch origin`, then `git worktree add -b <branch> <working tree> origin/<default branch>`. The \
+working tree's folder may already exist, empty; that is fine. If your message says an earlier worker on this item \
+left the working tree, continue there instead: read what it did with `git status` and `git log`, and keep what \
+fits the brief. If the branch exists but the working tree does not, add it without `-b`. Work only in the working \
+tree; never change the main checkout.
 - Install the dependencies there (for example `npm ci`) before running checks.
 - Do what the brief says, check it works, commit, push the branch and open a pull request with `gh`. Title it as a \
 Conventional Commit (`feat: …`, `fix: …`). Do not merge it.
@@ -253,10 +256,9 @@ fn message(app: &AppHandle, item: &QueueItem, others: &[QueueItem]) -> String {
     if !any {
         m.push_str("None.\n");
     }
-    if let Some(note) = &item.note {
-        m.push_str(&format!(
-            "\nThe user asked for changes to the brief:\n\n{}\n\nThe current brief:\n\nDescription: {}\nPersona: {}\nModel: {} ({})\nSize: {}\nWhen: {}\n\n{}\n",
-            note.trim(),
+    let current = || {
+        format!(
+            "The current brief:\n\nDescription: {}\nPersona: {}\nModel: {} ({})\nSize: {}\nWhen: {}\n\n{}\n",
             item.description.as_deref().unwrap_or_default(),
             item.persona.as_deref().filter(|p| !p.is_empty()).unwrap_or("none"),
             item.model.as_deref().unwrap_or_default(),
@@ -264,7 +266,18 @@ fn message(app: &AppHandle, item: &QueueItem, others: &[QueueItem]) -> String {
             item.size.as_deref().unwrap_or_default(),
             item.when,
             brief(app, item.id).trim(),
+        )
+    };
+    if let Some(report) = &item.worker_report {
+        m.push_str(&format!(
+            "\nA worker tried the current brief and stopped without finishing. Its report starts with `brief wrong` (the \
+brief cannot be done as written) or `failed` (it could not finish for another reason). Rewrite the brief using the \
+report:\n\n{}\n\n{}",
+            report.trim(),
+            current()
         ));
+    } else if let Some(note) = &item.note {
+        m.push_str(&format!("\nThe user asked for changes to the brief:\n\n{}\n\n{}", note.trim(), current()));
     }
     m
 }
@@ -407,9 +420,8 @@ fn step(app: &AppHandle) -> Result<(), String> {
     let limit = with_db(&db, agents_at_once)?;
     for id in to_start(&ids, &items, limit).0 {
         if let Err(e) = start_worker(app, &projects, id) {
-            // shortcut: a worker that cannot start fails the item, whose Retry runs the triager again; retry the
-            // start alone if starts fail for reasons a new brief does not fix.
-            with_db(&db, |c| db::fail_work(c, id, &format!("The worker could not start: {e}")))?;
+            remove_worker_files(app, id);
+            with_db(&db, |c| db::fail_work(c, id, "queued", &format!("The worker could not start: {e}")))?;
         }
     }
     Ok(())
@@ -419,31 +431,39 @@ fn report_path(app: &AppHandle, id: i64) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.join("queue-reports").join(format!("{id}.md")))
 }
 
+/// Removes the files a worker's start wrote for item `id`: its message, if `claude` never read it, and its rules.
+pub fn remove_worker_files(app: &AppHandle, id: i64) {
+    if let Ok(data) = data_dir(app) {
+        let _ = std::fs::remove_file(data.join("queue-prompts").join(format!("{id}.md")));
+        let _ = std::fs::remove_file(data.join(format!("worker-rules-{id}.md")));
+    }
+}
+
 /// Acts on a working item's report: `done` removes the item, anything else sends it back to the triager with the
-/// report, and the worker is closed. With no report, an item whose pane is gone goes back to Queued.
+/// report, and the worker is closed. With no report, an item whose pane is gone starts again, up to
+/// db::WORK_ATTEMPTS times.
 fn check_worker(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
     let db = app.state::<Db>();
     let pane = item.worker_pane.clone().unwrap_or_default();
     let path = report_path(app, item.id)?;
     let Ok(report) = std::fs::read_to_string(&path) else {
         if !live.contains(&pane) {
-            with_db(&db, |c| db::stop_work(c, item.id, "queued"))?;
+            remove_worker_files(app, item.id);
+            let error = "The worker stopped without writing its report, twice. Its page shows how far it got.";
+            with_db(&db, |c| db::fail_work(c, item.id, "working", error))?;
         }
         return Ok(());
     };
     let _ = tmux::kill_pane(&pane);
     let _ = std::fs::remove_file(&path);
+    remove_worker_files(app, item.id);
     if report.lines().next().is_some_and(|l| l.trim() == "done") {
         with_db(&db, |c| db::delete_queue_item(c, item.id))?;
         remove_brief(app, item.id);
         return Ok(());
     }
-    let note = format!("A worker tried this brief and stopped without finishing. Rewrite the brief using its report:\n\n{}", report.trim());
     let session = uuid::Uuid::new_v4().to_string();
-    with_db(&db, |c| {
-        db::stop_work(c, item.id, "queued")?;
-        db::start_triage(c, item.id, &session, Some(&note))
-    })?;
+    with_db(&db, |c| db::report_work(c, item.id, &session, report.trim()))?;
     crate::start_triager(app, item.id, &session)
 }
 
@@ -459,33 +479,45 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
     let token = accounts::token_for(&account)?;
 
-    let title = item.description.as_deref().unwrap_or(&item.text);
-    let mut branch = format!("q{id}-{}", tmux::slug(title));
-    branch.truncate(branch.char_indices().nth(48).map_or(branch.len(), |(i, _)| i));
-    let branch = branch.trim_end_matches('-').to_string();
-    let repo = std::path::Path::new(&folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let worktree = home(app)?.join("harness-harness/worktrees").join(&repo).join(&branch).to_string_lossy().into_owned();
+    // A started item keeps its branch and working tree, so a worker that starts again continues the last one's work.
+    let (branch, worktree) = match (item.branch.clone(), item.worktree.clone()) {
+        (Some(b), Some(w)) => (b, w),
+        _ => {
+            let title = item.description.as_deref().unwrap_or(&item.text);
+            let mut branch = format!("q{id}-{}", tmux::slug(title));
+            branch.truncate(branch.char_indices().nth(48).map_or(branch.len(), |(i, _)| i));
+            let branch = branch.trim_end_matches('-').to_string();
+            let repo = std::path::Path::new(&folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let worktree = home(app)?.join("harness-harness/worktrees").join(&repo).join(&branch).to_string_lossy().into_owned();
+            (branch, worktree)
+        }
+    };
+    let resumed = std::path::Path::new(&worktree).join(".git").exists();
+    // Made now, empty, so `--add-dir` names a folder that exists; `git worktree add` accepts an empty folder.
+    std::fs::create_dir_all(&worktree).map_err(|e| format!("Could not make the working tree's folder: {e}"))?;
     let report = report_path(app, id)?;
     std::fs::create_dir_all(report.parent().unwrap_or(&data)).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&report);
 
-    let rules = format!("{}\n\n{WORKER_RULES}\n", crate::worker_rules(app, project)?.trim_end());
-    let rules = tmux::write_rules(&data, &format!("worker-rules-{}.md", project.id), &rules)?.ok_or("The worker has no rules.")?;
-    let mut prompt = format!(
-        "Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n\nThe item, in the user's words:\n\n{}\n",
-        report.display(),
+    // The rules from Settings, then the project's, then the secrets rules and the worker's own.
+    let global = with_db(&db, crate::read_settings)?.rules;
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), WORKER_RULES].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
+    let mut prompt = format!("Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display());
+    if resumed {
+        prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
+    }
+    prompt.push_str(&format!(
+        "\nThe brief:\n\nDescription: {}\nSize: {}\n\n{}\n\nThe item as the user wrote it:\n\n{}\n",
+        item.description.as_deref().unwrap_or_default(),
+        item.size.as_deref().unwrap_or_default(),
+        brief(app, id).trim(),
         item.text.trim()
-    );
+    ));
     if !item.images.is_empty() {
         prompt.push_str("\nImages that come with it; Read each one:\n");
         item.images.iter().for_each(|i| prompt.push_str(&format!("- {i}\n")));
     }
-    prompt.push_str(&format!(
-        "\nThe brief:\n\nDescription: {}\nSize: {}\n\n{}\n",
-        item.description.as_deref().unwrap_or_default(),
-        item.size.as_deref().unwrap_or_default(),
-        brief(app, id).trim()
-    ));
     let prompts = data.join("queue-prompts");
     std::fs::create_dir_all(&prompts).map_err(|e| e.to_string())?;
     let prompt_file = prompts.join(format!("{id}.md"));
@@ -507,13 +539,25 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     if let Some(m) = item.model.as_deref().filter(|m| tmux::MODELS.contains(m)) {
         command += &format!(" --model {m}");
     }
-    // The prompt file is removed once read.
-    command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
+    // The permission mode the project's Orchestrator runs in, as teammate.rs gives a teammate the lead's.
+    let orchestrator = crate::running_orchestrator(projects, project)
+        .and_then(|t| sessions::list(&home(app).ok()?.join(".claude")).into_iter().find(|s| s.tmux_session.as_deref() == Some(t.as_str())));
+    if let Some(mode) = orchestrator.and_then(|s| crate::teammate::permission_mode(s.pid)) {
+        command += &format!(" --permission-mode {}", tmux::shell_quote(&mode));
+    }
+    // The prompt file is removed once read; `--add-dir` takes every word after it, so it comes last.
+    command += &format!(
+        " \"$(cat {f} && rm {f})\" --add-dir {} {}",
+        tmux::shell_quote(&worktree),
+        q(&data.join("attachments")),
+        f = q(&prompt_file)
+    );
 
     let pane = tmux::start_worker(&format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command)?;
     if !with_db(&db, |c| db::start_work(c, id, &pane, &session_id, &branch, &worktree))? {
         // The item left the queue (deleted, put on hold) while its worker started.
         let _ = tmux::kill_pane(&pane);
+        remove_worker_files(app, id);
     }
     Ok(())
 }
@@ -547,6 +591,8 @@ mod tests {
             worker_session_id: None,
             branch: None,
             worktree: None,
+            attempts: 0,
+            worker_report: None,
             step: None,
         }
     }
