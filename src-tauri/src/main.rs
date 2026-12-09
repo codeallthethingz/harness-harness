@@ -150,6 +150,12 @@ fn rename_project(db: State<Db>, id: String, name: String) -> Result<Project, St
     with_db(&db, |c| db::rename_project(c, &id, &name))
 }
 
+/// Saves the sidebar order of projects, as dragged.
+#[tauri::command]
+fn reorder_projects(db: State<Db>, ids: Vec<String>) -> Result<(), String> {
+    with_db(&db, |c| db::reorder_projects(c, &ids))
+}
+
 /// Archives the project, then ends the tmux sessions Harness started for it: its Orchestrator (with the sub-agents in
 /// its panes), any an older version started per folder, and its cloud sessions. A terminal attached to one exits with it.
 /// Archived first so a failure ends nothing; ending a session cannot fail.
@@ -1803,6 +1809,7 @@ fn main() {
             research_seen,
             create_project,
             rename_project,
+            reorder_projects,
             archive_project,
             unarchive_project,
             delete_project,
