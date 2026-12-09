@@ -1309,28 +1309,18 @@ li.muted,
   margin-top: 8px;
 }
 
-/* Title on the left, buttons on the right; in a narrow window the buttons wrap below the title. */
-.pr-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 8px 16px;
-}
-
-.pr-head .pr-title {
-  flex: 1 1 20em;
-  min-width: 0;
+/* Title, then the buttons in a row that wraps in a narrow window, then the details. */
+.pr-head h2,
+.pr-head .pr-meta {
   overflow-wrap: anywhere;
 }
 
 .pr-head .actions {
-  margin-top: 0;
   flex-wrap: wrap;
 }
 
-.pr-head .error {
-  flex-basis: 100%;
-  margin: 0;
+.pr-head .pr-meta {
+  margin-top: 8px;
 }
 
 .diff-head .open {
