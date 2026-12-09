@@ -5019,7 +5019,7 @@ const hourText = (d: Date) =>
 const dayText = (n: number) => `${n}${[11, 12, 13].includes(n % 100) ? "th" : ["th", "st", "nd", "rd"][n % 10] ?? "th"}`;
 
 // Above the version line: one row per Claude account with its five-hour and weekly usage, when each resets, and a 2px
-// bar per figure that turns amber, then red, as it nears the limit.
+// bar per figure.
 function AccountUsageRows() {
   const [rows, setRows] = useState<AccountUsage[]>([]);
   useEffect(() => {
@@ -5039,7 +5039,7 @@ function AccountUsageRows() {
       <div className="account-usage-cell" role="group" aria-label={`${label}: ${pct}% used, resets ${when}`}>
         {when}
         <div className="account-usage-bar">
-          <span style={{ width: `${pct}%`, background: `var(${pct >= 90 ? "--error" : pct >= 70 ? "--warn" : "--accent"})` }} />
+          <span style={{ width: `${pct}%` }} />
         </div>
       </div>
     );
