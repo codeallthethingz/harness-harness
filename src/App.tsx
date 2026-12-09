@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE, WELCOME_KEY } from "./transport";
 import { copyText } from "./clipboard";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
@@ -5651,7 +5651,7 @@ function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Perso
 }
 
 // The project's queue, at the right of the window, or a panel from the right on the phone. Queued items move by
-// dragging, or on the phone by Move to top and Move to bottom.
+// dragging, within a section or between Next and Tonight, or on the phone by Move to top and Move to bottom.
 function QueueColumn({
   name,
   items,
@@ -5675,42 +5675,36 @@ function QueueColumn({
   onOpen: (id: number) => void;
   onDelete: (item: QueueItem) => void;
 }) {
-  const [dragged, setDragged] = useState<number | null>(null);
-  const [over, setOver] = useState<string | null>(null);
+  // The item being dragged and where it would land: before the row `before`, or at the bottom of section `when`.
+  const [drag, setDrag] = useState<{ id: number; before: number | null; when: string } | null>(null);
+  const dragStart = useRef<{ id: number; y: number } | null>(null);
+  const dragged = useRef(false);
   const move = (id: number, before: number | null, when: string) => call("move_queue_item", { id, before, when });
   const working = items.filter(hasWorker);
 
-  // A drop on a row puts the item before it; a drop below a section's rows, at the section's bottom.
-  const dropTarget = (key: string, before: number | null, when: string) => ({
-    onDragOver: (e: DragEvent) => {
-      if (dragged === null) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setOver(key);
-    },
-    onDrop: (e: DragEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      setOver(null);
-      if (dragged !== null && dragged !== before) move(dragged, before, when);
-      setDragged(null);
-    },
-  });
+  // A row of Next or Tonight under the pointer puts the item before it; the rest of a section, at its bottom.
+  function dropAt(x: number, y: number, id: number) {
+    const el = document.elementFromPoint(x, y);
+    const li = el?.closest<HTMLElement>("li.queue-item[data-when]");
+    if (li) return { id, before: Number(li.dataset.id), when: li.dataset.when! };
+    const sec = el?.closest<HTMLElement>(".queue-section[data-when]");
+    return sec ? { id, before: null, when: sec.dataset.when! } : { id, before: null, when: "" };
+  }
+  function endDrag() {
+    dragStart.current = null;
+    setDrag(null);
+  }
 
   function row(item: QueueItem, section: QueueItem[], n: number) {
-    const draggable = !phone && item.state === "queued";
+    const movable = !phone && item.state === "queued";
+    const into = !hasWorker(item);
     return (
       <li
         key={item.id}
-        className={`queue-item ${item.state}${over === `item-${item.id}` ? " drop" : ""}${open === item.id ? " open" : ""}`}
-        draggable={draggable}
-        onDragStart={(e) => {
-          e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", String(item.id));
-          setDragged(item.id);
-        }}
-        onDragEnd={() => (setDragged(null), setOver(null))}
-        {...(!hasWorker(item) && dropTarget(`item-${item.id}`, item.id, item.when))}
+        className={`queue-item ${item.state}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
+        data-id={item.id}
+        data-when={into ? item.when : undefined}
+        data-movable={movable || undefined}
       >
         <div className="queue-state">
           {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
@@ -5786,7 +5780,7 @@ function QueueColumn({
   function section(title: string, when: string) {
     const list = items.filter((i) => i.when === when && !hasWorker(i));
     return (
-      <section className={over === when ? "queue-section drop" : "queue-section"} {...dropTarget(when, null, when)}>
+      <section className={drag?.when === when && drag.before === null ? "queue-section drop" : "queue-section"} data-when={when}>
         <h3>{title}</h3>
         {list.length ? <ol className="list">{list.map((i, n) => row(i, list, n))}</ol> : <p className="muted queue-empty">Nothing here.</p>}
       </section>
@@ -5794,7 +5788,36 @@ function QueueColumn({
   }
 
   return (
-    <aside id="queue" className="queue" aria-label={`Queue of ${name}`} tabIndex={-1}>
+    <aside
+      id="queue"
+      className="queue"
+      aria-label={`Queue of ${name}`}
+      tabIndex={-1}
+      // Pointer events, not HTML drag and drop: Tauri's window takes drag events for dropped files. Mouse only.
+      onPointerDown={(e) => {
+        const li = (e.target as Element).closest<HTMLElement>("li.queue-item[data-movable]");
+        if (e.button === 0 && e.pointerType === "mouse" && li && !(e.target as Element).closest("select, input, a"))
+          dragStart.current = { id: Number(li.dataset.id), y: e.clientY };
+      }}
+      onPointerMove={(e) => {
+        const start = dragStart.current;
+        if (start && !(e.buttons & 1)) return endDrag(); // released outside the queue before the drag began
+        if (!start || (!drag && Math.abs(e.clientY - start.y) < 5)) return;
+        if (!drag) e.currentTarget.setPointerCapture(e.pointerId);
+        setDrag(dropAt(e.clientX, e.clientY, start.id));
+      }}
+      onPointerUp={() => {
+        dragged.current = !!drag;
+        setTimeout(() => (dragged.current = false));
+        if (drag?.when && drag.before !== drag.id) move(drag.id, drag.before, drag.when);
+        endDrag();
+      }}
+      onPointerCancel={endDrag}
+      // The click that ends a drag does not open the item.
+      onClickCapture={(e) => {
+        if (dragged.current) e.stopPropagation();
+      }}
+    >
       <div className="queue-head">
         <h2>Queue</h2>
       </div>
