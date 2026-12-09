@@ -42,6 +42,8 @@ pub struct Session {
     #[serde(skip)]
     pub question: Option<String>,
     #[serde(skip_deserializing)]
+    pub asked: Option<Asked>,
+    #[serde(skip_deserializing)]
     fable: bool,
     /// Live teammates, then unfinished in-process sub-agents, then those closed within the hour.
     #[serde(skip_deserializing)]
@@ -51,6 +53,33 @@ pub struct Session {
     /// See `Replies`. Not sent to the page.
     #[serde(skip)]
     pub replies: Replies,
+}
+
+/// An unanswered AskUserQuestion: its record's `timestamp` and its questions, for the page to show and answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Asked {
+    pub time: String,
+    pub questions: Vec<Ask>,
+}
+
+/// One question of an AskUserQuestion call, as Claude Code's tool input holds it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ask {
+    pub question: String,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub options: Vec<Choice>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Choice {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// The finished replies in the tail of a transcript, for the count of replies not yet seen.
@@ -82,6 +111,8 @@ pub struct Agent {
     closed: bool,
     /// Waiting on the user, as `Session::asking`; only a teammate can be, as an in-process sub-agent answers its session.
     asking: bool,
+    /// While `asking` on an AskUserQuestion; see `Asked`.
+    asked: Option<Asked>,
     /// Whether its last assistant turn ran on Fable.
     fable: bool,
     /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
@@ -113,9 +144,12 @@ impl Session {
         self.agents.iter().filter(|a| !a.closed).filter_map(|a| Some((a.pane.as_deref()?, a.transcript.as_deref()?)))
     }
 
-    /// Its live `research-` agents' names, reply times (see `Replies`) and whether each is working.
-    pub fn research_replies(&self) -> impl Iterator<Item = (&str, &[String], bool)> {
-        self.agents.iter().filter(|a| !a.closed && a.name.starts_with("research-")).map(|a| (a.name.as_str(), &a.replies.times[..], a.working))
+    /// Its live `research-` agents' names, reply times (see `Replies`), whether each is working, and the time of its unanswered question.
+    pub fn research_replies(&self) -> impl Iterator<Item = (&str, &[String], bool, Option<&str>)> {
+        self.agents
+            .iter()
+            .filter(|a| !a.closed && a.name.starts_with("research-"))
+            .map(|a| (a.name.as_str(), &a.replies.times[..], a.working, a.asked.as_ref().map(|q| q.time.as_str())))
     }
 
     /// A session with only reply times: the Orchestrator's, then each named agent's.
@@ -130,6 +164,7 @@ impl Session {
                 working: false,
                 closed: false,
                 asking: false,
+                asked: None,
                 fable: false,
                 transcript: None,
                 worktree: None,
@@ -141,6 +176,17 @@ impl Session {
             })
             .collect();
         s
+    }
+
+    /// Gives the Orchestrator (`orchestrator`) or the named agent an unanswered question asked at `time`.
+    #[cfg(test)]
+    pub fn asked(mut self, place: &str, time: &str) -> Session {
+        let asked = Some(Asked { time: time.to_string(), questions: Vec::new() });
+        match self.agents.iter_mut().find(|a| a.name == place) {
+            Some(a) => a.asked = asked,
+            None => self.asked = asked,
+        }
+        self
     }
 
     /// Marks the Orchestrator (`orchestrator`) or the named agent as working.
@@ -195,13 +241,14 @@ pub fn list(claude: &Path) -> Vec<Session> {
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working, asking, question, cold, intents_in, replies) =
+                let (model, working, asking, question, asked, cold, intents_in, replies) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
                 s.replies = replies;
                 s.cold = cold;
                 s.working = working;
                 s.asking = asking;
                 s.question = question;
+                s.asked = asked;
                 s.fable = is_fable(model.as_deref());
                 s.agents = teammates(claude, dir.as_deref(), id, s.pid, panes.as_ref()).unwrap_or_default();
                 let subagents = dir.and_then(|d| subagents(&d, id));
@@ -690,13 +737,13 @@ fn unwrap_pastes(text: &str) -> String {
 }
 
 /// Model of the last assistant turn, whether the session is mid-task, whether it is asking, the question's text
-/// (see `Session::question`), whether it is `Cold`, its sub-agents' `intents` and its `Replies`, from the transcript. The session record's own
+/// (see `Session::question`), its unanswered AskUserQuestion (`Asked`), whether it is `Cold`, its sub-agents' `intents` and its `Replies`, from the transcript. The session record's own
 /// `status` goes stale, so it is not used.
 #[allow(clippy::type_complexity)]
 fn read_transcript(
     dir: &Path,
     id: &str,
-) -> Option<(Option<String>, bool, bool, Option<String>, Option<Cold>, HashMap<String, String>, Replies)> {
+) -> Option<(Option<String>, bool, bool, Option<String>, Option<Asked>, Option<Cold>, HashMap<String, String>, Replies)> {
     let path = dir.join(format!("{id}.jsonl"));
     let recent = is_recent(&path, STALE);
     let idle = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -751,6 +798,7 @@ fn read_transcript(
             })
             .map(String::from)
     });
+    let asked = last_turn.filter(|_| asking).and_then(asked_in);
     // What the next message re-sends: the newest request's whole context, or the summary of a newer compaction.
     let context = lines.iter().filter(|v| v["isSidechain"] != true).find_map(|v| {
         if v["subtype"] == "compact_boundary" {
@@ -766,7 +814,15 @@ fn read_transcript(
         .filter(|age| *age >= CACHE_LIFE)
         .zip(context.filter(|t| *t > COLD_TOKENS))
         .map(|(age, tokens)| Cold { minutes: age.as_secs() / 60, tokens });
-    Some((model, working, asking, question, cold, intents(&lines), replies(&lines)))
+    Some((model, working, asking, question, asked, cold, intents(&lines), replies(&lines)))
+}
+
+/// The AskUserQuestion in assistant record `v`, with the record's time; None when it holds none or its input is not the expected form.
+fn asked_in(v: &Value) -> Option<Asked> {
+    let blocks = v["message"]["content"].as_array()?;
+    let call = blocks.iter().find(|b| b["type"] == "tool_use" && b["name"] == "AskUserQuestion")?;
+    let questions: Vec<Ask> = serde_json::from_value(call["input"]["questions"].clone()).ok()?;
+    Some(Asked { time: v["timestamp"].as_str()?.to_string(), questions }).filter(|a| !a.questions.is_empty())
 }
 
 /// The finished replies in `lines` (newest first): main-thread assistant records that ended the turn with text,
@@ -931,6 +987,7 @@ fn teammates(
             working: false,
             closed: true,
             asking: false,
+            asked: None,
             fable: dir.is_some_and(|d| runs_fable(d, &transcripts[n])),
             transcript: Some(transcripts[n].clone()),
             worktree: None,
@@ -960,11 +1017,12 @@ fn teammates(
                     .filter(|id| m["backendType"] == "tmux" && panes.is_some_and(|p| p.contains(*id)))
                     .map(String::from);
                 let read = transcript.as_deref().zip(dir).and_then(|(t, d)| read_transcript(d, t));
-                let (fable, asking, cold, replies) = read.map_or((false, false, None, Replies::default()), |(model, _, asking, _, cold, _, replies)| {
-                    (is_fable(model.as_deref()), asking, cold, replies)
-                });
-                let (asking, cold) = (asking && !closed, cold.filter(|_| !closed));
-                Some(Agent { name: name.to_string(), working, closed, asking, fable, transcript, worktree, pane, cold, intent: None, persona: persona(m), replies })
+                let (fable, asking, asked, cold, replies) =
+                    read.map_or((false, false, None, None, Replies::default()), |(model, _, asking, _, asked, cold, _, replies)| {
+                        (is_fable(model.as_deref()), asking, asked, cold, replies)
+                    });
+                let (asking, asked, cold) = (asking && !closed, asked.filter(|_| !closed), cold.filter(|_| !closed));
+                Some(Agent { name: name.to_string(), working, closed, asking, asked, fable, transcript, worktree, pane, cold, intent: None, persona: persona(m), replies })
             })
             .chain(gone)
             .collect(),
@@ -1033,6 +1091,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     working: !closed,
                     closed,
                     asking: false,
+                    asked: None,
                     fable: runs_fable(dir, &transcript),
                     transcript: Some(transcript),
                     worktree: if closed { None } else { worktree_in(&log) },
@@ -1124,6 +1183,31 @@ fn is_running(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unanswered_question_is_read_whole() {
+        let dir = std::env::temp_dir().join(format!("harness-asked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-01-02T00:00:00.000Z",
+            "message": {"model": "claude-opus", "stop_reason": "tool_use", "content": [{"type": "tool_use", "name": "AskUserQuestion", "input": {"questions": [
+                {"question": "Pick a colour?", "header": "Colour", "multiSelect": false, "options": [{"label": "Red", "description": "warm"}, {"label": "Blue", "description": "cool"}]},
+                {"question": "Pick fruits?", "header": "Fruit", "multiSelect": true, "options": [{"label": "Apple"}, {"label": "Pear"}]}
+            ]}}]}
+        });
+        std::fs::write(dir.join("s.jsonl"), format!("{record}\n")).unwrap();
+        let (_, _, asking, question, asked, ..) = read_transcript(&dir, "s").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(asking);
+        assert_eq!(question.as_deref(), Some("Pick a colour?"));
+        let asked = asked.unwrap();
+        assert_eq!(asked.time, "2026-01-02T00:00:00.000Z");
+        let q = &asked.questions;
+        assert_eq!((q.len(), q[0].header.as_str(), q[0].multi_select, q[1].multi_select), (2, "Colour", false, true));
+        assert_eq!((q[0].options[1].label.as_str(), q[0].options[1].description.as_str()), ("Blue", "cool"));
+        assert_eq!((q[1].options[0].label.as_str(), q[1].options[0].description.as_str()), ("Apple", ""));
+    }
 
     #[test]
     fn persona_is_read_from_agent_type() {

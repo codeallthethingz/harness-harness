@@ -2645,3 +2645,22 @@ li.muted,
 
 .log-send .muted {
   margin: 0 0 6px;
+
+/* An agent's unanswered question (AskCard): its choices as a row of buttons, the chosen ones marked. */
+.ask fieldset {
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+}
+
+.ask-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.ask-choices button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--hover);
+}

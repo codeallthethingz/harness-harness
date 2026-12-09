@@ -75,27 +75,30 @@ async fn list_projects(app: AppHandle, include_archived: bool, looking: Option<(
 /// The places (`orchestrator` or a research agent's name) that hold a reply newer than the `seen:<project>:…` time saved for it: the Orchestrator `s` and each
 /// of its live research agents are listed once, however many such replies they hold. An Orchestrator with no saved time starts from its newest reply, so
 /// replies from before this count existed are not counted. The place `looking` is on screen: its replies are seen.
-/// A place still working is not counted: a turn can end while a background job runs, which wakes it again.
+/// A place still working is not counted: a turn can end while a background job runs, which wakes it again. An unanswered
+/// AskUserQuestion counts from its own time, working or not, as its turn ends on the tool call.
 fn unread(c: &Connection, project: &str, s: &sessions::Session, looking: Option<&str>) -> Vec<String> {
-    let after = |place: &str, times: &[String], start: bool, working: bool| {
+    let after = |place: &str, times: &[String], asked: Option<&str>, start: bool, working: bool| {
         let key = format!("seen:{project}:{place}");
+        // Claude Code writes every timestamp in one ISO 8601 UTC form, so text order is time order.
+        let newest = times.first().map(String::as_str).max(asked);
         if looking == Some(place) {
-            let _ = times.first().map(|t| see(c, &key, t));
+            let _ = newest.map(|t| see(c, &key, t));
             return false;
         }
-        if working {
+        if working && asked.is_none() {
             return false;
         }
         let Some(seen) = db::get_setting(c, &key).ok().flatten() else {
             // "0" sorts before any timestamp, so every later reply counts.
-            let _ = db::set_setting(c, &key, times.first().filter(|_| start).map_or("0", |t| t));
-            return !start && !times.is_empty();
+            let _ = db::set_setting(c, &key, newest.filter(|_| start).unwrap_or("0"));
+            return !start && newest.is_some();
         };
-        // Claude Code writes every timestamp in one ISO 8601 UTC form, so text order is time order.
-        times.first().is_some_and(|t| *t > seen)
+        newest.is_some_and(|t| *t > *seen)
     };
-    let orchestrator = after("orchestrator", &s.replies.times, true, s.working).then_some("orchestrator");
-    let research = s.research_replies().filter(|(name, times, working)| after(name, times, false, *working)).map(|r| r.0);
+    let asked = s.asked.as_ref().map(|q| q.time.as_str());
+    let orchestrator = after("orchestrator", &s.replies.times, asked, true, s.working).then_some("orchestrator");
+    let research = s.research_replies().filter(|(name, times, working, asked)| after(name, times, *asked, false, *working)).map(|r| r.0);
     orchestrator.into_iter().chain(research).map(String::from).collect()
 }
 
@@ -1628,6 +1631,12 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Answers the AskUserQuestion showing in a teammate's own tmux pane (`%<number>`); see `tmux::answer`.
+#[tauri::command]
+async fn answer_question(pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || tmux::answer(&pane, &answers)).await.map_err(|e| e.to_string())?
+}
+
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
 #[tauri::command]
 async fn pane_prompting(pane: String) -> Result<bool, String> {
@@ -1896,6 +1905,7 @@ fn main() {
             send_to_pane,
             save_attachment,
             pane_prompting,
+            answer_question,
             end_teammate,
             open_terminal,
             write_terminal,
@@ -1986,5 +1996,23 @@ mod tests {
         );
         // A turn that ended before a background job woke it again: the reply is not waiting on the user yet.
         assert!(unread(&c, "p", &s.working("orchestrator").working("research-a"), None).is_empty());
+    }
+
+    #[test]
+    fn unread_counts_an_unanswered_question_while_working() {
+        let c = db::open(":memory:").unwrap();
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        db::set_setting(&c, "seen:p:orchestrator", "2026-01-02T00:00:00.000Z").unwrap();
+        db::set_setting(&c, "seen:p:research-a", "2026-01-02T00:00:00.000Z").unwrap();
+        let s = sessions::Session::with_replies(t(&["2026-01-02T00:00:00.000Z"]), vec![("research-a", t(&["2026-01-02T00:00:00.000Z"]))])
+            .working("orchestrator")
+            .working("research-a")
+            .asked("orchestrator", "2026-01-03T00:00:00.000Z")
+            .asked("research-a", "2026-01-03T00:00:00.000Z");
+        // A turn ending in AskUserQuestion stops on tool_use, so it reads as working, yet it waits on the user.
+        assert_eq!(unread(&c, "p", &s, None), ["orchestrator", "research-a"]);
+        // Once shown, the question is seen.
+        assert_eq!(unread(&c, "p", &s, Some("research-a")), ["orchestrator"]);
+        assert_eq!(unread(&c, "p", &s, None), ["orchestrator"]);
     }
 }
