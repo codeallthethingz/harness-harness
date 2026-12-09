@@ -277,6 +277,11 @@ pub fn instructions_key(id: &str) -> String {
     format!("project_instructions:{id}")
 }
 
+/// The settings key of a project's last view and unsent text, one JSON object (see save_project_state).
+pub fn state_key(id: &str) -> String {
+    format!("project_state:{id}")
+}
+
 /// The settings key of a project's Claude account; absent or empty for the main login.
 pub fn account_key(id: &str) -> String {
     format!("project_account:{id}")
@@ -302,7 +307,7 @@ pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
     for table in ["project_sessions", "project_folders", "project_cloud_sessions", "project_files", "queue_items"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id]).map_err(err)?;
     }
-    for key in [instructions_key(id), account_key(id), automatic_key(id), production_key(id)] {
+    for key in [instructions_key(id), state_key(id), account_key(id), automatic_key(id), production_key(id)] {
         tx.execute("DELETE FROM settings WHERE key = ?1", [key]).map_err(err)?;
     }
     if tx.execute("DELETE FROM projects WHERE id = ?1", [id]).map_err(err)? == 0 {
