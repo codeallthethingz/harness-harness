@@ -5859,7 +5859,7 @@ function QueueImage({ path, n }: { path: string; n: number }) {
   return <p className={shown.error ? "error" : "muted"}>{shown.error ? `Image ${n} not shown: ${shown.error}` : `Loading image ${n}…`}</p>;
 }
 
-// An item in the middle pane: what the user wrote, then the brief, then Request changes and Delete.
+// An item in the middle pane: Request changes and Delete, then what the user wrote, then the brief.
 function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; items: QueueItem[]; error: string | null; call: QueueCall; onDelete: () => void }) {
   const [brief, setBrief] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -5880,6 +5880,29 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {item.state === "triaging" && item.step && `: ${item.step}`}
       </p>
       {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
+      <div className="brief-actions">
+        {item.state === "queued" && <button className="primary" onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
+        {item.state === "hold" && (
+          <>
+            <button disabled={sending} onClick={() => (setNote(""), call("unhold_queue_item", { id: item.id }))}>
+              Cancel
+            </button>
+            <button
+              disabled={!note.trim() || sending}
+              onClick={async () => {
+                setSending(true);
+                if (await call("revise_queue_item", { id: item.id, note: note.trim() })) setNote("");
+                setSending(false);
+              }}
+            >
+              {sending ? "Sending…" : "Send"}
+            </button>
+          </>
+        )}
+        {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
+        {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
+        <button className="close" onClick={onDelete}>Delete</button>
+      </div>
       <h3>What you asked for</h3>
       {item.text && <p className="brief-text">{item.text}</p>}
       {item.images.length > 0 && (
@@ -5926,29 +5949,6 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
           <textarea id="brief-note" value={note} autoFocus readOnly={sending} onChange={(e) => setNote(e.target.value)} />
         </div>
       )}
-      <div className="brief-actions">
-        {item.state === "queued" && <button onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
-        {item.state === "hold" && (
-          <>
-            <button disabled={sending} onClick={() => (setNote(""), call("unhold_queue_item", { id: item.id }))}>
-              Cancel
-            </button>
-            <button
-              disabled={!note.trim() || sending}
-              onClick={async () => {
-                setSending(true);
-                if (await call("revise_queue_item", { id: item.id, note: note.trim() })) setNote("");
-                setSending(false);
-              }}
-            >
-              {sending ? "Sending…" : "Send"}
-            </button>
-          </>
-        )}
-        {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
-        {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
-        <button onClick={onDelete}>Delete</button>
-      </div>
       {error && (
         <p className="error" role="alert">
           {error}

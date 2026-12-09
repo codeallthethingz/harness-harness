@@ -2480,7 +2480,16 @@ li.muted,
 }
 
 .brief-actions {
-  margin-top: 16px;
+  margin: 8px 0 16px;
+}
+
+.brief-actions button {
+  border-color: var(--border);
+}
+
+.brief-actions button.primary {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* The terminal key bar, the main area's top bar and the drawers' backdrops exist on the phone layout only. */
