@@ -71,6 +71,54 @@ pub fn send(pane: &str, images: &[String], text: &str) -> Result<(), String> {
     tmux_ok(&["send-keys", "-t", pane, "Enter"])
 }
 
+/// One question's answer from the page: the chosen options' numbers (from 1), or for a single-choice question the
+/// number of its "Type something." line with `text`.
+#[derive(serde::Deserialize)]
+pub struct Answer {
+    picks: Vec<u8>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    multi: bool,
+}
+
+/// Answers the AskUserQuestion prompt showing in `pane` with `answers`, one per question in order, by pressing keys as
+/// a person would: a number picks a single choice and moves on, or toggles a multiple choice, which Right then leaves;
+/// after the last, "1" presses "Submit answers" on the review screen, shown unless the prompt had one single choice.
+/// shortcut: assumes the prompt still shows the question the page read, with the first choice focused, as nobody has
+/// typed into it; read the screen before each key if answers start landing on the wrong question.
+pub fn answer(pane: &str, answers: &[Answer]) -> Result<(), String> {
+    if !prompting(pane)? {
+        return Err("The question is no longer showing in its terminal.".into());
+    }
+    if answers.is_empty() || answers.iter().any(|a| a.picks.is_empty() || !a.multi && a.picks.len() > 1 || a.picks.iter().any(|n| !(1..=9).contains(n))) {
+        return Err("Pick an answer for every question.".into());
+    }
+    // Claude Code reads keys as they arrive; keys sent in one go can land before the next question is drawn.
+    let key = |k: &str, literal: bool| -> Result<(), String> {
+        let args: &[&str] = if literal { &["send-keys", "-t", pane, "-l", k] } else { &["send-keys", "-t", pane, k] };
+        tmux_ok(args)?;
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        Ok(())
+    };
+    for a in answers {
+        for n in &a.picks {
+            key(&n.to_string(), true)?;
+        }
+        if a.multi {
+            key("Right", false)?;
+        } else if let Some(text) = a.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            // Enter would end the answer early, so a line break becomes a space.
+            key(&text.replace(['\n', '\r'], " "), true)?;
+            key("Enter", false)?;
+        }
+    }
+    if answers.len() > 1 || answers[0].multi {
+        key("1", true)?;
+    }
+    Ok(())
+}
+
 fn paste(pane: &str, text: &str) -> Result<(), String> {
     let buffer = "harness-send";
     tmux_ok(&["set-buffer", "-b", buffer, "--", text])?;
