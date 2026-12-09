@@ -4922,6 +4922,28 @@ type UpdateReport = {
 // published: an ISO date, only in the About dialog's list. items is empty for releases before 0.4.0, which the dialog leaves out.
 type ReleaseNotes = { version: string; items: string[]; published?: string };
 
+// Each item is a pull request title; its Conventional Commit prefix picks the icon. No prefix: no icon.
+const KIND_ICONS = {
+  bug: { label: "Bug fix", d: "M4 4l1 1M8 4L7 5M3 7h6M6 5v6M4 9l-1 1M8 9l1 1M4.5 5h3a1 1 0 011 1v2a2.5 2.5 0 01-5 0V6a1 1 0 011-1z" },
+  feature: { label: "Feature", d: "M6 1.5l1.3 3 3.2.3-2.4 2.1.7 3.1L6 8.4 3.2 10l.7-3.1L1.5 4.8l3.2-.3z" },
+  chore: { label: "Chore", d: "M2 3h8M2 6h8M2 9h8" },
+};
+function WhatsNewItem({ item }: { item: string }) {
+  const m = /^(\w+)(?:\([^)]*\))?!?:\s*(.*)$/.exec(item);
+  if (!m) return <li>{item}</li>;
+  const kind = m[1] === "fix" ? "bug" : m[1] === "feat" ? "feature" : "chore";
+  const { label, d } = KIND_ICONS[kind];
+  return (
+    <li className={`whats-new-item kind-${kind}`}>
+      <svg viewBox="0 0 12 12" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" role="img" aria-label={label}>
+        <title>{label}</title>
+        <path d={d} />
+      </svg>
+      <span>{m[2]}</span>
+    </li>
+  );
+}
+
 // Plain text from the release pages (see whats_new in update.rs), never rendered as HTML or Markdown.
 function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
   return (
@@ -4942,7 +4964,7 @@ function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
           </h3>
           <ul>
             {n.items.map((item, i) => (
-              <li key={i}>{item}</li>
+              <WhatsNewItem key={i} item={item} />
             ))}
           </ul>
         </section>
