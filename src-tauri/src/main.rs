@@ -1170,6 +1170,13 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Brings an agent's tmux pane (`%<number>`) to the front of its session and returns the session's name, so the
+/// agent's page can show that session's terminal; see `tmux::show_pane`.
+#[tauri::command]
+async fn show_pane(pane: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || tmux::show_pane(&pane)).await.map_err(|e| e.to_string())?
+}
+
 /// Answers the AskUserQuestion showing in a teammate's own tmux pane (`%<number>`); see `tmux::answer`.
 #[tauri::command]
 async fn answer_question(pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
@@ -1725,6 +1732,7 @@ fn main() {
             pane_dialog,
             answer_question,
             end_teammate,
+            show_pane,
             open_terminal,
             write_terminal,
             resize_terminal,

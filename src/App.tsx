@@ -981,12 +981,15 @@ function LogView({
   agent,
   assistant,
   conversation,
+  onTerminal,
 }: {
   sessionId: string;
   transcript: string;
   agent: Agent;
   assistant?: AssistantParts;
   conversation?: boolean;
+  // Shows the terminal of the agent's tmux pane in place of the transcript.
+  onTerminal?: (pane: string) => Promise<void>;
 }) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -1088,6 +1091,16 @@ function LogView({
       <div className="log-bar">
         {agent.persona && <span className="persona">Persona: {agent.persona}</span>}
         {assistant?.bar}
+        {onTerminal && (
+          <button
+            className="close"
+            disabled={!agent.pane}
+            title={agent.pane ? undefined : "This agent has no tmux pane"}
+            onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
+          >
+            Show terminal
+          </button>
+        )}
         <label>
           Timestamps
           <input
@@ -7519,6 +7532,23 @@ export default function App() {
       return false;
     }
   }
+  // The tmux session shown in place of an agent's transcript (its "Show terminal"); null shows the transcript.
+  const [paneTerminal, setPaneTerminal] = useState<string | null>(null);
+  useEffect(() => setPaneTerminal(null), [view, briefId, showBrief, selectedId]);
+  const showPane = async (pane: string) => setPaneTerminal(await invoke<string>("show_pane", { pane }));
+  // An agent's page: its transcript, or its terminal (shown in .panes below) with a button back, as AssistantView.
+  const agentPage = (log: ReactNode) => (
+    <>
+      {paneTerminal && (
+        <div className="log-bar">
+          <button className="close" onClick={() => setPaneTerminal(null)}>Back to conversation</button>
+        </div>
+      )}
+      <div className="pane" hidden={!!paneTerminal}>
+        {log}
+      </div>
+    </>
+  );
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
   // The project menu's Add items, shared with the buttons shown for an empty project.
   function adds(p: Project) {
@@ -7550,13 +7580,14 @@ export default function App() {
   function paneContent() {
     // A working item shows its worker's page instead of its brief; an open brief switches when the worker starts.
     if (openWorker?.worker_session_id)
-      return (
+      return agentPage(
         <LogView
           key={`worker-${openWorker.id}`}
           sessionId={openWorker.worker_session_id}
           transcript={openWorker.worker_session_id}
           agent={{ name: itemTitle(openWorker), working: true, pane: openWorker.worker_pane, persona: openWorker.persona, asked: workerAsked }}
           conversation={openWorker.state === "talking"}
+          onTerminal={showPane}
         />
       );
     if (briefId !== null)
@@ -7632,7 +7663,7 @@ export default function App() {
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
     if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
-      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} />;
+      return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} />);
     return (
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}
@@ -7973,8 +8004,12 @@ export default function App() {
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
           {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={!setup && briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />
+            <SessionTerminal key={t} tmuxSession={t} shown={!setup && (paneTerminal ? paneTerminal === t : briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined)} onLink={openTerminalLink} />
           ))}
+          {/* A queue worker or conversation runs in a tmux session of its own, which no row attaches. */}
+          {paneTerminal && !terminals.includes(paneTerminal) && (
+            <SessionTerminal key={`pane:${paneTerminal}`} tmuxSession={paneTerminal} shown={!setup} onLink={openTerminalLink} />
+          )}
         </div>
       </main>
       {selected && !setup && (
