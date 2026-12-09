@@ -3577,14 +3577,13 @@ type Settings = {
   production_rules: string;
   personas: PersonaStore;
   default_personas: Persona[];
-  default_persona_guide: string;
 };
 
-// A teammate type the Orchestrator starts sub-agents as (see personas.rs). tools: comma-separated, empty for all.
+// An agent type queue workers and conversations run as (see personas.rs). tools: comma-separated, empty for all.
 type Persona = { name: string; description: string; model: string; tools: string; body: string };
-// The user's personas and guide as saved. newer: defaults that changed in an update after the user edited their copy,
-// by name, kept until the user chooses; newer_guide likewise.
-type PersonaStore = { personas: Persona[]; guide: string; newer: Record<string, Persona>; newer_guide: string | null };
+// The user's personas as saved. newer: defaults that changed in an update after the user edited their copy,
+// by name, kept until the user chooses.
+type PersonaStore = { personas: Persona[]; newer: Record<string, Persona> };
 
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
 // The modes `claude --permission-mode` accepts (main.rs PERMISSION_MODES).
@@ -3683,9 +3682,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           agentsAtOnce: s.agents_at_once,
           permissionMode: s.permission_mode,
           personas: s.personas.personas,
-          personaGuide: s.personas.guide,
           newerPending: Object.keys(s.personas.newer),
-          newerGuidePending: s.personas.newer_guide !== null,
         }).then(() => onSaved(s))
       }
       onClose={onClose}
@@ -3706,8 +3703,8 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
               </button>
             </div>
             <p id="rules-help" className="muted">
-              These instructions are given to every Claude Code session this app starts. Sessions that are already
-              running keep the rules they started with.
+              These instructions are given to every agent this app starts for a project's queue and to every
+              conversation. Agents that are already running keep the rules they started with.
             </p>
             <textarea
               className="rules"
@@ -3720,7 +3717,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             />
             <div className="settings-row">
               <label>
-                Starting model{" "}
+                Model for Meta{" "}
                 <select
                   disabled={!settings}
                   value={settings?.model ?? ""}
@@ -3878,7 +3875,7 @@ function SettingsTabs({ tab, setTab, id }: { tab: SettingsTab; setTab: (t: Setti
 const personaText = (p: Persona) =>
   [
     `Description: ${p.description}`,
-    `Model: ${p.model || "Same as the Orchestrator"}`,
+    `Model: ${p.model || "No model of its own"}`,
     `Tools: ${p.tools || "Every tool"}`,
     "",
     p.body,
@@ -3910,7 +3907,6 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
   // open: the persona's place in the list, or -1 for one added and not yet saved.
   const [open, setOpen] = useState<number | null>(null);
   const [draft, setDraft] = useState<Persona | null>(null);
-  const [guideOpen, setGuideOpen] = useState(false);
   const [confirming, setConfirming] = useState<number | null>(null);
   if (!settings) return null;
   const store = settings.personas;
@@ -3932,42 +3928,12 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
   const p = draft;
   return (
     <div className="accounts">
-      <div className="settings-row rules-head">
-        <h3 id="personas-title">Personas</h3>
-        <button className="close" aria-expanded={guideOpen} onClick={() => setGuideOpen(!guideOpen)}>
-          When to use each persona
-        </button>
-      </div>
+      <h3 id="personas-title">Personas</h3>
       <p className="muted">
-        The kinds of agent the Orchestrator starts for a task. Each has its own model, its own instructions and a short list
-        of tools, so it starts with less in its context than an agent with every tool. Changes take effect when an
-        Orchestrator next starts.
+        The kinds of agent that work on a project's queue. The agent that sorts a new item picks one for it. Each has its
+        own model, its own instructions and a short list of tools, so it starts with less in its context than an agent
+        with every tool. Changes take effect when an agent next starts.
       </p>
-      {guideOpen && (
-        <>
-          <div className="settings-row">
-            <span className="muted">The Orchestrator reads this to choose a persona for each task.</span>
-            <button className="close" onClick={() => setStore({ guide: settings.default_persona_guide })}>
-              Reset to default
-            </button>
-          </div>
-          <textarea
-            className="rules"
-            aria-label="When to use each persona"
-            spellCheck={false}
-            value={store.guide}
-            onChange={(e) => setStore({ guide: e.target.value })}
-          />
-          {store.newer_guide !== null && (
-            <NewerDefault
-              what="this text"
-              text={store.newer_guide}
-              useNew={() => setStore({ guide: store.newer_guide ?? store.guide, newer_guide: null })}
-              keep={() => setStore({ newer_guide: null })}
-            />
-          )}
-        </>
-      )}
       <ul className="list accounts-list" aria-labelledby="personas-title">
         {list.map((q, i) => (
           <li key={i} className="settings-row">
@@ -4019,7 +3985,7 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
             <label>
               Model{" "}
               <select value={p.model} onChange={(e) => edit({ model: e.target.value })}>
-                <option value="">Same as the Orchestrator</option>
+                <option value="">No model of its own</option>
                 {MODELS.map((m) => (
                   <option key={m} value={m}>
                     {m}
