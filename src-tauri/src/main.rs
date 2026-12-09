@@ -1326,6 +1326,36 @@ async fn add_queue_item(app: AppHandle, project: String, text: String, images: V
     .map_err(|e| e.to_string())?
 }
 
+/// Adds an item a conversation proposed: Triaging, with its triager started. Refused unless it is still proposed.
+#[tauri::command]
+async fn confirm_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let session = uuid::Uuid::new_v4().to_string();
+        with_db(&app.state::<Db>(), |c| db::confirm_proposed(c, id, &session))?;
+        start_triager(&app, id, &session)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// `harness queue add <file>`, run by a conversation: proposes the file's text as an item of the conversation's
+/// project, found from `$TMUX_PANE`, and prints its number. Writes to the database without the app.
+fn queue_add(args: &[String]) -> Result<i64, String> {
+    let [file] = args else { return Err("Usage: harness queue add <file>".into()) };
+    let text = std::fs::read_to_string(file).map_err(|e| format!("Could not read {file}: {e}"))?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("{file} is empty: write the item's text in it."));
+    }
+    let pane = std::env::var("TMUX_PANE").map_err(|_| "Not in a tmux pane: only a Harness conversation can propose a queue item.".to_string())?;
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
+    // Tauri's app_data_dir on macOS, from the identifier in tauri.conf.json.
+    let path = Path::new(&home).join("Library/Application Support/dev.harness.desktop/harness.db");
+    let conn = db::open_existing(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let project = db::talking_project(&conn, &pane)?.ok_or("This pane is not a Harness conversation: only a conversation can propose a queue item.")?;
+    db::add_proposed_queue_item(&conn, &project, text)
+}
+
 /// Runs the triager again on an item whose triager failed.
 #[tauri::command]
 async fn retry_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
@@ -1460,6 +1490,17 @@ fn main() {
     // An agent asking for a secret (see secrets.rs): no window then.
     if args.get(1).is_some_and(|a| a == "secret") {
         std::process::exit(secrets::run(&args[2..]));
+    }
+    // A conversation proposing a queue item (queue.rs `conversation_rules`): no window then.
+    if args.get(1).is_some_and(|a| a == "queue") && args.get(2).is_some_and(|a| a == "add") {
+        match queue_add(&args[3..]) {
+            Ok(id) => println!("{id}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
     // First, while this is the only thread: it sets PATH, which other threads may be reading.
     shell_path::fix();
@@ -1618,6 +1659,7 @@ fn main() {
             start_conversation,
             queue_ahead,
             add_queue_item,
+            confirm_queue_item,
             retry_queue_item,
             retry_work,
             revise_queue_item,

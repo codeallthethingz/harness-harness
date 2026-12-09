@@ -1091,9 +1091,21 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
     Ok(command)
 }
 
-/// The rules a conversation gets after the Settings rules, the project's and the secrets rules.
-const CONVERSATION_RULES: &str = "You are in a conversation with the user, started from Harness outside the work queue. \
-Talk the question through with them; change files only when they ask you to.";
+/// The rules a conversation gets after the Settings rules, the project's and the secrets rules: how to talk, and how
+/// to propose a queue item (`harness queue add`, main.rs `queue_add`).
+fn conversation_rules() -> String {
+    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
+    format!(
+        "You are in a conversation with the user, started from Harness outside the work queue. \
+Talk the question through with them; change files only when they ask you to.
+
+## Proposing a queue item
+- Only when the user asks for something to go in the queue: write the item's text, as the user would write it, to a \
+file in your scratchpad, then run `{exe} queue add <file>`. It prints the item's number.
+- Then tell the user the item is proposed and waits for them in the project's queue, where they add or discard it.
+- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
+    )
+}
 
 /// The persona a conversation runs as.
 const CONVERSATION_PERSONA: &str = "researcher";
@@ -1128,7 +1140,7 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
     let token = accounts::token_for(&account)?;
 
     let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), CONVERSATION_RULES].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), conversation_rules().trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The conversation has no rules.")?;
     let mut prompt = item.text.trim().to_string();
     if !item.images.is_empty() {
@@ -1302,6 +1314,15 @@ mod tests {
         // Items above it still start.
         let below = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "triaging", "now", &[]), item(3, "a", "queued", "now", &[])];
         assert_eq!(to_start(&projects, &below, 4, &[], &|_| true).0, vec![1]);
+    }
+
+    #[test]
+    fn a_proposed_item_neither_starts_nor_counts_nor_holds_lower_items() {
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let only = vec![item(1, "a", "proposed", "now", &[]), item(2, "b", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &only, 4, &[], &|_| true), (vec![2], Some(("b".into(), 1))));
+        let above = vec![item(1, "a", "proposed", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "a", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &above, 2, &[], &|_| true), (vec![2, 3], Some(("a".into(), 2))));
     }
 
     #[test]
