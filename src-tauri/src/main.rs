@@ -487,12 +487,12 @@ struct AccountUsage {
     windows: [Option<(f64, u64)>; 2],
 }
 
-/// Every account in Automatic's order, the main login first, with its last reported usage.
+/// Every account in Automatic's order, paused ones too, the main login first, with its last reported usage.
 #[tauri::command]
 fn account_usage(app: AppHandle, db: State<Db>) -> Result<Vec<AccountUsage>, String> {
     let usage = usage_dir(&app)?;
     let now = usage::now();
-    Ok(with_db(&db, accounts::order)?
+    Ok(with_db(&db, accounts::all_order)?
         .into_iter()
         .map(|account| {
             let w = usage::windows(&usage, &account);
@@ -535,6 +535,19 @@ fn save_project_settings(db: State<Db>, id: String, instructions: String) -> Res
 #[tauri::command]
 fn list_claude_accounts(db: State<Db>) -> Result<Vec<String>, String> {
     with_db(&db, accounts::names)
+}
+
+/// Names of the saved Claude accounts that Automatic skips.
+#[tauri::command]
+fn list_paused_claude_accounts(db: State<Db>) -> Result<Vec<String>, String> {
+    with_db(&db, accounts::paused)
+}
+
+/// Pauses or resumes a saved account for Automatic. Sessions already running stay on it; new ones skip it.
+/// Desktop window only: not in remote.rs's `REMOTE`.
+#[tauri::command]
+fn set_claude_account_paused(db: State<Db>, name: String, paused: bool) -> Result<(), String> {
+    with_db(&db, |c| accounts::set_paused(c, &name, paused))
 }
 
 /// Saves the token in the Keychain. Desktop window only: not in remote.rs's `REMOTE`.
@@ -1647,6 +1660,8 @@ fn main() {
             get_project_settings,
             save_project_settings,
             list_claude_accounts,
+            list_paused_claude_accounts,
+            set_claude_account_paused,
             add_claude_account,
             remove_claude_account,
             set_project_account,

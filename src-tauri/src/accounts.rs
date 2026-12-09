@@ -14,6 +14,8 @@ const SERVICE: &str = "dev.harness.desktop.claude-token";
 const SECURITY: &str = "/usr/bin/security";
 /// Settings key of the saved names, a JSON array in the order they were added.
 const NAMES: &str = "claude_accounts";
+/// Settings key of the paused names, a JSON array: saved accounts Automatic skips.
+const PAUSED: &str = "claude_accounts_paused";
 /// The main login where an account name is expected (`tmux::start_worker`, usage.rs); a name cannot hold `@`.
 pub const MAIN: &str = "@main";
 /// The choice that means: the first account in `order` with usage left (see `pick`).
@@ -26,8 +28,14 @@ impl db::Project {
     }
 }
 
-/// Automatic's order: the main login, then the saved accounts as Settings lists them.
+/// Automatic's order: the main login, then the saved accounts not paused, as Settings lists them.
 pub fn order(c: &Connection) -> Result<Vec<String>, String> {
+    let paused = paused(c)?;
+    Ok(all_order(c)?.into_iter().filter(|n| !paused.contains(n)).collect())
+}
+
+/// The main login, then every saved account, paused or not.
+pub fn all_order(c: &Connection) -> Result<Vec<String>, String> {
     Ok(std::iter::once(MAIN.to_string()).chain(names(c)?).collect())
 }
 
@@ -61,6 +69,24 @@ pub fn names(c: &Connection) -> Result<Vec<String>, String> {
 
 fn save_names(c: &Connection, names: &[String]) -> Result<(), String> {
     db::set_setting(c, NAMES, &serde_json::to_string(names).map_err(|e| e.to_string())?)
+}
+
+/// Names of the saved accounts that Automatic skips.
+pub fn paused(c: &Connection) -> Result<Vec<String>, String> {
+    let saved = db::get_setting(c, PAUSED)?;
+    Ok(saved.map(|v| serde_json::from_str(&v).map_err(|e| e.to_string())).transpose()?.unwrap_or_default())
+}
+
+/// Pauses or resumes a saved account. The main login cannot be paused, so Automatic always has an account.
+pub fn set_paused(c: &Connection, name: &str, on: bool) -> Result<(), String> {
+    if !names(c)?.iter().any(|n| n == name) {
+        return Err(format!("There is no saved account named {name}."));
+    }
+    let mut list: Vec<String> = paused(c)?.into_iter().filter(|n| n != name).collect();
+    if on {
+        list.push(name.to_string());
+    }
+    db::set_setting(c, PAUSED, &serde_json::to_string(&list).map_err(|e| e.to_string())?)
 }
 
 /// Trims `name` and checks it is 1 to 32 letters, digits, `-`, `_` or `.`, so it needs no quoting in the
@@ -137,6 +163,9 @@ pub fn remove(c: &Connection, name: &str) -> Result<(), String> {
     if !out.status.success() && out.status.code() != Some(44) {
         return Err("The Keychain did not delete the token.".into());
     }
+    if paused(c)?.iter().any(|n| n == name) {
+        set_paused(c, name, false)?;
+    }
     let list: Vec<String> = names(c)?.into_iter().filter(|n| n != name).collect();
     save_names(c, &list)
 }
@@ -161,4 +190,21 @@ pub fn token(name: &str) -> Result<String, String> {
         return Err(missing());
     }
     validate_token(&token).map(String::from).map_err(|_| missing())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paused_account_leaves_the_order_but_not_the_full_list() {
+        let c = db::open(":memory:").unwrap();
+        save_names(&c, &["a".into(), "b".into()]).unwrap();
+        set_paused(&c, "a", true).unwrap();
+        assert_eq!(order(&c).unwrap(), [MAIN, "b"]);
+        assert_eq!(all_order(&c).unwrap(), [MAIN, "a", "b"]);
+        assert!(set_paused(&c, MAIN, true).is_err());
+        set_paused(&c, "a", false).unwrap();
+        assert_eq!(order(&c).unwrap(), [MAIN, "a", "b"]);
+    }
 }

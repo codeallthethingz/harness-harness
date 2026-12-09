@@ -4503,7 +4503,15 @@ function ClaudeAccounts() {
   const [error, setError] = useState<string | null>(null);
 
   const [automatic, setAutomatic] = useState<boolean | null>(null);
-  const reload = () => invoke<string[]>("list_claude_accounts").then(setNames, (e) => setError(String(e)));
+  const [paused, setPaused] = useState<string[]>([]);
+  const reload = () =>
+    Promise.all([invoke<string[]>("list_claude_accounts"), invoke<string[]>("list_paused_claude_accounts")]).then(
+      ([n, p]) => {
+        setNames(n);
+        setPaused(p);
+      },
+      (e) => setError(String(e)),
+    );
   useEffect(() => void reload(), []);
   useEffect(() => void invoke<Settings>("get_settings").then((s) => setAutomatic(s.automatic), (e) => setError(String(e))), []);
 
@@ -4563,7 +4571,10 @@ function ClaudeAccounts() {
           </li>
           {names.map((n) => (
             <li key={n} className="settings-row">
-              <span>{n}</span>
+              <span>
+                {n}
+                {paused.includes(n) && <span className="muted"> (paused: Automatic skips it)</span>}
+              </span>
             </li>
           ))}
         </ul>
@@ -4611,10 +4622,23 @@ function ClaudeAccounts() {
               </>
             ) : (
               <>
-                <span>{n}</span>
-                <button className="close" aria-label={`Remove ${n}`} onClick={() => setConfirming(n)}>
-                  Remove
-                </button>
+                <span>
+                  {n}
+                  {paused.includes(n) && <span className="muted"> (paused: Automatic skips it)</span>}
+                </span>
+                <span className="accounts-confirm">
+                  <button
+                    className="close"
+                    aria-label={`${paused.includes(n) ? "Resume" : "Pause"} ${n}`}
+                    disabled={busy}
+                    onClick={() => run(() => invoke("set_claude_account_paused", { name: n, paused: !paused.includes(n) }))}
+                  >
+                    {paused.includes(n) ? "Resume" : "Pause"}
+                  </button>
+                  <button className="close" aria-label={`Remove ${n}`} onClick={() => setConfirming(n)}>
+                    Remove
+                  </button>
+                </span>
               </>
             )}
           </li>
