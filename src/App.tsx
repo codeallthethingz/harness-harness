@@ -5477,8 +5477,10 @@ type QueueItem = {
   // "working": a worker (its own Claude Code in tmux pane `worker_pane`) is doing the brief;
   // "work_failed": its worker failed to start or stopped without a report too often, `error` says why;
   // "stopped": the user ended its worker; "checks": its pull request is open and its worker is kept while the checks run;
-  // "talking": a conversation from the Conversation button, never in the queue.
-  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking";
+  // "talking": a conversation from the Conversation button, never in the queue;
+  // "merging": a judge said its pull request may merge without the user, so Harness merges it once the checks pass;
+  // "judged": a judge said no, or that merge did not happen (`error` says why).
+  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "merging" | "judged";
   text: string;
   images: string[];
   description: string | null;
@@ -5505,6 +5507,9 @@ type QueueItem = {
   pr_url: string | null;
   // From the triager; null for items triaged before it said.
   category: "bug" | "feature" | "chore" | null;
+  // A judge item's answer to whether its pull request may merge without the user, and why.
+  verdict: "yes" | "no" | null;
+  verdict_reason: string | null;
   // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
   wait: number | null;
 };
@@ -5524,7 +5529,22 @@ const QUEUE_LABEL: Record<QueueItem["state"], string> = {
   work_failed: "Work failed",
   stopped: "Stopped",
   talking: "Conversation",
+  merging: "Merges when its checks pass",
+  judged: "Left for you to merge",
 };
+
+// A judge item's answer and, if the merge it allowed did not happen, why.
+function Verdict({ item }: { item: QueueItem }) {
+  if (!item.verdict) return null;
+  return (
+    <>
+      <p className="queue-verdict">
+        {item.verdict === "yes" ? "May merge by itself" : "Needs you"}: {item.verdict_reason}
+      </p>
+      {item.state === "judged" && item.error && <p className="error">{item.error}</p>}
+    </>
+  );
+}
 
 // What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
 // An item whose worker runs: working, or kept while its pull request's checks run.
@@ -5745,6 +5765,15 @@ function QueueColumn({
     const movable = !phone && item.state === "queued";
     const into = !hasWorker(item);
     const blocked = item.state === "queued" ? blockers(item) : "";
+    const state = (
+      <div className="queue-state">
+        {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
+        {QUEUE_LABEL[item.state]}
+        {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
+        {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
+        {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
+      </div>
+    );
     return (
       <li
         key={item.id}
@@ -5754,13 +5783,46 @@ function QueueColumn({
         data-movable={movable || undefined}
         onClick={() => item.state === "queued" && setHeld(item.id)}
       >
-        <div className="queue-state">
-          {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
-          {QUEUE_LABEL[item.state]}
-          {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
-          {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
-          {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
-        </div>
+        {hasWorker(item) ? (
+          <div className="queue-meta">
+            <span className="queue-lead">
+              {state}
+              <span className="queue-badges">
+                {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
+                  <span key={t} className="queue-badge">
+                    {t}
+                  </span>
+                ))}
+              </span>
+            </span>
+            <span className="queue-badges">
+              <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
+                Brief
+              </button>
+              <button className="queue-brief" onClick={() => onOpen(item.id)}>
+                Agent
+              </button>
+            </span>
+          </div>
+        ) : item.state === "queued" || item.state === "hold" ? (
+          <div className="queue-meta">
+            <span className="queue-lead">
+              {state}
+              <ItemBadges item={item} personas={personas} call={call}>
+                {blocked && (
+                  <span className="queue-blocked" title={blocked} aria-label={blocked} role="img">
+                    ⏳
+                  </span>
+                )}
+              </ItemBadges>
+            </span>
+            <button className="queue-brief" onClick={() => onOpen(item.id)}>
+              Brief
+            </button>
+          </div>
+        ) : (
+          state
+        )}
         <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
           {itemTitle(item)}
         </button>
@@ -5772,6 +5834,12 @@ function QueueColumn({
               <button onClick={() => onDelete(item)}>Delete</button>
             </div>
           </>
+        )}
+        <Verdict item={item} />
+        {item.state === "judged" && (
+          <div className="queue-actions">
+            <button onClick={() => onDelete(item)}>Delete</button>
+          </div>
         )}
         {(item.state === "work_failed" || item.state === "stopped") && (
           <>
@@ -5790,39 +5858,6 @@ function QueueColumn({
           >
             Pull request #{item.pr_number}
           </a>
-        )}
-        {hasWorker(item) && (
-          <div className="queue-meta">
-            <span className="queue-badges">
-              {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
-                <span key={t} className="queue-badge">
-                  {t}
-                </span>
-              ))}
-            </span>
-            <span className="queue-badges">
-              <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
-                Brief
-              </button>
-              <button className="queue-brief" onClick={() => onOpen(item.id)}>
-                Agent
-              </button>
-            </span>
-          </div>
-        )}
-        {(item.state === "queued" || item.state === "hold") && (
-          <div className="queue-meta">
-            <ItemBadges item={item} personas={personas} call={call}>
-              {blocked && (
-                <span className="queue-blocked" title={blocked} aria-label={blocked} role="img">
-                  ⏳
-                </span>
-              )}
-            </ItemBadges>
-            <button className="queue-brief" onClick={() => onOpen(item.id)}>
-              Brief
-            </button>
-          </div>
         )}
         {phone && item.state === "queued" && (
           <div className="queue-actions">
@@ -5938,6 +5973,7 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
       </p>
       {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
+      <Verdict item={item} />
       <div className="brief-actions">
         {item.state === "queued" && <button className="primary" onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
         {item.state === "hold" && (

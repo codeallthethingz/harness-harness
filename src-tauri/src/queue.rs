@@ -141,10 +141,41 @@ checks and push. Open no new pull request; report `done` with #{number}.\n"
     )
 }
 
+/// What a judge item's worker does for pull request `number`: read it and say whether Harness may merge it without the
+/// user once its checks pass. The criteria are a first set, for the owner to tune.
+fn judge_brief(number: i64, title: &str) -> String {
+    format!(
+        "## Files\n\n## Approach\nPull request #{number} ({title}) was opened by a queue worker. Decide whether Harness may merge it \
+without the user once all its checks pass. Change nothing: no file, no branch, no comment, no review, no merge.\n\n\
+Read it with `gh pr view {number} --json title,body,headRefOid,files` and `gh pr diff {number}`, and read the project's instructions \
+(CLAUDE.md, AGENTS.md) for what a merge sets off.\n\n\
+Say yes only if every one of these holds:\n\
+- The diff is small: about 200 changed lines or fewer, outside lock files and generated files.\n\
+- It does what its description says and nothing more.\n\
+- A check (a test, a type check, a build) would fail if the change were wrong, or the change is wording or styling only.\n\
+- It changes no saved data or its format (database schema, migrations, files the app reads back), no phone or device pairing, \
+and no sign-in, tokens, secrets, permissions or other security code.\n\
+- It changes no release, build, signing or workflow file (`.github/`, release scripts, version numbers).\n\
+- It deletes no user data and removes no feature.\n\
+When in doubt, say no.\n\n\
+Your report, instead of the usual one, is exactly four lines: `done`; `yes` or `no`; one line under 120 characters giving the \
+reason; and the `headRefOid` you read, the full commit hash. Harness merges only that commit.\n"
+    )
+}
+
+/// A judge's report (`judge_brief`): whether it said yes, its reason, and the head it read. Anything else is a no.
+fn judge_report(report: &str) -> (bool, String, String) {
+    let lines: Vec<&str> = report.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let reason = lines.get(2).map_or("The judge's report gave no reason.", |r| r).to_string();
+    let head = lines.get(3).copied().unwrap_or_default().to_string();
+    let yes = lines.first() == Some(&"done") && lines.get(1) == Some(&"yes") && head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit());
+    (yes, reason, head)
+}
+
 /// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there (a
 /// `change` goes through triage there first, which holds back the items below it: see `to_start`):
 /// `kind` is `merged` (clean up and release), `checks` (fix its failed checks, `note` naming them) or `change` (make the
-/// change `note` asks for); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
+/// change `note` asks for) or `judge` (decide whether it may merge without the user); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
 /// project's, when an item for the same pull request and event exists, or, for checks, when any item has the pull
 /// request (a worker kept for it gets the failure from `check_pr`). Every `change` is added.
 pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
@@ -164,6 +195,8 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
             (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus", Some(worktree))
         }
+        // Fable, not triaged: a wrong yes merges unreviewed code.
+        "judge" => (format!("Judge whether pull request #{number} may merge by itself: {title}"), judge_brief(number, title), "fable", None),
         _ => return Err(format!("No item is added for {kind}.")),
     };
     // A change is follow-up work in the user's words, so a triager briefs it, starting from `change_brief`; merged and
@@ -185,7 +218,7 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             kind,
             text: &text,
             model,
-            branch: (kind != "merged").then_some(branch),
+            branch: (!matches!(kind, "merged" | "judge")).then_some(branch),
             worktree: worktree.as_deref(),
             number,
             folder,
@@ -708,6 +741,11 @@ fn step(app: &AppHandle) -> Result<(), String> {
                 remove_worker_files(app, item.id);
                 with_db(&db, |c| db::delete_queue_item(c, item.id))?;
             }
+            "merging" => {
+                if let Err(e) = merge_when_ready(app, &item) {
+                    eprintln!("queue: item {}: {e}", item.id);
+                }
+            }
             "checks" => {
                 if let Err(e) = check_pr(app, &item, &live) {
                     eprintln!("queue: item {}: {e}", item.id);
@@ -771,10 +809,21 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
     };
     let _ = std::fs::remove_file(&path);
     remove_worker_files(app, item.id);
+    if item.kind.as_deref() == Some("judge") {
+        let _ = tmux::kill_pane(&pane);
+        let (yes, reason, head) = judge_report(&report);
+        with_db(&db, |c| db::judge(c, item.id, yes, &reason, &head))?;
+        return Ok(());
+    }
     let done = report.lines().next().is_some_and(|l| l.trim() == "done");
     let folder = item.pr_folder.clone().or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
     if let (true, Some(number), Some(folder)) = (done, report_pr(&report), folder) {
         with_db(&db, |c| db::await_checks(c, item.id, number, &folder))?;
+        // The user's own items only: follow-ups add commits to a pull request already judged.
+        if item.kind.is_none() {
+            let (title, branch) = (item.description.as_deref().unwrap_or(&item.text), item.branch.as_deref().unwrap_or_default());
+            add_finishing(app, &folder, "judge", number, title, branch, "")?;
+        }
         return Ok(());
     }
     let _ = tmux::kill_pane(&pane);
@@ -844,6 +893,59 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     Ok(())
 }
 
+/// A judge item that said yes: once the pull request's checks pass, turns on GitHub's auto-merge for the head the judge
+/// read, or, where the repository does not allow auto-merge, merges it then. Leaves the queue once the pull request is
+/// no longer open; new commits since the verdict, failed checks or a refused merge leave it for the user.
+fn merge_when_ready(app: &AppHandle, item: &QueueItem) -> Result<(), String> {
+    {
+        let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        if checked.get(&item.id).is_some_and(|t| t.elapsed() < CHECKS_EVERY) {
+            return Ok(());
+        }
+        checked.insert(item.id, Instant::now());
+    }
+    let (Some(number), Some(folder), Some(judged)) = (item.pr_number, item.pr_folder.as_deref(), item.checks_head.as_deref()) else { return Ok(()) };
+    let (cwd, n) = (Path::new(folder), number.to_string());
+    let out = crate::git::run("gh", cwd, &["pr", "view", &n, "--json", "state,title,headRefName,headRefOid,statusCheckRollup,autoMergeRequest"])?;
+    let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    let db = app.state::<Db>();
+    let refuse = |why: &str| with_db(&db, |c| db::refuse_merge(c, item.id, why));
+    if pr["state"] != "OPEN" {
+        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        remove_brief(app, item.id);
+        CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
+        return Ok(());
+    }
+    if pr["headRefOid"] != judged {
+        return refuse("The branch has new commits since the judge read it; merge it yourself.");
+    }
+    if !pr["autoMergeRequest"].is_null() {
+        return Ok(());
+    }
+    let checks = crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"]);
+    match checks["state"].as_str() {
+        Some("passed" | "none") => {}
+        Some("failed") => return refuse("Its checks failed."),
+        _ => return Ok(()),
+    }
+    let Ok(number32) = u32::try_from(number) else { return refuse("Its number is out of range.") };
+    match crate::git::enable_auto_merge(cwd, number32, judged) {
+        Ok(()) => Ok(()),
+        // GraphQL: "Auto merge is not allowed for this repository". The checks have passed, so merge now.
+        Err(e) if e.to_lowercase().contains("auto") && e.to_lowercase().contains("not allowed") => match crate::git::merge_pull_request(cwd, number32, judged) {
+            Ok(v) => {
+                let (title, branch) = (pr["title"].as_str().unwrap_or_default(), pr["headRefName"].as_str().unwrap_or_default());
+                add_finishing(app, folder, "merged", number, title, branch, v["note"].as_str().unwrap_or_default())?;
+                with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+                remove_brief(app, item.id);
+                Ok(())
+            }
+            Err(e) => refuse(&e),
+        },
+        Err(e) => refuse(&e),
+    }
+}
+
 /// Starts a worker for a queued item: `claude` with the item's persona and model, in the project's main folder, in a
 /// tmux session of its own on the project's account. Its fixed instructions go in a file passed as the system prompt;
 /// what varies (the working tree, the item and its brief) is its first message.
@@ -858,7 +960,8 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
 
     // A started item keeps its branch and working tree, so a worker that starts again continues the last one's work.
     // A merged pull request's clean-up has neither: it works in the main checkout.
-    let merged = item.kind.as_deref() == Some("merged");
+    // A judge only reads, so it too works in the main checkout.
+    let merged = matches!(item.kind.as_deref(), Some("merged" | "judge"));
     let (branch, worktree) = match (item.branch.clone(), item.worktree.clone()) {
         _ if merged => (String::new(), String::new()),
         (Some(b), Some(w)) => (b, w),
@@ -1067,7 +1170,7 @@ fn watch_start(app: &AppHandle, id: i64, pane: &str, m: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{front_position, model_unavailable, night_run, ready, report_pr, to_start, WAIT};
+    use super::{front_position, judge_report, model_unavailable, night_run, ready, report_pr, to_start, WAIT};
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
     use crate::db::QueueItem;
@@ -1105,9 +1208,21 @@ mod tests {
             pr_folder: None,
             checks_head: None,
             pr_failure: None,
+            verdict: None,
+            verdict_reason: None,
             step: None,
             wait: None,
         }
+    }
+
+    #[test]
+    fn a_judge_says_yes_only_with_done_yes_and_a_full_head() {
+        let head = "a".repeat(40);
+        assert_eq!(judge_report(&format!("done\nyes\nSmall wording fix.\n{head}\n")), (true, "Small wording fix.".into(), head.clone()));
+        assert!(!judge_report(&format!("done\nno\nChanges the schema.\n{head}")).0);
+        assert!(!judge_report("done\nyes\nSmall.\nabc123").0);
+        assert!(!judge_report(&format!("failed\nyes\nSmall.\n{head}")).0);
+        assert_eq!(judge_report("done").1, "The judge's report gave no reason.");
     }
 
     #[test]
