@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE, WELCOME_KEY } from "./transport";
 import { copyText } from "./clipboard";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
@@ -42,6 +42,8 @@ type Project = {
   unread: number;
   // Where those replies are: "orchestrator" or a research agent's name.
   unread_places: string[];
+  // Items waiting in its queue: sorting or queued.
+  queue: number;
 };
 
 const usagePercent = (u: number) => (u === 0 ? "none" : u < 1 ? "less than 1%" : `about ${Math.round(u)}%`);
@@ -1866,6 +1868,12 @@ const ImageIcon = () => (
     <rect x="1.5" y="2" width="9" height="8" rx="1" />
     <circle cx="4.2" cy="4.7" r="0.9" />
     <path d="m1.5 9 3-3 2 2 1.5-1.5 2.5 2.5" />
+  </Icon>
+);
+
+const QueueIcon = () => (
+  <Icon>
+    <path d="M2 3h8M2 6h8M2 9h5" />
   </Icon>
 );
 
@@ -6000,7 +6008,394 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
     .filter(Boolean)
     .join(", ")}`;
 
+const queueLabel = (n: number) => `${n} ${n === 1 ? "item waits" : "items wait"} in the queue`;
 const unreadLabel = (n: number) => `Replies you have not seen in ${n} ${n === 1 ? "place" : "places"}`;
+
+// An item of a project's queue (queue.rs): the user's text and images, and the brief its sorter wrote.
+type QueueItem = {
+  id: number;
+  project_id: string;
+  // "hold": the user is writing what to change; "failed": the sorter stopped, `error` says why.
+  state: "sorting" | "queued" | "hold" | "failed";
+  text: string;
+  images: string[];
+  description: string | null;
+  persona: string | null;
+  model: string | null;
+  model_reason: string | null;
+  size: string | null;
+  when: "now" | "tonight";
+  // Other items that will change some of the same files.
+  overlaps: number[];
+  note: string | null;
+  error: string | null;
+  updated_at: string;
+  // While sorting, what the sorter is doing.
+  step: string | null;
+};
+
+const QUEUE_LABEL: Record<QueueItem["state"], string> = { sorting: "Sorting", queued: "Queued", hold: "Changing", failed: "Sorting failed" };
+
+// What a row and the brief's heading call an item: the sorter's description, else the start of the user's text.
+const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "Images only";
+
+type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean>;
+
+// Adds an item at the bottom of a project's queue; a sorter then writes its brief.
+function NewItemDialog({ name, error, onAdd, onClose }: { name: string; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const pictures = useImages(box);
+  const canAdd = (!!text.trim() || pictures.ready) && !pictures.uploading && !sending;
+  useEffect(() => dialog.current?.showModal(), []);
+
+  async function add() {
+    if (!canAdd) return;
+    setSending(true);
+    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])))) dialog.current?.close();
+    else setSending(false);
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      className="connect settings request ask"
+      aria-labelledby="new-item-title"
+      onClose={onClose}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          add();
+        }
+      }}
+    >
+      <h2 id="new-item-title">New item</h2>
+      <p className="muted">Added to the bottom of the queue of {name}. Harness then reads a little of the code and writes a brief for it.</p>
+      <ImageField state={pictures} disabled={sending} />
+      <textarea
+        ref={box}
+        aria-labelledby="new-item-title"
+        placeholder="What should be done?"
+        value={text}
+        readOnly={sending}
+        autoFocus
+        spellCheck
+        onChange={(e) => setText(e.target.value)}
+        onPaste={pictures.onPaste}
+      />
+      <AddImageButton state={pictures} disabled={sending} />
+      {error && !sending && (
+        <p className="error" role="alert">
+          Not added: {error} Your text is kept.
+        </p>
+      )}
+      <div className="settings-row settings-actions">
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button className="close" disabled={!canAdd} onClick={add}>
+          {sending ? "Adding…" : pictures.uploading ? "Uploading…" : "Add"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+// Confirms deleting a queue item. Cancel comes first, so Enter on opening does not delete.
+function DeleteItemDialog({ item, error, onDelete, onClose }: { item: QueueItem; error: string | null; onDelete: () => Promise<boolean>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [deleting, setDeleting] = useState(false);
+  useEffect(() => dialog.current?.showModal(), []);
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="delete-item-title" onClose={onClose} onCancel={(e) => deleting && e.preventDefault()}>
+      <h2 id="delete-item-title">Delete “{itemTitle(item)}”?</h2>
+      <p>This removes the item and its brief from the queue and cannot be undone.</p>
+      {error && !deleting && <p className="error">{error}</p>}
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" disabled={deleting} onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="close"
+          disabled={deleting}
+          onClick={async () => {
+            setDeleting(true);
+            if (await onDelete()) dialog.current?.close();
+            else setDeleting(false);
+          }}
+        >
+          {deleting ? "Deleting…" : "Delete item"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+// An item's model and persona, each a menu that changes it in place, and its size.
+function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Persona[] | null; call: QueueCall }) {
+  const set = (field: string, value: string) => call("set_queue_item", { id: item.id, field, value });
+  return (
+    <span className="queue-badges">
+      <select className="queue-badge" aria-label="Model" title={item.model_reason ?? "Model"} value={item.model ?? ""} onChange={(e) => set("model", e.target.value)}>
+        {!item.model && <option value="">No model</option>}
+        {MODELS.map((m) => (
+          <option key={m} value={m}>
+            {m}
+          </option>
+        ))}
+      </select>
+      <select className="queue-badge" aria-label="Persona" value={item.persona ?? ""} onChange={(e) => set("persona", e.target.value)}>
+        <option value="">No persona</option>
+        {(personas ?? []).map((p) => (
+          <option key={p.name} value={p.name}>
+            {p.name}
+          </option>
+        ))}
+        {item.persona && !personas?.some((p) => p.name === item.persona) && <option value={item.persona}>{item.persona}</option>}
+      </select>
+      {item.size && <span className="queue-badge" title="Size">{item.size}</span>}
+    </span>
+  );
+}
+
+// The project's queue, at the right of the window, or a panel from the right on the phone. Queued items move by
+// dragging, or on the phone by Move to top and Move to bottom.
+function QueueColumn({
+  name,
+  items,
+  error,
+  personas,
+  phone,
+  open,
+  call,
+  onNew,
+  onOpen,
+  onDelete,
+}: {
+  name: string;
+  items: QueueItem[];
+  error: string | null;
+  personas: Persona[] | null;
+  phone: boolean;
+  open: number | null;
+  call: QueueCall;
+  onNew: () => void;
+  onOpen: (id: number) => void;
+  onDelete: (item: QueueItem) => void;
+}) {
+  const [dragged, setDragged] = useState<number | null>(null);
+  const [over, setOver] = useState<string | null>(null);
+  const move = (id: number, before: number | null, when: string) => call("move_queue_item", { id, before, when });
+
+  // A drop on a row puts the item before it; a drop below a section's rows, at the section's bottom.
+  const dropTarget = (key: string, before: number | null, when: string) => ({
+    onDragOver: (e: DragEvent) => {
+      if (dragged === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOver(key);
+    },
+    onDrop: (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setOver(null);
+      if (dragged !== null && dragged !== before) move(dragged, before, when);
+      setDragged(null);
+    },
+  });
+
+  function row(item: QueueItem, section: QueueItem[], n: number) {
+    const draggable = !phone && item.state === "queued";
+    return (
+      <li
+        key={item.id}
+        className={`queue-item ${item.state}${over === `item-${item.id}` ? " drop" : ""}${open === item.id ? " open" : ""}`}
+        draggable={draggable}
+        onDragStart={(e) => {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", String(item.id));
+          setDragged(item.id);
+        }}
+        onDragEnd={() => (setDragged(null), setOver(null))}
+        {...dropTarget(`item-${item.id}`, item.id, item.when)}
+      >
+        <div className="queue-state">
+          {item.state === "sorting" && <span className="spinner" aria-hidden="true" />}
+          {QUEUE_LABEL[item.state]}
+          {item.state === "sorting" && item.step && <span className="queue-step">: {item.step}</span>}
+        </div>
+        <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
+          {itemTitle(item)}
+        </button>
+        {item.state === "failed" && (
+          <>
+            {item.error && <p className="error">{item.error}</p>}
+            <div className="queue-actions">
+              <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>
+              <button onClick={() => onDelete(item)}>Delete</button>
+            </div>
+          </>
+        )}
+        {(item.state === "queued" || item.state === "hold") && (
+          <div className="queue-meta">
+            <ItemBadges item={item} personas={personas} call={call} />
+            <button className="queue-brief" onClick={() => onOpen(item.id)}>
+              Brief
+            </button>
+          </div>
+        )}
+        {phone && item.state === "queued" && (
+          <div className="queue-actions">
+            <button disabled={n === 0} onClick={() => move(item.id, section[0].id, item.when)}>
+              Move to top
+            </button>
+            <button disabled={n === section.length - 1} onClick={() => move(item.id, null, item.when)}>
+              Move to bottom
+            </button>
+          </div>
+        )}
+      </li>
+    );
+  }
+
+  function section(title: string, when: string) {
+    const list = items.filter((i) => i.when === when);
+    return (
+      <section className={over === when ? "queue-section drop" : "queue-section"} {...dropTarget(when, null, when)}>
+        <h3>{title}</h3>
+        {list.length ? <ol className="list">{list.map((i, n) => row(i, list, n))}</ol> : <p className="muted queue-empty">Nothing here.</p>}
+      </section>
+    );
+  }
+
+  return (
+    <aside id="queue" className="queue" aria-label={`Queue of ${name}`} tabIndex={-1}>
+      <div className="queue-head">
+        <h2>Queue</h2>
+        <button onClick={onNew}>New item</button>
+      </div>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      <section className="queue-section">
+        <h3>Working</h3>
+        <p className="muted queue-empty">Nothing is being worked on.</p>
+      </section>
+      {section("Next", "now")}
+      <hr className="queue-divider" />
+      {section("Tonight", "tonight")}
+    </aside>
+  );
+}
+
+// One of an item's images, read from the Mac.
+function QueueImage({ path, n }: { path: string; n: number }) {
+  const [shown, setShown] = useState<{ url?: string; error?: string }>({});
+  useEffect(() => {
+    let live = true;
+    invoke<string>("queue_image", { path }).then((url) => live && setShown({ url }), (e) => live && setShown({ error: String(e) }));
+    return () => void (live = false);
+  }, [path]);
+  if (shown.url) return <img src={shown.url} alt={`Image ${n}`} />;
+  return <p className={shown.error ? "error" : "muted"}>{shown.error ? `Image ${n} not shown: ${shown.error}` : `Loading image ${n}…`}</p>;
+}
+
+// An item in the middle pane: what the user wrote, then the brief, then Request changes and Delete.
+function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; items: QueueItem[]; error: string | null; call: QueueCall; onDelete: () => void }) {
+  const [brief, setBrief] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  const [sending, setSending] = useState(false);
+  useEffect(() => {
+    let live = true;
+    invoke<string>("queue_brief", { id: item.id }).then((b) => live && setBrief(b), (e) => live && setBrief(`The brief could not be read: ${String(e)}`));
+    return () => void (live = false);
+  }, [item.id, item.updated_at]);
+  const overlaps = items.filter((i) => item.overlaps.includes(i.id));
+
+  return (
+    <div className="brief">
+      <h2>{itemTitle(item)}</h2>
+      <p className={`queue-state ${item.state}`}>
+        {item.state === "sorting" && <span className="spinner" aria-hidden="true" />}
+        {QUEUE_LABEL[item.state]}
+        {item.state === "sorting" && item.step && `: ${item.step}`}
+      </p>
+      {item.error && item.state === "failed" && <p className="error">{item.error}</p>}
+      <h3>What you asked for</h3>
+      {item.text && <p className="brief-text">{item.text}</p>}
+      {item.images.length > 0 && (
+        <div className="brief-images">
+          {item.images.map((p, n) => (
+            <QueueImage key={p} path={p} n={n + 1} />
+          ))}
+        </div>
+      )}
+      {item.note && (
+        <>
+          <h3>Changes asked for</h3>
+          <p className="brief-text">{item.note}</p>
+        </>
+      )}
+      <h3>Brief</h3>
+      {item.state === "sorting" && !item.description ? (
+        <p className="muted">Not written yet.</p>
+      ) : (
+        <>
+          {item.model_reason && <p className="muted">Model: {item.model_reason}</p>}
+          {brief ? <Markdown text={brief} /> : <p className="muted">No brief.</p>}
+          {overlaps.length > 0 && (
+            <>
+              <p>Changes some of the same files as:</p>
+              <ul>
+                {overlaps.map((o) => (
+                  <li key={o.id}>{itemTitle(o)}</li>
+                ))}
+              </ul>
+            </>
+          )}
+        </>
+      )}
+      {item.state === "hold" && (
+        <div className="brief-change">
+          <label htmlFor="brief-note">What should change?</label>
+          <textarea id="brief-note" value={note} autoFocus readOnly={sending} onChange={(e) => setNote(e.target.value)} />
+        </div>
+      )}
+      <div className="brief-actions">
+        {item.state === "queued" && <button onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
+        {item.state === "hold" && (
+          <>
+            <button disabled={sending} onClick={() => (setNote(""), call("unhold_queue_item", { id: item.id }))}>
+              Cancel
+            </button>
+            <button
+              disabled={!note.trim() || sending}
+              onClick={async () => {
+                setSending(true);
+                if (await call("revise_queue_item", { id: item.id, note: note.trim() })) setNote("");
+                setSending(false);
+              }}
+            >
+              {sending ? "Sending…" : "Send"}
+            </button>
+          </>
+        )}
+        {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
+        <button onClick={onDelete}>Delete</button>
+      </div>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
 
 function ProjectRow({
   project,
@@ -6224,6 +6619,11 @@ function ProjectRow({
                   {project.unread > 9 ? "9+" : project.unread}
                 </span>
               )
+            )}
+            {project.queue > 0 && (
+              <span className="queue-count" role="img" aria-label={queueLabel(project.queue)} title={queueLabel(project.queue)}>
+                {project.queue}
+              </span>
             )}
             {productionQuality && (
               <span className="fable" role="img" aria-label="Production quality">
@@ -6667,6 +7067,10 @@ export default function App() {
   pageNow.current = page;
   const navNow = useRef(navOpen);
   navNow.current = navOpen;
+  // The phone's queue panel, from the right; a history entry like the drawer's, so Back closes it.
+  const [queueOpen, setQueueOpen] = useState(false);
+  const queueNow = useRef(queueOpen);
+  queueNow.current = queueOpen;
   const entry = useRef(0);
   const undoing = useRef(false);
   const samePage = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -6695,6 +7099,11 @@ export default function App() {
         return;
       }
       entry.current = s?.i ?? 0;
+      if (queueNow.current) {
+        queueNow.current = false;
+        setQueueOpen(false);
+        return;
+      }
       if (navNow.current) {
         // The drawer's entry is gone (Back, the backdrop, or a row chosen in it): a new page takes its place.
         navNow.current = false;
@@ -6726,6 +7135,61 @@ export default function App() {
   };
   const closeNav = () => {
     if (navOpen) history.back();
+  };
+  const openQueue = () => {
+    if (queueOpen) return;
+    history.pushState({ i: ++entry.current, page }, "");
+    setQueueOpen(true);
+  };
+  const closeQueue = () => {
+    if (queueOpen) history.back();
+  };
+  useEffect(() => {
+    if (queueOpen) document.getElementById("queue")?.focus();
+  }, [queueOpen]);
+
+  // The selected project's queue, loaded every 2 seconds, and the item whose brief the middle pane shows.
+  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [queueListError, setQueueListError] = useState<string | null>(null);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [queueReload, setQueueReload] = useState(0);
+  const [briefId, setBriefId] = useState<number | null>(null);
+  const [newItemOpen, setNewItemOpen] = useState(false);
+  const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
+  useEffect(() => setBriefId(null), [selectedId, view]);
+  useEffect(() => setQueueError(null), [selectedId]);
+  useEffect(() => {
+    if (!selectedId) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () =>
+      shown()
+        .then(() => poll<QueueItem[]>("list_queue", { project: selectedId }))
+        .then(
+          (q) => !stopped && (setQueue(q), setQueueListError(null)),
+          (e) => !stopped && e !== UNREACHABLE && setQueueListError(`The queue could not be loaded: ${String(e)}`),
+        )
+        .then(() => void (!stopped && (timer = setTimeout(load, 2000))));
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [selectedId, queueReload]);
+  const queueHere = queue.filter((i) => i.project_id === selectedId);
+  const briefItem = queueHere.find((i) => i.id === briefId);
+  // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
+  const queueCall: QueueCall = async (cmd, args) => {
+    try {
+      await invoke(cmd, args);
+      setQueueError(null);
+      return true;
+    } catch (e) {
+      setQueueError(String(e));
+      return false;
+    } finally {
+      setQueueReload((n) => n + 1);
+    }
   };
 
   // Capture phase on the window, so the shortcut works inside a terminal and never reaches xterm.
@@ -7282,6 +7746,12 @@ export default function App() {
   }
 
   function paneContent() {
+    if (briefId !== null)
+      return briefItem ? (
+        <BriefView key={briefItem.id} item={briefItem} items={queueHere} error={queueError} call={queueCall} onDelete={() => (setQueueError(null), setDeleteItem(briefItem))} />
+      ) : (
+        <p className="muted">This item is no longer in the queue.</p>
+      );
     // Nothing in it: no folder, and no session running but perhaps the Orchestrator's row.
     if (selected && !selected.folders.length && projectRows(selected).every((r) => r.orchestrator && !r.tmux)) {
       const a = adds(selected);
@@ -7358,7 +7828,7 @@ export default function App() {
   }
 
   return (
-    <div className={navOpen ? "app nav-open" : "app"}>
+    <div className={["app", navOpen && "nav-open", queueOpen && "queue-open"].filter(Boolean).join(" ")}>
       <aside
         id="nav"
         className={setupLocked ? "sidebar setup-locked" : "sidebar"}
@@ -7546,6 +8016,12 @@ export default function App() {
               kinds={askKindsShown(personas)}
             />
           )}
+          {selected && !setupLocked && (
+            <button className="queue-open-button" aria-label="Queue" aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
+              <QueueIcon />
+              {selected.queue > 0 && <span className="queue-count">{selected.queue}</span>}
+            </button>
+          )}
         </div>
         {dialog?.kind === "connect" && dialogProject && (
           <ConnectDialog
@@ -7673,15 +8149,55 @@ export default function App() {
           </div>
         )}
         {/* Inert under the phone's open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
-        <div className="panes" inert={navOpen && phoneLayout.matches}>
+        <div className="panes" inert={(navOpen || queueOpen) && phoneLayout.matches}>
           {assistant && (
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
           {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={!setup && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />
+            <SessionTerminal key={t} tmuxSession={t} shown={!setup && briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />
           ))}
         </div>
       </main>
+      {selected && !setup && (
+        <>
+          {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
+          <QueueColumn
+            name={selected.name}
+            items={queueHere}
+            error={queueError ?? queueListError}
+            personas={personas}
+            phone={phoneLayout.matches}
+            open={briefId}
+            call={queueCall}
+            onNew={() => (setQueueError(null), setNewItemOpen(true))}
+            onOpen={(id) => {
+              setBriefId(id);
+              closeQueue();
+            }}
+            onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
+          />
+          {newItemOpen && (
+            <NewItemDialog
+              name={selected.name}
+              error={queueError}
+              onAdd={(text, images) => queueCall("add_queue_item", { project: selected.id, text, images })}
+              onClose={() => setNewItemOpen(false)}
+            />
+          )}
+        </>
+      )}
+      {deleteItem && (
+        <DeleteItemDialog
+          item={deleteItem}
+          error={queueError}
+          onDelete={async () => {
+            const ok = await queueCall("delete_queue_item", { id: deleteItem.id });
+            if (ok && briefId === deleteItem.id) setBriefId(null);
+            return ok;
+          }}
+          onClose={() => setDeleteItem(null)}
+        />
+      )}
     </div>
   );
 }
