@@ -4381,11 +4381,82 @@ function PhoneNotifications() {
   );
 }
 
+// Minutes (since the epoch) in which the Mac window had any mouse or keyboard input, kept for 10 hours across restarts.
+// A run of such minutes with no pause longer than BREAK_GAP minutes is continuous use; BREAK_AFTER minutes of it opens
+// the Take a break dialog. Closing that dialog starts the run again from there.
+const HANDS_ON_KEY = "handsOnMinutes";
+const BREAK_KEY = "breakTaken";
+const BREAK_GAP = 5;
+const BREAK_AFTER = 120;
+const handsOn = (() => {
+  const minute = () => Math.floor(Date.now() / 60_000);
+  let minutes: number[] = JSON.parse(localStorage.getItem(HANDS_ON_KEY) || "[]");
+  let breakTaken = Number(localStorage.getItem(BREAK_KEY)) || 0;
+  const listeners = new Set<() => void>();
+  return {
+    subscribe: (l: () => void) => (listeners.add(l), () => void listeners.delete(l)),
+    get: () => minutes,
+    mark() {
+      const now = minute();
+      if (minutes[minutes.length - 1] === now) return;
+      minutes = [...minutes.filter((m) => m > now - 600), now];
+      localStorage.setItem(HANDS_ON_KEY, JSON.stringify(minutes));
+      listeners.forEach((l) => l());
+    },
+    // Minutes from the start of the current run of use to now; 0 once the last input is more than BREAK_GAP ago.
+    run() {
+      let start = minute();
+      if (!minutes.length || start - minutes[minutes.length - 1] > BREAK_GAP) return 0;
+      for (let i = minutes.length - 1; i >= 0 && minutes[i] > breakTaken && start - minutes[i] <= BREAK_GAP; i--) start = minutes[i];
+      return minute() - start + 1;
+    },
+    takeBreak() {
+      breakTaken = minute();
+      localStorage.setItem(BREAK_KEY, String(breakTaken));
+    },
+  };
+})();
+
+// Under the Claude usage rows on the Mac: how many minutes of the last 10 hours had input in this window.
+// shortcut: the figure updates only when a new minute of input arrives, so it can stay high while the Mac sits idle.
+function HandsOnTime() {
+  const minutes = useSyncExternalStore(handsOn.subscribe, handsOn.get);
+  const n = minutes.filter((m) => m > Date.now() / 60_000 - 600).length;
+  const text = n >= 60 ? `${Math.floor(n / 60)} h ${n % 60} min` : `${n} min`;
+  return (
+    <div className="muted account-usage" title="Minutes in the last 10 hours with any mouse or keyboard input in Harness">
+      Hands-on time, last 10 hours: {text}
+    </div>
+  );
+}
+
+// Opens once the current run of use reaches BREAK_AFTER minutes; closing it starts the run again.
+function BreakAlert() {
+  useSyncExternalStore(handsOn.subscribe, handsOn.get);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const due = handsOn.run() >= BREAK_AFTER;
+  useEffect(() => {
+    if (due && !dialog.current?.open) dialog.current?.showModal();
+  }, [due]);
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="break-title" onClose={handsOn.takeBreak}>
+      <h2 id="break-title">Take a break</h2>
+      <p>You have been using Harness for {BREAK_AFTER / 60} hours without a pause of more than {BREAK_GAP} minutes.</p>
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
+          OK
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // Tells the Mac app the user is at this window, so it holds phone notifications back (push.rs). Capture phase, so a
 // terminal or input that stops an event still counts; at most once every 5 seconds. Never on the phone.
 if (!isRemote) {
   let last = 0;
   const using = () => {
+    handsOn.mark();
     if (Date.now() - last < 5000) return;
     last = Date.now();
     invoke("mac_in_use").catch(() => {});
@@ -8070,6 +8141,8 @@ export default function App() {
             }} />
         )}
         <AccountUsageRows />
+        {!isRemote && <HandsOnTime />}
+        {!isRemote && <BreakAlert />}
         <Updates />
       </aside>
       {navOpen && <div className="nav-backdrop" onClick={closeNav} />}
