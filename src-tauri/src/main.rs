@@ -930,9 +930,16 @@ async fn disable_auto_merge(cwd: String, number: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn clean_up_merged(db: State<'_, Db>, cwd: String, number: u32) -> Result<Option<String>, String> {
+async fn clean_up_merged(db: State<'_, Db>, cwd: String, number: u32) -> Result<Option<serde_json::Value>, String> {
     let folders = all_folders(&db);
-    tauri::async_runtime::spawn_blocking(move || git::clean_up_merged(Path::new(&cwd), number).map(|n| n.map(|n| swept(&n, &folders))))
+    tauri::async_runtime::spawn_blocking(move || {
+        git::clean_up_merged(Path::new(&cwd), number).map(|r| {
+            r.map(|mut r| {
+                r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
+                r
+            })
+        })
+    })
         .await
         .map_err(|e| e.to_string())?
 }

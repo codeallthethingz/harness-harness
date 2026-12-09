@@ -107,14 +107,10 @@ changes and no commits that are not in the pull request. Never use `--force` on 
 3. Delete the branch locally (`git branch -D {branch}`) and on the remote (`git push origin --delete {branch}`) if they still exist. First \
 compare the branch tip with the pull request's `headRefOid`; if the branch has commits that are not in the pull request, leave it and say so.\n\
 4. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\
-5. Bring your other open pull requests in this repository up to date (`gh pr list --author @me`): in each one's working tree (add one under \
-`~/harness-harness/worktrees/` if it has none), `git fetch origin`, `git merge origin/<default branch>`, run the project's checks, and push. \
-Merge, never rebase, never force push. Skip one whose branch a queue worker is working on (its working tree has uncommitted changes). If a \
-merge has conflicts you cannot resolve keeping both sides' behaviour, abort it and list it in your report.\n\
-6. Read the project's instructions (CLAUDE.md and AGENTS.md in the main checkout). If they say to release after a merge, do it as they say \
+5. Read the project's instructions (CLAUDE.md and AGENTS.md in the main checkout). If they say to release after a merge, do it as they say \
 (choose the version, tag the default branch, push the tag), then watch the release run to its end with `gh run watch` and give its result \
 in your report. If they say nothing about releases, skip this step.\n\n\
-Report `done` with no number, listing what each step did, which pull requests were updated and which had conflicts.\n"
+Report `done` with no number, listing what each step did.\n"
     )
 }
 
@@ -128,6 +124,18 @@ Read the failed runs with `gh pr checks {number}`, then `gh run view <run id> --
 check locally, and push. If the pull request did not cause the failure (a flaky run, an outage, or a failure also on the default branch), \
 change no code: re-run it once with `gh run rerun <run id> --failed` and say so in the report. Never weaken or skip a check. Open no new \
 pull request; report `done` with #{number}.\n"
+    )
+}
+
+/// What the item's worker does to resolve the conflicts of pull request `number` with its base branch `base`.
+fn conflict_brief(number: i64, title: &str, branch: &str, base: &str) -> String {
+    format!(
+        "## Files\n\n## Approach\nPull request #{number} ({title}) conflicts with its base branch `{base}`. The branch `{branch}` is on GitHub \
+already: instead of creating it, `git fetch origin {branch}` and `git worktree add <working tree> {branch}`. If `git worktree list` shows the \
+branch in another working tree, work there instead.\n\n\
+`git fetch origin`, then `git merge origin/{base}` into the branch. Resolve each conflict keeping the behaviour of both sides, run the \
+project's checks, commit the merge and push. Merge only: never rebase, never force push. Open no new pull request; report `done` with \
+#{number}.\n"
     )
 }
 
@@ -174,10 +182,11 @@ fn judge_report(report: &str) -> (bool, String, String) {
 
 /// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there (a
 /// `change` goes through triage there first, which holds back the items below it: see `to_start`):
-/// `kind` is `merged` (clean up and release), `checks` (fix its failed checks, `note` naming them) or `change` (make the
+/// `kind` is `merged` (clean up and release), `checks` (fix its failed checks, `note` naming them), `conflict` (merge
+/// its base branch `note` in and resolve the conflicts), `change` (make the
 /// change `note` asks for) or `judge` (decide whether it may merge without the user); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
-/// project's, when an item for the same pull request and event exists, or, for checks, when any item has the pull
-/// request (a worker kept for it gets the failure from `check_pr`). Every `change` is added.
+/// project's, when an item for the same pull request and event exists, or, for checks and conflicts, when any item has the pull
+/// request or its branch (a worker kept for it gets a checks failure from `check_pr`). Every `change` is added.
 pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
     let db = app.state::<Db>();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
@@ -189,6 +198,12 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
             // Opus, not sonnet: the cause of a failed check is not known yet.
             (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree))
+        }
+        "conflict" => {
+            let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
+            // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
+            (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus", Some(worktree))
         }
         "change" => {
             let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -206,8 +221,8 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
         let items = db::queue_items(c, &project.id)?;
         let same_pr = |i: &&QueueItem| i.pr_number == Some(number) && i.pr_folder.as_deref() == Some(folder);
         let taken = kind != "change"
-            && (items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || kind == "checks")
-                || (kind == "checks" && items.iter().any(|i| i.branch.as_deref() == Some(branch))));
+            && (items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || matches!(kind, "checks" | "conflict"))
+                || (matches!(kind, "checks" | "conflict") && items.iter().any(|i| i.branch.as_deref() == Some(branch))));
         if taken {
             return Ok(None);
         }
@@ -234,6 +249,15 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             Some(session) => crate::start_triager(app, id, session)?,
             None => nudge(),
         }
+    }
+    Ok(())
+}
+
+/// A `conflict` item for each pull request in `conflicts`, as a merge's clean-up returns them (see `git::update_open`).
+fn add_conflicts(app: &AppHandle, folder: &str, conflicts: &Value) -> Result<(), String> {
+    for c in conflicts.as_array().map_or(&[][..], |v| v) {
+        let s = |k: &str| c[k].as_str().unwrap_or_default();
+        add_finishing(app, folder, "conflict", c["number"].as_i64().unwrap_or_default(), s("title"), s("headRefName"), s("baseRefName"))?;
     }
     Ok(())
 }
@@ -936,6 +960,7 @@ fn merge_when_ready(app: &AppHandle, item: &QueueItem) -> Result<(), String> {
             Ok(v) => {
                 let (title, branch) = (pr["title"].as_str().unwrap_or_default(), pr["headRefName"].as_str().unwrap_or_default());
                 add_finishing(app, folder, "merged", number, title, branch, v["note"].as_str().unwrap_or_default())?;
+                add_conflicts(app, folder, &v["conflicts"])?;
                 with_db(&db, |c| db::delete_queue_item(c, item.id))?;
                 remove_brief(app, item.id);
                 Ok(())
