@@ -844,18 +844,13 @@ pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[
     let db = app.state::<Db>();
     let item = with_db(&db, |c| db::add_conversation(c, project, text, images, CONVERSATION_PERSONA))?;
     STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).insert(item.id);
-    if let Err(e) = talk(app, item.id, first_model()) {
+    if let Err(e) = talk(app, item.id, 0) {
         STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
         remove_worker_files(app, item.id);
         with_db(&db, |c| db::delete_queue_item(c, item.id))?;
         return Err(e);
     }
     with_db(&db, |c| db::queue_item(c, item.id))
-}
-
-/// The first model a conversation tries: the top of tmux::MODELS, skipping Fable, which conversations never run on.
-fn first_model() -> usize {
-    tmux::MODELS.iter().position(|m| *m != "fable").unwrap_or(0)
 }
 
 /// Starts conversation `id`'s `claude` on tmux::MODELS[m], records its pane, then watches its first seconds.

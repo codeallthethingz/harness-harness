@@ -5029,7 +5029,7 @@ const AUTO = "@auto";
 // `account` is AUTO, "" for the main login, or a saved account; `accounts` are the saved names to choose from.
 type ProjectSettings = { instructions: string; account: string; accounts: string[] };
 
-// The prompt that asks an Orchestrator to move a project's instructions into its repository's CLAUDE.md.
+// The queue item that asks a worker to move a project's instructions into its repository's CLAUDE.md.
 const moveToClaudeMdPrompt = (path: string, text: string) => `Please add the standing instructions below to the CLAUDE.md at the root of the repository in ${path}. Create CLAUDE.md if it does not exist.
 
 Background: the user wrote these instructions in the Harness app, which until now added them to the startup rules of every Claude Code session it started in this project, so you may recognise them from your own rules. They are not in CLAUDE.md yet. The app has now removed them from its settings, so CLAUDE.md will be the only place they live.
@@ -5044,17 +5044,13 @@ The instructions are everything between the BEGIN and END lines:
 ${text}
 ----- END INSTRUCTIONS -----`;
 
-// `orchestrators`: each of the project's folders with the pane of its Orchestrator, while that runs in tmux.
-// `onAccount` stores a changed account; Harness restarts a running Orchestrator on it, in the same conversation, if
-// that changes the account it runs on.
+// `onAccount` stores a changed account.
 function ProjectSettingsDialog({
   project,
-  orchestrators,
   onAccount,
   onClose,
 }: {
   project: Project;
-  orchestrators: { path: string; pane: string }[];
   onAccount: (account: string) => Promise<void>;
   onClose: () => void;
 }) {
@@ -5062,7 +5058,7 @@ function ProjectSettingsDialog({
   const [moving, setMoving] = useState(false);
   const [moveError, setMoveError] = useState<string | null>(null);
   const [moved, setMoved] = useState(false);
-  const target = orchestrators.find((o) => o.path === choice) ?? orchestrators[0];
+  const target = project.folders.find((f) => f.path === choice) ?? project.folders[0];
 
   async function move(settings: ProjectSettings, setSettings: (s: ProjectSettings) => void) {
     if (!target) return;
@@ -5070,8 +5066,7 @@ function ProjectSettingsDialog({
     setMoveError(null);
     setMoved(false);
     try {
-      if (!(await confirmCold(target.pane))) return setMoving(false);
-      await invoke("send_to_pane", { pane: target.pane, text: moveToClaudeMdPrompt(target.path, settings.instructions) });
+      await invoke("add_queue_item", { project: project.id, text: moveToClaudeMdPrompt(target.path, settings.instructions), images: [] });
     } catch (e) {
       setMoveError(String(e));
       setMoving(false);
@@ -5082,7 +5077,7 @@ function ProjectSettingsDialog({
     try {
       await invoke("save_project_settings", { id: project.id, instructions: "" });
     } catch (e) {
-      setMoveError(`Sent to the Orchestrator, but clearing the saved instructions failed: ${e}`);
+      setMoveError(`Added to the queue, but clearing the saved instructions failed: ${e}`);
     }
     setMoving(false);
   }
@@ -5103,9 +5098,9 @@ function ProjectSettingsDialog({
       onClose={onClose}
       actions={(settings, setSettings) => (
         <span className="settings-move">
-          {orchestrators.length > 1 && (
+          {project.folders.length > 1 && (
             <select aria-label="Folder whose CLAUDE.md gets the text" value={target?.path} onChange={(e) => setChoice(e.target.value)}>
-              {orchestrators.map((o) => (
+              {project.folders.map((o) => (
                 <option key={o.path} value={o.path}>
                   {baseName(o.path)}
                 </option>
@@ -5117,7 +5112,7 @@ function ProjectSettingsDialog({
             disabled={!target || !settings?.instructions.trim() || moving}
             onClick={() => settings && move(settings, setSettings)}
           >
-            {moving ? "Sending…" : "Move to CLAUDE.md"}
+            {moving ? "Adding…" : "Move to CLAUDE.md"}
           </button>
         </span>
       )}
@@ -5126,11 +5121,10 @@ function ProjectSettingsDialog({
         <>
           <h3 id="instructions-title">Project-specific instructions</h3>
           <p id="instructions-help" className="muted">
-            These instructions are given to the Orchestrator of every session started in this project, after the
-            app-wide rules.
+            These instructions are given to every agent Harness starts in this project, after the app-wide rules.
           </p>
           <p id="instructions-running" className="muted">
-            Sessions that are already running keep the instructions they were started with.
+            Agents that are already running keep the instructions they were started with.
           </p>
           <textarea
             aria-labelledby="instructions-title"
@@ -5141,9 +5135,9 @@ function ProjectSettingsDialog({
             value={settings?.instructions ?? ""}
             onChange={(e) => settings && setSettings({ ...settings, instructions: e.target.value })}
           />
-          {orchestrators.length === 0 && <p className="muted">Start the Orchestrator of this project to move the text.</p>}
+          {project.folders.length === 0 && <p className="muted">Add a folder to this project to move the text.</p>}
           <p className="muted" role="status">
-            {moved && "Sent to the Orchestrator. It will open a pull request that adds this to CLAUDE.md."}
+            {moved && "Added to the queue. Its agent will open a pull request that adds this to CLAUDE.md."}
           </p>
           {moveError && <p className="error">{moveError}</p>}
           <div className="settings-row">
@@ -5173,9 +5167,8 @@ function ProjectSettingsDialog({
           )}
           <p id="account-help" className="muted">
             Automatic starts sessions on the first account with usage left and moves to the next when one reaches its
-            limit; the project's menu turns it on or off too. When saving changes the account a running Orchestrator is
-            on, it restarts on the new one in the same conversation; other sessions of the project pick it up when they
-            next start. Sessions on an added account cannot use Remote Control or the claude.ai connectors.
+            limit; the project's menu turns it on or off too. Agents already running keep their account; the ones started
+            after saving use the new one. Sessions on an added account cannot use Remote Control or the claude.ai connectors.
           </p>
         </>
       )}
@@ -5683,43 +5676,6 @@ function ArchiveDialog({ project, onArchive, onClose }: { project: Project; onAr
   );
 }
 
-// Confirms making a session the user started the project's Orchestrator. Cancel comes first, so Enter on opening
-// does not restart it.
-function MakeOrchestratorDialog({ name, onConfirm, onClose }: { name: string; onConfirm: () => Promise<void>; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => dialog.current?.showModal(), []);
-
-  return (
-    <dialog ref={dialog} className="connect" aria-labelledby="make-orchestrator-title" onClose={onClose} onCancel={(e) => busy && e.preventDefault()}>
-      <h2 id="make-orchestrator-title">Make “{name}” the Orchestrator?</h2>
-      <p>
-        Claude in this session is restarted in the same terminal and carries on with the same conversation, now with
-        the Orchestrator's rules. Anything it is doing right now is cut off.
-      </p>
-      <p>Its row becomes this project's Orchestrator row.</p>
-      <div className="settings-row settings-actions">
-        <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
-          Cancel
-        </button>
-        <button
-          type="button"
-          className="close"
-          disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            await onConfirm();
-            dialog.current?.close();
-          }}
-        >
-          {busy ? "Restarting…" : "Make it the Orchestrator"}
-        </button>
-      </div>
-    </dialog>
-  );
-}
-
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
   `${plural(questions + prs, "thing", "things")} waiting for you: ${[
@@ -6211,8 +6167,6 @@ function ProjectRow({
   onConnect,
   onAddCloud,
   onSettings,
-  onStart,
-  onMakeOrchestrator,
   showClosed,
   worktreePrsOnly,
   sessionsFetches,
@@ -6231,7 +6185,7 @@ function ProjectRow({
 }: {
   view: View | null;
   onView: (v: View) => void;
-  // The selected project's queue items being worked on, listed under its Orchestrator's sub-agents.
+  // The selected project's queue items being worked on, listed under its sub-agents.
   workers?: Worker[];
   openWorker?: number | null;
   onWorker?: (id: number) => void;
@@ -6256,8 +6210,6 @@ function ProjectRow({
   onConnect: () => void;
   onAddCloud: () => void;
   onSettings: () => void;
-  onStart: () => Promise<string | null>;
-  onMakeOrchestrator: (s: Session) => Promise<string | null>;
   showClosed: boolean;
   worktreePrsOnly: boolean;
   sessionsFetches: number;
@@ -6271,18 +6223,6 @@ function ProjectRow({
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [startError, setStartError] = useState<string | null>(null);
-  const [starting, setStarting] = useState(false);
-  // The linked session whose "Make … the Orchestrator" confirmation is open.
-  const [making, setMaking] = useState<Session | null>(null);
-  // Linked sessions in tmux on this Mac, offered as the Orchestrator while the project's own is not running; a linked
-  // session the Orchestrator row shows still is, as that gives it the Orchestrator's name and rules.
-  const adoptedRow = rows.find((r) => r.adopted);
-  const makeable = adoptedRow?.session
-    ? [adoptedRow.session]
-    : rows.some((r) => r.orchestrator && r.tmux)
-    ? []
-    : rows.flatMap((r) => (!r.orchestrator && !r.old && !r.cloud && r.session?.tmuxPane && r.session.tmuxSession && !r.session.tmuxSession.startsWith("harness-cloud-") ? [r.session] : []));
   // The view whose session panel the user hid; any new view (a later click) shows it again.
   const [hidden, setHidden] = useState<View | null>(null);
   // A click on the open project's row hides its list; opening another project resets it.
@@ -6360,12 +6300,6 @@ function ProjectRow({
 
   async function removeFolder(path: string) {
     setError(await onRemoveFolder(path));
-  }
-
-  async function start() {
-    setStarting(true);
-    setStartError(await onStart());
-    setStarting(false);
   }
 
   return (
@@ -6514,31 +6448,6 @@ function ProjectRow({
             >
               Add Claude cloud session…
             </button>
-            {!rows.some((r) => r.orchestrator) && (
-              <button
-                role="menuitem"
-                tabIndex={-1}
-                onClick={async () => {
-                  setMenuOpen(false);
-                  setError(await onStart());
-                }}
-              >
-                {project.reconnect ? "Reconnect Orchestrator" : "Start Orchestrator"}
-              </button>
-            )}
-            {makeable.map((s) => (
-              <button
-                key={s.pid}
-                role="menuitem"
-                tabIndex={-1}
-                onClick={() => {
-                  setMenuOpen(false);
-                  setMaking(s);
-                }}
-              >
-                Make “{s.name ?? "Untitled session"}” the Orchestrator…
-              </button>
-            ))}
             <button
               role="menuitem"
               tabIndex={-1}
@@ -6605,14 +6514,37 @@ function ProjectRow({
         <ul className="sessions">
           {rows.map((r) => {
             const s = r.session;
-            const name = r.orchestrator
-              ? "Orchestrator"
-              : r.old
+            // The project's own row has no line of its own: its lists sit under the project's name, open while it is.
+            if (r.project)
+              return (
+                <li key={r.key}>
+                  <SessionPanel
+                    project={project.id}
+                    rowKey={r.key}
+                    folders={project.folders.map((f) => f.path)}
+                    onRemoveFolder={removeFolder}
+                    addedFiles={project.files}
+                    onAddFile={onAddFile}
+                    onRemoveFile={async (path) => setError(await onRemoveFile(path))}
+                    cwds={r.cwds}
+                    open={projectSelected}
+                    showClosed={showClosed}
+                    worktreePrsOnly={worktreePrsOnly}
+                    sessionsFetches={sessionsFetches}
+                    sessionsBusy={sessionsBusy}
+                    view={view}
+                    onView={onView}
+                    onPrs={onPrs}
+                    workers={workers}
+                    openWorker={openWorker}
+                    onWorker={onWorker}
+                  />
+                </li>
+              );
+            const name = r.old
                 ? s?.name ?? baseName(r.old.path)
                 : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
-            const errorFor = r.orchestrator ? startError : null;
-            // The Orchestrator's panel stays open while its project is; gated on that so closed projects do not poll.
-            const open = !!s && projectSelected && (r.orchestrator || (view?.session === r.key && hidden !== view));
+            const open = !!s && projectSelected && view?.session === r.key && hidden !== view;
             const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined;
             return (
               <li key={r.key}>
@@ -6623,50 +6555,29 @@ function ProjectRow({
                     fable={!!s?.fable}
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
-                    icon={r.orchestrator && <NoteIcon />}
-                    dot={s?.asking ? <Dot kind="asking" /> : r.orchestrator && project.unread_places.includes("orchestrator") && <Dot kind="unread" />}
+                    dot={s?.asking && <Dot kind="asking" />}
                     selected={selected}
-                    expanded={s && !r.orchestrator ? open : undefined}
+                    expanded={s ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
                     onSelect={() =>
-                      open && selected && !r.orchestrator && !phoneLayout.matches ? setHidden(view) : onView({ session: r.key })
+                      open && selected && !phoneLayout.matches ? setHidden(view) : onView({ session: r.key })
                     }
                   />
-                  {r.orchestrator && !r.tmux && (
-                    <button
-                      className="start"
-                      aria-label={project.reconnect ? "Reconnect the Orchestrator to its earlier conversation" : "Start the Orchestrator"}
-                      disabled={starting}
-                      onClick={start}
-                    >
-                      {project.reconnect ? "reconnect" : "start"}
-                    </button>
-                  )}
                 </div>
-                {errorFor && <p className="error">{errorFor}</p>}
                 {s && (
                   <SessionPanel
                     project={project.id}
                     session={s}
                     rowKey={r.key}
-                    folders={r.orchestrator ? project.folders.map((f) => f.path) : undefined}
-                    onRemoveFolder={removeFolder}
-                    addedFiles={project.files}
-                    onAddFile={onAddFile}
-                    onRemoveFile={async (path) => setError(await onRemoveFile(path))}
                     cwds={r.cwds}
                     open={open}
                     showClosed={showClosed}
                     worktreePrsOnly={worktreePrsOnly}
                     sessionsFetches={sessionsFetches}
-              sessionsBusy={sessionsBusy}
+                    sessionsBusy={sessionsBusy}
                     view={view}
                     onView={onView}
                     onPrs={onPrs}
-                    unreadPlaces={r.orchestrator ? project.unread_places : undefined}
-                    workers={r.orchestrator ? workers : undefined}
-                    openWorker={openWorker}
-                    onWorker={onWorker}
                   />
                 )}
               </li>
@@ -6681,16 +6592,6 @@ function ProjectRow({
         </p>
       )}
       {note && <p className={note.error ? "error" : "muted"}>{note.message}</p>}
-      {making && (
-        <MakeOrchestratorDialog
-          name={making.name ?? "Untitled session"}
-          onConfirm={async () => setError(await onMakeOrchestrator(making))}
-          onClose={() => {
-            setMaking(null);
-            trigger.current?.focus();
-          }}
-        />
-      )}
     </li>
   );
 }
@@ -7716,7 +7617,7 @@ export default function App() {
                 ·{" "}
                 {view.label ??
                   view.agent ??
-                  (view.pr !== undefined ? `Pull request #${view.pr}` : viewRow.orchestrator ? "Orchestrator" : viewSession?.name ?? "Session")}
+                  (view.pr !== undefined ? `Pull request #${view.pr}` : viewSession?.name ?? "Session")}
               </span>
             )}
           </h1>
@@ -7818,10 +7719,6 @@ export default function App() {
         {dialog?.kind === "settings" && dialogProject && (
           <ProjectSettingsDialog
             project={dialogProject}
-            orchestrators={dialogProject.folders.flatMap((f) => {
-              const pane = orchestrator(dialogProject).session?.tmuxPane;
-              return pane ? [{ path: f.path, pane }] : [];
-            })}
             onAccount={async (account) => {
               await invoke("set_project_account", { id: dialogProject.id, account });
               await Promise.all([load(), loadTmux()]);
