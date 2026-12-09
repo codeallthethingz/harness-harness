@@ -985,6 +985,19 @@ li.muted,
   gap: 8px;
 }
 
+/* One height for the field and both buttons; the field grows past it, the buttons stay at the bottom. */
+.log-send-row > textarea,
+.log-send-row > button {
+  box-sizing: border-box;
+  min-height: 32px;
+}
+
+.log-send-row > .add-image {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .log-send textarea {
   flex: 1;
   max-height: 40dvh;
@@ -2773,7 +2786,8 @@ li.muted,
   .connect select,
   .settings-row label,
   .session,
-  .repo-options li {
+  .repo-options li,
+  .log-send-row > textarea {
     min-height: 44px;
   }
 
