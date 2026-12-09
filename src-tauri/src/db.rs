@@ -154,6 +154,8 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE queue_items ADD COLUMN verdict_reason TEXT;",
     // The conversation that added an item without the user (`harness queue cleanup`, main.rs), by its first line.
     "ALTER TABLE queue_items ADD COLUMN added_by TEXT;",
+    // Judge items are no longer made; drop those already in the queue (their brief files stay on disk).
+    "DELETE FROM queue_items WHERE kind = 'judge';",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -457,8 +459,7 @@ pub struct QueueItem {
     pub position: i64,
     /// `triaging`, `queued`, `hold` (changes being written), `failed` (the triager failed; `error` says why),
     /// `working` (a worker has it), `checks` (its pull request is open and its worker kept while the checks run),
-    /// `merging` (a judge said yes: Harness merges its pull request once the checks pass), `judged` (a judge said no, or
-    /// the merge was refused; `error` says why), `work_failed` (its worker failed to start or died twice; `error` says why) or
+    /// `work_failed` (its worker failed to start or died twice; `error` says why) or
     /// `stopped` (the user ended its worker), or `proposed` (a conversation proposed it; nothing happens until the user
     /// adds or discards it).
     pub state: String,
@@ -489,7 +490,7 @@ pub struct QueueItem {
     pub attempts: i64,
     /// The report of a worker that stopped without finishing, while the triager rewrites the brief from it.
     pub worker_report: Option<String>,
-    /// `merged`, `checks`, `change` or `judge` for an item Harness added for a pull request; None for the user's.
+    /// `merged`, `checks`, `conflict` or `change` for an item Harness added for a pull request; None for the user's.
     pub kind: Option<String>,
     /// The item's pull request, from its worker's `done` report or the event that added it, and the folder `gh` reads
     /// it in.
@@ -502,9 +503,6 @@ pub struct QueueItem {
     pub pr_failure: Option<String>,
     /// `bug`, `feature` or `chore`, from the triager (always `chore` for an item a conversation added); None for items triaged before it said.
     pub category: Option<String>,
-    /// A judge item's `yes` or `no`, and its one-line reason.
-    pub verdict: Option<String>,
-    pub verdict_reason: Option<String>,
     /// The first line of the conversation that added the item without the user; None for every other item.
     pub added_by: Option<String>,
     /// While triaging, the triager's newest step; set by the `list_queue` command only.
@@ -513,7 +511,7 @@ pub struct QueueItem {
     pub wait: Option<u64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, verdict, verdict_reason, added_by";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -549,9 +547,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         checks_head: r.get(28)?,
         pr_failure: r.get(29)?,
         category: r.get(30)?,
-        verdict: r.get(31)?,
-        verdict_reason: r.get(32)?,
-        added_by: r.get(33)?,
+        added_by: r.get(31)?,
         step: None,
         wait: None,
     })
@@ -851,27 +847,6 @@ pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> 
     .map_err(err)
 }
 
-/// A judge's report on a working judge item: `yes` waits to merge the head `head` it read (kept in `checks_head`),
-/// anything else is left for the user.
-pub fn judge(conn: &Connection, id: i64, yes: bool, reason: &str, head: &str) -> Result<(), String> {
-    conn.execute(
-        &format!(
-            "UPDATE queue_items SET state = CASE WHEN ?2 THEN 'merging' ELSE 'judged' END, verdict = CASE WHEN ?2 THEN 'yes' ELSE 'no' END,
-                verdict_reason = ?3, checks_head = ?4, worker_pane = NULL, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'working'"
-        ),
-        params![id, yes, reason, head],
-    )
-    .map(|_| ())
-    .map_err(err)
-}
-
-/// A merge a judge said yes to did not happen, for `why`: the item stays for the user.
-pub fn refuse_merge(conn: &Connection, id: i64, why: &str) -> Result<(), String> {
-    conn.execute(&format!("UPDATE queue_items SET state = 'judged', error = ?2, updated_at = {NOW} WHERE id = ?1 AND state = 'merging'"), params![id, why])
-        .map(|_| ())
-        .map_err(err)
-}
-
 /// An item Harness adds for a pull request: merged, failed checks or a change asked for (queue.rs `add_finishing`).
 pub struct NewFinishing<'a> {
     pub project: &'a str,
@@ -896,7 +871,7 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
             &format!(
                 "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, run_when, overlaps,
                     branch, worktree, kind, pr_number, pr_folder, triager_session_id, created_at, updated_at)
-                 VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, CASE WHEN ?7 = 'judge' THEN '' ELSE 'coder' END, ?4, 'small', 'now', '[]',
+                 VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, 'coder', ?4, 'small', 'now', '[]',
                     ?5, ?6, ?7, ?8, ?9, ?10, {NOW}, {NOW}) RETURNING id"
             ),
             params![n.project, n.position, n.text, n.model, n.branch, n.worktree, n.kind, n.number, n.folder, n.triager],

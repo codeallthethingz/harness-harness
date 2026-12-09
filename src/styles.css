@@ -2361,17 +2361,6 @@ li.muted,
   font-size: 12px;
 }
 
-.queue-verdict {
-  margin: 4px 0 0;
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
-.judged .queue-state,
-.queue-state.judged {
-  color: var(--warn);
-}
-
 .queue-ahead {
   margin: 0;
   padding: 6px 12px;
@@ -2487,12 +2476,6 @@ li.muted,
 /* A queued item waiting for another that changes the same files; the hover names it. */
 .queue-blocked {
   color: var(--muted);
-  font-size: 11px;
-  cursor: help;
-}
-
-.queue-automerge {
-  margin-left: 6px;
   font-size: 11px;
   cursor: help;
 }
