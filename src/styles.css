@@ -2355,6 +2355,17 @@ li.muted,
   font-size: 12px;
 }
 
+.queue-verdict {
+  margin: 4px 0 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.judged .queue-state,
+.queue-state.judged {
+  color: var(--warn);
+}
+
 .queue-ahead {
   margin: 0;
   padding: 6px 12px;
