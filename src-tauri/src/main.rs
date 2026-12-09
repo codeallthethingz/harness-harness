@@ -1764,6 +1764,12 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
     tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
 }
 
+/// The items being worked on now, in every project.
+#[tauri::command]
+fn list_workers(db: State<Db>) -> Result<Vec<db::QueueItem>, String> {
+    Ok(with_db(&db, db::all_queue_items)?.into_iter().filter(|i| i.state == "working").collect())
+}
+
 /// The project whose queue must empty before this one's starts, and its count of waiting items (see queue::ahead).
 #[tauri::command]
 async fn queue_ahead(app: AppHandle, project: String) -> Result<Option<(String, usize)>, String> {
@@ -2071,6 +2077,7 @@ fn main() {
             save_secret,
             cancel_secret,
             list_queue,
+            list_workers,
             queue_ahead,
             add_queue_item,
             retry_queue_item,

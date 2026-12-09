@@ -2680,7 +2680,7 @@ function SessionPanel({
   openWorker,
   onWorker,
 }: {
-  workers?: QueueItem[];
+  workers?: Worker[];
   openWorker?: number | null;
   onWorker?: (id: number) => void;
   // Its project's id, for the groups' collapsed state.
@@ -3007,12 +3007,12 @@ function SessionPanel({
             {/* Queue workers, from Harness's own record of each item's pane and transcript. */}
             {workers.map((w) => (
               <li key={`worker-${w.id}`} className="agent-row">
-                <AgentLine name={itemTitle(w)} working selected={openWorker === w.id} onSelect={() => onWorker?.(w.id)} />
+                <AgentLine name={w.label} working selected={openWorker === w.id} onSelect={() => onWorker?.(w.id)} />
                 {w.worker_pane && (
                   <button
                     className="remove"
-                    aria-label={`End the worker on ${itemTitle(w)}`}
-                    title="End this worker; its item goes on hold"
+                    aria-label={`End the worker on ${w.label}`}
+                    title="End this worker; its item goes to Stopped"
                     onClick={() => invoke("end_teammate", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
                   >
                     <TrashIcon />
@@ -5963,8 +5963,10 @@ type QueueItem = {
   id: number;
   project_id: string;
   // "hold": the user is writing what to change; "failed": the triager stopped, `error` says why;
-  // "working": a worker (its own Claude Code in tmux pane `worker_pane`) is doing the brief.
-  state: "triaging" | "queued" | "hold" | "failed" | "working";
+  // "working": a worker (its own Claude Code in tmux pane `worker_pane`) is doing the brief;
+  // "work_failed": its worker failed to start or stopped without a report too often, `error` says why;
+  // "stopped": the user ended its worker.
+  state: "triaging" | "queued" | "hold" | "failed" | "working" | "work_failed" | "stopped";
   text: string;
   images: string[];
   description: string | null;
@@ -5984,9 +5986,22 @@ type QueueItem = {
   worker_session_id: string | null;
   branch: string | null;
   worktree: string | null;
+  // What the last worker wrote when it stopped without finishing, until the triager rewrites the brief.
+  worker_report: string | null;
 };
 
-const QUEUE_LABEL: Record<QueueItem["state"], string> = { triaging: "Triaging", queued: "Queued", hold: "Changing", failed: "Triage failed", working: "Working" };
+// A working queue item as the Sub-agents panel lists it: `label` names its project.
+type Worker = QueueItem & { label: string };
+
+const QUEUE_LABEL: Record<QueueItem["state"], string> = {
+  triaging: "Triaging",
+  queued: "Queued",
+  hold: "Changing",
+  failed: "Triage failed",
+  working: "Working",
+  work_failed: "Work failed",
+  stopped: "Stopped",
+};
 
 // What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
 const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "Images only";
@@ -6194,6 +6209,15 @@ function QueueColumn({
             </div>
           </>
         )}
+        {(item.state === "work_failed" || item.state === "stopped") && (
+          <>
+            {item.error && item.state === "work_failed" && <p className="error">{item.error}</p>}
+            <div className="queue-actions">
+              <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>
+              <button onClick={() => onDelete(item)}>Delete</button>
+            </div>
+          </>
+        )}
         {item.state === "working" && (
           <div className="queue-meta">
             <span className="queue-badges">
@@ -6299,7 +6323,7 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {QUEUE_LABEL[item.state]}
         {item.state === "triaging" && item.step && `: ${item.step}`}
       </p>
-      {item.error && item.state === "failed" && <p className="error">{item.error}</p>}
+      {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
       <h3>What you asked for</h3>
       {item.text && <p className="brief-text">{item.text}</p>}
       {item.images.length > 0 && (
@@ -6313,6 +6337,12 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         <>
           <h3>Changes asked for</h3>
           <p className="brief-text">{item.note}</p>
+        </>
+      )}
+      {item.worker_report && (
+        <>
+          <h3>The worker's report</h3>
+          <p className="brief-text">{item.worker_report}</p>
         </>
       )}
       <h3>Brief</h3>
@@ -6360,6 +6390,7 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
           </>
         )}
         {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
+        {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
         <button onClick={onDelete}>Delete</button>
       </div>
       {error && (
@@ -6410,7 +6441,7 @@ function ProjectRow({
   view: View | null;
   onView: (v: View) => void;
   // The selected project's queue items being worked on, listed under its Orchestrator's sub-agents.
-  workers?: QueueItem[];
+  workers?: Worker[];
   openWorker?: number | null;
   onWorker?: (id: number) => void;
   onPrs: (cwd: string, prs: PullRequest[]) => void;
@@ -7138,12 +7169,19 @@ export default function App() {
   const [queueError, setQueueError] = useState<string | null>(null);
   const [queueReload, setQueueReload] = useState(0);
   const [briefId, setBriefId] = useState<number | null>(null);
+  // Working items of every project, for the Sub-agents panel.
+  const [workers, setWorkers] = useState<QueueItem[]>([]);
+  // A worker opened from another project: its page opens once that project is selected.
+  const pendingWorker = useRef<number | null>(null);
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
   const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
   const [newItemOpen, setNewItemOpen] = useState(false);
   const openNewItem = () => (setQueueError(null), setNewItemOpen(true));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
-  useEffect(() => setBriefId(null), [selectedId, view]);
+  useEffect(() => {
+    setBriefId(pendingWorker.current);
+    pendingWorker.current = null;
+  }, [selectedId, view]);
   useEffect(() => setQueueError(null), [selectedId]);
   useEffect(() => {
     if (!selectedId) return;
@@ -7151,9 +7189,15 @@ export default function App() {
     let timer: ReturnType<typeof setTimeout>;
     const load = () =>
       shown()
-        .then(() => Promise.all([poll<QueueItem[]>("list_queue", { project: selectedId }), poll<[string, number] | null>("queue_ahead", { project: selectedId })]))
+        .then(() =>
+          Promise.all([
+            poll<QueueItem[]>("list_queue", { project: selectedId }),
+            poll<[string, number] | null>("queue_ahead", { project: selectedId }),
+            poll<QueueItem[]>("list_workers"),
+          ]),
+        )
         .then(
-          ([q, a]) => !stopped && (setQueue(q), setQueueAhead(a), setQueueListError(null)),
+          ([q, a, w]) => !stopped && (setQueue(q), setQueueAhead(a), setWorkers(w), setQueueListError(null)),
           (e) => !stopped && e !== UNREACHABLE && setQueueListError(`The queue could not be loaded: ${String(e)}`),
         )
         .then(() => void (!stopped && (timer = setTimeout(load, 2000))));
@@ -7165,6 +7209,9 @@ export default function App() {
   }, [selectedId, queueReload]);
   const queueHere = queue.filter((i) => i.project_id === selectedId);
   const briefItem = queueHere.find((i) => i.id === briefId);
+  // The open worker, also when its project's queue is not loaded yet.
+  const openWorker = workers.find((i) => i.id === briefId) ?? (briefItem?.state === "working" ? briefItem : undefined);
+  const workerRows: Worker[] = workers.map((w) => ({ ...w, label: `${projects.find((p) => p.id === w.project_id)?.name ?? "Project"}: ${itemTitle(w)}` }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
   const queueCall: QueueCall = async (cmd, args) => {
     try {
@@ -7733,13 +7780,13 @@ export default function App() {
 
   function paneContent() {
     // A working item shows its worker's page instead of its brief; an open brief switches when the worker starts.
-    if (briefItem?.state === "working" && briefItem.worker_session_id)
+    if (openWorker?.worker_session_id)
       return (
         <LogView
-          key={`worker-${briefItem.id}`}
-          sessionId={briefItem.worker_session_id}
-          transcript={briefItem.worker_session_id}
-          agent={{ name: itemTitle(briefItem), working: true, pane: briefItem.worker_pane, persona: briefItem.persona }}
+          key={`worker-${openWorker.id}`}
+          sessionId={openWorker.worker_session_id}
+          transcript={openWorker.worker_session_id}
+          agent={{ name: itemTitle(openWorker), working: true, pane: openWorker.worker_pane, persona: openWorker.persona }}
         />
       );
     if (briefId !== null)
@@ -7883,10 +7930,17 @@ export default function App() {
               view={p.id === selectedId ? view : null}
               onPrs={onPrs}
               note={cloudNote?.id === p.id ? cloudNote : null}
-              workers={p.id === selectedId ? queueHere.filter((i) => i.state === "working") : undefined}
+              workers={p.id === selectedId ? workerRows : undefined}
               openWorker={briefId}
               onWorker={(id) => {
-                setBriefId(id);
+                const owner = projects.find((o) => o.id === workers.find((w) => w.id === id)?.project_id);
+                if (owner && owner.id !== selectedId) {
+                  // Selecting the project resets the open item, so the worker opens after it.
+                  pendingWorker.current = id;
+                  const first = shownRows(owner)[0];
+                  setSelectedId(owner.id);
+                  setView(first ? { session: first.key } : null);
+                } else setBriefId(id);
                 closeNav();
               }}
               onView={(v) => {

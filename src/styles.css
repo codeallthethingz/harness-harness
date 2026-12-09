@@ -2291,8 +2291,13 @@ li.muted,
   border-left-color: var(--warn);
 }
 
-.queue-item.failed {
+.queue-item.failed,
+.queue-item.work_failed {
   border-left-color: var(--error);
+}
+
+.queue-item.stopped {
+  border-left-color: var(--warn);
 }
 
 .queue-item.working {
@@ -2317,12 +2322,16 @@ li.muted,
 }
 
 .hold .queue-state,
-.queue-state.hold {
+.queue-state.hold,
+.stopped .queue-state,
+.queue-state.stopped {
   color: var(--warn);
 }
 
 .failed .queue-state,
-.queue-state.failed {
+.queue-state.failed,
+.work_failed .queue-state,
+.queue-state.work_failed {
   color: var(--error);
 }
 
