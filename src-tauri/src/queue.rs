@@ -809,8 +809,10 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
     let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), model)?;
     // The prompt file is removed once read; `--add-dir` takes every word after it, so it comes last.
-    let dirs = if merged { String::new() } else { format!("{} ", tmux::shell_quote(&worktree)) };
-    command += &format!(" \"$(cat {f} && rm {f})\" --add-dir {dirs}{}", q(&data.join("attachments")), f = q(&prompt_file));
+    command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
+    if !merged {
+        command += &format!(" --add-dir {}", tmux::shell_quote(&worktree));
+    }
 
     let pane = tmux::start_worker(&format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command)?;
     if !with_db(&db, |c| db::start_work(c, id, &pane, &session_id, &branch, &worktree))? {
@@ -827,10 +829,14 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
     let db = app.state::<Db>();
     let data = data_dir(app)?;
     let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
+    // Read access to attached images through a rule, not `--add-dir`, which asks to trust the folder in every new session.
+    // An absolute path in a rule starts with `//`.
+    let mut settings: serde_json::Value = serde_json::from_str(&crate::usage::settings(&data.join("usage"))?).map_err(|e| e.to_string())?;
+    settings["permissions"] = serde_json::json!({ "allow": [format!("Read(/{}/**)", data.join("attachments").to_string_lossy())] });
     let mut command = format!(
         "exec claude --session-id {session_id} --agents \"$(cat {})\" --settings {} --append-system-prompt-file {}",
         q(&data.join(crate::AGENTS_FILE)),
-        tmux::shell_quote(&crate::usage::settings(&data.join("usage"))?),
+        tmux::shell_quote(&settings.to_string()),
         q(rules),
     );
     if let Some(p) = persona.filter(|p| !p.is_empty() && with_db(&db, personas::load).is_ok_and(|s| s.personas.iter().any(|x| x.name == *p))) {
@@ -901,7 +907,7 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
     if m + 1 < tmux::MODELS.len() {
         command += &format!(" --fallback-model {}", tmux::MODELS[m + 1..].join(","));
     }
-    command += &format!(" \"$(cat {f} && rm {f})\" --add-dir {}", q(&data.join("attachments")), f = q(&prompt_file));
+    command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
 
     let pane = tmux::start_worker(&format!("queue-talk-{id}-{}", tmux::MODELS[m]), &folder, &account, token.as_deref(), &command)?;
     let old = item.worker_pane;
