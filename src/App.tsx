@@ -5622,8 +5622,9 @@ function DeleteItemDialog({ item, error, onDelete, onClose }: { item: QueueItem;
   );
 }
 
-// An item's model and persona, each a menu that changes it in place, its size, and whether it is a bug or a feature.
-function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Persona[] | null; call: QueueCall }) {
+// An item's model and persona, each a menu that changes it in place, its size, whether it is a bug or a feature,
+// and `children` after them.
+function ItemBadges({ item, personas, call, children }: { item: QueueItem; personas: Persona[] | null; call: QueueCall; children?: ReactNode }) {
   const set = (field: string, value: string) => call("set_queue_item", { id: item.id, field, value });
   return (
     <span className="queue-badges">
@@ -5646,6 +5647,7 @@ function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Perso
       </select>
       {item.size && <span className="queue-badge" title="Size">{item.size}</span>}
       {item.category && <span className="queue-badge">{CATEGORY_LABEL[item.category]}</span>}
+      {children}
     </span>
   );
 }
@@ -5682,6 +5684,19 @@ function QueueColumn({
   const move = (id: number, before: number | null, when: string) => call("move_queue_item", { id, before, when });
   const working = items.filter(hasWorker);
 
+  // The items a queued item waits for, as pick-up decides it (queue.rs `to_start`): a working item, or a queued item
+  // above it, that changes some of the same files. Either item may list the other. Empty when nothing blocks it.
+  // shortcut: a Next item ignores Tonight items above it, which block it only during a night run the UI does not know of.
+  function blockers(item: QueueItem) {
+    const above = items.slice(0, items.indexOf(item));
+    const by = items.filter(
+      (b) =>
+        (item.overlaps.includes(b.id) || b.overlaps.includes(item.id)) &&
+        (b.state === "working" || (b.state === "queued" && above.includes(b) && (b.when === "now" || item.when === "tonight"))),
+    );
+    return by.length ? `Waiting for ${by.map((b) => `${b.id}: ${itemTitle(b)}`).join("; ")}` : "";
+  }
+
   // A row of Next or Tonight under the pointer puts the item before it; the rest of a section, at its bottom.
   function dropAt(x: number, y: number, id: number) {
     const el = document.elementFromPoint(x, y);
@@ -5698,6 +5713,7 @@ function QueueColumn({
   function row(item: QueueItem, section: QueueItem[], n: number) {
     const movable = !phone && item.state === "queued";
     const into = !hasWorker(item);
+    const blocked = item.state === "queued" ? blockers(item) : "";
     return (
       <li
         key={item.id}
@@ -5762,7 +5778,13 @@ function QueueColumn({
         )}
         {(item.state === "queued" || item.state === "hold") && (
           <div className="queue-meta">
-            <ItemBadges item={item} personas={personas} call={call} />
+            <ItemBadges item={item} personas={personas} call={call}>
+              {blocked && (
+                <span className="queue-blocked" title={blocked} aria-label={blocked} role="img">
+                  ⏳
+                </span>
+              )}
+            </ItemBadges>
             <button className="queue-brief" onClick={() => onOpen(item.id)}>
               Brief
             </button>

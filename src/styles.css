@@ -2420,6 +2420,13 @@ li.muted,
   font-size: 11px;
 }
 
+/* A queued item waiting for another that changes the same files; the hover names it. */
+.queue-blocked {
+  color: var(--muted);
+  font-size: 11px;
+  cursor: help;
+}
+
 .queue-item .error {
   margin: 4px 0;
   font-size: 12px;
