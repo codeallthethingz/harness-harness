@@ -301,6 +301,12 @@ pub fn last_tool(path: &Path, max: usize) -> Option<String> {
     })
 }
 
+/// Whether the session `id` in `dir` is mid-turn, and whether its last turn asks the user something; false for both
+/// with no transcript.
+pub fn turn(dir: &Path, id: &str) -> (bool, bool) {
+    read_transcript(dir, id).map_or((false, false), |(_, working, asking, ..)| (working, asking))
+}
+
 /// Where Claude Code keeps the transcripts of conversations run in `folder`: a folder named by its path with each
 /// character other than a letter or digit as `-`.
 pub fn records_dir(claude: &Path, folder: &str) -> PathBuf {
