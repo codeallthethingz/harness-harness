@@ -104,8 +104,10 @@ pub struct Agent {
     asking: bool,
     /// While `asking` on an AskUserQuestion; see `Asked`.
     asked: Option<Asked>,
-    /// Whether its last assistant turn ran on Fable.
-    fable: bool,
+    /// The model of its last assistant turn.
+    model: Option<String>,
+    /// The context its last assistant turn sent, in tokens (input plus cache read and written).
+    tokens: Option<u64>,
     /// For `transcript_log`: the transcript's path inside the session's `projects/` child,
     /// without `.jsonl`. None for a teammate whose transcript was not found.
     transcript: Option<String>,
@@ -168,7 +170,7 @@ pub fn list(claude: &Path) -> Vec<Session> {
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working, asking, question, asked, cold, intents_in) =
+                let (model, working, asking, question, asked, cold, intents_in, _) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
                 s.cold = cold;
                 s.working = working;
@@ -250,9 +252,9 @@ fn is_fable(model: Option<&str>) -> bool {
     model.is_some_and(|m| m.to_lowercase().contains("fable"))
 }
 
-/// Whether the last assistant turn in `dir`'s transcript `t` (its path without `.jsonl`) ran on Fable.
-fn runs_fable(dir: &Path, t: &str) -> bool {
-    read_transcript(dir, t).is_some_and(|(model, ..)| is_fable(model.as_deref()))
+/// The model and context tokens of the last assistant turn in `dir`'s transcript `t` (its path without `.jsonl`).
+fn model_tokens(dir: &Path, t: &str) -> (Option<String>, Option<u64>) {
+    read_transcript(dir, t).map_or((None, None), |(model, .., tokens)| (model, tokens))
 }
 
 /// The `projects/` child holding this session's transcript.
@@ -672,13 +674,13 @@ fn unwrap_pastes(text: &str) -> String {
 }
 
 /// Model of the last assistant turn, whether the session is mid-task, whether it is asking, the question's text
-/// (see `Session::question`), its unanswered AskUserQuestion (`Asked`), whether it is `Cold` and its sub-agents' `intents`, from the transcript. The session record's own
+/// (see `Session::question`), its unanswered AskUserQuestion (`Asked`), whether it is `Cold`, its sub-agents' `intents` and the tokens its context holds, from the transcript. The session record's own
 /// `status` goes stale, so it is not used.
 #[allow(clippy::type_complexity)]
 fn read_transcript(
     dir: &Path,
     id: &str,
-) -> Option<(Option<String>, bool, bool, Option<String>, Option<Asked>, Option<Cold>, HashMap<String, String>)> {
+) -> Option<(Option<String>, bool, bool, Option<String>, Option<Asked>, Option<Cold>, HashMap<String, String>, Option<u64>)> {
     let path = dir.join(format!("{id}.jsonl"));
     let recent = is_recent(&path, STALE);
     let idle = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -735,7 +737,9 @@ fn read_transcript(
     });
     let asked = last_turn.filter(|_| asking).and_then(asked_in);
     // What the next message re-sends: the newest request's whole context, or the summary of a newer compaction.
-    let context = lines.iter().filter(|v| v["isSidechain"] != true).find_map(|v| {
+    // An in-process sub-agent's own transcript is all sidechain records; skip them only in a session's.
+    let main = lines.iter().any(|v| v["type"] == "assistant" && v["isSidechain"] != true);
+    let context = lines.iter().filter(|v| !main || v["isSidechain"] != true).find_map(|v| {
         if v["subtype"] == "compact_boundary" {
             return Some(v["compactMetadata"]["postTokens"].as_u64().unwrap_or(0));
         }
@@ -749,7 +753,7 @@ fn read_transcript(
         .filter(|age| *age >= CACHE_LIFE)
         .zip(context.filter(|t| *t > COLD_TOKENS))
         .map(|(age, tokens)| Cold { minutes: age.as_secs() / 60, tokens });
-    Some((model, working, asking, question, asked, cold, intents(&lines)))
+    Some((model, working, asking, question, asked, cold, intents(&lines), context))
 }
 
 /// A dialog Claude Code draws in `pane` and never writes to the transcript, such as a choice of model, as an `Asked`
@@ -876,19 +880,23 @@ fn teammates(
     gone.sort(); // HashMap order changes between polls.
     let gone: Vec<Agent> = gone
         .into_iter()
-        .map(|n| Agent {
-            name: n.clone(),
-            working: false,
-            closed: true,
-            asking: false,
-            asked: None,
-            fable: dir.is_some_and(|d| runs_fable(d, &transcripts[n])),
-            transcript: Some(transcripts[n].clone()),
-            worktree: None,
-            pane: None,
-            cold: None,
-            intent: None,
-            persona: None,
+        .map(|n| {
+            let (model, tokens) = dir.map_or((None, None), |d| model_tokens(d, &transcripts[n]));
+            Agent {
+                name: n.clone(),
+                working: false,
+                closed: true,
+                asking: false,
+                asked: None,
+                model,
+                tokens,
+                transcript: Some(transcripts[n].clone()),
+                worktree: None,
+                pane: None,
+                cold: None,
+                intent: None,
+                persona: None,
+            }
         })
         .collect();
     Some(
@@ -910,11 +918,11 @@ fn teammates(
                     .filter(|id| m["backendType"] == "tmux" && panes.is_some_and(|p| p.contains(*id)))
                     .map(String::from);
                 let read = transcript.as_deref().zip(dir).and_then(|(t, d)| read_transcript(d, t));
-                let (fable, asking, asked, cold) = read.map_or((false, false, None, None), |(model, _, asking, _, asked, cold, _)| {
-                    (is_fable(model.as_deref()), asking, asked, cold)
+                let (model, asking, asked, cold, tokens) = read.map_or((None, false, None, None, None), |(model, _, asking, _, asked, cold, _, tokens)| {
+                    (model, asking, asked, cold, tokens)
                 });
                 let (asking, asked, cold) = (asking && !closed, asked.filter(|_| !closed), cold.filter(|_| !closed));
-                Some(Agent { name: name.to_string(), working, closed, asking, asked, fable, transcript, worktree, pane, cold, intent: None, persona: persona(m) })
+                Some(Agent { name: name.to_string(), working, closed, asking, asked, model, tokens, transcript, worktree, pane, cold, intent: None, persona: persona(m) })
             })
             .chain(gone)
             .collect(),
@@ -979,13 +987,15 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                 let name = named.unwrap_or_else(|| format!("{} {}", m["agentType"].as_str().unwrap_or("agent"), stem.trim_start_matches("agent-").chars().take(7).collect::<String>()));
                 let intent = m["description"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
                 let transcript = format!("{id}/subagents/{stem}");
+                let (model, tokens) = model_tokens(dir, &transcript);
                 Some(Agent {
                     name,
                     working: !closed,
                     closed,
                     asking: false,
                     asked: None,
-                    fable: runs_fable(dir, &transcript),
+                    model,
+                    tokens,
                     transcript: Some(transcript),
                     worktree: if closed { None } else { worktree_in(&log) },
                     pane: None,
@@ -1075,6 +1085,21 @@ fn is_running(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subagent_transcript_gives_its_model_and_tokens() {
+        let dir = std::env::temp_dir().join(format!("harness-tokens-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = serde_json::json!({
+            "type": "assistant",
+            "isSidechain": true,
+            "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 2, "cache_read_input_tokens": 90000, "cache_creation_input_tokens": 600, "output_tokens": 50}, "content": []}
+        });
+        std::fs::write(dir.join("a.jsonl"), format!("{record}\n")).unwrap();
+        let got = model_tokens(&dir, "a");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, (Some("claude-opus-5-5".into()), Some(90602)));
+    }
 
     #[test]
     fn an_unanswered_question_is_read_whole() {
