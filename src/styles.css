@@ -3065,8 +3065,8 @@ li.muted,
   right: 4px;
   opacity: 0;
   pointer-events: none;
-  font-size: 11px;
-  padding: 1px 6px;
+  padding: 2px 4px;
+  line-height: 0;
   background: var(--bg);
   border-color: var(--border);
 }
