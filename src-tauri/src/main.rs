@@ -1498,6 +1498,14 @@ fn unhold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Marks an item to start overnight (queue.rs `to_start`), or clears the mark.
+#[tauri::command]
+fn set_queue_item_overnight(db: State<Db>, id: i64, on: bool) -> Result<(), String> {
+    with_db(&db, |c| db::set_queue_overnight(c, id, on))?;
+    queue::nudge();
+    Ok(())
+}
+
 /// Adds an item at the front of a project's queue for pull request `number` in folder `cwd`: `kind` `merged` cleans
 /// up after its merge, `checks` fixes its failed checks, `change` makes the change `note` asks for (queue.rs `add_finishing`).
 #[tauri::command]
@@ -1801,6 +1809,7 @@ fn main() {
             revise_queue_item,
             hold_queue_item,
             unhold_queue_item,
+            set_queue_item_overnight,
             delete_queue_item,
             add_finishing_item,
             queue_brief,

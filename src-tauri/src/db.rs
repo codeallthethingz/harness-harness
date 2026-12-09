@@ -167,6 +167,8 @@ const MIGRATIONS: &[&str] = &[
         judged_at INTEGER NOT NULL,
         PRIMARY KEY (folder, number)
     );",
+    // An item that waits for the night and empty queues before it starts (queue.rs `to_start`).
+    "ALTER TABLE queue_items ADD COLUMN overnight INTEGER NOT NULL DEFAULT 0;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -562,13 +564,15 @@ pub struct QueueItem {
     pub category: Option<String>,
     /// The first line of the conversation that added the item without the user; None for every other item.
     pub added_by: Option<String>,
+    /// Starts only in the night window and when no other item is waiting or running in any project (queue.rs `to_start`).
+    pub overnight: bool,
     /// While triaging, the triager's newest step; set by the `list_queue` command only.
     pub step: Option<String>,
     /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
     pub wait: Option<u64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -604,6 +608,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         pr_failure: r.get(28)?,
         category: r.get(29)?,
         added_by: r.get(30)?,
+        overnight: r.get(31)?,
         step: None,
         wait: None,
     })
@@ -962,6 +967,10 @@ pub fn set_queue_choice(conn: &Connection, id: i64, field: &str, value: &str) ->
     conn.execute(&format!("UPDATE queue_items SET {column} = ?2, updated_at = {NOW} WHERE id = ?1"), params![id, value])
         .map(|_| ())
         .map_err(err)
+}
+
+pub fn set_queue_overnight(conn: &Connection, id: i64, on: bool) -> Result<(), String> {
+    conn.execute(&format!("UPDATE queue_items SET overnight = ?2, updated_at = {NOW} WHERE id = ?1"), params![id, on]).map(|_| ()).map_err(err)
 }
 
 /// Every image a queue item holds, which attachments::clean must keep.
