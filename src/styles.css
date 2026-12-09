@@ -2387,6 +2387,13 @@ li.muted,
   color: var(--accent);
 }
 
+/* .queue-state is a text line, so its dot sits inline before the number. */
+.queue-state .dot {
+  display: inline-block;
+  margin: 0 4px 0 0;
+  vertical-align: middle;
+}
+
 .triaging .queue-state,
 .queue-state.triaging {
   color: var(--muted);

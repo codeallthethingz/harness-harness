@@ -1313,14 +1313,14 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
     tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
 }
 
-/// The items being worked on now, and the conversations, in every project.
+/// Every project's queue items and conversations; the page takes its workers from them and marks the unseen ones blue.
 #[tauri::command]
-fn list_workers(db: State<Db>) -> Result<Vec<db::QueueItem>, String> {
-    Ok(with_db(&db, db::all_queue_items)?.into_iter().filter(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")).collect())
+fn list_all_queue(db: State<Db>) -> Result<Vec<db::QueueItem>, String> {
+    with_db(&db, db::all_queue_items)
 }
 
 /// Starts a conversation in the project, outside the queue, whose first message is `text` with `images` (paths
-/// `save_attachment` returned); returns its row, which list_workers lists.
+/// `save_attachment` returned); returns its row, which list_all_queue lists.
 #[tauri::command]
 async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>) -> Result<db::QueueItem, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1797,7 +1797,7 @@ fn main() {
             save_secret,
             cancel_secret,
             list_queue,
-            list_workers,
+            list_all_queue,
             start_conversation,
             queue_ahead,
             queue_paused,
