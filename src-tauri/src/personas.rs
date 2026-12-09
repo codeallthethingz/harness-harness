@@ -149,8 +149,12 @@ pub fn agents_json(personas: &[Persona]) -> String {
             if !p.model.is_empty() {
                 a["model"] = p.model.clone().into();
             }
-            let tools: Vec<&str> = p.tools.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+            let mut tools: Vec<&str> = p.tools.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
             if !tools.is_empty() {
+                // A tools list is the agent's whole tool set; question blocks are always available.
+                if !tools.contains(&"AskUserQuestion") {
+                    tools.push("AskUserQuestion");
+                }
                 a["tools"] = tools.into();
             }
             (p.name.clone(), a)
@@ -202,8 +206,16 @@ mod tests {
         let mut p = named("a", "Do it.");
         p.tools = "Bash, Read".into();
         let v: serde_json::Value = serde_json::from_str(&agents_json(&[p, named("b", "x")])).unwrap();
-        assert_eq!(v["a"], serde_json::json!({ "description": "d", "prompt": "Do it.", "tools": ["Bash", "Read"] }));
+        assert_eq!(v["a"], serde_json::json!({ "description": "d", "prompt": "Do it.", "tools": ["Bash", "Read", "AskUserQuestion"] }));
         assert_eq!(v["b"], serde_json::json!({ "description": "d", "prompt": "x" }));
+    }
+
+    #[test]
+    fn agents_json_does_not_add_ask_user_question_twice() {
+        let mut p = named("a", "x");
+        p.tools = "Bash, AskUserQuestion".into();
+        let v: serde_json::Value = serde_json::from_str(&agents_json(&[p])).unwrap();
+        assert_eq!(v["a"]["tools"], serde_json::json!(["Bash", "AskUserQuestion"]));
     }
 
     #[test]
