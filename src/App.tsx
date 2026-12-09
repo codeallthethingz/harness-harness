@@ -2142,6 +2142,21 @@ const QueueIcon = () => (
   </Icon>
 );
 
+const ListIcon = () => (
+  <Icon>
+    <path d="M2 3h8M2 6h8M2 9h8" />
+  </Icon>
+);
+
+const GridIcon = () => (
+  <Icon>
+    <rect x="1.5" y="1.5" width="3.5" height="3.5" rx="0.5" />
+    <rect x="7" y="1.5" width="3.5" height="3.5" rx="0.5" />
+    <rect x="1.5" y="7" width="3.5" height="3.5" rx="0.5" />
+    <rect x="7" y="7" width="3.5" height="3.5" rx="0.5" />
+  </Icon>
+);
+
 const BranchIcon = () => (
   <Icon>
     <circle cx="3" cy="2.5" r="1.2" />
@@ -6301,6 +6316,23 @@ function ItemBadges({ item, personas, call, children }: { item: QueueItem; perso
   );
 }
 
+// A checks item's pull request: opens in Harness when the folder is on this Mac, else in the browser.
+function QueuePrLink({ item, onPr }: { item: QueueItem; onPr: (number: number, cwd: string) => void }) {
+  return (
+    <a
+      className="queue-pr"
+      href={item.pr_url ?? undefined}
+      onClick={(e) => {
+        e.preventDefault();
+        if (item.pr_folder && !isRemote) onPr(item.pr_number!, item.pr_folder);
+        else if (item.pr_url) invoke("open_url", { url: item.pr_url }).catch(() => {});
+      }}
+    >
+      Pull request #{item.pr_number}
+    </a>
+  );
+}
+
 // The project's queue, at the right of the window, or a panel from the right on the phone. Queued, triaging and failed items move by
 // dragging within Next, or on the phone by Move to top and Move to bottom. Dragging
 // one to Working starts it as soon as a place is free. A selected (clicked) queued item does not start until a click
@@ -6340,7 +6372,11 @@ function QueueColumn({
 }) {
   // The item being dragged and where it would land: before the row `before`, or at the bottom of section `to`.
   const [drag, setDrag] = useState<{ id: number; before: number | null; to: string } | null>(null);
-  const dragStart = useRef<{ id: number; y: number } | null>(null);
+  const dragStart = useRef<{ id: number; x: number; y: number } | null>(null);
+  // The grid of tiles, remembered per device; the phone always shows the list.
+  const [gridOn, setGridOn] = useState(() => localStorage.getItem("queueView") === "grid");
+  useEffect(() => localStorage.setItem("queueView", gridOn ? "grid" : "list"), [gridOn]);
+  const grid = gridOn && !phone;
   const verdicts = useVerdicts();
   const dragged = useRef(false);
   const listEl = useRef<HTMLElement>(null);
@@ -6420,7 +6456,7 @@ function QueueColumn({
     setDrag(null);
   }
 
-  function row(item: QueueItem, section: QueueItem[], n: number) {
+  function row(item: QueueItem, section: QueueItem[], n: number, to?: string) {
     // A triaging item moves too: it still holds every item below it from agents wherever it lands. So does a failed one.
     const canMove = item.state === "queued" || item.state === "triaging" || item.state === "failed";
     const movable = !phone && canMove;
@@ -6438,12 +6474,28 @@ function QueueColumn({
         {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
       </div>
     );
+    const className = `queue-item ${item.state}${item.model === "fable" ? " fable" : ""}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`;
+    // A tile: the title only; the hover text and the brief carry the rest.
+    if (grid)
+      return (
+        <li
+          key={item.id}
+          className={className}
+          data-id={item.id}
+          data-to={into ? to : undefined}
+          data-movable={movable || undefined}
+          title={[`#${item.id}`, QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
+          onClick={() => (hasWorker(item) ? onOpen(item.id, true) : onOpen(item.id))}
+        >
+          {itemTitle(item)}
+        </li>
+      );
     return (
       <li
         key={item.id}
-        className={`queue-item ${item.state}${item.model === "fable" ? " fable" : ""}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
+        className={className}
         data-id={item.id}
-        data-to={into ? "next" : undefined}
+        data-to={into ? to : undefined}
         data-movable={movable || undefined}
         onClick={(e) => {
           if (item.state !== "queued") return;
@@ -6525,19 +6577,7 @@ function QueueColumn({
             </div>
           </>
         )}
-        {item.state === "checks" && item.pr_number && (
-          <a
-            className="queue-pr"
-            href={item.pr_url ?? undefined}
-            onClick={(e) => {
-              e.preventDefault();
-              if (item.pr_folder && !isRemote) onPr(item.pr_number!, item.pr_folder);
-              else if (item.pr_url) invoke("open_url", { url: item.pr_url }).catch(() => {});
-            }}
-          >
-            Pull request #{item.pr_number}
-          </a>
-        )}
+        {item.state === "checks" && item.pr_number && <QueuePrLink item={item} onPr={onPr} />}
         {phone && canMove && (
           <div className="queue-actions">
             <button disabled={n === 0} onClick={() => move(item.id, section[0].id)}>
@@ -6552,25 +6592,27 @@ function QueueColumn({
     );
   }
 
-  const next = items.filter((i) => !hasWorker(i));
+  // An overnight item that has started has a worker, so it is under Working.
+  const overnight = items.filter((i) => i.overnight && !hasWorker(i));
+  const next = items.filter((i) => !i.overnight && !hasWorker(i));
 
   return (
     <aside
       id="queue"
       ref={listEl}
-      className="queue"
+      className={grid ? "queue grid" : "queue"}
       aria-label={`Queue of ${name}`}
       tabIndex={-1}
       // Pointer events, not HTML drag and drop: Tauri's window takes drag events for dropped files. Mouse only.
       onPointerDown={(e) => {
         const li = (e.target as Element).closest<HTMLElement>("li.queue-item[data-movable]");
         if (e.button === 0 && e.pointerType === "mouse" && li && !(e.target as Element).closest("select, input, a"))
-          dragStart.current = { id: Number(li.dataset.id), y: e.clientY };
+          dragStart.current = { id: Number(li.dataset.id), x: e.clientX, y: e.clientY };
       }}
       onPointerMove={(e) => {
         const start = dragStart.current;
         if (start && !(e.buttons & 1)) return endDrag(); // released outside the queue before the drag began
-        if (!start || (!drag && Math.abs(e.clientY - start.y) < 5)) return;
+        if (!start || (!drag && Math.abs(e.clientX - start.x) < 5 && Math.abs(e.clientY - start.y) < 5)) return;
         if (!drag) e.currentTarget.setPointerCapture(e.pointerId);
         setDrag(dropAt(e.clientX, e.clientY, start.id));
         Object.assign(edge.current, { el: e.currentTarget, x: e.clientX, y: e.clientY });
@@ -6583,7 +6625,13 @@ function QueueColumn({
         if (drag?.to === "working") {
           if (items.find((i) => i.id === drag.id)?.state !== "failed") call("start_queue_item", { id: drag.id });
         }
-        else if (drag?.to && drag.before !== drag.id) move(drag.id, drag.before);
+        else if (drag?.to) {
+          // Dropping into Overnight marks the item overnight; dropping it from there into Next unmarks it.
+          const was = items.find((i) => i.id === drag.id)?.overnight;
+          if (drag.to === "overnight" && !was) call("set_queue_item_overnight", { id: drag.id, on: true });
+          if (drag.to === "next" && was) call("set_queue_item_overnight", { id: drag.id, on: false });
+          if (drag.before !== drag.id) move(drag.id, drag.before);
+        }
         endDrag();
       }}
       onPointerCancel={endDrag}
@@ -6594,9 +6642,21 @@ function QueueColumn({
     >
       <div className="queue-head">
         <h2>Queue</h2>
-        <button className="queue-brief" aria-pressed={paused} onClick={() => call("set_queue_paused", { on: !paused })}>
-          {paused ? "Resume" : "Pause"}
-        </button>
+        <span className="queue-badges">
+          {!phone && (
+            <span className="queue-view">
+              <button aria-label="List view" aria-pressed={!grid} onClick={() => setGridOn(false)}>
+                <ListIcon />
+              </button>
+              <button aria-label="Grid view" aria-pressed={grid} onClick={() => setGridOn(true)}>
+                <GridIcon />
+              </button>
+            </span>
+          )}
+          <button className="queue-brief" aria-pressed={paused} onClick={() => call("set_queue_paused", { on: !paused })}>
+            {paused ? "Resume" : "Pause"}
+          </button>
+        </span>
       </div>
       {paused && <p className="muted queue-ahead">Paused: no new item starts. Items already working carry on.</p>}
       {!paused && ahead && (
@@ -6615,7 +6675,15 @@ function QueueColumn({
       </section>
       <section className={drag?.to === "next" && drag.before === null ? "queue-section drop" : "queue-section"} data-to="next">
         <h3>Next</h3>
-        {next.length ? <ol className="list">{next.map((i, n) => row(i, next, n))}</ol> : <p className="muted queue-empty">Nothing here.</p>}
+        {next.length ? <ol className="list">{next.map((i, n) => row(i, next, n, "next"))}</ol> : <p className="muted queue-empty">Nothing here.</p>}
+      </section>
+      <section className={drag?.to === "overnight" && drag.before === null ? "queue-section drop" : "queue-section"} data-to="overnight">
+        <h3>Overnight</h3>
+        {overnight.length ? (
+          <ol className="list">{overnight.map((i, n) => row(i, overnight, n, "overnight"))}</ol>
+        ) : (
+          <p className="muted queue-empty">Nothing here.</p>
+        )}
       </section>
     </aside>
   );
@@ -6634,7 +6702,23 @@ function QueueImage({ path, n }: { path: string; n: number }) {
 }
 
 // An item in the middle pane: Request changes and Delete, then what the user wrote, then the brief.
-function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; items: QueueItem[]; error: string | null; call: QueueCall; onDelete: () => void }) {
+function BriefView({
+  item,
+  items,
+  error,
+  personas,
+  call,
+  onDelete,
+  onPr,
+}: {
+  item: QueueItem;
+  items: QueueItem[];
+  error: string | null;
+  personas: Persona[] | null;
+  call: QueueCall;
+  onDelete: () => void;
+  onPr: (number: number, cwd: string) => void;
+}) {
   const [brief, setBrief] = useState<string | null>(null);
   const [note, setNote] = useDraft(item.project_id, `brief:${item.id}`);
   const [sending, setSending] = useState(false);
@@ -6661,6 +6745,8 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
         {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
       </p>
+      {(item.state === "queued" || item.state === "hold") && <ItemBadges item={item} personas={personas} call={call} />}
+      {item.state === "checks" && item.pr_number && <QueuePrLink item={item} onPr={onPr} />}
       {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
       <div className="brief-actions">
         {item.state === "queued" && <button className="primary" onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
@@ -6687,6 +6773,7 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
             Add
           </button>
         )}
+        {item.state === "proposed" && <button onClick={() => call("delete_queue_item", { id: item.id })}>Discard</button>}
         {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
         {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
         <button className="close" onClick={onDelete}>Delete</button>
@@ -8168,7 +8255,16 @@ export default function App() {
       );
     if (briefId !== null)
       return briefItem ? (
-        <BriefView key={briefItem.id} item={briefItem} items={queueHere} error={queueError} call={queueCall} onDelete={() => (setQueueError(null), setDeleteItem(briefItem))} />
+        <BriefView
+          key={briefItem.id}
+          item={briefItem}
+          items={queueHere}
+          error={queueError}
+          personas={personas}
+          call={queueCall}
+          onDelete={() => (setQueueError(null), setDeleteItem(briefItem))}
+          onPr={(pr, cwd) => (context && setSelectedId(context.id), setView({ session: "project", pr, cwd }))}
+        />
       ) : (
         <p className="muted">This item is no longer in the queue.</p>
       );
