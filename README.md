@@ -104,7 +104,10 @@ npm install
 cargo tauri dev
 ```
 
-The first build takes several minutes. For a release bundle run `cargo tauri build` (output in
+The first build takes several minutes. To keep a development build running in the background
+instead, run `./start.sh`; `./start.sh stop` stops it. It starts `cargo tauri dev` again whenever
+the app quits, and rebuilds after a build that failed once a file in `src-tauri` changes. Only one
+copy runs at a time, and its output goes to `$TMPDIR/harness-dev.log`. For a release bundle run `cargo tauri build` (output in
 `src-tauri/target/release/bundle/`). A development build never updates itself, and it uses the
 same data as an installed Harness on the same computer.
 
