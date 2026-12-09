@@ -59,6 +59,19 @@ behaviour.
 When the message asks for changes to a brief, start from the current brief, change what the note asks and keep the \
 rest.";
 
+/// The address a queue item's number is linked to, followed by its id; App.tsx `openTerminalLink` opens the item on a
+/// click. It stays http(s) because the terminal drops links in other schemes.
+const QUEUE_LINK: &str = "https://harness.invalid/queue/";
+
+/// The rule every queue worker and conversation gets: queue item numbers are links that open the item in Harness.
+fn queue_link_rules() -> String {
+    format!(
+        "## Queue item numbers
+- Write every mention of a queue item as a markdown link to it, `[#207]({QUEUE_LINK}207)`, never a bare number. \
+This includes the number `queue add` prints. In Harness the link opens the item."
+    )
+}
+
 /// Every worker's instructions after the project's own; the same on every start, so the prompt cache holds.
 const WORKER_RULES: &str = "## Your job
 You are a worker: you do one item of a project's work queue, alone, with nobody watching. Your message gives the \
@@ -941,7 +954,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
 
     // The rules from Settings, then the project's, then the secrets rules and the worker's own.
     let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), WORKER_RULES].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
     let mut prompt = if merged {
         format!("Main checkout: {folder}\nThis item has no branch: work in the main checkout.\nReport file: {}\n", report.display())
@@ -1126,7 +1139,7 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
     let token = accounts::token_for(&account)?;
 
     let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), conversation_rules(tmux::MODELS[m] == "fable").trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), conversation_rules(tmux::MODELS[m] == "fable").trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The conversation has no rules.")?;
     let mut prompt = item.text.trim().to_string();
     if !item.images.is_empty() {

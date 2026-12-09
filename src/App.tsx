@@ -7377,6 +7377,8 @@ function focusMessageBox() {
 // storage until App applies it, so the reload the phone does on coming back from the background does not lose it.
 // Input from outside the page: App only compares it with what it has loaded.
 const TARGET_KEY = "notification-target";
+// The address agents write a queue item's number as (queue.rs QUEUE_LINK); http(s), since xterm drops other schemes.
+const QUEUE_LINK = "https://harness.invalid/queue/";
 const TARGET_EVENT = "harness-notification-target";
 function keepTarget(open: string) {
   try {
@@ -7593,7 +7595,12 @@ export default function App() {
   const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
-  useEffect(() => setBriefId(null), [selectedId, view]);
+  // The brief a queue item link in a terminal opens once its project is selected; otherwise a project or view change closes the brief.
+  const briefNext = useRef<number | null>(null);
+  useEffect(() => {
+    setBriefId(briefNext.current);
+    briefNext.current = null;
+  }, [selectedId, view]);
   useEffect(() => setQueueError(null), [contextId]);
   useEffect(() => {
     if (!contextId) return;
@@ -8170,8 +8177,18 @@ export default function App() {
   const viewRow = selected && view ? projectRows(selected).find((r) => r.key === view.session) : undefined;
   const viewSession = viewRow?.session;
   // A link clicked in the shown terminal: a GitHub pull request opens in the pull request view when a folder of the
-  // terminal's row, or else of its project, is a checkout of that repository; anything else opens in the browser.
+  // terminal's row, or else of its project, is a checkout of that repository; a queue item link opens the item's brief
+  // in its project, nothing when the item is gone; anything else opens in the browser.
   async function openTerminalLink(url: string) {
+    if (url.startsWith(QUEUE_LINK)) {
+      const item = allQueue.find((i) => String(i.id) === url.slice(QUEUE_LINK.length).replace(/[/?#].*/, ""));
+      if (!item) return;
+      setShowBrief(true);
+      if (item.project_id === selectedId) return setBriefId(item.id);
+      briefNext.current = item.id;
+      setSelectedId(item.project_id);
+      return setView(null);
+    }
     const pr = url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)(?:[/?#]|$)/);
     if (pr && selected && viewRow) {
       const paths = [...viewRow.cwds, ...selected.folders.map((f) => f.path)];
