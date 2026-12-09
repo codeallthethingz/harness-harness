@@ -5500,6 +5500,8 @@ type QueueItem = {
   pr_url: string | null;
   // From the triager; null for items triaged before it said.
   category: "bug" | "feature" | null;
+  // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
+  wait: number | null;
 };
 
 const CATEGORY_LABEL = { bug: "Bug", feature: "Feature" };
@@ -5651,7 +5653,9 @@ function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Perso
 }
 
 // The project's queue, at the right of the window, or a panel from the right on the phone. Queued items move by
-// dragging, within a section or between Next and Tonight, or on the phone by Move to top and Move to bottom.
+// dragging, within a section or between Next and Tonight, or on the phone by Move to top and Move to bottom. Dragging
+// one to Working starts it as soon as a place is free. A selected (clicked) queued item does not start until a click
+// elsewhere lets it go.
 function QueueColumn({
   name,
   items,
@@ -5681,6 +5685,22 @@ function QueueColumn({
   const dragged = useRef(false);
   const move = (id: number, before: number | null, when: string) => call("move_queue_item", { id, before, when });
   const working = items.filter(hasWorker);
+  const [held, setHeld] = useState<number | null>(null);
+  useEffect(() => {
+    if (held === null) return;
+    invoke("select_queue_item", { id: held, on: true }).catch(() => {});
+    // Capture phase, so a click in a terminal, which stops its events, still lets the item go.
+    const away = (e: PointerEvent) => !(e.target as Element).closest?.(`li.queue-item[data-id="${held}"]`) && setHeld(null);
+    document.addEventListener("pointerdown", away, true);
+    return () => {
+      document.removeEventListener("pointerdown", away, true);
+      invoke("select_queue_item", { id: held, on: false }).catch(() => {});
+    };
+  }, [held]);
+  // An item that started, moved to another state, or belongs to another project is no longer held.
+  useEffect(() => {
+    if (held !== null && !items.some((i) => i.id === held && i.state === "queued")) setHeld(null);
+  }, [items, held]);
 
   // A row of Next or Tonight under the pointer puts the item before it; the rest of a section, at its bottom.
   function dropAt(x: number, y: number, id: number) {
@@ -5701,14 +5721,16 @@ function QueueColumn({
     return (
       <li
         key={item.id}
-        className={`queue-item ${item.state}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
+        className={`queue-item ${item.state}${held === item.id ? " held" : item.state === "queued" && item.wait ? " waiting" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
         data-id={item.id}
         data-when={into ? item.when : undefined}
         data-movable={movable || undefined}
+        onClick={() => item.state === "queued" && setHeld(item.id)}
       >
         <div className="queue-state">
           {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
           {QUEUE_LABEL[item.state]}
+          {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
           {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
         </div>
         <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
@@ -5809,7 +5831,8 @@ function QueueColumn({
       onPointerUp={() => {
         dragged.current = !!drag;
         setTimeout(() => (dragged.current = false));
-        if (drag?.when && drag.before !== drag.id) move(drag.id, drag.before, drag.when);
+        if (drag?.when === "working") call("start_queue_item", { id: drag.id });
+        else if (drag?.when && drag.before !== drag.id) move(drag.id, drag.before, drag.when);
         endDrag();
       }}
       onPointerCancel={endDrag}
@@ -5831,7 +5854,7 @@ function QueueColumn({
           {error}
         </p>
       )}
-      <section className="queue-section">
+      <section className={drag?.when === "working" ? "queue-section drop" : "queue-section"} data-when="working">
         <h3>Working</h3>
         {working.length ? <ol className="list">{working.map((i, n) => row(i, working, n))}</ol> : <p className="muted queue-empty">Nothing is being worked on.</p>}
       </section>

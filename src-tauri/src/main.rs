@@ -1408,6 +1408,18 @@ fn move_queue_item(db: State<Db>, id: i64, before: Option<i64>, when: String) ->
     Ok(())
 }
 
+/// Keeps a queue item from starting while the user has it selected (`on`), or lets it go (see queue::hold).
+#[tauri::command]
+fn select_queue_item(id: i64, on: bool) {
+    queue::hold(id, on);
+}
+
+/// Ends a queue item's hold and its wait after its brief, so it starts as soon as a place is free (queue::start_now).
+#[tauri::command]
+fn start_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
+    queue::start_now(&app, id)
+}
+
 /// Changes an item's `model` (one of tmux::MODELS) or `persona` (a persona's name, or empty for none).
 #[tauri::command]
 fn set_queue_item(db: State<Db>, id: i64, field: String, value: String) -> Result<(), String> {
@@ -1599,6 +1611,8 @@ fn main() {
             queue_brief,
             queue_image,
             move_queue_item,
+            select_queue_item,
+            start_queue_item,
             set_queue_item
         ])
         .build(tauri::generate_context!())
