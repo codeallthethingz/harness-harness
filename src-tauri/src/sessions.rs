@@ -855,17 +855,11 @@ fn intents(lines: &[Value]) -> HashMap<String, String> {
     out
 }
 
-/// Teammates whose pane is alive, plus those whose pane is gone and who closed within the hour.
-fn teammates(
-    claude: &Path,
-    dir: Option<&Path>,
-    id: &str,
-    pid: u32,
-    panes: Option<&HashSet<String>>,
-) -> Option<Vec<Agent>> {
+/// The team folder name and `config.json` of the session `id` (process `pid`) as lead.
+pub fn team(claude: &Path, id: &str, pid: u32) -> Option<(String, Value)> {
     let teams = claude.join("teams");
     let by_id = format!("session-{}", id.get(..8)?);
-    let (dir_name, config) = read_json(&teams.join(&by_id).join("config.json"))
+    read_json(&teams.join(&by_id).join("config.json"))
         .filter(|c| c["leadSessionId"] == id)
         .map(|c| (by_id, c))
         // `/clear` gives the session a new id but keeps its team, so fall back to the lead's pid.
@@ -879,7 +873,18 @@ fn teammates(
                 })
                 .filter(|(_, c)| c["leadProcess"]["pid"] == pid)
                 .max_by_key(|(_, c)| c["createdAt"].as_u64().unwrap_or(0))
-        })?;
+        })
+}
+
+/// Teammates whose pane is alive, plus those whose pane is gone and who closed within the hour.
+fn teammates(
+    claude: &Path,
+    dir: Option<&Path>,
+    id: &str,
+    pid: u32,
+    panes: Option<&HashSet<String>>,
+) -> Option<Vec<Agent>> {
+    let (dir_name, config) = team(claude, id, pid)?;
     let team = config["name"].as_str().map_or(dir_name, String::from);
     let members: Vec<&Value> =
         config["members"].as_array()?.iter().filter(|m| m["agentType"] != "team-lead").collect();
@@ -1082,7 +1087,7 @@ fn was_interrupted(log: &Path) -> bool {
 }
 
 /// Pane ids of every tmux pane, or None if tmux could not be asked.
-fn live_panes() -> Option<HashSet<String>> {
+pub fn live_panes() -> Option<HashSet<String>> {
     let out = Command::new("tmux")
         .args(["list-panes", "-a", "-F", "#{pane_id}"])
         .stderr(Stdio::null())
