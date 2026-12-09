@@ -1423,51 +1423,9 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
     <div className="pane">
       <div className="diff" tabIndex={0} aria-label={`Changes in pull request ${ref}`}>
         <header className="diff-head pr-head">
-          <div className="pr-title">
-            <h2>
-              {ref} {pr.title}
-            </h2>
-            <div className="muted">
-              {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.[1].concat(" · ")}
-              {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
-              <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
-            </div>
-            <div className="muted">
-              Opened <time dateTime={pr.createdAt}>{new Date(pr.createdAt).toLocaleDateString(undefined, { dateStyle: "medium" })}</time>
-              {pr.author && ` by ${who(pr.author)}`}
-            </div>
-            {Array.isArray(tokens) && tokens.some((t) => t > 0) && (
-              <div className="muted" title="Tokens used by the Claude sessions that worked on this branch. The Orchestrator session is not counted. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.">
-                {(() => {
-                  const n = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format;
-                  // Price weights as in `assistant_tokens` in src-tauri/src/usage.rs.
-                  const estimate = tokens[0] + 5 * tokens[1] + 0.1 * tokens[2] + 1.25 * tokens[3];
-                  return `~${n(estimate)} tokens estimated · ${n(tokens.reduce((a, b) => a + b, 0))} tokens: ${["input", "output", "cache read", "cache write"].map((l, i) => `${n(tokens[i])} ${l}`).join(" · ")}`;
-                })()}
-              </div>
-            )}
-            {pr.reviewers && (
-              <div className="muted">
-                {pr.reviewers.length === 0
-                  ? "No reviewers"
-                  : `Reviewers: ${pr.reviewers
-                      .filter(who)
-                      .map((r) => `${who(r)}: ${r.state ? r.state.toLowerCase().replace("_", " ") : "asked"}`)
-                      .join(", ")}`}
-              </div>
-            )}
-            {busy.map((t) => (
-              <div key={t} className="muted">
-                <span className="spinner" role="img" aria-label="In progress" />
-                {t}
-              </div>
-            ))}
-            {pr.checks.state === "failed" && (
-              <div className="muted">
-                <ChecksMark checks={pr.checks} gap={false} /> Checks failed: {pr.checks.failing.join(", ")}
-              </div>
-            )}
-          </div>
+          <h2>
+            {ref} {pr.title}
+          </h2>
           <div className="actions">
             {pr.autoMergeRequest ? (
               <>
@@ -1631,6 +1589,48 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
           {mergeError && <p className="error">{mergeError}</p>}
           {approveError && <p className="error">{approveError}</p>}
           {openError && <p className="error">{openError}</p>}
+          <div className="pr-meta">
+            <div className="muted">
+              {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.[1].concat(" · ")}
+              {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
+              <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
+            </div>
+            <div className="muted">
+              Opened <time dateTime={pr.createdAt}>{new Date(pr.createdAt).toLocaleDateString(undefined, { dateStyle: "medium" })}</time>
+              {pr.author && ` by ${who(pr.author)}`}
+            </div>
+            {Array.isArray(tokens) && tokens.some((t) => t > 0) && (
+              <div className="muted" title="Tokens used by the Claude sessions that worked on this branch. The Orchestrator session is not counted. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.">
+                {(() => {
+                  const n = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format;
+                  // Price weights as in `assistant_tokens` in src-tauri/src/usage.rs.
+                  const estimate = tokens[0] + 5 * tokens[1] + 0.1 * tokens[2] + 1.25 * tokens[3];
+                  return `~${n(estimate)} tokens estimated · ${n(tokens.reduce((a, b) => a + b, 0))} tokens: ${["input", "output", "cache read", "cache write"].map((l, i) => `${n(tokens[i])} ${l}`).join(" · ")}`;
+                })()}
+              </div>
+            )}
+            {pr.reviewers && (
+              <div className="muted">
+                {pr.reviewers.length === 0
+                  ? "No reviewers"
+                  : `Reviewers: ${pr.reviewers
+                      .filter(who)
+                      .map((r) => `${who(r)}: ${r.state ? r.state.toLowerCase().replace("_", " ") : "asked"}`)
+                      .join(", ")}`}
+              </div>
+            )}
+            {busy.map((t) => (
+              <div key={t} className="muted">
+                <span className="spinner" role="img" aria-label="In progress" />
+                {t}
+              </div>
+            ))}
+            {pr.checks.state === "failed" && (
+              <div className="muted">
+                <ChecksMark checks={pr.checks} gap={false} /> Checks failed: {pr.checks.failing.join(", ")}
+              </div>
+            )}
+          </div>
         </header>
         {description && <div className="pr-description">{description}</div>}
         {files.length === 0 && <p className="muted diff-note">This pull request changes no files.</p>}
