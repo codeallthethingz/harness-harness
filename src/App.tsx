@@ -5747,6 +5747,14 @@ function QueueColumn({
     const movable = !phone && item.state === "queued";
     const into = !hasWorker(item);
     const blocked = item.state === "queued" ? blockers(item) : "";
+    const state = (
+      <div className="queue-state">
+        {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
+        {QUEUE_LABEL[item.state]}
+        {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
+        {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
+      </div>
+    );
     return (
       <li
         key={item.id}
@@ -5756,12 +5764,46 @@ function QueueColumn({
         data-movable={movable || undefined}
         onClick={() => item.state === "queued" && setHeld(item.id)}
       >
-        <div className="queue-state">
-          {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
-          {QUEUE_LABEL[item.state]}
-          {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
-          {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
-        </div>
+        {hasWorker(item) ? (
+          <div className="queue-meta">
+            <span className="queue-lead">
+              {state}
+              <span className="queue-badges">
+                {[item.model, item.persona, item.size, item.category && CATEGORY_LABEL[item.category]].filter(Boolean).map((t) => (
+                  <span key={t} className="queue-badge">
+                    {t}
+                  </span>
+                ))}
+              </span>
+            </span>
+            <span className="queue-badges">
+              <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
+                Brief
+              </button>
+              <button className="queue-brief" onClick={() => onOpen(item.id)}>
+                Agent
+              </button>
+            </span>
+          </div>
+        ) : item.state === "queued" || item.state === "hold" ? (
+          <div className="queue-meta">
+            <span className="queue-lead">
+              {state}
+              <ItemBadges item={item} personas={personas} call={call}>
+                {blocked && (
+                  <span className="queue-blocked" title={blocked} aria-label={blocked} role="img">
+                    ⏳
+                  </span>
+                )}
+              </ItemBadges>
+            </span>
+            <button className="queue-brief" onClick={() => onOpen(item.id)}>
+              Brief
+            </button>
+          </div>
+        ) : (
+          state
+        )}
         <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
           {itemTitle(item)}
         </button>
@@ -5791,39 +5833,6 @@ function QueueColumn({
           >
             Pull request #{item.pr_number}
           </a>
-        )}
-        {hasWorker(item) && (
-          <div className="queue-meta">
-            <span className="queue-badges">
-              {[item.model, item.persona, item.size, item.category && CATEGORY_LABEL[item.category]].filter(Boolean).map((t) => (
-                <span key={t} className="queue-badge">
-                  {t}
-                </span>
-              ))}
-            </span>
-            <span className="queue-badges">
-              <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
-                Brief
-              </button>
-              <button className="queue-brief" onClick={() => onOpen(item.id)}>
-                Agent
-              </button>
-            </span>
-          </div>
-        )}
-        {(item.state === "queued" || item.state === "hold") && (
-          <div className="queue-meta">
-            <ItemBadges item={item} personas={personas} call={call}>
-              {blocked && (
-                <span className="queue-blocked" title={blocked} aria-label={blocked} role="img">
-                  ⏳
-                </span>
-              )}
-            </ItemBadges>
-            <button className="queue-brief" onClick={() => onOpen(item.id)}>
-              Brief
-            </button>
-          </div>
         )}
         {phone && item.state === "queued" && (
           <div className="queue-actions">
