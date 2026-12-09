@@ -5608,9 +5608,8 @@ type QueueItem = {
   // "work_failed": its worker failed to start or stopped without a report too often, `error` says why;
   // "stopped": the user ended its worker; "checks": its pull request is open and its worker is kept while the checks run;
   // "talking": a conversation from the Conversation button, never in the queue;
-  // "merging": a judge said its pull request may merge without the user, so Harness merges it once the checks pass;
   // "proposed": a conversation proposed it, and nothing happens until the user adds or discards it.
-  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "merging" | "proposed";
+  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "proposed";
   text: string;
   images: string[];
   description: string | null;
@@ -5637,9 +5636,6 @@ type QueueItem = {
   pr_url: string | null;
   // From the triager; null for items triaged before it said.
   category: "bug" | "feature" | "chore" | null;
-  // A judge item's answer to whether its pull request may merge without the user, and why.
-  verdict: "yes" | "no" | null;
-  verdict_reason: string | null;
   // The first line of the conversation that added the item without the user (a cleanup chore); null for the rest.
   added_by: string | null;
   // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
@@ -5661,19 +5657,8 @@ const QUEUE_LABEL: Record<QueueItem["state"], string> = {
   work_failed: "Work failed",
   stopped: "Stopped",
   talking: "Conversation",
-  merging: "Merges when its checks pass",
   proposed: "Proposed",
 };
-
-// A judge item's answer.
-function Verdict({ item }: { item: QueueItem }) {
-  if (!item.verdict) return null;
-  return (
-    <p className="queue-verdict">
-      {item.verdict === "yes" ? "May merge by itself" : "Needs you"}: {item.verdict_reason}
-    </p>
-  );
-}
 
 // What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
 // An item whose worker runs: working, or kept while its pull request's checks run.
@@ -5900,11 +5885,6 @@ function QueueColumn({
         {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
         {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
-        {item.verdict === "yes" && (
-          <span className="queue-automerge" title="Can merge automatically" aria-label="Can merge automatically" role="img">
-            🔀
-          </span>
-        )}
       </div>
     );
     return (
@@ -5974,7 +5954,6 @@ function QueueColumn({
             <button onClick={() => call("delete_queue_item", { id: item.id })}>Discard</button>
           </div>
         )}
-        <Verdict item={item} />
         {(item.state === "work_failed" || item.state === "stopped") && (
           <>
             {item.error && item.state === "work_failed" && <p className="error">{item.error}</p>}
@@ -6111,7 +6090,6 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
       </p>
       {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
-      <Verdict item={item} />
       <div className="brief-actions">
         {item.state === "queued" && <button className="primary" onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
         {item.state === "hold" && (
