@@ -1583,14 +1583,9 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
                   if (e.key === "Escape" && merge === "confirm") cancel();
                 }}
               >
-                <span>
-                  {behind
-                    ? `Update ${ref} with ${pr.baseRefName}, then squash and merge it?`
-                    : `Squash and merge ${ref} into ${pr.baseRefName}?`}
-                  {checksNote}
-                </span>
+                {checksNote && <span>{checksNote}</span>}
                 <button className="primary" disabled={merge === "merging"} onClick={behind ? updateAndMerge : () => mergeAt(pr.headRefOid)}>
-                  {merge === "merging" ? "Merging…" : behind ? "Update and merge" : "Merge"}
+                  {merge === "merging" ? "Merging…" : behind ? "Update, then squash and merge" : `Squash and merge into ${pr.baseRefName}`}
                 </button>
                 <button autoFocus disabled={merge === "merging"} onClick={cancel}>
                   Cancel
