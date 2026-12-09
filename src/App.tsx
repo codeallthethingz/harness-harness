@@ -1968,6 +1968,7 @@ function AgentLine({
   closed,
   intent,
   waiting,
+  waitingLabel = "Waiting for a sub-agent",
   selected,
   expanded,
   onSelect,
@@ -1977,6 +1978,8 @@ function AgentLine({
 }: Pick<Agent, "name" | "working" | "closed" | "intent" | "persona" | "model" | "tokens"> & {
   fable?: boolean;
   waiting?: boolean;
+  // What the hourglass says it waits for.
+  waitingLabel?: string;
   selected: boolean;
   // Whether the panel under a session line is open; left out for sub-agent lines.
   expanded?: boolean;
@@ -1998,7 +2001,7 @@ function AgentLine({
       ) : working ? (
         <span className="spinner" role="img" aria-label="Working" />
       ) : waiting ? (
-        <span className="hourglass" role="img" aria-label="Waiting for a sub-agent">
+        <span className="hourglass" role="img" aria-label={waitingLabel}>
           ⏳
         </span>
       ) : (
@@ -3074,7 +3077,21 @@ function SessionPanel({
             {/* Queue workers, from Harness's own record of each item's pane and transcript. */}
             {workers.map((w) => (
               <li key={`worker-${w.id}`} className="agent-row">
-                <AgentLine name={w.label} intent={w.step ?? undefined} working selected={openWorker === w.id} onSelect={() => onWorker?.(w.id)} />
+                <AgentLine
+                  name={w.label}
+                  intent={w.step ?? undefined}
+                  working={w.agent_working}
+                  waiting={!w.agent_working}
+                  waitingLabel={
+                    w.state === "talking" || w.agent_asking
+                      ? "Waiting for your reply"
+                      : w.state === "checks"
+                        ? "Waiting for checks"
+                        : "Waiting"
+                  }
+                  selected={openWorker === w.id}
+                  onSelect={() => onWorker?.(w.id)}
+                />
                 {w.worker_pane && (
                   <button
                     className="remove"
@@ -6107,6 +6124,9 @@ type QueueItem = {
   updated_at: string;
   // While triaging, what the triager is doing; while a worker or conversation runs, its newest tool call.
   step: string | null;
+  // While a worker or conversation runs: whether its agent is mid-turn, and whether its last turn asks the user something.
+  agent_working: boolean;
+  agent_asking: boolean;
   worker_pane: string | null;
   worker_session_id: string | null;
   branch: string | null;

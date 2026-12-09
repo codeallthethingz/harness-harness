@@ -352,7 +352,9 @@ pub fn list_all(app: &AppHandle) -> Result<Vec<QueueItem>, String> {
     for item in items.iter_mut().filter(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")) {
         // Workers and conversations run in the project's main folder (`start_worker`), so their transcript is there.
         let (Some(s), Some(p)) = (&item.worker_session_id, projects.iter().find(|p| p.id == item.project_id)) else { continue };
-        item.step = sessions::last_tool(&sessions::records_dir(&claude, &main_folder(app, p)?).join(format!("{s}.jsonl")), STEP_CHARS);
+        let dir = sessions::records_dir(&claude, &main_folder(app, p)?);
+        item.step = sessions::last_tool(&dir.join(format!("{s}.jsonl")), STEP_CHARS);
+        (item.agent_working, item.agent_asking) = sessions::turn(&dir, s);
     }
     Ok(items)
 }
@@ -1406,6 +1408,8 @@ mod tests {
             overnight: false,
             merged_prs: vec![],
             step: None,
+            agent_working: false,
+            agent_asking: false,
             wait: None,
         }
     }
