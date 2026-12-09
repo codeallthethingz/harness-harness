@@ -318,6 +318,8 @@ struct Settings {
     relevant_prs_only: bool,
     folders_location: String,
     notify_mac: bool,
+    /// How many queue workers run at the same time (queue.rs).
+    agents_at_once: usize,
     /// The app-wide Automatic switch (`db::AUTOMATIC`), saved by `set_automatic`, not `save_settings`.
     automatic: bool,
     default_rules: &'static str,
@@ -337,6 +339,7 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         folders_location: folders_location(c)?,
         // Never saved: on.
         notify_mac: db::get_setting(c, notify::MAC)?.as_deref() != Some("false"),
+        agents_at_once: queue::agents_at_once(c)?,
         // Never saved: on.
         automatic: db::get_setting(c, db::AUTOMATIC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
@@ -361,6 +364,7 @@ fn save_settings(
     relevant_prs_only: bool,
     folders_location: String,
     notify_mac: bool,
+    agents_at_once: usize,
     personas: Vec<personas::Persona>,
     persona_guide: String,
     // The newer defaults the user has not yet chosen for, by persona name, and whether the guide's is one.
@@ -371,6 +375,9 @@ fn save_settings(
         return Err(format!("Unknown model {model}."));
     }
     personas::validate(&personas, tmux::MODELS)?;
+    if agents_at_once == 0 {
+        return Err("Agents at once must be at least 1.".into());
+    }
     std::fs::write(data_dir(&app)?.join(AGENTS_FILE), personas::agents_json(&personas)).map_err(|e| format!("Could not save the personas file: {e}"))?;
     tmux::write_rules(&data_dir(&app)?, "rules.md", &rules)?;
     with_db(&db, |c| {
@@ -379,8 +386,10 @@ fn save_settings(
         db::set_setting(c, "model", &model)?;
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
         db::set_setting(c, "folders_location", &folders_location)?;
-        db::set_setting(c, notify::MAC, &notify_mac.to_string())
+        db::set_setting(c, notify::MAC, &notify_mac.to_string())?;
+        db::set_setting(c, queue::AGENTS_AT_ONCE, &agents_at_once.to_string())
     })?;
+    queue::nudge();
     update_rules_when_idle(app, None);
     Ok(())
 }
@@ -944,15 +953,11 @@ fn rules_file(id: &str) -> String {
 /// Production rules when it is set to production quality, then its folders and `started_in`, the folder it runs in when
 /// that is not the first, then the secrets and personas rules.
 fn project_rules(app: &AppHandle, project: &Project, started_in: Option<&str>) -> Result<String, String> {
-    let db = app.state::<Db>();
-    let settings = with_db(&db, read_settings)?;
-    let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&project.id)))?.unwrap_or_default();
+    let settings = with_db(&app.state::<Db>(), read_settings)?;
     let mut rules = settings.rules.trim_end().to_string();
-    if !instructions.is_empty() {
-        rules = format!("{rules}\n\n## Instructions for this project\n\n{instructions}");
-    }
-    if project.production {
-        rules = format!("{rules}\n\n{}", tmux::PRODUCTION_RULES.trim_end());
+    let shared = worker_rules(app, project)?;
+    if !shared.is_empty() {
+        rules = format!("{rules}\n\n{shared}");
     }
     let paths: Vec<String> = project.folders.iter().map(|f| f.path.clone()).collect();
     // Listed per start, which is why every project has its own rules file.
@@ -965,6 +970,21 @@ fn project_rules(app: &AppHandle, project: &Project, started_in: Option<&str>) -
         rules = format!("{rules}\n\n{team}");
     }
     Ok(format!("{}\n", rules.trim_start()))
+}
+
+/// The rules an Orchestrator and a queue worker share: the project's instructions, and the Production rules when it
+/// is set to production quality. A worker gets these, the folders and secrets rules, and queue::WORKER_RULES, not the
+/// rules from Settings, which are written for the Orchestrator.
+fn worker_rules(app: &AppHandle, project: &Project) -> Result<String, String> {
+    let instructions = with_db(&app.state::<Db>(), |c| db::get_setting(c, &instructions_key(&project.id)))?.unwrap_or_default();
+    let mut rules = String::new();
+    if !instructions.is_empty() {
+        rules = format!("## Instructions for this project\n\n{instructions}");
+    }
+    if project.production {
+        rules = format!("{rules}\n\n{}", tmux::PRODUCTION_RULES.trim_end());
+    }
+    Ok(rules.trim_start().to_string())
 }
 
 /// Restarts each running Orchestrator (of project `only`, else of every project) whose rules changed since it started
@@ -1611,6 +1631,12 @@ fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
 async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
     let claude = home(&app)?.join(".claude");
     tauri::async_runtime::spawn_blocking(move || {
+        // A queue worker's item goes on hold, so it does not start again at once.
+        let db = app.state::<Db>();
+        if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| i.state == "working" && i.worker_pane.as_deref() == Some(pane.as_str())) {
+            with_db(&db, |c| db::stop_work(c, item.id, "hold"))?;
+            return tmux::kill_pane(&pane);
+        }
         if !sessions::is_teammate_pane(&claude, &pane) {
             return Err("That pane is not a sub-agent's.".into());
         }
@@ -1736,11 +1762,19 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
     tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
 }
 
+/// The project whose queue must empty before this one's starts, and its count of waiting items (see queue::ahead).
+#[tauri::command]
+async fn queue_ahead(app: AppHandle, project: String) -> Result<Option<(String, usize)>, String> {
+    tauri::async_runtime::spawn_blocking(move || queue::ahead(&app, &project)).await.map_err(|e| e.to_string())?
+}
+
 /// Starts a triager on an item already marked Triaging under `session`; a triager that cannot start marks it failed.
 fn start_triager(app: &AppHandle, id: i64, session: &str) -> Result<(), String> {
     if let Err(e) = queue::start(app, id, session) {
         with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, session, &e))?;
     }
+    // A Triaging item holds back the projects below its own.
+    queue::nudge();
     Ok(())
 }
 
@@ -1799,12 +1833,19 @@ fn hold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
 /// Returns an item on hold to the queue, in the same place.
 #[tauri::command]
 fn unhold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
-    with_db(&db, |c| db::set_queue_state(c, id, "queued"))
+    with_db(&db, |c| db::set_queue_state(c, id, "queued"))?;
+    queue::nudge();
+    Ok(())
 }
 
+/// Deletes an item, closing its worker if it has one.
 #[tauri::command]
 fn delete_queue_item(app: AppHandle, db: State<Db>, id: i64) -> Result<(), String> {
+    let pane = with_db(&db, |c| db::queue_item(c, id))?.worker_pane;
     with_db(&db, |c| db::delete_queue_item(c, id))?;
+    if let Some(p) = pane {
+        let _ = tmux::kill_pane(&p);
+    }
     queue::remove_brief(&app, id);
     Ok(())
 }
@@ -1830,7 +1871,9 @@ fn move_queue_item(db: State<Db>, id: i64, before: Option<i64>, when: String) ->
     if !queue::WHENS.contains(&when.as_str()) {
         return Err(format!("An item cannot run at {when}."));
     }
-    with_db(&db, |c| db::move_queue_item(c, id, before, &when))
+    with_db(&db, |c| db::move_queue_item(c, id, before, &when))?;
+    queue::nudge();
+    Ok(())
 }
 
 /// Changes an item's `model` (one of tmux::MODELS) or `persona` (a persona's name, or empty for none).
@@ -1908,6 +1951,7 @@ fn main() {
             app.manage(update::Updates::default());
             update::start(app.handle().clone());
             watch_accounts(app.handle().clone());
+            queue::watch(app.handle().clone());
             watch_usage(app.handle().clone());
             notify::watch(app.handle().clone());
             secrets::start(app.handle().clone());
@@ -2016,6 +2060,7 @@ fn main() {
             save_secret,
             cancel_secret,
             list_queue,
+            queue_ahead,
             add_queue_item,
             retry_queue_item,
             revise_queue_item,

@@ -134,6 +134,11 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     );",
+    // The worker a queue item runs in (queue.rs): its tmux pane and session, and its branch and working tree.
+    "ALTER TABLE queue_items ADD COLUMN worker_pane TEXT;
+    ALTER TABLE queue_items ADD COLUMN worker_session_id TEXT;
+    ALTER TABLE queue_items ADD COLUMN branch TEXT;
+    ALTER TABLE queue_items ADD COLUMN worktree TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
@@ -427,7 +432,8 @@ pub struct QueueItem {
     pub id: i64,
     pub project_id: String,
     pub position: i64,
-    /// `triaging`, `queued`, `hold` (changes being written) or `failed` (the triager failed; `error` says why).
+    /// `triaging`, `queued`, `hold` (changes being written), `failed` (the triager or the worker's start failed; `error`
+    /// says why) or `working` (a worker has it).
     pub state: String,
     pub text: String,
     pub images: Vec<String>,
@@ -448,11 +454,16 @@ pub struct QueueItem {
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// While working: the worker's tmux pane, its Claude Code session, and the branch and working tree it was given.
+    pub worker_pane: Option<String>,
+    pub worker_session_id: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
     /// While triaging, the triager's newest step; set by the `list_queue` command only.
     pub step: Option<String>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -475,6 +486,10 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         error: r.get(15)?,
         created_at: r.get(16)?,
         updated_at: r.get(17)?,
+        worker_pane: r.get(18)?,
+        worker_session_id: r.get(19)?,
+        branch: r.get(20)?,
+        worktree: r.get(21)?,
         step: None,
     })
 }
@@ -573,6 +588,45 @@ pub fn fail_all_triage(conn: &Connection) -> Result<(), String> {
     )
     .map(|_| ())
     .map_err(err)
+}
+
+/// Every queue item of every project, in queue order; the scheduler (queue.rs) groups them by project.
+pub fn all_queue_items(conn: &Connection) -> Result<Vec<QueueItem>, String> {
+    let mut stmt = conn.prepare(&format!("SELECT {QUEUE_COLUMNS} FROM queue_items ORDER BY position")).map_err(err)?;
+    let items = stmt.query_map([], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    items
+}
+
+/// Hands a queued item to the worker just started in `pane`; false when the item is no longer queued.
+pub fn start_work(conn: &Connection, id: i64, pane: &str, session_id: &str, branch: &str, worktree: &str) -> Result<bool, String> {
+    let n = conn
+        .execute(
+            &format!(
+                "UPDATE queue_items SET state = 'working', worker_pane = ?2, worker_session_id = ?3, branch = ?4, worktree = ?5,
+                    error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'queued'"
+            ),
+            params![id, pane, session_id, branch, worktree],
+        )
+        .map_err(err)?;
+    Ok(n > 0)
+}
+
+/// Takes a working item off its worker: back to `queued` (its pane is gone) or `hold` (the user ended it), in the
+/// same place. The worker's session id stays, so its page still opens.
+pub fn stop_work(conn: &Connection, id: i64, state: &str) -> Result<(), String> {
+    conn.execute(
+        &format!("UPDATE queue_items SET state = ?2, worker_pane = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'working'"),
+        params![id, state],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// A queued item whose worker could not start.
+pub fn fail_work(conn: &Connection, id: i64, error: &str) -> Result<(), String> {
+    conn.execute(&format!("UPDATE queue_items SET state = 'failed', error = ?2, updated_at = {NOW} WHERE id = ?1 AND state = 'queued'"), params![id, error])
+        .map(|_| ())
+        .map_err(err)
 }
 
 /// Moves an item before `before` (an item of the same project), or to the bottom when None, and sets when it runs.

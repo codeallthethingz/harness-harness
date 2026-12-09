@@ -685,6 +685,22 @@ pub fn start(folder: &str, l: &Launch) -> Result<String, String> {
     Err(format!("tmux sessions {base} to {base}-99 all exist already."))
 }
 
+/// Starts a queue worker (queue.rs): `command` in a new detached session `name` in `folder`, on `account`, and
+/// returns its pane id. Unlike an Orchestrator's, no shell is left in the pane, so it closes when `claude` ends.
+pub fn start_worker(name: &str, folder: &str, account: &str, token: Option<&str>, command: &str) -> Result<String, String> {
+    tmux_ok(&["new-session", "-d", "-s", name, "-c", folder])?;
+    let target = format!("={name}:");
+    let shell = default_shell();
+    let run = || -> Result<String, String> {
+        // The pane's shell started before the environment was set, so it is started again, running the command.
+        set_account(name, account, token)?;
+        tmux_ok(&["respawn-pane", "-k", "-t", &target, &shell, "-l", "-i", "-c", command])?;
+        let out = tmux(&["display-message", "-p", "-t", &target, "#{pane_id}"])?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|p| out.status.success() && p.starts_with('%')).ok_or_else(|| "The worker ended as it started.".to_string())
+    };
+    run().inspect_err(|_| kill(name))
+}
+
 /// The assistant's tmux session (see `assistant`); never given to an Orchestrator.
 pub const ASSISTANT: &str = "harness-assistant";
 /// The session option holding the app start (`tools::Tools::start`) the assistant's Claude was started under.

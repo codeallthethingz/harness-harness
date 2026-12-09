@@ -2,9 +2,16 @@
 //! `claude -p` run in the project's main folder that reads a little of the code and returns the brief as structured
 //! output. Its opening (system prompt, tools, schema) is the same on every run so the prompt cache holds; all that
 //! varies goes in the message, on stdin.
+//!
+//! Queued items then start as workers (`watch`): one `claude` per item in a tmux session of its own, up to the
+//! "Agents at once" setting, taking projects in the order of the left-hand list (`to_start`). A worker reports by
+//! writing a file whose first line is `done`, `failed` or `brief wrong`; Harness reads it, closes the worker, and
+//! either removes the item (its pull request is open) or sends it back to the triager with the report.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -42,6 +49,26 @@ says when, follow it.
 
 When the message asks for changes to a brief, start from the current brief, change what the note asks and keep the \
 rest.";
+
+/// Every worker's instructions after the project's own; the same on every start, so the prompt cache holds.
+const WORKER_RULES: &str = "## Your job
+You are a worker: you do one item of a project's work queue, alone, with nobody watching. Your message gives the \
+brief, the branch and working tree to use, and the file to write your report to.
+
+- Create the branch and working tree first, from the up-to-date default branch of the main checkout you were \
+started in: `git fetch origin`, then `git worktree add -b <branch> <working tree> origin/<default branch>`. Make \
+the parent folders as needed. Work only in the working tree; never change the main checkout.
+- Install the dependencies there (for example `npm ci`) before running checks.
+- Do what the brief says, check it works, commit, push the branch and open a pull request with `gh`. Title it as a \
+Conventional Commit (`feat: …`, `fix: …`). Do not merge it.
+- Do not start sub-agents, teammates or Remote Control. Do not ask questions: there is nobody to answer. Decide, \
+and say what you decided in the pull request.
+- Last of all, write your report to the report file, then stop. Its first line is one of these words alone:
+  - `done`: the pull request is open. The rest of the report gives its number and what was checked.
+  - `brief wrong`: the brief cannot be done as written (wrong files, wrong cause, a missing step). The rest says \
+what is wrong and what you found, for whoever rewrites it.
+  - `failed`: you could not finish for another reason. The rest says why and how far you got.
+- Write the report file once, as your last step: Harness closes you as soon as it appears.";
 
 /// The project's main folder, where its triagers start: its first folder, else its own folder under the home folder.
 fn main_folder(app: &AppHandle, project: &db::Project) -> Result<String, String> {
@@ -192,6 +219,7 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
         if let Err(e) = result {
             let _ = with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, &triager_session_id, &e));
         }
+        nudge();
     });
     Ok(())
 }
@@ -286,9 +314,268 @@ fn finish(app: &AppHandle, id: i64, triager_session_id: &str, stdout: &[u8], std
     kept.map(|_| ())
 }
 
+/// The "Agents at once" setting: how many workers run at the same time, across all projects.
+pub const AGENTS_AT_ONCE: &str = "agents_at_once";
+
+/// The setting's value; until the user sets it, one worker per 4 GB of installed memory, at least one.
+pub fn agents_at_once(c: &rusqlite::Connection) -> Result<usize, String> {
+    if let Some(n) = db::get_setting(c, AGENTS_AT_ONCE)?.and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0) {
+        return Ok(n);
+    }
+    let out = Command::new("sysctl").args(["-n", "hw.memsize"]).output().map_err(|e| e.to_string())?;
+    let bytes: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0);
+    Ok(((bytes >> 30) / 4).max(1) as usize)
+}
+
+/// Items that count as waiting: Triaging, or Queued for now. On hold, failed and tonight items do not.
+fn waiting(i: &QueueItem) -> bool {
+    i.state == "triaging" || (i.state == "queued" && i.when == "now")
+}
+
+/// Which queued items start now, given every item (each project's in queue order), the projects in the order of the
+/// left-hand list, and the limit on workers. Only the first project with waiting items starts any: spare places do
+/// not pass to a lower project. Within it, items start top to bottom, skipping one that touches the same files as a
+/// running or starting item. Also returns that first project and its count of waiting items.
+pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize) -> (Vec<i64>, Option<(String, usize)>) {
+    let mut busy: Vec<&QueueItem> = items.iter().filter(|i| i.state == "working").collect();
+    let Some(first) = projects.iter().find(|p| items.iter().any(|i| &i.project_id == *p && waiting(i))) else {
+        return (Vec::new(), None);
+    };
+    let count = items.iter().filter(|i| &i.project_id == first && waiting(i)).count();
+    let mut start = Vec::new();
+    for i in items.iter().filter(|i| &i.project_id == first && i.state == "queued" && i.when == "now") {
+        if busy.len() >= limit {
+            break;
+        }
+        if !busy.iter().any(|b| b.overlaps.contains(&i.id) || i.overlaps.contains(&b.id)) {
+            start.push(i.id);
+            busy.push(i);
+        }
+    }
+    (start, Some((first.clone(), count)))
+}
+
+/// For project `project`'s column: the project ahead of it whose queue must empty first, with its count of waiting
+/// items, when nothing of this project runs and it has items waiting to start.
+pub fn ahead(app: &AppHandle, project: &str) -> Result<Option<(String, usize)>, String> {
+    let db = app.state::<Db>();
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let items = with_db(&db, db::all_queue_items)?;
+    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let mine = |i: &&QueueItem| i.project_id == project;
+    if items.iter().filter(mine).any(|i| i.state == "working") || !items.iter().filter(mine).any(|i| i.state == "queued" && i.when == "now") {
+        return Ok(None);
+    }
+    Ok(match to_start(&ids, &items, usize::MAX).1 {
+        Some((id, n)) if id != project => projects.into_iter().find(|p| p.id == id).map(|p| (p.name, n)),
+        _ => None,
+    })
+}
+
+/// Wakes `watch` at once rather than at its next tick.
+static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Asks `watch` to look at the queues now: an item was queued, a worker ended, the setting changed.
+pub fn nudge() {
+    *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    WAKE.1.notify_one();
+}
+
+/// Looks at every queue when Harness starts, when nudged, and every few seconds, which also catches a reordered
+/// project list and a worker's pane closing: reads workers' reports, then starts what `to_start` says.
+pub fn watch(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        if let Err(e) = step(&app) {
+            eprintln!("queue: {e}");
+        }
+        let woken = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut woken = WAKE.1.wait_timeout_while(woken, Duration::from_secs(5), |w| !*w).map(|(w, _)| w).unwrap_or_else(|e| e.into_inner().0);
+        *woken = false;
+    });
+}
+
+fn step(app: &AppHandle) -> Result<(), String> {
+    // Without tmux's list, every worker would look gone.
+    let Some(live) = sessions::live_panes() else { return Ok(()) };
+    let db = app.state::<Db>();
+    for item in with_db(&db, db::all_queue_items)?.iter().filter(|i| i.state == "working") {
+        check_worker(app, item, &live)?;
+    }
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let items = with_db(&db, db::all_queue_items)?;
+    let limit = with_db(&db, agents_at_once)?;
+    for id in to_start(&ids, &items, limit).0 {
+        if let Err(e) = start_worker(app, &projects, id) {
+            // shortcut: a worker that cannot start fails the item, whose Retry runs the triager again; retry the
+            // start alone if starts fail for reasons a new brief does not fix.
+            with_db(&db, |c| db::fail_work(c, id, &format!("The worker could not start: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn report_path(app: &AppHandle, id: i64) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("queue-reports").join(format!("{id}.md")))
+}
+
+/// Acts on a working item's report: `done` removes the item, anything else sends it back to the triager with the
+/// report, and the worker is closed. With no report, an item whose pane is gone goes back to Queued.
+fn check_worker(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let pane = item.worker_pane.clone().unwrap_or_default();
+    let path = report_path(app, item.id)?;
+    let Ok(report) = std::fs::read_to_string(&path) else {
+        if !live.contains(&pane) {
+            with_db(&db, |c| db::stop_work(c, item.id, "queued"))?;
+        }
+        return Ok(());
+    };
+    let _ = tmux::kill_pane(&pane);
+    let _ = std::fs::remove_file(&path);
+    if report.lines().next().is_some_and(|l| l.trim() == "done") {
+        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        remove_brief(app, item.id);
+        return Ok(());
+    }
+    let note = format!("A worker tried this brief and stopped without finishing. Rewrite the brief using its report:\n\n{}", report.trim());
+    let session = uuid::Uuid::new_v4().to_string();
+    with_db(&db, |c| {
+        db::stop_work(c, item.id, "queued")?;
+        db::start_triage(c, item.id, &session, Some(&note))
+    })?;
+    crate::start_triager(app, item.id, &session)
+}
+
+/// Starts a worker for a queued item: `claude` with the item's persona and model, in the project's main folder, in a
+/// tmux session of its own on the project's account. Its fixed instructions go in a file passed as the system prompt;
+/// what varies (the working tree, the item and its brief) is its first message.
+fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let item = with_db(&db, |c| db::queue_item(c, id))?;
+    let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This item's project no longer exists.")?;
+    let folder = main_folder(app, project)?;
+    let data = data_dir(app)?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+    let token = accounts::token_for(&account)?;
+
+    let title = item.description.as_deref().unwrap_or(&item.text);
+    let mut branch = format!("q{id}-{}", tmux::slug(title));
+    branch.truncate(branch.char_indices().nth(48).map_or(branch.len(), |(i, _)| i));
+    let branch = branch.trim_end_matches('-').to_string();
+    let repo = std::path::Path::new(&folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let worktree = home(app)?.join("harness-harness/worktrees").join(&repo).join(&branch).to_string_lossy().into_owned();
+    let report = report_path(app, id)?;
+    std::fs::create_dir_all(report.parent().unwrap_or(&data)).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&report);
+
+    let rules = format!("{}\n\n{WORKER_RULES}\n", crate::worker_rules(app, project)?.trim_end());
+    let rules = tmux::write_rules(&data, &format!("worker-rules-{}.md", project.id), &rules)?.ok_or("The worker has no rules.")?;
+    let mut prompt = format!(
+        "Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n\nThe item, in the user's words:\n\n{}\n",
+        report.display(),
+        item.text.trim()
+    );
+    if !item.images.is_empty() {
+        prompt.push_str("\nImages that come with it; Read each one:\n");
+        item.images.iter().for_each(|i| prompt.push_str(&format!("- {i}\n")));
+    }
+    prompt.push_str(&format!(
+        "\nThe brief:\n\nDescription: {}\nSize: {}\n\n{}\n",
+        item.description.as_deref().unwrap_or_default(),
+        item.size.as_deref().unwrap_or_default(),
+        brief(app, id).trim()
+    ));
+    let prompts = data.join("queue-prompts");
+    std::fs::create_dir_all(&prompts).map_err(|e| e.to_string())?;
+    let prompt_file = prompts.join(format!("{id}.md"));
+    std::fs::write(&prompt_file, prompt).map_err(|e| e.to_string())?;
+
+    let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let agents = data.join(crate::AGENTS_FILE);
+    let mut command = format!(
+        "exec claude --session-id {session_id} --agents \"$(cat {})\" --settings {} --append-system-prompt-file {}",
+        q(&agents),
+        tmux::shell_quote(&crate::usage::settings(&data.join("usage"))?),
+        q(&rules),
+    );
+    let persona = item.persona.as_deref().filter(|p| !p.is_empty());
+    if let Some(p) = persona.filter(|p| with_db(&db, personas::load).is_ok_and(|s| s.personas.iter().any(|x| x.name == *p))) {
+        command += &format!(" --agent {}", tmux::shell_quote(p));
+    }
+    if let Some(m) = item.model.as_deref().filter(|m| tmux::MODELS.contains(m)) {
+        command += &format!(" --model {m}");
+    }
+    // The prompt file is removed once read.
+    command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
+
+    let pane = tmux::start_worker(&format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command)?;
+    if !with_db(&db, |c| db::start_work(c, id, &pane, &session_id, &branch, &worktree))? {
+        // The item left the queue (deleted, put on hold) while its worker started.
+        let _ = tmux::kill_pane(&pane);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::model_unavailable;
+    use super::{model_unavailable, to_start};
+    use crate::db::QueueItem;
+
+    fn item(id: i64, project: &str, state: &str, when: &str, overlaps: &[i64]) -> QueueItem {
+        QueueItem {
+            id,
+            project_id: project.into(),
+            position: id,
+            state: state.into(),
+            text: String::new(),
+            images: vec![],
+            description: None,
+            persona: None,
+            model: None,
+            model_reason: None,
+            size: None,
+            when: when.into(),
+            overlaps: overlaps.to_vec(),
+            note: None,
+            triager_session_id: None,
+            error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            worker_pane: None,
+            worker_session_id: None,
+            branch: None,
+            worktree: None,
+            step: None,
+        }
+    }
+
+    #[test]
+    fn starts_only_the_first_waiting_project_top_to_bottom() {
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let items = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
+        // Spare places do not pass down to b.
+        assert_eq!(to_start(&projects, &items, 5), (vec![1, 2], Some(("a".into(), 2))));
+        assert_eq!(to_start(&projects, &items, 1), (vec![1], Some(("a".into(), 2))));
+    }
+
+    #[test]
+    fn running_workers_take_places_and_block_overlapping_items() {
+        let projects = vec!["a".to_string()];
+        let items = vec![item(1, "a", "working", "now", &[]), item(2, "a", "queued", "now", &[1]), item(3, "a", "queued", "now", &[]), item(4, "a", "queued", "now", &[3])];
+        assert_eq!(to_start(&projects, &items, 3).0, vec![3]);
+        assert_eq!(to_start(&projects, &items, 1).0, Vec::<i64>::new());
+    }
+
+    #[test]
+    fn a_triaging_item_holds_lower_projects_but_hold_and_tonight_do_not() {
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let triaging = vec![item(1, "a", "triaging", "now", &[]), item(2, "b", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &triaging, 4), (vec![], Some(("a".into(), 1))));
+        let idle = vec![item(1, "a", "hold", "now", &[]), item(3, "a", "queued", "tonight", &[]), item(4, "a", "failed", "now", &[]), item(2, "b", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &idle, 4), (vec![2], Some(("b".into(), 1))));
+    }
 
     #[test]
     fn moves_on_only_when_the_model_cannot_be_used() {
