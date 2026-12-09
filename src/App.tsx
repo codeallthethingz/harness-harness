@@ -2953,7 +2953,7 @@ function SessionPanel({
                         const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
                         return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
                       })()}
-                      {ready(p) ? <Dot kind="ready" /> : unread.has(unreadKey.pr(p.cwd, p.number)) && <Dot kind="unread" />}
+                      {ready(p) && <Dot kind="ready" />}{unread.has(unreadKey.pr(p.cwd, p.number)) && <Dot kind="unread" />}
                       {p.reviewer && <ReviewIcon />}
                       {commentedOn(p) && <CommentIcon />}
                     </button>
@@ -3023,7 +3023,7 @@ function SessionPanel({
               <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
-                  dot={a.asking && !a.closed ? <Dot kind="asking" /> : unread.has(unreadKey.agent(rowKey, a.name)) && <Dot kind="unread" />}
+                  dot={<>{a.asking && !a.closed && <Dot kind="asking" />}{unread.has(unreadKey.agent(rowKey, a.name)) && <Dot kind="unread" />}</>}
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => {
                     onView({ session: rowKey, agent: a.name });
@@ -7074,7 +7074,7 @@ function ProjectRow({
                     fable={!!s?.fable}
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
-                    dot={s?.asking ? <Dot kind="asking" /> : unread.has(unreadKey.session(r.key)) && <Dot kind="unread" />}
+                    dot={<>{s?.asking && <Dot kind="asking" />}{unread.has(unreadKey.session(r.key)) && <Dot kind="unread" />}</>}
                     selected={selected}
                     expanded={s ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
