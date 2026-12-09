@@ -140,7 +140,8 @@ checks and push. Open no new pull request; report `done` with #{number}.\n"
     )
 }
 
-/// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there:
+/// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there (a
+/// `change` goes through triage there first, which holds back the items below it: see `to_start`):
 /// `kind` is `merged` (clean up and release), `checks` (fix its failed checks, `note` naming them) or `change` (make the
 /// change `note` asks for); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
 /// project's, when an item for the same pull request and event exists, or, for checks, when any item has the pull
@@ -164,6 +165,9 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
         }
         _ => return Err(format!("No item is added for {kind}.")),
     };
+    // A change is follow-up work in the user's words, so a triager briefs it, starting from `change_brief`; merged and
+    // checks items follow Harness's own fixed steps and are queued as written.
+    let triager = (kind == "change").then(|| uuid::Uuid::new_v4().to_string());
     let id = with_db(&db, |c| {
         let items = db::queue_items(c, &project.id)?;
         let same_pr = |i: &&QueueItem| i.pr_number == Some(number) && i.pr_folder.as_deref() == Some(folder);
@@ -174,14 +178,28 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             return Ok(None);
         }
         let at = front_position(&items.iter().map(|i| (i.position, i.kind.is_some())).collect::<Vec<_>>());
-        let item = db::NewFinishing { project: &project.id, position: at, kind, text: &text, model, branch: (kind != "merged").then_some(branch), worktree: worktree.as_deref(), number, folder };
+        let item = db::NewFinishing {
+            project: &project.id,
+            position: at,
+            kind,
+            text: &text,
+            model,
+            branch: (kind != "merged").then_some(branch),
+            worktree: worktree.as_deref(),
+            number,
+            folder,
+            triager: triager.as_deref(),
+        };
         db::add_finishing_item(c, &item).map(Some)
     })?;
     if let Some(id) = id {
         let dir = brief_dir(app)?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save the brief: {e}"))?;
         std::fs::write(brief_path(app, id)?, md).map_err(|e| format!("Could not save the brief: {e}"))?;
-        nudge();
+        match &triager {
+            Some(session) => crate::start_triager(app, id, session)?,
+            None => nudge(),
+        }
     }
     Ok(())
 }
@@ -393,6 +411,12 @@ report:\n\n{}\n\n{}",
         ));
     } else if let Some(note) = &item.note {
         m.push_str(&format!("\nThe user asked for changes to the brief:\n\n{}\n\n{}", note.trim(), current()));
+    } else if item.kind.is_some() {
+        m.push_str(&format!(
+            "\nThis is follow-up work on a pull request that is already open. Harness wrote a first brief for it; keep its \
+steps on the branch and the pull request, and fill in the rest:\n\n{}",
+            current()
+        ));
     }
     m
 }
@@ -534,7 +558,8 @@ fn night_runs(app: &AppHandle, projects: &[db::Project], items: &[QueueItem]) ->
 /// Which queued items start now, given every item (each project's in queue order), the projects in the order of the
 /// left-hand list, and the limit on workers. Only the first project with waiting items starts any: spare places do
 /// not pass to a lower project. Within it, items start top to bottom, skipping one that touches the same files as a
-/// running or starting item. Also returns that first project and its count of waiting items.
+/// running or starting item, and stopping at an item still in triage. Also returns that first project and its count
+/// of waiting items.
 /// `tonight` lists the projects whose night run is on, where tonight items count as queued for now.
 /// shortcut: workers kept while their checks run (`checks`) take no place, so more panes than the limit may be open;
 /// count them if memory runs short.
@@ -545,7 +570,8 @@ pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize, tonight:
     };
     let count = items.iter().filter(|i| &i.project_id == first && waiting(i, tonight)).count();
     let mut start = Vec::new();
-    for i in items.iter().filter(|i| &i.project_id == first && runs_now(i, tonight)) {
+    // An item still in triage stops the items below it, so a follow-up put at the top is the next to start.
+    for i in items.iter().filter(|i| &i.project_id == first).take_while(|i| i.state != "triaging").filter(|i| runs_now(i, tonight)) {
         if busy.len() >= limit {
             break;
         }
@@ -1026,6 +1052,18 @@ mod tests {
         assert_eq!(to_start(&projects, &triaging, 4, &[]), (vec![], Some(("a".into(), 1))));
         let idle = vec![item(1, "a", "hold", "now", &[]), item(3, "a", "queued", "tonight", &[]), item(4, "a", "failed", "now", &[]), item(2, "b", "queued", "now", &[])];
         assert_eq!(to_start(&projects, &idle, 4, &[]), (vec![2], Some(("b".into(), 1))));
+    }
+
+    #[test]
+    fn an_untriaged_item_stops_the_items_below_it_and_lower_projects() {
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let untriaged = vec![item(1, "a", "triaging", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &untriaged, 4, &[]), (vec![], Some(("a".into(), 2))));
+        let triaged = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &triaged, 1, &[]).0, vec![1]);
+        // Items above it still start.
+        let below = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "triaging", "now", &[]), item(3, "a", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &below, 4, &[]).0, vec![1]);
     }
 
     #[test]
