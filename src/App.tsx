@@ -5462,7 +5462,7 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
     .filter(Boolean)
     .join(", ")}`;
 
-const queueLabel = (n: number) => `${n} ${n === 1 ? "item waits" : "items wait"} in the queue`;
+const queueLabel = (n: number) => `${n} ${n === 1 ? "item is" : "items are"} in the queue`;
 
 // An item of a project's queue (queue.rs): the user's text and images, and the brief its triager wrote.
 type QueueItem = {

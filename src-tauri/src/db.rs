@@ -29,7 +29,7 @@ pub struct Project {
     pub production: bool,
     /// Its estimated percent of its account's five-hour and weekly limits (see `usage::shares`); set by `list_projects` only.
     pub usage: Option<[f64; 2]>,
-    /// Its queue items still triaging or waiting to be worked on now; tonight's are left out.
+    /// Its queue items in every section (working, Next and Tonight): the rows `queue_items` returns.
     pub queue: usize,
 }
 
@@ -877,7 +877,7 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
     };
     project.production = get_setting(conn, &production_key(&project.id))?.as_deref() == Some("1");
     project.queue = conn
-        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state IN ('triaging', 'queued') AND run_when != 'tonight'", [&project.id], |r| r.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state <> 'talking'", [&project.id], |r| r.get::<_, i64>(0))
         .map_err(err)? as usize;
     Ok(project)
 }
