@@ -332,6 +332,15 @@ pub fn secrets_rules() -> String {
     )
 }
 
+/// What to type into a running Orchestrator whose rules changed since it started: Claude Code reads its rules file
+/// only at start. None when `had`, the rules it started with, are `now`'s.
+pub fn rules_update(had: &str, now: &str) -> Option<String> {
+    let now = now.trim();
+    (had.trim() != now).then(|| {
+        format!("Harness updated the rules you were started with. They now read as follows and replace the earlier ones in full; follow these from now on:\n\n{now}")
+    })
+}
+
 /// Writes `rules` to `file` in `dir`, replacing it, and returns its path; None when `rules` is
 /// empty, so no file is passed to Claude Code.
 pub fn write_rules(dir: &Path, file: &str, rules: &str) -> Result<Option<PathBuf>, String> {
@@ -684,4 +693,21 @@ pub fn assistant(folder: &str, start: &str, command: &str) -> Result<(), String>
     };
     tmux_ok(&["send-keys", "-t", &orchestrator_pane(ASSISTANT)?, &command, "Enter"])?;
     tmux_ok(&["set-option", "-t", &target, ASSISTANT_START, start])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_update_sends_the_new_rules_only_when_they_changed() {
+        assert_eq!(rules_update("## A\nold\n", "## A\nold\n"), None);
+        // The file ends in a newline; the text built now may not.
+        assert_eq!(rules_update("## A\nold\n", "## A\nold"), None);
+        let message = rules_update("## A\nold\n", "## A\nold\n\n## Secrets\nnew\n").expect("no message for changed rules");
+        assert!(message.starts_with("Harness updated the rules you were started with."), "{message}");
+        assert!(message.ends_with("## A\nold\n\n## Secrets\nnew"), "{message}");
+        // An Orchestrator started with no rules file gets the whole text too.
+        assert!(rules_update("", "## Secrets\nnew").is_some());
+    }
 }
