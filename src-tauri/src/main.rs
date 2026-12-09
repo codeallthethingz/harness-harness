@@ -824,7 +824,7 @@ fn last_hit(usage: &Path) -> Option<std::time::SystemTime> {
         .max()
 }
 
-/// Names of the session panel's collapsed groups; None when never saved.
+/// Names of the session panel's collapsed groups, shared by the Mac's window and the phone; None when never saved.
 #[tauri::command]
 fn get_collapsed_groups(db: State<Db>) -> Result<Option<Vec<String>>, String> {
     let saved = with_db(&db, |c| db::get_setting(c, "collapsed_groups"))?;
@@ -839,10 +839,10 @@ fn save_collapsed_groups(db: State<Db>, groups: Vec<String>) -> Result<(), Strin
     with_db(&db, |c| db::set_setting(c, "collapsed_groups", &value))
 }
 
-/// Each project takes up to 9 entries (see seedCollapsed in App.tsx), so the cap allows about 100 projects.
+/// No count limit: each project adds up to 9 entries (see seedCollapsed in App.tsx), and a cap made saves fail.
 fn check_collapsed_groups(groups: &[String]) -> Result<(), String> {
-    if groups.len() > 1000 || groups.iter().any(|g| g.is_empty() || g.len() > 100) {
-        return Err("At most 1000 group names of 1 to 100 bytes each.".into());
+    if groups.iter().any(|g| g.is_empty() || g.len() > 100) {
+        return Err("Each group name must be 1 to 100 bytes.".into());
     }
     Ok(())
 }
@@ -1744,16 +1744,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collapsed_groups_fit_many_projects() {
+    fn collapsed_groups_have_no_count_limit() {
         // The panel stores `<project id>/` plus `<project id>/<group>` for each of its 8 groups, and "/".
         let groups = ["", "Orchestrator", "Pull requests", "Sub-agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
         let mut all = vec!["/".to_string()];
-        for p in 0..50 {
+        for p in 0..200 {
             let id = format!("{p:08}-0000-0000-0000-000000000000");
             all.extend(groups.iter().map(|g| format!("{id}/{g}")));
         }
         assert_eq!(check_collapsed_groups(&all), Ok(()));
+        assert!(all.len() > 1000);
         assert!(check_collapsed_groups(&["".to_string()]).is_err());
+        assert!(check_collapsed_groups(&["x".repeat(101)]).is_err());
     }
 
     #[test]
