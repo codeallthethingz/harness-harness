@@ -363,7 +363,10 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Resu
     if !safe_name(session_id) || !transcript.split('/').all(safe_name) {
         return Err("Not a transcript name.".into());
     }
-    let dir = project_dir(claude, session_id).ok_or("The session's transcripts were not found.")?;
+    let Some(dir) = project_dir(claude, session_id) else {
+        // A queue worker's conversation, started with `--session-id`, has no file until Claude Code writes its first message.
+        return if transcript == session_id { Ok(Vec::new()) } else { Err("The session's transcripts were not found.".into()) };
+    };
     let path = dir.join(format!("{transcript}.jsonl"));
     let lines = read_tail(&path).ok_or("The transcript could not be read.")?;
     // A sub-agent's own file is all sidechain; in a teammate's, sidechain lines are someone else's.
@@ -1135,6 +1138,18 @@ mod tests {
         let home = std::env::var("HOME").unwrap();
         let found: Vec<_> = worktree_paths("cd ~/h/worktrees/a && ls /x/worktrees/b").collect();
         assert_eq!(found, ["/x/worktrees/b".to_string(), format!("{home}/h/worktrees/a")]);
+    }
+
+    #[test]
+    fn a_conversation_not_yet_written_has_an_empty_log() {
+        let claude = std::env::temp_dir().join(format!("harness-log-{}", std::process::id()));
+        std::fs::create_dir_all(claude.join("projects/-x")).unwrap();
+        let id = "794235d1-a93c-4c81-a603-a59a6a9703b4";
+        // A worker started with `--session-id` before Claude Code writes its first line.
+        assert!(transcript_log(&claude, id, id).unwrap().is_empty());
+        // A sub-agent of a session that cannot be found is still an error.
+        assert!(transcript_log(&claude, id, "other").is_err());
+        std::fs::remove_dir_all(&claude).unwrap();
     }
 
     #[test]
