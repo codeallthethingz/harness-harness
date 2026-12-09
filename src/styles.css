@@ -2238,7 +2238,7 @@ li.muted,
 /* The selected project's queue, right of the main area. Each item has a strip on its left in its state's colour,
    and its state in words: Triaging grey, Queued blue, Changing amber, Triage failed red. */
 .queue {
-  width: 600px;
+  width: 500px;
   flex: none;
   display: flex;
   flex-direction: column;
