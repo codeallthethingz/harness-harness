@@ -150,6 +150,7 @@ const REMOTE: &[&str] = &[
     "send_to_pane",
     "read_attachment",
     "pane_prompting",
+    "pane_dialog",
     "end_teammate",
     "app_version",
     // Not push_phones or remove_push_phone: the list of phones is managed at the Mac.
