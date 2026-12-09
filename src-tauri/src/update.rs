@@ -47,8 +47,9 @@ pub enum State {
     /// Newer than the running version, not downloaded. `notes` lists what is new since the running version, newest
     /// first; `failed` is why the last click could not finish.
     Available { version: String, notes: Vec<Notes>, failed: Option<String> },
-    /// Downloading and installing, after a click on the upgrade button.
-    Updating { version: String },
+    /// Downloading and installing, after a click on the upgrade button. `downloaded` of `size` bytes; `size` is None
+    /// when GitHub does not list it.
+    Updating { version: String, downloaded: u64, size: Option<u64> },
     /// Installed; quitting to open it.
     Restarting { version: String },
     Dev,
@@ -150,7 +151,7 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
                 _ => Err("No newer version was found.".into()),
             };
         };
-        let updating = State::Updating { version: version.clone() };
+        let updating = State::Updating { version: version.clone(), downloaded: 0, size: None };
         std::mem::replace(&mut *state, updating)
     };
     match update(app) {
@@ -167,6 +168,16 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
             Err(reason)
         }
     }
+}
+
+/// Quits and opens Harness again, through the same exit as an update, so the tmux sessions keep running. Not while an
+/// update is under way: that one restarts by itself.
+pub fn restart(app: &AppHandle) -> Result<(), String> {
+    if matches!(*lock(app), State::Updating { .. } | State::Restarting { .. }) {
+        return Err("Harness is updating and restarts by itself when it is done.".into());
+    }
+    app.request_restart();
+    Ok(())
 }
 
 /// Called by the Exit hook: waits for a swap under way and keeps any other from starting.
@@ -225,7 +236,23 @@ fn update(app: &AppHandle) -> Result<String, String> {
     let mut scratch = Scratch::new()?;
     let dmg = scratch.dir.join("Harness.dmg");
     let dmg_arg = dmg.to_str().ok_or("The temporary folder's name is not text.")?;
-    curl(&["--max-time", "600", "--max-filesize", MAX_DMG, "--output", dmg_arg, url])?;
+    let size = asset["size"].as_u64();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // The download's size on disk, for the upgrade button's fill.
+        s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let got = std::fs::metadata(&dmg).map_or(0, |m| m.len());
+                if let State::Updating { downloaded, size: total, .. } = &mut *lock(app) {
+                    (*downloaded, *total) = (got, size);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        let result = curl(&["--max-time", "600", "--max-filesize", MAX_DMG, "--output", dmg_arg, url]);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        result
+    })?;
     // shortcut: a release without a listed checksum is installed unchecked; GitHub lists one for every asset uploaded
     // since mid-2025, so make it required if that ever changes.
     if let Some(digest) = asset["digest"].as_str() {
