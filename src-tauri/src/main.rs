@@ -1773,6 +1773,10 @@ fn main() {
                 }
             }
             let _ = setup::install_skill();
+            // Best effort: without it a session given a new working tree stops on Claude Code's folder trust dialog.
+            if let Err(e) = home(app.handle()).and_then(|h| tmux::trust_worktrees(&h)) {
+                eprintln!("Could not mark the working trees folder as trusted: {e}");
+            }
             // Best effort, like the skill: the Orchestrator then starts with the personas last written.
             if let (Ok(dir), Ok(s)) = (data_dir(app.handle()), personas::sync(&conn)) {
                 let _ = std::fs::write(dir.join(AGENTS_FILE), personas::agents_json(&s.personas));
