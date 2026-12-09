@@ -2338,15 +2338,16 @@ li.muted,
   border-left-color: var(--muted);
 }
 
-/* Newly briefed: no worker takes it for its first 30 seconds. */
-.queue-item.delayed {
-  border-left-color: var(--muted);
-}
-
-/* Selected: no worker takes it until a click elsewhere. */
+/* Newly briefed (no worker takes it for its first 30 seconds) or selected (no worker takes it until a click elsewhere): paused. */
+.queue-item.delayed,
 .queue-item.held {
   border-left-color: var(--warn);
   outline: 1px dashed var(--warn);
+}
+
+.queue-item.delayed .queue-state,
+.queue-item.held .queue-state {
+  color: var(--warn);
 }
 
 .queue-item.failed,
