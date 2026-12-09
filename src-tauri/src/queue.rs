@@ -607,6 +607,13 @@ pub fn agents_at_once(c: &rusqlite::Connection) -> Result<usize, String> {
     Ok(((bytes >> 30) / 4).max(1) as usize)
 }
 
+/// The setting that pauses the queue: while it is "1", no new worker starts; running ones carry on.
+pub const QUEUE_PAUSED: &str = "queue_paused";
+
+pub fn paused(c: &rusqlite::Connection) -> Result<bool, String> {
+    Ok(db::get_setting(c, QUEUE_PAUSED)?.as_deref() == Some("1"))
+}
+
 /// Whether a queued item may start: it is for now, or for tonight in a project whose night run has started.
 fn runs_now(i: &QueueItem, tonight: &[String]) -> bool {
     i.state == "queued" && (i.when == "now" || tonight.contains(&i.project_id))
@@ -786,6 +793,9 @@ fn step(app: &AppHandle) -> Result<(), String> {
         w.retain(|_, t| *t > now);
         w.clone()
     };
+    if with_db(&db, paused)? {
+        return Ok(());
+    }
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for id in to_start(&ids, &items, limit, &tonight, &|id| ready(id, &held, &waits, now)).0 {
         if let Err(e) = start_worker(app, &projects, id) {
