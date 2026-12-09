@@ -33,7 +33,9 @@ the item lists first; those reads do not count.
 
 The brief:
 - description: one line, under 80 characters, naming what the work does, like a title.
-- files: the files the work will change, as paths from the project's folder. Empty if you could not tell.
+- files: the files the work will change, as paths from the project's folder, each followed by the part of it that \
+changes in brackets: the functions, components or blocks of styles, like `src/App.tsx (QueueRow, blockers)`. Empty \
+if you could not tell.
 - approach: how to do it, in short markdown: what to change in each file, and how to check it works.
 - persona: the persona that should do the work, from the list below, or an empty string for none.
 - model: the model to run it on, strongest first: fable, opus, sonnet, haiku. Start from the persona's own model, \
@@ -49,7 +51,10 @@ to split).
 - category: bug (something that worked, or should work, does not) or feature (something new, or a change in how \
 something works) or chore (upkeep that is neither: clean up after a merge, resolve conflicts, bump dependencies, \
 roll a release).
-- overlaps: the numbers of the other items in the message that will change any of the same files.
+- overlaps: the numbers of the other items in the message that will change the same part of a file: the same \
+function, component or block of styles. Two items that change different parts of one file do not overlap. When \
+another item's part is not known, count it only if both descriptions name the same thing on screen or the same \
+behaviour.
 
 When the message asks for changes to a brief, start from the current brief, change what the note asks and keep the \
 rest.";
@@ -586,7 +591,7 @@ fn night() -> bool {
 /// Which queued items start now, given every item (each project's in queue order), the projects in the order of the
 /// left-hand list, and the limit on workers. Only the first project with waiting items starts any: spare places do
 /// not pass to a lower project. Within it, items go strictly in the user's order: only its top item may start, once it
-/// runs now, is `ready` (not held, nor newly briefed) and touches no file a running item does. Any item, whatever its
+/// runs now, is `ready` (not held, nor newly briefed) and changes no part of a file a running item does. Any item, whatever its
 /// state, stops every item below it until it leaves the queue. An overnight item takes no place in the order until it
 /// runs: when `night` is true and no other item is waiting or running in any project, the first overnight queued item
 /// (project order, then queue order) starts instead. Also returns that first project and its count of waiting items.
