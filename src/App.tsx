@@ -1786,14 +1786,6 @@ const AgentIcon = () => (
   </Icon>
 );
 
-const NoteIcon = () => (
-  <Icon>
-    <path d="M4.5 9V2.5l5-1V8" />
-    <circle cx="3.2" cy="9" r="1.3" />
-    <circle cx="8.2" cy="8" r="1.3" />
-  </Icon>
-);
-
 const QrIcon = () => (
   <Icon>
     <path d="M1.5 1.5h3v3h-3zM7.5 1.5h3v3h-3zM1.5 7.5h3v3h-3zM7.5 7.5h1M10 7.5v1M7.5 10h3" />

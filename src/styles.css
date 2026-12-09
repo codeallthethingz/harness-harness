@@ -2747,17 +2747,6 @@ li.muted,
     font-size: 20px;
   }
 
-  /* A saved draft: a badge at the top right, so it does not read as a fourth dot. */
-  .ask-dot {
-    position: absolute;
-    top: 8px;
-    right: 6px;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--accent);
-  }
-
   .menu [role="menuitem"] {
     text-align: left;
   }
