@@ -2295,6 +2295,17 @@ li.muted,
   border-left-color: var(--error);
 }
 
+.queue-item.working {
+  border-left-color: var(--ok);
+}
+
+.queue-ahead {
+  margin: 0;
+  padding: 6px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
 .queue-state {
   font-size: 11px;
   color: var(--accent);

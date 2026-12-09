@@ -2676,7 +2676,13 @@ function SessionPanel({
   onView,
   onPrs,
   unreadPlaces,
+  workers = [],
+  openWorker,
+  onWorker,
 }: {
+  workers?: QueueItem[];
+  openWorker?: number | null;
+  onWorker?: (id: number) => void;
   // Its project's id, for the groups' collapsed state.
   project: string;
   // The research agents with a reply not yet seen, for its Orchestrator.
@@ -2994,10 +3000,26 @@ function SessionPanel({
           icon={<AgentIcon />}
           fetches={sessionsFetches}
           busy={sessionsBusy}
-          count={agents.length}
+          count={agents.length + workers.length}
           alert={agents.some((a) => a.asking && !a.closed)}
         >
           <ul>
+            {/* Queue workers, from Harness's own record of each item's pane and transcript. */}
+            {workers.map((w) => (
+              <li key={`worker-${w.id}`} className="agent-row">
+                <AgentLine name={itemTitle(w)} working selected={openWorker === w.id} onSelect={() => onWorker?.(w.id)} />
+                {w.worker_pane && (
+                  <button
+                    className="remove"
+                    aria-label={`End the worker on ${itemTitle(w)}`}
+                    title="End this worker; its item goes on hold"
+                    onClick={() => invoke("end_teammate", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
+                  >
+                    <TrashIcon />
+                  </button>
+                )}
+              </li>
+            ))}
             {agents.map((a, i) => (
               <li key={i} className="agent-row">
                 <AgentLine
@@ -3773,6 +3795,8 @@ type Settings = {
   relevant_prs_only: boolean;
   folders_location: string;
   notify_mac: boolean;
+  // How many queue workers run at the same time, across all projects.
+  agents_at_once: number;
   // Saved at once by set_automatic, not with Save.
   automatic: boolean;
   default_rules: string;
@@ -3880,6 +3904,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           relevantPrsOnly: s.relevant_prs_only,
           foldersLocation: s.folders_location,
           notifyMac: s.notify_mac,
+          agentsAtOnce: s.agents_at_once,
           personas: s.personas.personas,
           personaGuide: s.personas.guide,
           newerPending: Object.keys(s.personas.newer),
@@ -3979,6 +4004,22 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             </div>
             <p id="folders-location-help" className="muted">
               Add context on your phone lists the folders inside this one.
+            </p>
+            <div className="settings-row">
+              <label className="folders-location">
+                Agents at once{" "}
+                <input
+                  type="number"
+                  min={1}
+                  aria-describedby="agents-at-once-help"
+                  disabled={!settings}
+                  value={settings?.agents_at_once ?? 1}
+                  onChange={(e) => settings && setSettings({ ...settings, agents_at_once: Math.max(1, Math.floor(Number(e.target.value)) || 1) })}
+                />
+              </label>
+            </div>
+            <p id="agents-at-once-help" className="muted">
+              How many queue items are worked on at the same time, across all projects. Each runs its own Claude Code.
             </p>
           </div>
           <div role="tabpanel" id={`${tabsId}-Accounts`} aria-labelledby={`${tabsId}-Accounts-tab`} hidden={tab !== "Accounts"}>
@@ -5921,8 +5962,9 @@ const unreadLabel = (n: number) => `Replies you have not seen in ${n} ${n === 1 
 type QueueItem = {
   id: number;
   project_id: string;
-  // "hold": the user is writing what to change; "failed": the triager stopped, `error` says why.
-  state: "triaging" | "queued" | "hold" | "failed";
+  // "hold": the user is writing what to change; "failed": the triager stopped, `error` says why;
+  // "working": a worker (its own Claude Code in tmux pane `worker_pane`) is doing the brief.
+  state: "triaging" | "queued" | "hold" | "failed" | "working";
   text: string;
   images: string[];
   description: string | null;
@@ -5938,9 +5980,13 @@ type QueueItem = {
   updated_at: string;
   // While triaging, what the triager is doing.
   step: string | null;
+  worker_pane: string | null;
+  worker_session_id: string | null;
+  branch: string | null;
+  worktree: string | null;
 };
 
-const QUEUE_LABEL: Record<QueueItem["state"], string> = { triaging: "Triaging", queued: "Queued", hold: "Changing", failed: "Triage failed" };
+const QUEUE_LABEL: Record<QueueItem["state"], string> = { triaging: "Triaging", queued: "Queued", hold: "Changing", failed: "Triage failed", working: "Working" };
 
 // What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
 const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "Images only";
@@ -6076,6 +6122,7 @@ function QueueColumn({
   personas,
   phone,
   open,
+  ahead,
   call,
   onNew,
   onOpen,
@@ -6087,6 +6134,7 @@ function QueueColumn({
   personas: Persona[] | null;
   phone: boolean;
   open: number | null;
+  ahead: [string, number] | null;
   call: QueueCall;
   onNew: () => void;
   onOpen: (id: number) => void;
@@ -6095,6 +6143,7 @@ function QueueColumn({
   const [dragged, setDragged] = useState<number | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const move = (id: number, before: number | null, when: string) => call("move_queue_item", { id, before, when });
+  const working = items.filter((i) => i.state === "working");
 
   // A drop on a row puts the item before it; a drop below a section's rows, at the section's bottom.
   const dropTarget = (key: string, before: number | null, when: string) => ({
@@ -6126,7 +6175,7 @@ function QueueColumn({
           setDragged(item.id);
         }}
         onDragEnd={() => (setDragged(null), setOver(null))}
-        {...dropTarget(`item-${item.id}`, item.id, item.when)}
+        {...(item.state !== "working" && dropTarget(`item-${item.id}`, item.id, item.when))}
       >
         <div className="queue-state">
           {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
@@ -6144,6 +6193,20 @@ function QueueColumn({
               <button onClick={() => onDelete(item)}>Delete</button>
             </div>
           </>
+        )}
+        {item.state === "working" && (
+          <div className="queue-meta">
+            <span className="queue-badges">
+              {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
+                <span key={t} className="queue-badge">
+                  {t}
+                </span>
+              ))}
+            </span>
+            <button className="queue-brief" onClick={() => onOpen(item.id)}>
+              Agent
+            </button>
+          </div>
         )}
         {(item.state === "queued" || item.state === "hold") && (
           <div className="queue-meta">
@@ -6168,7 +6231,7 @@ function QueueColumn({
   }
 
   function section(title: string, when: string) {
-    const list = items.filter((i) => i.when === when);
+    const list = items.filter((i) => i.when === when && i.state !== "working");
     return (
       <section className={over === when ? "queue-section drop" : "queue-section"} {...dropTarget(when, null, when)}>
         <h3>{title}</h3>
@@ -6183,6 +6246,11 @@ function QueueColumn({
         <h2>Queue</h2>
         <button onClick={onNew}>New item</button>
       </div>
+      {ahead && (
+        <p className="muted queue-ahead">
+          Waiting for {ahead[0]}: {plural(ahead[1], "item", "items")} ahead
+        </p>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}
@@ -6190,7 +6258,7 @@ function QueueColumn({
       )}
       <section className="queue-section">
         <h3>Working</h3>
-        <p className="muted queue-empty">Nothing is being worked on.</p>
+        {working.length ? <ol className="list">{working.map((i, n) => row(i, working, n))}</ol> : <p className="muted queue-empty">Nothing is being worked on.</p>}
       </section>
       {section("Next", "now")}
       <hr className="queue-divider" />
@@ -6335,9 +6403,16 @@ function ProjectRow({
   onView,
   onPrs,
   note,
+  workers,
+  openWorker,
+  onWorker,
 }: {
   view: View | null;
   onView: (v: View) => void;
+  // The selected project's queue items being worked on, listed under its Orchestrator's sub-agents.
+  workers?: QueueItem[];
+  openWorker?: number | null;
+  onWorker?: (id: number) => void;
   onPrs: (cwd: string, prs: PullRequest[]) => void;
   note: { message: string; error?: true } | null;
   project: Project;
@@ -6773,6 +6848,9 @@ function ProjectRow({
                     onView={onView}
                     onPrs={onPrs}
                     unreadPlaces={r.orchestrator ? project.unread_places : undefined}
+                    workers={r.orchestrator ? workers : undefined}
+                    openWorker={openWorker}
+                    onWorker={onWorker}
                   />
                 )}
               </li>
@@ -7060,6 +7138,8 @@ export default function App() {
   const [queueError, setQueueError] = useState<string | null>(null);
   const [queueReload, setQueueReload] = useState(0);
   const [briefId, setBriefId] = useState<number | null>(null);
+  // The project higher in the list whose queue must empty before this one's starts, and its item count.
+  const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
   const [newItemOpen, setNewItemOpen] = useState(false);
   const openNewItem = () => (setQueueError(null), setNewItemOpen(true));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
@@ -7071,9 +7151,9 @@ export default function App() {
     let timer: ReturnType<typeof setTimeout>;
     const load = () =>
       shown()
-        .then(() => poll<QueueItem[]>("list_queue", { project: selectedId }))
+        .then(() => Promise.all([poll<QueueItem[]>("list_queue", { project: selectedId }), poll<[string, number] | null>("queue_ahead", { project: selectedId })]))
         .then(
-          (q) => !stopped && (setQueue(q), setQueueListError(null)),
+          ([q, a]) => !stopped && (setQueue(q), setQueueAhead(a), setQueueListError(null)),
           (e) => !stopped && e !== UNREACHABLE && setQueueListError(`The queue could not be loaded: ${String(e)}`),
         )
         .then(() => void (!stopped && (timer = setTimeout(load, 2000))));
@@ -7652,6 +7732,16 @@ export default function App() {
   }
 
   function paneContent() {
+    // A working item shows its worker's page instead of its brief; an open brief switches when the worker starts.
+    if (briefItem?.state === "working" && briefItem.worker_session_id)
+      return (
+        <LogView
+          key={`worker-${briefItem.id}`}
+          sessionId={briefItem.worker_session_id}
+          transcript={briefItem.worker_session_id}
+          agent={{ name: itemTitle(briefItem), working: true, pane: briefItem.worker_pane, persona: briefItem.persona }}
+        />
+      );
     if (briefId !== null)
       return briefItem ? (
         <BriefView key={briefItem.id} item={briefItem} items={queueHere} error={queueError} call={queueCall} onDelete={() => (setQueueError(null), setDeleteItem(briefItem))} />
@@ -7793,6 +7883,12 @@ export default function App() {
               view={p.id === selectedId ? view : null}
               onPrs={onPrs}
               note={cloudNote?.id === p.id ? cloudNote : null}
+              workers={p.id === selectedId ? queueHere.filter((i) => i.state === "working") : undefined}
+              openWorker={briefId}
+              onWorker={(id) => {
+                setBriefId(id);
+                closeNav();
+              }}
               onView={(v) => {
                 setSelectedId(p.id);
                 setView(v);
@@ -8073,6 +8169,7 @@ export default function App() {
             personas={personas}
             phone={phoneLayout.matches}
             open={briefId}
+            ahead={queueAhead}
             call={queueCall}
             onNew={openNewItem}
             onOpen={(id) => {
