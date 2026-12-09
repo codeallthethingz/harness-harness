@@ -6013,6 +6013,7 @@ function QueueColumn({
     const blocked = item.state === "queued" ? blockers(item) : "";
     const state = (
       <div className="queue-state">
+        #{item.id}{" "}
         {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
         {item.state === "queued" && held !== item.id && item.wait ? `Paused for analysis for ${item.wait} s` : QUEUE_LABEL[item.state]}
         {item.state === "queued" && held === item.id && ": held while selected"}
