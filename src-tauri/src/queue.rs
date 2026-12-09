@@ -38,8 +38,10 @@ The brief:
 - persona: the persona that should do the work, from the list below, or an empty string for none.
 - model: the model to run it on, strongest first: fable, opus, sonnet, haiku. Start from the persona's own model, \
 then move it:
-  - Up toward fable when the cause is unknown, the work crosses the back end and the user interface (Rust and the \
-UI, say), it involves timing or tmux state, or an earlier attempt failed.
+  - Opus is the ceiling for ordinary coding work, including work whose cause is unknown, that crosses the back end \
+and the user interface (Rust and the UI, say), or that touches tmux.
+  - Up to fable only for a rare, very hard problem: an earlier attempt on opus failed, or the cause is still unknown \
+after investigation and involves timing or concurrency. Most queues should have no fable items.
   - Down toward sonnet or haiku when the exact file and change are known and nothing needs diagnosing.
 - model_reason: one line saying why that model.
 - size: paper cut (a line or two), small (one file or a short change), large (several files), x-large (big enough \
