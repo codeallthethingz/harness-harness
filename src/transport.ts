@@ -219,7 +219,7 @@ async function call<T>(cmd: string, args: Record<string, unknown> | Uint8Array<A
   const sent = { at: Date.now() };
   const { signal } = calls;
   waiting.add(sent);
-  if (cmd === "restart_to_update") updating = true;
+  if (cmd === "restart_to_update" || cmd === "restart_app") updating = true;
   try {
     const raw = args instanceof Uint8Array;
     const headers = { "Content-Type": raw ? "application/octet-stream" : "application/json" };
