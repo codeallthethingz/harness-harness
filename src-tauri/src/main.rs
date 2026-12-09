@@ -1460,6 +1460,31 @@ fn place_artifact(app: AppHandle, bounds: Option<[f64; 4]>) -> Result<(), String
 
 const ARTIFACT: &str = "artifact";
 
+// The `unstable` feature (for the artifact webview) makes every webview a child of tao's view, `TaoView`. A key the
+// page leaves unhandled, such as → at the end of a text box, goes up to `TaoView`, whose `keyDown:` runs
+// `interpretKeyEvents:`; AppKit then types the key's legacy character (→ is 0x1D) into the focused text box.
+// Nothing here uses tao's own key text, so `TaoView` skips that step. Call after the main window exists.
+#[cfg(target_os = "macos")]
+fn ignore_unhandled_keys() {
+    use std::ffi::{c_char, c_void};
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn class_addMethod(class: *mut c_void, sel: *const c_void, imp: *const c_void, types: *const c_char) -> bool;
+    }
+    extern "C" fn ignore(_this: *mut c_void, _cmd: *const c_void, _events: *mut c_void) {}
+    // SAFETY: `ignore` has the `v@:@` signature of `interpretKeyEvents:`; adding it overrides only the one NSResponder
+    // inherits, for `TaoView` alone.
+    unsafe {
+        let class = objc_getClass(c"TaoView".as_ptr());
+        if class.is_null() {
+            eprintln!("TaoView not found: → at the end of a text box may type a character");
+            return;
+        }
+        class_addMethod(class, sel_registerName(c"interpretKeyEvents:".as_ptr()), ignore as *const c_void, c"v@:@".as_ptr());
+    }
+}
+
 #[tauri::command]
 async fn markdown_files(app: AppHandle, cwd: String) -> Result<Vec<files::Entry>, String> {
     let home = home(&app)?;
@@ -1671,6 +1696,8 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            ignore_unhandled_keys();
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let conn = db::open(dir.join("harness.db"))?;
