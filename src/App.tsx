@@ -726,20 +726,30 @@ const Question = memo(function Question({ text }: { text: string }) {
   );
 });
 
-// Copies one transcript entry or code block (its .copy-box parent); the button says "Copied" for a second.
+// Copies one transcript entry or code block (its .copy-box parent); the icon turns to a tick for a second.
 function CopyButton({ text, pos }: { text: string; pos: "top" | "bottom" }) {
   const [done, setDone] = useState(false);
   return (
     <button
       className={`log-copy ${pos}`}
-      aria-label="Copy"
+      aria-label={done ? "Copied" : "Copy"}
+      title={done ? "Copied" : "Copy"}
       onClick={async (ev) => {
         if (!(await copyText(text, ev.currentTarget.parentElement!))) return;
         setDone(true);
         setTimeout(() => setDone(false), 1000);
       }}
     >
-      {done ? "Copied" : "Copy"}
+      <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+        {done ? (
+          <path d="M2 6.5l2.5 2.5L10 3" />
+        ) : (
+          <>
+            <rect x="4" y="4" width="6.5" height="6.5" rx="1.2" />
+            <path d="M8 4V2.7C8 2.3 7.7 2 7.3 2H2.7C2.3 2 2 2.3 2 2.7v4.6c0 .4.3.7.7.7H4" />
+          </>
+        )}
+      </svg>
     </button>
   );
 }
