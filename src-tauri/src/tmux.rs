@@ -95,11 +95,50 @@ pub fn prompting(pane: &str) -> Result<bool, String> {
 
 /// `prompting` for the screen's non-empty lines, trimmed.
 fn prompting_lines(lines: &[String]) -> bool {
-    let footer = lines[lines.len().saturating_sub(4)..].iter().any(|l| l.contains("Esc to cancel"));
+    // Claude Code ends the folder dialog with "Esc to cancel" or "Esc to exit", depending on its version.
+    let footer = lines[lines.len().saturating_sub(4)..].iter().any(|l| l.contains("Esc to cancel") || l.contains("Esc to exit"));
     // The folder dialog (`--add-dir`, `/cd`) shows its choices without numbers.
     let folder = ["Adding a new directory:", "Moving to a new directory:", "Now in a new directory:"];
     (footer && lines.iter().any(|l| folder.iter().any(|t| l.starts_with(t))))
         || choice(lines) && (footer || lines.iter().any(|l| l.starts_with("Do you want to")))
+}
+
+/// Marks `~/harness-harness/worktrees`, where the rules put every working tree, as trusted in Claude Code's config
+/// (`$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`), so a session given a new tree with `--add-dir` does not
+/// stop on Claude Code's folder trust dialog: Claude Code takes trust from the nearest trusted parent of a folder
+/// outside a repository, as a new tree's folder is until the agent adds the tree. Every account shares that config.
+// shortcut: read, change and rename while Claude Code may be writing the same file; a write it makes in between is
+// lost. Done once, as later starts find the key set; make it a lock if Claude Code ever publishes one.
+pub fn trust_worktrees(home: &Path) -> Result<(), String> {
+    let root = home.join("harness-harness/worktrees");
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let file = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home.into()).join(".claude.json");
+    let config = match std::fs::read(&file) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))?,
+        Err(e) if e.kind() == ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.to_string()),
+    };
+    let Some(config) = trusted(config, &root.to_string_lossy()) else { return Ok(()) };
+    let temp = file.with_extension("json.harness");
+    let mut f = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
+    f.write(true).create(true).truncate(true).open(&temp)
+        .and_then(|mut f| f.write_all(serde_json::to_string_pretty(&config).unwrap_or_default().as_bytes()))
+        .and_then(|_| std::fs::rename(&temp, &file))
+        .map_err(|e| e.to_string())
+}
+
+/// `config` with `projects[dir].hasTrustDialogAccepted` set, keeping every other key; None when it is set already.
+fn trusted(mut config: serde_json::Value, dir: &str) -> Option<serde_json::Value> {
+    let projects = config.as_object_mut()?.entry("projects").or_insert_with(|| serde_json::json!({}));
+    let project = projects.as_object_mut()?.entry(dir).or_insert_with(|| serde_json::json!({}));
+    if project.get("hasTrustDialogAccepted") == Some(&serde_json::Value::Bool(true)) {
+        return None;
+    }
+    project.as_object_mut()?.insert("hasTrustDialogAccepted".into(), true.into());
+    Some(config)
 }
 
 /// Whether the pane shows any selected numbered choice (`❯ 1.`): stricter than `prompting`, for the assistant, whose
@@ -429,6 +468,24 @@ mod tests {
             Enter to confirm · Esc to cancel";
         assert!(prompting_lines(&screen.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>()));
         assert!(!prompting_lines(&["❯ fix the build".to_string(), "? for shortcuts".to_string()]));
+        // The same dialog for a new working tree, as Claude Code 2.1 shows it, ending in "Esc to exit".
+        let screen = "Adding a new directory:\n\
+            /Users/will/harness-harness/worktrees/harness-harness/q3-show-a-bug-or-feature-badge-on-each-que\n\
+            This session hasn't worked here before. Is this a directory you created or one you trust?\n\
+            Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and\n\
+            ❯ No, leave it out\n\
+            Yes, add it\n\
+            Esc to exit";
+        assert!(prompting_lines(&screen.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn trusting_the_worktrees_folder_keeps_the_rest_of_the_config() {
+        let config = serde_json::json!({"numStartups": 3, "projects": {"/w": {"allowedTools": ["Read"]}}});
+        let out = trusted(config, "/w").unwrap();
+        assert_eq!(out, serde_json::json!({"numStartups": 3, "projects": {"/w": {"allowedTools": ["Read"], "hasTrustDialogAccepted": true}}}));
+        assert_eq!(trusted(out, "/w"), None);
+        assert_eq!(trusted(serde_json::json!({}), "/w"), Some(serde_json::json!({"projects": {"/w": {"hasTrustDialogAccepted": true}}})));
     }
 
     #[test]
