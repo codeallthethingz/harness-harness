@@ -60,6 +60,9 @@ pub struct Session {
 pub struct Asked {
     pub time: String,
     pub questions: Vec<Ask>,
+    /// A dialog Claude Code draws in its terminal (see `on_screen`), not an AskUserQuestion; its `time` is empty.
+    #[serde(default)]
+    pub screen: bool,
 }
 
 /// One question of an AskUserQuestion call, as Claude Code's tool input holds it.
@@ -181,7 +184,7 @@ impl Session {
     /// Gives the Orchestrator (`orchestrator`) or the named agent an unanswered question asked at `time`.
     #[cfg(test)]
     pub fn asked(mut self, place: &str, time: &str) -> Session {
-        let asked = Some(Asked { time: time.to_string(), questions: Vec::new() });
+        let asked = Some(Asked { time: time.to_string(), questions: Vec::new(), screen: false });
         match self.agents.iter_mut().find(|a| a.name == place) {
             Some(a) => a.asked = asked,
             None => self.asked = asked,
@@ -258,6 +261,16 @@ pub fn list(claude: &Path) -> Vec<Session> {
                 // An in-process sub-agent starts with its meta's description, kept when the transcript tail no longer has its start.
                 s.agents.iter_mut().for_each(|a| a.intent = intents.get(&a.name).cloned().or(a.intent.take()));
                 s.agents.sort_by_key(|a| a.closed);
+            }
+            if s.asked.is_none() {
+                if let Some(q) = on_screen(s.tmux_pane.as_deref()) {
+                    (s.asking, s.question, s.asked) = (true, Some(q.questions[0].question.clone()), Some(q));
+                }
+            }
+            for a in s.agents.iter_mut().filter(|a| !a.closed && a.asked.is_none()) {
+                if let Some(q) = on_screen(a.pane.as_deref()) {
+                    (a.asking, a.asked) = (true, Some(q));
+                }
             }
             s
         })
@@ -817,12 +830,23 @@ fn read_transcript(
     Some((model, working, asking, question, asked, cold, intents(&lines), replies(&lines)))
 }
 
+/// A dialog Claude Code draws in `pane` and never writes to the transcript, such as a choice of model, as an `Asked`
+/// with one question for the page to show and answer.
+// shortcut: reads the pane's screen on every poll for each session and live teammate with no AskUserQuestion; read
+// only idle ones if the tmux calls ever show up in the poll's time.
+fn on_screen(pane: Option<&str>) -> Option<Asked> {
+    let (text, choices, _) = crate::tmux::screen_dialog(pane?).ok()??;
+    let options = choices.into_iter().map(|label| Choice { label, description: String::new() }).collect();
+    let ask = Ask { question: text, header: "Claude Code".into(), options, multi_select: false };
+    Some(Asked { time: String::new(), questions: vec![ask], screen: true })
+}
+
 /// The AskUserQuestion in assistant record `v`, with the record's time; None when it holds none or its input is not the expected form.
 fn asked_in(v: &Value) -> Option<Asked> {
     let blocks = v["message"]["content"].as_array()?;
     let call = blocks.iter().find(|b| b["type"] == "tool_use" && b["name"] == "AskUserQuestion")?;
     let questions: Vec<Ask> = serde_json::from_value(call["input"]["questions"].clone()).ok()?;
-    Some(Asked { time: v["timestamp"].as_str()?.to_string(), questions }).filter(|a| !a.questions.is_empty())
+    Some(Asked { time: v["timestamp"].as_str()?.to_string(), questions, screen: false }).filter(|a| !a.questions.is_empty())
 }
 
 /// The finished replies in `lines` (newest first): main-thread assistant records that ended the turn with text,
