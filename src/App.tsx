@@ -5685,7 +5685,7 @@ function ItemBadges({ item, personas, call, children }: { item: QueueItem; perso
   );
 }
 
-// The project's queue, at the right of the window, or a panel from the right on the phone. Queued items move by
+// The project's queue, at the right of the window, or a panel from the right on the phone. Queued and triaging items move by
 // dragging, within a section or between Next and Tonight, or on the phone by Move to top and Move to bottom. Dragging
 // one to Working starts it as soon as a place is free. A selected (clicked) queued item does not start until a click
 // elsewhere lets it go.
@@ -5762,7 +5762,9 @@ function QueueColumn({
   }
 
   function row(item: QueueItem, section: QueueItem[], n: number) {
-    const movable = !phone && item.state === "queued";
+    // A triaging item moves too: it still holds every item below it from agents wherever it lands.
+    const canMove = item.state === "queued" || item.state === "triaging";
+    const movable = !phone && canMove;
     const into = !hasWorker(item);
     const blocked = item.state === "queued" ? blockers(item) : "";
     const state = (
@@ -5859,7 +5861,7 @@ function QueueColumn({
             Pull request #{item.pr_number}
           </a>
         )}
-        {phone && item.state === "queued" && (
+        {phone && canMove && (
           <div className="queue-actions">
             <button disabled={n === 0} onClick={() => move(item.id, section[0].id, item.when)}>
               Move to top
