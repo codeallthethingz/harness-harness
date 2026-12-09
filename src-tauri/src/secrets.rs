@@ -5,13 +5,13 @@
 //! The value is never printed, logged, stored in the database, or sent back over the socket.
 //!
 //! The socket and the files are in `dir`, a folder of this user's temporary folder that only this user can open, so
-//! only this user's processes can ask. Each file is deleted after `KEEP` if no one says done, and every file left in
-//! the folder when the app starts.
+//! only this user's processes can ask. Each file is deleted after `KEEP` if no one says done, and any file older than
+//! that when the app starts.
 
 use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -26,6 +26,8 @@ const KEEP: Duration = Duration::from_secs(10 * 60);
 /// How long a request waits for the user. Claude Code's Bash tool stops a command after at most 10 minutes.
 const WAIT: Duration = Duration::from_secs(10 * 60);
 const SOCKET: &str = "request.sock";
+/// How often the app checks that its socket still answers.
+const CHECK: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Serialize)]
 pub struct Request {
@@ -41,6 +43,16 @@ fn dir() -> PathBuf {
     std::env::temp_dir().join("harness-secrets")
 }
 
+/// The socket's path, as written and with symbolic links resolved (`/var` is one on macOS), for Claude Code's sandbox.
+pub fn socket_paths() -> Vec<String> {
+    let mut paths = vec![dir().join(SOCKET)];
+    if let Ok(real) = dir().canonicalize() {
+        paths.push(real.join(SOCKET));
+    }
+    paths.dedup();
+    paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
 fn make_dir() -> std::io::Result<PathBuf> {
     let dir = dir();
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
@@ -49,19 +61,54 @@ fn make_dir() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Deletes everything left in the folder, then listens for requests; best effort, on a thread of its own.
+/// Deletes secret files left from earlier runs, then listens for requests; best effort, on a thread of its own. Every
+/// `CHECK` it makes sure the socket still answers: another Harness that started (a second launch, or the updater's
+/// relaunch) may have replaced it and quit, and then this app binds it again.
 pub fn start(app: AppHandle) {
     std::thread::spawn(move || {
         let Ok(dir) = make_dir() else { return };
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let _ = std::fs::remove_file(entry.path());
-        }
-        let Ok(listener) = UnixListener::bind(dir.join(SOCKET)) else { return };
-        for stream in listener.incoming().flatten() {
-            let app = app.clone();
-            std::thread::spawn(move || serve(&app, stream));
+        remove_old(&dir);
+        let mut ours = None;
+        loop {
+            if let Some(listener) = claim(&dir, &mut ours) {
+                let app = app.clone();
+                // A listener replaced on disk keeps its thread, idle; that happens only when another Harness starts.
+                std::thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let app = app.clone();
+                        std::thread::spawn(move || serve(&app, stream));
+                    }
+                });
+            }
+            std::thread::sleep(CHECK);
         }
     });
+}
+
+/// Deletes the files older than `KEEP`: newer ones may belong to another Harness that is still running.
+fn remove_old(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() >= KEEP);
+        if old && entry.file_name() != SOCKET {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Binds the socket in `dir`, unless it is the one this app bound (inode `ours`) or another Harness answers on it.
+fn claim(dir: &Path, ours: &mut Option<u64>) -> Option<UnixListener> {
+    let path = dir.join(SOCKET);
+    let inode = || std::fs::metadata(&path).ok().map(|m| m.ino());
+    if ours.is_some() && inode() == *ours {
+        return None;
+    }
+    if UnixStream::connect(&path).is_ok() {
+        return None;
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).ok()?;
+    *ours = inode();
+    Some(listener)
 }
 
 /// One request: reads the name and reason lines, waits for the user, and writes back the path or an error line.
@@ -168,6 +215,10 @@ pub fn run(args: &[String]) -> i32 {
                     eprintln!("Error: Harness closed the request.");
                     1
                 }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
+                    eprintln!("Error: the Harness app is not answering. Ask the user to quit Harness and open it again, then run this command again. ({e})");
+                    1
+                }
                 Err(e) => {
                     eprintln!("Error: could not reach the Harness app. Is it open? ({e})");
                     1
@@ -194,5 +245,68 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("Usage: harness secret request <name> \"<reason>\"\n       harness secret done <path>");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new folder of its own, never the app's real one (a running Harness uses that).
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let d = std::env::temp_dir().join(format!("hs-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir(&d).unwrap();
+            TempDir(d)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn answer(listener: UnixListener) {
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let _ = s.write_all(b"first\n");
+            }
+        });
+    }
+
+    fn reply(dir: &Path) -> std::io::Result<String> {
+        let mut line = String::new();
+        BufReader::new(UnixStream::connect(dir.join(SOCKET))?).read_line(&mut line)?;
+        Ok(line)
+    }
+
+    #[test]
+    fn a_second_app_that_starts_and_quits_leaves_the_first_reachable() {
+        let dir = TempDir::new();
+        answer(claim(dir.path(), &mut None).unwrap());
+        let file = dir.path().join("abc");
+        std::fs::write(&file, "secret").unwrap();
+        remove_old(dir.path());
+        drop(claim(dir.path(), &mut None));
+        assert_eq!(reply(dir.path()).unwrap(), "first\n");
+        assert!(file.exists(), "the first app's secret file was deleted");
+    }
+
+    #[test]
+    fn the_app_binds_again_when_its_socket_is_replaced_by_one_no_one_answers() {
+        let dir = TempDir::new();
+        let mut ours = None;
+        answer(claim(dir.path(), &mut ours).unwrap());
+        assert!(claim(dir.path(), &mut ours).is_none(), "bound again while its own socket was in place");
+        // Another app replaced the socket, then quit.
+        std::fs::remove_file(dir.path().join(SOCKET)).unwrap();
+        drop(UnixListener::bind(dir.path().join(SOCKET)).unwrap());
+        assert!(reply(dir.path()).is_err());
+        answer(claim(dir.path(), &mut ours).unwrap());
+        assert_eq!(reply(dir.path()).unwrap(), "first\n");
     }
 }

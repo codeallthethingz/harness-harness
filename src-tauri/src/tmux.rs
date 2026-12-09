@@ -326,9 +326,31 @@ pub fn secrets_rules() -> String {
         r#"## Secrets
 - Never ask the user to paste a secret (an API key, token or password) into the chat. Request it instead: `{exe} secret request <name> "<why it is needed>"`, run with a Bash timeout of 10 minutes. The user pastes it in Harness, and the command prints only the path of a file that holds it.
 - Use only the path inside commands, for example `--file <path>` or `"$(cat <path>)"` as an argument. Never print the value: no `cat`, `echo` or anything else that would show it in output.
+- If the request fails with "not answering" or "could not reach the Harness app", run the same command again with the Bash sandbox turned off. If it still fails, ask the user to quit Harness and open it again, then run it once more.
 - When done, run `{exe} secret done <path>` to delete the file. Harness deletes it after 10 minutes anyway.
 - Put these rules in the brief of every sub-agent that may need a secret."#
     )
+}
+
+/// What to do with a running Orchestrator whose rules file holds `had`, the rules it started with, when it would get
+/// `now`: Claude Code reads its rules only at start, so new rules need a restart.
+#[derive(Debug, PartialEq)]
+pub enum RulesUpdate {
+    /// Its rules are `now`'s.
+    Same,
+    /// Its rules changed, but it is `busy` (replying, running a tool, or at a question or permission prompt), which a
+    /// restart would cut short: check again later.
+    Wait,
+    /// Its rules changed and it is idle at its prompt.
+    Restart,
+}
+
+pub fn rules_update(had: &str, now: &str, busy: bool) -> RulesUpdate {
+    match (had.trim() == now.trim(), busy) {
+        (true, _) => RulesUpdate::Same,
+        (false, true) => RulesUpdate::Wait,
+        (false, false) => RulesUpdate::Restart,
+    }
 }
 
 /// Writes `rules` to `file` in `dir`, replacing it, and returns its path; None when `rules` is
@@ -683,4 +705,22 @@ pub fn assistant(folder: &str, start: &str, command: &str) -> Result<(), String>
     };
     tmux_ok(&["send-keys", "-t", &orchestrator_pane(ASSISTANT)?, &command, "Enter"])?;
     tmux_ok(&["set-option", "-t", &target, ASSISTANT_START, start])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_update_restarts_an_idle_orchestrator_only_when_its_rules_changed() {
+        use RulesUpdate::*;
+        assert_eq!(rules_update("## A\nold\n", "## A\nold\n", false), Same);
+        assert_eq!(rules_update("## A\nold\n", "## A\nold\n", true), Same);
+        // The file ends in a newline; the text built now may not.
+        assert_eq!(rules_update("## A\nold\n", "## A\nold", false), Same);
+        assert_eq!(rules_update("## A\nold\n", "## A\nold\n\n## Secrets\nnew\n", false), Restart);
+        assert_eq!(rules_update("## A\nold\n", "## A\nold\n\n## Secrets\nnew\n", true), Wait);
+        // An Orchestrator started with no rules file.
+        assert_eq!(rules_update("", "## Secrets\nnew", false), Restart);
+    }
 }

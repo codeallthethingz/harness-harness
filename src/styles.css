@@ -1712,6 +1712,29 @@ li.muted,
   height: 144px;
 }
 
+/* General, Accounts, Personas: the selected tab in the accent, like a dialog's main action. */
+.settings-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.settings-tabs [role="tab"] {
+  border-color: var(--border);
+}
+
+.settings-tabs [aria-selected="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* A section that opens a tab needs no rule above it. */
+.settings [role="tabpanel"] > .accounts:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
 /* The heading shares its line with Reset, straight under the dialog title. */
 .settings-row.rules-head {
   margin-top: 0;
