@@ -572,7 +572,7 @@ pub struct QueueItem {
     /// For a `merged` item, every pull request it cleans up after (queue.rs `add_finishing`); empty for other items
     /// and for `merged` items added before this, which cover `pr_number` only.
     pub merged_prs: Vec<MergedPr>,
-    /// While triaging, the triager's newest step; set by the `list_queue` command only.
+    /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call (`list_all_queue`).
     pub step: Option<String>,
     /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
     pub wait: Option<u64>,

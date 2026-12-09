@@ -339,6 +339,24 @@ pub fn list(app: &AppHandle, project: &str) -> Result<Vec<QueueItem>, String> {
     Ok(items)
 }
 
+/// Every project's queue items, each running worker's and conversation's `step` set to its newest tool call, which
+/// the page shows under its name as what it is doing now.
+pub fn list_all(app: &AppHandle) -> Result<Vec<QueueItem>, String> {
+    let db = app.state::<Db>();
+    let mut items = with_db(&db, db::all_queue_items)?;
+    if !items.iter().any(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")) {
+        return Ok(items);
+    }
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let claude = home(app)?.join(".claude");
+    for item in items.iter_mut().filter(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")) {
+        // Workers and conversations run in the project's main folder (`start_worker`), so their transcript is there.
+        let (Some(s), Some(p)) = (&item.worker_session_id, projects.iter().find(|p| p.id == item.project_id)) else { continue };
+        item.step = sessions::last_tool(&sessions::records_dir(&claude, &main_folder(app, p)?).join(format!("{s}.jsonl")), STEP_CHARS);
+    }
+    Ok(items)
+}
+
 /// Starts a triager for the item, which must already be Triaging under `triager_session_id`, on its own thread.
 pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), String> {
     let db = app.state::<Db>();
