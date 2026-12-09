@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -632,7 +632,8 @@ fn clean_up_pull_request(cwd: &Path, pr: &Value, head: &str) -> String {
 
 /// After the merge of `branch` at `head`: fast-forwards the local default branch, deletes `branch` on
 /// GitHub if its tip there is still `head`, removes a clean working tree that has it checked out, and deletes the local branch if its
-/// tip is `head` or an ancestor of it (no commits of its own). A folder on `branch` is switched to the default branch only then. Never forces anything, so uncommitted or unmerged work stays. Returns a note
+/// tip is `head` or an ancestor of it (no commits of its own). A tip, here or on GitHub, whose merge into the default branch
+/// would change nothing counts as merged too. A folder on `branch` is switched to the default branch only then. Never forces anything, so uncommitted or unmerged work stays. Returns a note
 /// for each step left undone.
 fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool) -> Vec<String> {
     let mut notes = Vec::new();
@@ -647,12 +648,16 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
     let tip = git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok();
     // After "Update and merge" the tip is behind `head`, a commit GitHub made, so `head` is fetched
     // (by commit, so a fork's works too) before the branch on GitHub is deleted; if that fails, only an equal tip counts.
+    let has = |sha: &str| git(&["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok() || git(&["fetch", "--quiet", "origin", sha]).is_ok();
+    // Commits added after the merge that bring nothing new (such as a merge of the default branch into this one) count as merged.
+    let merged_into_default = |sha: &str| {
+        let _ = git(&["fetch", "--quiet", "origin", default]);
+        has(sha) && adds_nothing(cwd, &format!("origin/{default}"), sha)
+    };
     let tip_merged = tip.as_ref().is_some_and(|t| {
         let t = t.trim();
         !head.is_empty()
-            && (t.eq_ignore_ascii_case(head)
-                || (git(&["cat-file", "-e", &format!("{head}^{{commit}}")]).is_ok() || git(&["fetch", "--quiet", "origin", head]).is_ok())
-                    && git(&["merge-base", "--is-ancestor", t, head]).is_ok())
+            && (t.eq_ignore_ascii_case(head) || has(head) && git(&["merge-base", "--is-ancestor", t, head]).is_ok() || merged_into_default(t))
     });
 
     // 1. The local default branch: fast-forward only, never a merge commit.
@@ -670,15 +675,15 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         notes.push(format!("The local `{default}` was not updated: it has diverged from GitHub's or is checked out elsewhere."));
     }
 
-    // 2. The branch on GitHub, only if its tip is the merged commit, so commits pushed after the merge
-    // stay. A fork's branch is not on origin; GitHub may already have deleted it (404).
+    // 2. The branch on GitHub, only if its tip is the merged commit or adds nothing to the default branch, so
+    // commits pushed after the merge stay. A fork's branch is not on origin; GitHub may already have deleted it (404).
     if !from_fork {
         let encoded = url_path(branch);
         let remote = run("gh", cwd, &["api", &format!("repos/{{owner}}/{{repo}}/git/ref/heads/{encoded}"), "--jq", ".object.sha"]);
         match remote {
             Err(e) if e.contains("Not Found") => {}
             Err(e) => notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}")),
-            Ok(sha) if head.is_empty() || !sha.trim().eq_ignore_ascii_case(head) => {
+            Ok(sha) if head.is_empty() || !sha.trim().eq_ignore_ascii_case(head) && !merged_into_default(sha.trim()) => {
                 notes.push(format!("The branch `{branch}` was kept on GitHub: it has commits pushed after the merge."))
             }
             Ok(_) => {
@@ -692,7 +697,7 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         }
     }
 
-    // 3. The local branch, only if its tip is the merged commit or an ancestor of it.
+    // 3. The local branch, only if its tip is the merged commit, an ancestor of it, or adds nothing.
     if tip.is_none() {
         return notes; // No local branch.
     }
@@ -705,15 +710,14 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         notes.push(format!("The local branch `{branch}` was kept: it is still checked out in this folder."));
         return notes;
     }
-    // 4. A linked working tree with the branch checked out goes first; without --force git refuses
+    // 4. A linked working tree with the branch checked out goes first; `remove_worktree` keeps it
     // if it has uncommitted or untracked files. The first entry is the main working tree, never removed.
     let list = git(&["worktree", "list", "--porcelain"]).unwrap_or_default();
     let target = format!("branch refs/heads/{branch}");
     for entry in list.split("\n\n").skip(1).filter(|e| e.lines().any(|l| l == target)) {
         let Some(path) = entry.lines().find_map(|l| l.strip_prefix("worktree ")) else { continue };
-        // Gone anyway (another git process removed it first) counts as removed.
-        if git(&["worktree", "remove", path]).is_err() && Path::new(path).exists() {
-            notes.push(format!("The working tree at {path} and its branch `{branch}` were kept: it has uncommitted changes."));
+        if let Err(note) = remove_worktree(cwd, path) {
+            notes.push(format!("{note} Its branch `{branch}` was kept."));
             return notes;
         }
     }
@@ -724,6 +728,129 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         }
     }
     notes
+}
+
+/// Removes the linked working tree at `path`, never forcing. Untracked `.DS_Store` files (Finder writes them into any
+/// folder it shows) are deleted first if they are all that is not committed. Err is a note on why it was kept.
+fn remove_worktree(cwd: &Path, path: &str) -> Result<(), String> {
+    let status = run("git", Path::new(path), &["status", "--porcelain", "-z", "--untracked-files=all"]).unwrap_or_default();
+    let entries: Vec<&str> = status.split('\0').filter(|e| !e.is_empty()).collect();
+    if !entries.is_empty() && entries.iter().all(|e| e.strip_prefix("?? ").is_some_and(|f| Path::new(f).ends_with(".DS_Store"))) {
+        for e in &entries {
+            let _ = std::fs::remove_file(Path::new(path).join(&e[3..]));
+        }
+    }
+    if run("git", cwd, &["worktree", "remove", path]).is_ok() || !Path::new(path).exists() {
+        return Ok(()); // Gone anyway (another git process removed it first) counts as removed.
+    }
+    // git checks the tree is clean, deregisters it, then deletes the folder; a file Finder writes meanwhile makes that
+    // last step fail. A folder git no longer lists held only committed files, so it goes.
+    let listed = run("git", cwd, &["worktree", "list", "--porcelain"]);
+    if listed.is_ok_and(|l| !l.lines().filter_map(|l| l.strip_prefix("worktree ")).any(|w| real(Path::new(w)) == real(Path::new(path)))) {
+        return std::fs::remove_dir_all(path).map_err(|e| format!("The folder {path} was left behind: {e}."));
+    }
+    Err(format!("The working tree at {path} was kept: it has uncommitted changes or untracked files."))
+}
+
+/// Whether merging `tip` into `base` would change nothing: everything on `tip` is already in `base`.
+fn adds_nothing(cwd: &Path, base: &str, tip: &str) -> bool {
+    let git = |args: &[&str]| run("git", cwd, args);
+    let (Ok(merged), Ok(tree)) = (git(&["merge-tree", "--write-tree", base, tip]), git(&["rev-parse", &format!("{base}^{{tree}}")])) else {
+        return false; // Conflicts exit non-zero.
+    };
+    merged.lines().next() == Some(tree.trim())
+}
+
+/// Removes every linked working tree of the git repositories at `folders` that loses nothing, is merged into the default
+/// branch, has not changed for a day, is not in use and has no open pull request; and its local branch. Local only:
+/// nothing on GitHub changes. A working tree that is one of `folders` stays. Returns a line for each tree removed and for
+/// each merged one kept.
+pub fn sweep(folders: &[String]) -> Vec<String> {
+    let _one_at_a_time = CLEAN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    let keep: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
+    // One lsof for the whole sweep: the current folder of every process of this user.
+    let cwds: Result<Vec<PathBuf>, String> =
+        run("lsof", Path::new("/"), &["-a", "-d", "cwd", "-Fn"]).map(|o| o.lines().filter_map(|l| l.strip_prefix('n')).map(PathBuf::from).collect());
+    let in_use = |p: &Path| cwds.clone().map(|c| c.iter().any(|c| c.starts_with(real(p))));
+    let mut repos = Vec::new();
+    let mut notes = Vec::new();
+    for folder in folders {
+        let cwd = Path::new(folder);
+        // Each repository once, however many of its folders are listed.
+        let Ok(common) = run("git", cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { continue };
+        if repos.contains(&common) {
+            continue;
+        }
+        repos.push(common);
+        let prs = std::cell::OnceCell::new();
+        let open_pr = |branch: &str| {
+            prs.get_or_init(|| run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "1000", "--json", "headRefName", "--jq", ".[].headRefName"]))
+                .clone()
+                .map(|o| o.lines().any(|l| l == branch))
+        };
+        notes.extend(sweep_repo(cwd, &keep, SystemTime::now(), &in_use, &open_pr));
+    }
+    notes
+}
+
+/// One repository's part of `sweep`. `keep`: folders never removed. `in_use(path)` and `open_pr(branch)`: an Err keeps the tree.
+fn sweep_repo(
+    cwd: &Path,
+    keep: &[PathBuf],
+    now: SystemTime,
+    in_use: &dyn Fn(&Path) -> Result<bool, String>,
+    open_pr: &dyn Fn(&str) -> Result<bool, String>,
+) -> Vec<String> {
+    let git = |args: &[&str]| run("git", cwd, args);
+    let Some(default) = default_branch(cwd) else { return Vec::new() };
+    let _ = git(&["fetch", "--quiet", "origin", &default]);
+    let base = format!("origin/{default}");
+    let mut notes = Vec::new();
+    // The first entry is the main working tree, never removed.
+    for entry in git(&["worktree", "list", "--porcelain"]).unwrap_or_default().split("\n\n").skip(1) {
+        let field = |k: &str| entry.lines().find_map(|l| l.strip_prefix(k));
+        let (Some(path), Some(sha)) = (field("worktree "), field("HEAD ")) else { continue };
+        let branch = field("branch refs/heads/");
+        let p = Path::new(path);
+        if !p.is_dir() || field("locked").is_some() || keep.iter().any(|k| real(k) == real(p)) {
+            continue;
+        }
+        // A detached working tree counts by its commit.
+        if git(&["merge-base", "--is-ancestor", sha, &base]).is_err() && !adds_nothing(cwd, &base, sha) {
+            continue; // Work not yet merged: no note.
+        }
+        let name = branch.map_or_else(|| format!("The working tree at {path}"), |b| format!("The working tree at {path} (branch `{b}`)"));
+        let kept = if !quiet_for_a_day(p, now) {
+            Some("it changed in the last 24 hours".to_string())
+        } else if in_use(p) != Ok(false) {
+            Some("a program has it open, or Harness could not tell".into())
+        } else if branch.is_some_and(|b| open_pr(b) != Ok(false)) {
+            Some("its branch has an open pull request, or Harness could not tell".into())
+        } else {
+            remove_worktree(cwd, path).err()
+        };
+        match kept {
+            Some(why) => notes.push(format!("{name} is merged into `{default}` but was kept: {why}")),
+            None => {
+                let _ = branch.map(|b| git(&["branch", "-D", b]));
+                notes.push(format!("{name} was removed: it was merged into `{default}` and unused for a day."));
+            }
+        }
+    }
+    notes
+}
+
+/// Whether the working tree at `path` has not changed for 24 hours before `now`, by its git files: HEAD, index and the
+/// log of HEAD. False if that cannot be read.
+fn quiet_for_a_day(path: &Path, now: SystemTime) -> bool {
+    let Ok(dir) = run("git", path, &["rev-parse", "--absolute-git-dir"]) else { return false };
+    let newest = ["HEAD", "index", "logs/HEAD"].iter().filter_map(|f| std::fs::metadata(Path::new(dir.trim()).join(f)).and_then(|m| m.modified()).ok()).max();
+    newest.is_some_and(|t| now.duration_since(t).is_ok_and(|d| d >= Duration::from_secs(24 * 3600)))
+}
+
+/// `p` with symbolic links resolved (on macOS /var is /private/var), or as given if it does not exist.
+fn real(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// `text` for a URL path: `/` kept between segments, every other byte outside the unreserved set percent-encoded,
@@ -829,14 +956,33 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_only_base, repo_name};
-    use std::path::Path;
+    use super::{adds_nothing, adds_only_base, remove_worktree, repo_name, sweep_repo};
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::{Duration, SystemTime};
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).current_dir(dir).output().unwrap();
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A fresh repository with one commit on `main`, in a folder of its own under the temp dir.
+    fn repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("harness-git-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "a"]);
+        dir
     }
 
     fn commit(dir: &Path, file: &str, text: &str) -> String {
@@ -844,6 +990,136 @@ mod tests {
         git(dir, &["add", file]);
         git(dir, &["commit", "-qm", file]);
         git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A linked working tree on a new branch `b`, with `.DS_Store` files where Finder leaves them.
+    fn worktree_with_ds_store(dir: &Path) -> PathBuf {
+        let wt = dir.parent().unwrap().join("wt");
+        git(dir, &["worktree", "add", "-q", "-b", "b", wt.to_str().unwrap()]);
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join(".DS_Store"), "x").unwrap();
+        std::fs::write(wt.join("sub/.DS_Store"), "x").unwrap();
+        wt
+    }
+
+    /// A repository whose `origin/main` is its `main`, with a working tree on branch `b` at `main` that has `.DS_Store` files.
+    fn sweep_repo_setup(name: &str) -> (PathBuf, PathBuf) {
+        let dir = repo(name);
+        git(&dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        let wt = worktree_with_ds_store(&dir);
+        (dir, wt)
+    }
+
+    /// Sweeps `dir` as if a day had passed, with nothing in use and no open pull requests unless `in_use`/`open_pr` say so.
+    fn sweep_after(dir: &Path, later: Duration, in_use: bool, open_pr: bool) -> Vec<String> {
+        sweep_repo(dir, &[dir.to_path_buf()], SystemTime::now() + later, &|_| Ok(in_use), &|_| Ok(open_pr))
+    }
+
+    const DAY: Duration = Duration::from_secs(25 * 3600);
+
+    fn branch_exists(dir: &Path, branch: &str) -> bool {
+        Command::new("git").args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).current_dir(dir).output().unwrap().status.success()
+    }
+
+    #[test]
+    fn sweep_removes_a_merged_clean_old_worktree() {
+        let (dir, wt) = sweep_repo_setup("sweep-merged");
+        let notes = sweep_after(&dir, DAY, false, false);
+        assert!(!wt.exists(), "{notes:?}");
+        assert!(!branch_exists(&dir, "b"));
+        assert!(notes.iter().any(|n| n.contains("removed")), "{notes:?}");
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_with_a_commit_not_in_main() {
+        let (dir, wt) = sweep_repo_setup("sweep-unmerged");
+        commit(&wt, "b.txt", "work\n");
+        sweep_after(&dir, DAY, false, false);
+        assert!(wt.exists() && branch_exists(&dir, "b"));
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_with_another_untracked_file() {
+        let (dir, wt) = sweep_repo_setup("sweep-untracked");
+        std::fs::write(wt.join("notes.txt"), "mine").unwrap();
+        sweep_after(&dir, DAY, false, false);
+        assert!(wt.join("notes.txt").exists() && branch_exists(&dir, "b"));
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_changed_in_the_last_day() {
+        let (dir, wt) = sweep_repo_setup("sweep-recent");
+        sweep_after(&dir, Duration::ZERO, false, false);
+        assert!(wt.exists() && branch_exists(&dir, "b"));
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_in_use_or_with_an_open_pull_request() {
+        let (dir, wt) = sweep_repo_setup("sweep-in-use");
+        sweep_after(&dir, DAY, true, false);
+        assert!(wt.exists());
+        sweep_after(&dir, DAY, false, true);
+        assert!(wt.exists() && branch_exists(&dir, "b"));
+        // An error from either check keeps it too.
+        sweep_repo(&dir, &[], SystemTime::now() + DAY, &|_| Err("lsof failed".into()), &|_| Ok(false));
+        sweep_repo(&dir, &[], SystemTime::now() + DAY, &|_| Ok(false), &|_| Err("gh failed".into()));
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_that_is_a_project_folder() {
+        let (dir, wt) = sweep_repo_setup("sweep-project-folder");
+        sweep_repo(&dir, &[wt.clone()], SystemTime::now() + DAY, &|_| Ok(false), &|_| Ok(false));
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn worktree_with_only_ds_store_is_removed() {
+        let dir = repo("ds-only");
+        let wt = worktree_with_ds_store(&dir);
+        assert_eq!(remove_worktree(&dir, wt.to_str().unwrap()), Ok(()));
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn worktree_with_other_untracked_file_is_kept() {
+        let dir = repo("ds-and-other");
+        let wt = worktree_with_ds_store(&dir);
+        std::fs::write(wt.join("notes.txt"), "mine").unwrap();
+        assert!(remove_worktree(&dir, wt.to_str().unwrap()).is_err());
+        assert!(wt.join("notes.txt").exists() && wt.join(".DS_Store").exists());
+    }
+
+    #[test]
+    fn deregistered_leftover_folder_is_removed() {
+        let dir = repo("leftover");
+        let wt = worktree_with_ds_store(&dir);
+        std::fs::remove_file(wt.join(".DS_Store")).unwrap();
+        std::fs::remove_file(wt.join("sub/.DS_Store")).unwrap();
+        // As after git deregistered it and failed to delete the folder: a plain folder of committed files.
+        git(&dir, &["worktree", "remove", wt.to_str().unwrap()]);
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join("sub/a.txt"), "a").unwrap();
+        assert_eq!(remove_worktree(&dir, wt.to_str().unwrap()), Ok(()));
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn branch_whose_extra_commit_is_an_empty_merge_adds_nothing() {
+        let dir = repo("empty-merge");
+        git(&dir, &["checkout", "-qb", "b"]);
+        commit(&dir, "b.txt", "b\n");
+        // The pull request is squash-merged into main, then main moves on and is merged into the branch.
+        git(&dir, &["checkout", "-q", "main"]);
+        git(&dir, &["merge", "-q", "--squash", "b"]);
+        git(&dir, &["commit", "-qm", "squash"]);
+        commit(&dir, "c.txt", "c\n");
+        git(&dir, &["checkout", "-q", "b"]);
+        git(&dir, &["merge", "-q", "--no-edit", "main"]);
+        assert!(adds_nothing(&dir, "main", "b"));
+        commit(&dir, "d.txt", "new work\n");
+        assert!(!adds_nothing(&dir, "main", "b"));
     }
 
     #[test]

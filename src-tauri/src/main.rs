@@ -1272,8 +1272,26 @@ async fn pull_request_image(cwd: String, url: String) -> Result<String, String> 
 }
 
 #[tauri::command]
-async fn merge_pull_request(cwd: String, number: u32, head: String) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || git::merge_pull_request(Path::new(&cwd), number, &head)).await.map_err(|e| e.to_string())?
+async fn merge_pull_request(db: State<'_, Db>, cwd: String, number: u32, head: String) -> Result<serde_json::Value, String> {
+    let folders = all_folders(&db);
+    tauri::async_runtime::spawn_blocking(move || {
+        git::merge_pull_request(Path::new(&cwd), number, &head).map(|mut r| {
+            r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
+            r
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Every folder of every project, archived ones too, for `git::sweep`. Empty if the database cannot be read.
+fn all_folders(db: &Db) -> Vec<String> {
+    with_db(db, |c| db::list_projects(c, true)).unwrap_or_default().into_iter().flat_map(|p| p.folders.into_iter().map(|f| f.path)).collect()
+}
+
+/// A merge clean-up's `note` with the lines of a sweep of every project's working trees (see `git::sweep`) added.
+fn swept(note: &str, folders: &[String]) -> String {
+    std::iter::once(note.to_string()).chain(git::sweep(folders)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 #[tauri::command]
@@ -1282,8 +1300,18 @@ async fn ready_pull_request(cwd: String, number: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn update_and_merge(cwd: String, number: u32, head: String) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || git::update_and_merge(Path::new(&cwd), number, &head)).await.map_err(|e| e.to_string())?
+async fn update_and_merge(db: State<'_, Db>, cwd: String, number: u32, head: String) -> Result<serde_json::Value, String> {
+    let folders = all_folders(&db);
+    tauri::async_runtime::spawn_blocking(move || {
+        git::update_and_merge(Path::new(&cwd), number, &head).map(|mut r| {
+            if r["state"] == "merged" {
+                r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
+            }
+            r
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1307,8 +1335,11 @@ async fn disable_auto_merge(cwd: String, number: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn clean_up_merged(cwd: String, number: u32) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || git::clean_up_merged(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
+async fn clean_up_merged(db: State<'_, Db>, cwd: String, number: u32) -> Result<Option<String>, String> {
+    let folders = all_folders(&db);
+    tauri::async_runtime::spawn_blocking(move || git::clean_up_merged(Path::new(&cwd), number).map(|n| n.map(|n| swept(&n, &folders))))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1613,6 +1644,10 @@ fn main() {
             }
             let _ = setup::install_skill();
             app.manage::<Db>(Mutex::new(conn));
+            // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
+            // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.
+            let folders = all_folders(&app.state::<Db>());
+            std::thread::spawn(move || git::sweep(&folders).iter().for_each(|l| eprintln!("{l}")));
             app.manage(Terminals::default());
             app.manage(sessions::ArtifactScans::default());
             app.manage(usage::TokenScans::default());
