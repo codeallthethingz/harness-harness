@@ -125,11 +125,21 @@ pull request; report `done` with #{number}.\n"
     )
 }
 
+/// What the item's worker does to make the change `instruction` on pull request `number`.
+fn change_brief(number: i64, title: &str, branch: &str, instruction: &str) -> String {
+    format!(
+        "## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\nThe branch `{branch}` is on GitHub already: instead of \
+creating it, `git fetch origin {branch}` and `git worktree add <working tree> {branch}`. If `git worktree list` shows the branch in another \
+working tree, work there instead. To resolve conflicts, merge the default branch into it; never rebase or force push. Run the project's \
+checks and push. Open no new pull request; report `done` with #{number}.\n"
+    )
+}
+
 /// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there:
-/// `kind` is `merged` (clean up and release) or `checks` (fix its failed checks, `note` naming them; for a merge, `note`
-/// is what Harness's clean-up left). Nothing is added when the folder is no project's, when an item for the same pull
-/// request and event exists, or, for checks, when any item has the pull request (a worker kept for it gets the
-/// failure from `check_pr`).
+/// `kind` is `merged` (clean up and release), `checks` (fix its failed checks, `note` naming them) or `change` (make the
+/// change `note` asks for); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
+/// project's, when an item for the same pull request and event exists, or, for checks, when any item has the pull
+/// request (a worker kept for it gets the failure from `check_pr`). Every `change` is added.
 pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
     let db = app.state::<Db>();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
@@ -142,18 +152,24 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             // Opus, not sonnet: the cause of a failed check is not known yet.
             (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree))
         }
+        "change" => {
+            let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
+            (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus", Some(worktree))
+        }
         _ => return Err(format!("No item is added for {kind}.")),
     };
     let id = with_db(&db, |c| {
         let items = db::queue_items(c, &project.id)?;
         let same_pr = |i: &&QueueItem| i.pr_number == Some(number) && i.pr_folder.as_deref() == Some(folder);
-        let taken = items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || kind == "checks")
-            || (kind == "checks" && items.iter().any(|i| i.branch.as_deref() == Some(branch)));
+        let taken = kind != "change"
+            && (items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || kind == "checks")
+                || (kind == "checks" && items.iter().any(|i| i.branch.as_deref() == Some(branch))));
         if taken {
             return Ok(None);
         }
         let at = front_position(&items.iter().map(|i| (i.position, i.kind.is_some())).collect::<Vec<_>>());
-        let item = db::NewFinishing { project: &project.id, position: at, kind, text: &text, model, branch: (kind == "checks").then_some(branch), worktree: worktree.as_deref(), number, folder };
+        let item = db::NewFinishing { project: &project.id, position: at, kind, text: &text, model, branch: (kind != "merged").then_some(branch), worktree: worktree.as_deref(), number, folder };
         db::add_finishing_item(c, &item).map(Some)
     })?;
     if let Some(id) = id {

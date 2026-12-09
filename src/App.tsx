@@ -1257,10 +1257,9 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 
 // A pull request's diff, one column, refreshed every 30 seconds (5 while waiting to merge), with a
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
-// `cwd` is its repository's folder; `to` is the session that gets requests and the merge notice;
-// `multi` names the repository wherever the number is shown, for a project with several folders.
-function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void }) {
-  const pane = to.pane;
+// `cwd` is its repository's folder; `workers` are the queue's items with a worker, so a change goes to the one kept
+// for this pull request; `multi` names the repository wherever the number is shown, for a project with several folders.
+function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { cwd: string; number: number; workers: QueueItem[]; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void }) {
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
   // Bumped to reload the pull request at once.
@@ -1288,8 +1287,9 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const [approveError, setApproveError] = useState<string | null>(null);
   const [readying, setReadying] = useState(false);
   const [scheduling, setScheduling] = useState(false);
-  // The head commit the Orchestrator was last asked to resolve conflicts on, so one press sends one message per commit.
+  // The head commit conflicts were last asked to be resolved on, so one press sends one request per commit, and where it went.
   const [resolveAsked, setResolveAsked] = useState("");
+  const [resolveSent, setResolveSent] = useState("");
   const worktrees = useSyncExternalStore(subscribeWorktrees, () => worktreesOf)[cwd];
 
   // Three seconds on the merged screen, then back to the session's terminal.
@@ -1353,6 +1353,14 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
         ? "Blocked by branch rules"
         : null;
   const context = `In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`;
+  // To the worker kept for this pull request while its checks run, else a new item at the front of the queue.
+  const holder = workers.find((w) => w.state === "checks" && w.branch === pr.headRefName && w.worker_pane);
+  const request = (instruction: string) =>
+    holder
+      ? invoke("send_to_pane", { pane: holder.worker_pane, text: `${context}: ${instruction}` }).then(() => "Sent to the agent working on it.")
+      : invoke("add_finishing_item", { cwd, kind: "change", number, title: pr.title, branch: pr.headRefName, note: instruction }).then(
+          () => "Added to the front of the queue.",
+        );
   const running = pr.checks.running ?? [];
   const busy = [
     running.length > 0 &&
@@ -1491,13 +1499,12 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
                 {blocked === "Has conflicts" && (
                   <button
                     className="open"
-                    disabled={!pane || resolveAsked === pr.headRefOid}
+                    disabled={resolveAsked === pr.headRefOid}
                     onClick={() => {
-                      const head = pr.headRefOid;
-                      setResolveAsked(head);
+                      setResolveAsked(pr.headRefOid);
                       setMergeError(null);
-                      confirmCold(pane)
-                        .then((send) => (send ? invoke("send_to_pane", { pane, text: `${context}: Resolve conflicts.` }) : setResolveAsked("")))
+                      request("Resolve conflicts.")
+                        .then(setResolveSent)
                         .catch((e) => {
                           setMergeError(String(e));
                           setResolveAsked("");
@@ -1509,7 +1516,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
                 )}
                 {blocked === "Has conflicts" && resolveAsked === pr.headRefOid && (
                   <span className="muted" role="status">
-                    Asked the Orchestrator to resolve the conflicts.
+                    {resolveSent}
                   </span>
                 )}
               </>
@@ -1564,10 +1571,9 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
             >
               Open on GitHub
             </button>
-            <button ref={requestButton} className="open" disabled={!pane} onClick={() => setAsking(true)}>
+            <button ref={requestButton} className="open" onClick={() => setAsking(true)}>
               Request changes
             </button>
-            {!pane && <span className="muted">This session is not running in tmux</span>}
           </div>
           {mergeError && <p className="error">{mergeError}</p>}
           {approveError && <p className="error">{approveError}</p>}
@@ -1644,11 +1650,11 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
           );
         })}
       </div>
-      {asking && pane && (
+      {asking && (
         <RequestDialog
           label={`What should change in pull request ${ref}?`}
-          context={context}
-          pane={pane}
+          note={holder ? "Sent to the agent working on this pull request." : "Added to the front of the project's queue."}
+          onSend={request}
           onSent={onSent}
           onClose={() => {
             setAsking(false);
@@ -5141,7 +5147,7 @@ function ArtifactView({ url }: { url: string }) {
 
 // A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
-function FileView({ cwd, path, name, pane, onSent }: { cwd: string; path: string; name: string; pane: string | null; onSent: () => void }) {
+function FileView({ cwd, path, name, project, onSent }: { cwd: string; path: string; name: string; project: string; onSent: () => void }) {
   const [file] = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
   const [asking, setAsking] = useState(false);
   // Focus returns here when the dialog closes; WebKit does not focus a button on click, so it is not
@@ -5155,21 +5161,20 @@ function FileView({ cwd, path, name, pane, onSent }: { cwd: string; path: string
       <header className="diff-head">
         <h2>{name}</h2>
         <div className="actions">
-          <button ref={button} className="primary" disabled={!pane} onClick={() => setAsking(true)}>
+          <button ref={button} className="primary" onClick={() => setAsking(true)}>
             Request changes
           </button>
-          {!pane && <span className="muted">This session is not running in tmux</span>}
         </div>
       </header>
       <div className="log" tabIndex={0} aria-label={`Contents of ${name}`}>
         <Markdown text={file.text} />
         {file.truncated && <p className="muted">This file is longer than 256 KB; the rest is not shown.</p>}
       </div>
-      {asking && pane && (
+      {asking && (
         <RequestDialog
           label={`What should change in ${name}?`}
-          context={`In ${path}`}
-          pane={pane}
+          note="Added to the bottom of the project's queue."
+          onSend={(text) => invoke("add_queue_item", { project, text: `${path}: ${text}`, images: [] })}
           onSent={onSent}
           onClose={() => {
             setAsking(false);
@@ -5181,17 +5186,17 @@ function FileView({ cwd, path, name, pane, onSent }: { cwd: string; path: string
   );
 }
 
-// Asks what should change and types it into the session's Orchestrator, after `context` and a colon.
+// Asks what should change and hands it to `onSend`; `note` says where it goes.
 function RequestDialog({
   label,
-  context,
-  pane,
+  note,
+  onSend,
   onSent,
   onClose,
 }: {
   label: string;
-  context: string;
-  pane: string;
+  note: string;
+  onSend: (instruction: string) => Promise<unknown>;
   onSent: () => void;
   onClose: () => void;
 }) {
@@ -5208,8 +5213,7 @@ function RequestDialog({
     if (!instruction || sending) return;
     setSending(true);
     try {
-      if (!(await confirmCold(pane))) return setSending(false);
-      await invoke("send_to_pane", { pane, text: `${context}: ${instruction}` });
+      await onSend(instruction);
       onSent();
       dialog.current?.close();
     } catch (e) {
@@ -5232,6 +5236,7 @@ function RequestDialog({
       }}
     >
       <h2 id="request-title">{label}</h2>
+      <p className="muted">{note}</p>
       <textarea aria-labelledby="request-title" value={text} onChange={(e) => setText(e.target.value)} />
       {error && <p className="error">{error}</p>}
       <div className="settings-row settings-actions">
@@ -5239,7 +5244,7 @@ function RequestDialog({
           Cancel
         </button>
         <button className="close" disabled={!instruction || sending} onClick={send}>
-          {sending ? "Sending…" : "Send to Orchestrator"}
+          {sending ? "Sending…" : "Send"}
         </button>
       </div>
     </dialog>
@@ -7165,19 +7170,19 @@ export default function App() {
           cwd={view.cwd ?? viewSession?.cwd ?? viewRow.cwds[0] ?? ""}
           path={view.file}
           name={view.label ?? view.file}
-          pane={viewSession?.tmuxPane ?? null}
+          project={selected!.id}
           onSent={showTerminal}
         />
       );
     if (view?.artifact !== undefined) return <ArtifactView url={view.artifact} />;
     if (view?.pr !== undefined)
-      return viewSession && view.cwd ? (
+      return view.cwd ? (
         <DiffView
           key={`${view.cwd}#${view.pr}`}
           cwd={view.cwd}
           number={view.pr}
-          to={{ cwd: viewSession.cwd, pane: viewSession.tmuxPane }}
-          agents={viewSession.agents}
+          workers={workers}
+          agents={viewSession?.agents ?? []}
           multi={viewRow.cwds.length > 1}
           onMerged={showTerminal}
           onSent={showTerminal}
