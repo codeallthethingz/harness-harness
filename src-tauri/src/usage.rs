@@ -20,7 +20,8 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// The `--settings` JSON that makes the running binary the status line and the rate-limit hook, writing into `dir`.
+/// The `--settings` JSON that makes the running binary the status line and the rate-limit hook, writing into `dir`, and
+/// lets sandboxed commands reach the secrets socket.
 pub fn settings(dir: &Path) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let run = |what: &str| {
@@ -32,7 +33,9 @@ pub fn settings(dir: &Path) -> Result<String, String> {
     };
     Ok(json!({
         "statusLine": { "type": "command", "command": run("statusline") },
-        "hooks": { "StopFailure": [{ "matcher": "rate_limit", "hooks": [{ "type": "command", "command": run("limit-hit") }] }] }
+        "hooks": { "StopFailure": [{ "matcher": "rate_limit", "hooks": [{ "type": "command", "command": run("limit-hit") }] }] },
+        // So `harness secret request` reaches the app from a sandboxed Bash command.
+        "sandbox": { "network": { "allowUnixSockets": crate::secrets::socket_paths() } }
     })
     .to_string())
 }
