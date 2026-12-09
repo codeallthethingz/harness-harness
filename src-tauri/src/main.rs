@@ -1146,6 +1146,12 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Answers the AskUserQuestion showing in a teammate's own tmux pane (`%<number>`); see `tmux::answer`.
+#[tauri::command]
+async fn answer_question(pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || tmux::answer(&pane, &answers)).await.map_err(|e| e.to_string())?
+}
+
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
 #[tauri::command]
 async fn pane_prompting(pane: String) -> Result<bool, String> {
@@ -1594,6 +1600,7 @@ fn main() {
             send_to_pane,
             save_attachment,
             pane_prompting,
+            answer_question,
             end_teammate,
             open_terminal,
             write_terminal,
