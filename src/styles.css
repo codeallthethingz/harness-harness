@@ -2090,6 +2090,11 @@ li.muted,
   cursor: default;
 }
 
+/* While it downloads, a lighter blue fills it from the left as far as --progress, set from the bytes downloaded. */
+.update-restart[style*="--progress"] {
+  background: linear-gradient(to right, color-mix(in srgb, var(--accent) 50%, white) var(--progress), var(--accent) var(--progress));
+}
+
 /* The phone's "?" beside the upgrade button, which opens what's new there since a phone has no hover. */
 .update-notes {
   width: 18px;
