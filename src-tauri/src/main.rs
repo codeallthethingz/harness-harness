@@ -1609,7 +1609,7 @@ mod tests {
     #[test]
     fn collapsed_groups_have_no_count_limit() {
         // The panel stores `<project id>/` plus `<project id>/<group>` for each of its 8 groups, and "/".
-        let groups = ["", "Orchestrator", "Pull requests", "Sub-agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
+        let groups = ["", "Workers", "Pull requests", "Sub-agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
         let mut all = vec!["/".to_string()];
         for p in 0..200 {
             let id = format!("{p:08}-0000-0000-0000-000000000000");

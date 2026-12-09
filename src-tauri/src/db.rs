@@ -37,7 +37,7 @@ pub struct Project {
 pub struct Folder {
     pub path: String,
     /// The tmux session the app last started in this folder; it may have ended since. Only an older
-    /// version of the app, which started one Orchestrator per folder, set it for a project's folders.
+    /// version of the app, which started one lead session per folder, set it for a project's folders.
     pub tmux_session: Option<String>,
 }
 
@@ -80,7 +80,7 @@ const MIGRATIONS: &[&str] = &[
         tmux_session TEXT NOT NULL,
         PRIMARY KEY (project_id, tmux_session)
     );",
-    // One Orchestrator per project; project_folders.tmux_session is kept for the ones started per folder before.
+    // One lead session per project, from older versions; project_folders.tmux_session is kept for the ones started per folder before.
     "ALTER TABLE projects ADD COLUMN tmux_session TEXT;",
     // Phones that turned on notifications (push.rs). `label` names the phone in the Pair phone dialog.
     "CREATE TABLE push_subscriptions (

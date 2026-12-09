@@ -34,7 +34,7 @@ pub struct Persona {
 /// What the database holds. A default's base is the shipped text the user's copy was last brought up to date with;
 /// a default with a base but no persona of its name was deleted by the user and stays deleted. A store saved while
 /// projects had request buttons also holds `buttons` and `button_bases`, and each persona its `buttons`, and one saved
-/// while the Orchestrator ran holds `guide`, `guide_base` and `newer_guide`: unread.
+/// by older versions holds `guide`, `guide_base` and `newer_guide`: unread.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Store {
     pub personas: Vec<Persona>,

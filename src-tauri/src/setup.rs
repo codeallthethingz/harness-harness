@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use portable_pty::CommandBuilder;
 
 /// The programs the app runs that macOS does not ship, in the order the setup page lists them. gh is
-/// required as well: the pull request views run it, and every Orchestrator is told to open pull requests with it.
+/// required as well: the pull request views run it, and every queue worker opens pull requests with it.
 const PROGRAMS: &[&str] = &["claude", "tmux", "git", "gh"];
 /// The checklist's item for Claude Code being signed in (the main login, which a new project starts on).
 const CLAUDE_SIGN_IN: &str = "claude auth login";

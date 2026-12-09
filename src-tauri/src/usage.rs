@@ -1,5 +1,5 @@
 //! Each Claude account's usage limits, as Claude Code reports them, in one file per account in a folder of the app's
-//! data folder. The app binary itself is the status line and the `StopFailure` hook of every Orchestrator it starts
+//! data folder. The app binary itself is the status line and the `StopFailure` hook of every Claude session it starts
 //! (`harness statusline <folder>` and `harness limit-hit <folder>`, see `settings`); the account comes from the
 //! session's `HARNESS_ACCOUNT` (see `tmux::set_account`). The files hold percentages and times only. No Tauri.
 

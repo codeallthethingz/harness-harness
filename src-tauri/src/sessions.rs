@@ -82,7 +82,7 @@ pub struct Agent {
     pane: Option<String>,
     /// For a live teammate; see `Cold`.
     cold: Option<Cold>,
-    /// What the Orchestrator last gave it to do; see `intents`.
+    /// What its lead session last gave it to do; see `intents`.
     intent: Option<String>,
     /// Its persona, from `agentType`; None when that is missing or generic (see `persona`).
     persona: Option<String>,

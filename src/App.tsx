@@ -648,7 +648,7 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
   }
 }, (a, b) => a.e.key === b.e.key);
 
-// A research agent's task: the user's question, which the Orchestrator puts first, then the rest of its brief.
+// A research agent's task: the user's question first, then the rest of its brief.
 const Question = memo(function Question({ text }: { text: string }) {
   const m = /\n\s*\n/.exec(text);
   const brief = m ? text.slice(m.index + m[0].length) : "";
@@ -1031,13 +1031,13 @@ const ASSISTANT_INTRO = (
   <div className="md">
     <p>
       Tell Harness what to do in your own words. It can create, rename and archive projects, add folders and GitHub
-      repositories to them as contexts, make new folders inside the folders location set in Settings, and start a project's
-      Orchestrator and give it a task.
+      repositories to them as contexts, make new folders inside the folders location set in Settings, add tasks to a
+      project's queue and start conversations.
     </p>
     <p>For example:</p>
     <ul>
       <li>Create a project called Garden and add the repository my-name/garden to it.</li>
-      <li>Ask the Garden Orchestrator to fix the broken sign-in page.</li>
+      <li>Add a task to Garden: fix the broken sign-in page.</li>
       <li>Make a new folder called taxes for the Taxes project.</li>
     </ul>
   </div>
@@ -1589,7 +1589,7 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
               {pr.author && ` by ${who(pr.author)}`}
             </div>
             {Array.isArray(tokens) && tokens.some((t) => t > 0) && (
-              <div className="muted" title="Tokens used by the Claude sessions that worked on this branch. The Orchestrator session is not counted. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.">
+              <div className="muted" title="Tokens used by the Claude sessions that worked on this branch. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.">
                 {(() => {
                   const n = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format;
                   // Price weights as in `assistant_tokens` in src-tauri/src/usage.rs.
@@ -2017,7 +2017,7 @@ async function toggleCollapsed(name: string) {
   setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
   saveCollapsed();
 }
-// A new project shows its Orchestrator, Pull requests, Sub-agents and Contexts; its other groups start collapsed.
+// A new project shows its Pull requests, Sub-agents and Contexts; its other groups start collapsed.
 const NEW_PROJECT_SHUT = ["Important files", "Artifacts", "Branches", "Working trees"];
 // Sets up the groups of projects not seen before: the first time, every project keeps the names an older version
 // shared between projects; after that, a project is new and gets NEW_PROJECT_SHUT.
@@ -2313,7 +2313,7 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
 const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
 // Pull requests (`cwd#number`) that have been ready to merge, with the head commit they had then. After a merge the
-// Orchestrator merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
+// queue's clean-up item merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
 const wasReady = new Map<string, string>();
 // `cwd#number ready head`: whether `head` adds nothing since `ready` but the default branch; undefined while asking.
 const defaultOnly = new Map<string, boolean | undefined>();
@@ -4099,7 +4099,7 @@ function PhoneNotifications() {
     "home-screen":
       "To get notifications on an iPhone, first add Harness to the Home Screen: tap Share, then Add to Home Screen, and open it from there.",
     blocked: "Notifications are blocked for this page. Allow them in the phone's settings, then come back here.",
-    off: "Get a notification on this phone when an Orchestrator asks a question, and when a pull request is ready to merge.",
+    off: "Get a notification on this phone when an agent working on a project asks a question, and when a pull request is ready to merge.",
     on: "Notifications are on for this phone.",
   };
   return (
@@ -4244,7 +4244,7 @@ function PhoneWelcome() {
       {step === "notify" && (
         <>
           <p>
-            Harness can tell you on this phone when a project's Orchestrator asks you a question, and when a pull request
+            Harness can tell you on this phone when an agent working on a project asks you a question, and when a pull request
             you wrote or review opens or its checks fail or pass.
           </p>
           <p>Nothing else sends one, so routine work in your projects stays quiet.</p>
@@ -5444,10 +5444,10 @@ function ArchiveDialog({ project, onArchive, onClose }: { project: Project; onAr
     >
       <h2 id="archive-title">Archive {project.name}?</h2>
       <p>
-        This stops the project's Orchestrator, its sub-agents and its cloud sessions. Any work they are doing is
+        This stops the project's queue workers, its conversations and its cloud sessions. Any work they are doing is
         interrupted.
       </p>
-      <p>Unarchiving brings the project back. Starting its Orchestrator then continues the conversation it was having.</p>
+      <p>Unarchiving brings the project back with its queue.</p>
       {error && <p className="error">{error}</p>}
       <div className="settings-row settings-actions">
         <button type="button" className="close" disabled={archiving} onClick={() => dialog.current?.close()}>

@@ -86,7 +86,7 @@ fn front_position(items: &[(i64, bool)]) -> i64 {
 }
 
 /// What the item's worker does after pull request `number` (`title`, branch `branch`, in `folder`) merged: the
-/// clean-up and release steps that were the Orchestrator's. `note` is what Harness's own clean-up left undone.
+/// clean-up and release steps. `note` is what Harness's own clean-up left undone.
 fn merged_brief(folder: &str, number: i64, title: &str, branch: &str, note: &str) -> String {
     let done = if note.is_empty() {
         "Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.".to_string()

@@ -270,7 +270,7 @@ span.name {
   color: var(--muted);
 }
 
-/* At the right end of the Orchestrator's bar, then its "?". */
+/* At the right end of the project's bar, then its "?". */
 .quality-row {
   position: relative;
   display: flex;
