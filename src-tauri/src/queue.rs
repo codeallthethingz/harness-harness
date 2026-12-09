@@ -137,41 +137,72 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
     });
 
     let message = message(app, &item, &others);
-    let mut cmd = Command::new("claude");
-    cmd.current_dir(&folder)
-        // The highest model the account has: Claude Code moves down the list when a model is not available to it.
-        .args(["-p", "--session-id", triager_session_id, "--model", tmux::MODELS[0]])
-        .args(["--fallback-model", &tmux::MODELS[1..].join(",")])
-        .args(["--output-format", "json", "--json-schema", &schema.to_string()])
-        .args(["--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk"])
-        .args(["--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"])
-        .args(["--append-system-prompt", &rules])
-        .arg("--add-dir")
-        .arg(&attachments)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(t) = &token {
-        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start Claude Code: {e}"))?;
-    let stdin = child.stdin.take();
+    let transcript = sessions::records_dir(&home(app)?.join(".claude"), &folder).join(format!("{triager_session_id}.jsonl"));
+    let schema = schema.to_string();
+    let session = triager_session_id.to_string();
+    // Starts the triager on tmux::MODELS[m]; --fallback-model covers a busy model, and the models below it in order.
+    let spawn = move |m: usize| {
+        let mut cmd = Command::new("claude");
+        cmd.current_dir(&folder)
+            .args(["-p", "--session-id", &session, "--model", tmux::MODELS[m]])
+            .args(["--output-format", "json", "--json-schema", &schema])
+            .args(["--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk"])
+            .args(["--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"])
+            .args(["--append-system-prompt", &rules])
+            .arg("--add-dir")
+            .arg(&attachments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if m + 1 < tmux::MODELS.len() {
+            cmd.args(["--fallback-model", &tmux::MODELS[m + 1..].join(",")]);
+        }
+        if let Some(t) = &token {
+            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+        }
+        cmd.spawn().map_err(|e| format!("Could not start Claude Code: {e}"))
+    };
+    let mut child = spawn(0)?;
     let app = app.clone();
     let triager_session_id = triager_session_id.to_string();
     let ids: Vec<i64> = others.iter().map(|o| o.id).filter(|&o| o != id).collect();
     // shortcut: a triager runs to its end even if its item is deleted meanwhile; its result is then dropped.
     std::thread::spawn(move || {
-        if let Some(mut stdin) = stdin {
-            use std::io::Write;
-            let _ = stdin.write_all(message.as_bytes());
-        }
-        let out = child.wait_with_output();
-        let result = out.map_err(|e| e.to_string()).and_then(|o| finish(&app, id, &triager_session_id, &o.stdout, &o.stderr, &ids));
+        let mut m = 0;
+        let result = loop {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(message.as_bytes());
+            }
+            let out = child.wait_with_output();
+            let result = out.map_err(|e| e.to_string()).and_then(|o| finish(&app, id, &triager_session_id, &o.stdout, &o.stderr, &ids));
+            match result {
+                Err(e) if m + 1 < tmux::MODELS.len() && model_unavailable(&e) => {
+                    m += 1;
+                    // The failed run's transcript holds the session id, which Claude Code refuses to reuse while it exists.
+                    let _ = std::fs::remove_file(&transcript);
+                    match spawn(m) {
+                        Ok(c) => child = c,
+                        Err(e) => break Err(e),
+                    }
+                }
+                r => break r,
+            }
+        };
         if let Err(e) = result {
             let _ = with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, &triager_session_id, &e));
         }
     });
     Ok(())
+}
+
+/// Whether a triager failed because its model cannot be used on this account (no access, or out of usage credits),
+/// so the next model down should try.
+fn model_unavailable(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["out of usage credits", "switch to another model", "unrecognized_model", "not available", "do not have access", "don't have access", "may not have access"]
+        .iter()
+        .any(|p| e.contains(p))
 }
 
 /// What varies from run to run, after the fixed opening: the item, its images, the rest of the queue, and on a
@@ -253,4 +284,17 @@ fn finish(app: &AppHandle, id: i64, triager_session_id: &str, stdout: &[u8], std
         let _ = std::fs::remove_file(&tmp);
     }
     kept.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_unavailable;
+
+    #[test]
+    fn moves_on_only_when_the_model_cannot_be_used() {
+        assert!(model_unavailable("The triager failed: You're out of usage credits. Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue."));
+        assert!(model_unavailable("The triager stopped: [claude-code:unrecognized_model] {\"model\":\"fable\"}"));
+        assert!(!model_unavailable("The triager failed: it returned no brief"));
+        assert!(!model_unavailable("The triager stopped: it gave no answer"));
+    }
 }
