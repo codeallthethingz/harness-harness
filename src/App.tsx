@@ -1883,11 +1883,19 @@ const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
   <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
 );
 
-// A small red dot on the row that needs the user.
-const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge" };
+// A small dot on the row that needs the user: red where something waits on them, blue where something changed that they have not opened.
+const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge", unread: "Unread" };
 const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
-  <span className="dot" role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
+  <span className={kind === "unread" ? "dot unread" : "dot"} role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
 );
+
+// Keys of what can turn blue: a session row, a sub-agent, a queue item, a pull request row (`row` is a Row's key).
+const unreadKey = {
+  session: (row: string) => `s\n${row}`,
+  agent: (row: string, name: string) => `a\n${row}\n${name}`,
+  item: (id: number) => `q\n${id}`,
+  pr: (cwd: string, number: number) => `pr\n${cwd}\n${number}`,
+};
 
 // A session or sub-agent line in the sidebar; the name truncates, the marks do not.
 function AgentLine({
@@ -2639,10 +2647,13 @@ function SessionPanel({
   workers = [],
   openWorker,
   onWorker,
+  unread,
 }: {
   workers?: Worker[];
   openWorker?: number | null;
   onWorker?: (id: number) => void;
+  // Keys (`unreadKey`) of what the user has not opened, for the blue dots.
+  unread: Set<string>;
   // Its project's id, for the groups' collapsed state.
   project: string;
   // None for the project row.
@@ -2917,7 +2928,7 @@ function SessionPanel({
                         const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
                         return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
                       })()}
-                      {ready(p) && <Dot kind="ready" />}
+                      {ready(p) ? <Dot kind="ready" /> : unread.has(unreadKey.pr(p.cwd, p.number)) && <Dot kind="unread" />}
                       {p.reviewer && <ReviewIcon />}
                       {commentedOn(p) && <CommentIcon />}
                     </button>
@@ -2987,7 +2998,7 @@ function SessionPanel({
               <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
-                  dot={a.asking && !a.closed && <Dot kind="asking" />}
+                  dot={a.asking && !a.closed ? <Dot kind="asking" /> : unread.has(unreadKey.agent(rowKey, a.name)) && <Dot kind="unread" />}
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => {
                     onView({ session: rowKey, agent: a.name });
@@ -5718,6 +5729,7 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
     .filter(Boolean)
     .join(", ")}`;
 
+const unreadLabel = (n: number) => `${plural(n, "thing", "things")} you have not opened`;
 const queueLabel = (n: number) => `${n} ${n === 1 ? "item is" : "items are"} in the queue`;
 
 // An item of a project's queue (queue.rs): the user's text and images, and the brief its triager wrote.
@@ -5764,6 +5776,9 @@ type QueueItem = {
   // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
   wait: number | null;
 };
+
+// How far a queue item has come, for its blue dot: 1 once it is briefed, 2 once its pull request is open.
+const itemRank = (i: QueueItem) => (i.state === "checks" ? 2 : ["queued", "working", "work_failed", "stopped"].includes(i.state) ? 1 : 0);
 
 // The judge's verdict on an open pull request at head commit `head` (queue.rs `judge_prs`); `yes` merges it by itself.
 type Verdict = { folder: string; number: number; head: string; yes: boolean; reason: string };
@@ -5968,7 +5983,10 @@ function QueueColumn({
   onOpen,
   onDelete,
   onPr,
+  unread,
 }: {
+  // Keys (`unreadKey`) of the items the user has not opened, for the blue dots.
+  unread: Set<string>;
   name: string;
   items: QueueItem[];
   error: string | null;
@@ -6039,6 +6057,7 @@ function QueueColumn({
     const blocked = item.state === "queued" ? blockers(item) : "";
     const state = (
       <div className="queue-state">
+        {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
         #{item.id}{" "}
         {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
         {item.state === "queued" && held !== item.id && item.wait ? `Paused for analysis for ${item.wait} s` : QUEUE_LABEL[item.state]}
@@ -6359,6 +6378,7 @@ function ProjectRow({
   rows,
   dependabot,
   waiting,
+  unread,
   onSelect,
   onRename,
   onArchive,
@@ -6405,6 +6425,8 @@ function ProjectRow({
   dependabot: boolean;
   // Open questions and pull requests ready to merge.
   waiting: { questions: number; prs: number };
+  // Keys (`unreadKey`) of the project's things the user has not opened, for the blue dots and count.
+  unread: Set<string>;
   onSelect: () => void;
   onRename: Submit;
   onArchive: () => Promise<string | null>;
@@ -6461,6 +6483,9 @@ function ProjectRow({
       window.removeEventListener("resize", close);
     };
   }, [menuOpen]);
+
+  // A pull request row's dot repeats its queue item's, so it is not counted twice.
+  const unreadCount = [...unread].filter((k) => !k.startsWith("pr\n")).length;
 
   function closeMenu() {
     setMenuOpen(false);
@@ -6554,10 +6579,16 @@ function ProjectRow({
               rows.some((r) => r.session) && <Orb state="connected" />
             )}
             {project.name}
-            {waiting.questions + waiting.prs > 0 && (
+            {waiting.questions + waiting.prs > 0 ? (
               <span className="waiting" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)}>
                 {waiting.questions + waiting.prs}
               </span>
+            ) : (
+              unreadCount > 0 && (
+                <span className="waiting unread" role="img" aria-label={unreadLabel(unreadCount)} title={unreadLabel(unreadCount)}>
+                  {unreadCount > 9 ? "9+" : unreadCount}
+                </span>
+              )
             )}
             {project.queue > 0 && (
               <span className="queue-count" role="img" aria-label={queueLabel(project.queue)} title={queueLabel(project.queue)}>
@@ -6743,6 +6774,7 @@ function ProjectRow({
                     view={view}
                     onView={onView}
                     onPrs={onPrs}
+                    unread={unread}
                     workers={workers}
                     openWorker={openWorker}
                     onWorker={onWorker}
@@ -6763,7 +6795,7 @@ function ProjectRow({
                     fable={!!s?.fable}
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
-                    dot={s?.asking && <Dot kind="asking" />}
+                    dot={s?.asking ? <Dot kind="asking" /> : unread.has(unreadKey.session(r.key)) && <Dot kind="unread" />}
                     selected={selected}
                     expanded={s ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
@@ -6788,6 +6820,7 @@ function ProjectRow({
                     view={view}
                     onView={onView}
                     onPrs={onPrs}
+                    unread={unread}
                   />
                 )}
               </li>
@@ -7062,8 +7095,9 @@ export default function App() {
   const [briefId, setBriefId] = useState<number | null>(null);
   // A working item's Brief button shows its brief instead of its worker's page.
   const [showBrief, setShowBrief] = useState(false);
-  // Working items of every project, for the Sub-agents panel.
-  const [workers, setWorkers] = useState<QueueItem[]>([]);
+  // Every project's queue items; those being worked on (`workers`) are listed in the Sub-agents panel.
+  const [allQueue, setAllQueue] = useState<QueueItem[]>([]);
+  const workers = useMemo(() => allQueue.filter((i) => ["working", "checks", "talking"].includes(i.state)), [allQueue]);
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
   const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
   const [queuePaused, setQueuePaused] = useState(false);
@@ -7088,12 +7122,12 @@ export default function App() {
           Promise.all([
             poll<QueueItem[]>("list_queue", { project: contextId }),
             poll<[string, number] | null>("queue_ahead", { project: contextId }),
-            poll<QueueItem[]>("list_workers"),
+            poll<QueueItem[]>("list_all_queue"),
             poll<boolean>("queue_paused"),
           ]),
         )
         .then(
-          ([q, a, w, p]) => !stopped && (setQueue(q), setQueueAhead(a), setWorkers(w), setQueuePaused(p), setQueueListError(null)),
+          ([q, a, w, p]) => !stopped && (setQueue(q), setQueueAhead(a), setAllQueue(w), setQueuePaused(p), setQueueListError(null)),
           (e) => !stopped && e !== UNREACHABLE && setQueueListError(`The queue could not be loaded: ${String(e)}`),
         )
         .then(() => void (!stopped && (timer = setTimeout(load, 2000))));
@@ -7499,6 +7533,80 @@ export default function App() {
     });
     return { questions: sessions.filter((s) => s.asking).length + agents.filter((a) => a.asking && !a.closed).length, prs: prs.length };
   };
+  // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session or sub-agent is 1 once it
+  // stops working (it has replied), a queue item `itemRank`.
+  const ranks = (p: Project): [string, number][] => [
+    ...projectRows(p).flatMap((r) =>
+      r.session
+        ? [[unreadKey.session(r.key), r.session.working ? 0 : 1] as [string, number], ...r.session.agents.map((a): [string, number] => [unreadKey.agent(r.key, a.name), a.working ? 0 : 1])]
+        : [],
+    ),
+    ...allQueue.filter((i) => i.project_id === p.id).map((i): [string, number] => [unreadKey.item(i.id), itemRank(i)]),
+  ];
+  const allRanks = active.flatMap(ranks);
+  // The rank the user last saw of each key, stored so what changed while the app was closed is still blue. A key seen
+  // for the first time is taken as seen; a rank that falls (a sub-agent working again) is too, so its next rise shows.
+  // shortcut: keys of things gone from the lists stay stored; prune them if the stored list grows large.
+  // Kept in the database's settings table, so the Mac's window and the phone agree; null until the first load answers,
+  // so nothing is taken as seen for the first time before the stored ranks are known.
+  const [seen, setSeen] = useState<Record<string, number> | null>(null);
+  const [seenError, setSeenError] = useState<string | null>(null);
+  // Bumped by each save, so a load that started before it cannot put back the ranks from before it.
+  const seenSaves = useRef(0);
+  // Read again every 5 s, so what another device opened stops being blue here too.
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () => {
+      const n = seenSaves.current;
+      shown()
+        .then(() => invoke<Record<string, number> | null>("get_seen"))
+        .then(
+          (s) => {
+            if (stopped || n !== seenSaves.current) return;
+            const next = s ?? {};
+            setSeen((old) => (old && JSON.stringify(old) === JSON.stringify(next) ? old : next));
+            setSeenError((e) => (e?.startsWith("Could not load") ? null : e));
+          },
+          (e) => !stopped && e !== UNREACHABLE && setSeenError(`Could not load which items were already read: ${e}`),
+        )
+        .then(() => void (!stopped && (timer = setTimeout(load, 5000))));
+    };
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, []);
+  // What is open now is seen as it changes: the selected session, sub-agent or pull request, and the open queue item.
+  const opened = new Set<string>();
+  if (briefId !== null) opened.add(unreadKey.item(briefId));
+  if (selectedId && view) {
+    if (view.agent) opened.add(unreadKey.agent(view.session, view.agent));
+    else if (view.pr !== undefined)
+      allQueue.filter((i) => i.pr_number === view.pr && i.pr_folder === view.cwd).forEach((i) => opened.add(unreadKey.item(i.id)));
+    else if (view.file === undefined && view.artifact === undefined) opened.add(unreadKey.session(view.session));
+  }
+  const ranksKey = JSON.stringify([allRanks, [...opened]]);
+  useEffect(() => {
+    if (!seen) return;
+    const changed: Record<string, number> = {};
+    for (const [k, r] of allRanks) if (seen[k] === undefined || r < seen[k] || (opened.has(k) && r !== seen[k])) changed[k] = r;
+    if (!Object.keys(changed).length) return;
+    seenSaves.current++;
+    // Only the changed keys are sent; the back end merges them into the stored ranks.
+    invoke("save_seen", { changed }).then(
+      () => setSeenError(null),
+      (e) => setSeenError(`Could not save which items were already read: ${e}`),
+    );
+    setSeen({ ...seen, ...changed });
+  }, [ranksKey, seen]);
+  const unread = (p: Project) => {
+    const keys = new Set(ranks(p).flatMap(([k, r]) => (r > 0 && seen?.[k] !== undefined && r > seen[k] ? [k] : [])));
+    // A queue item whose pull request is open marks that pull request's row too.
+    for (const i of allQueue) if (i.state === "checks" && i.pr_folder && i.pr_number && keys.has(unreadKey.item(i.id))) keys.add(unreadKey.pr(i.pr_folder, i.pr_number));
+    return keys;
+  };
   // Every sidebar project's folders, checked one after another every 5 minutes, from when the
   // projects have loaded, for open pull requests (a Dependabot one, and those ready to merge); kept in memory.
   // The open project reads its session panel's own list instead, which it refreshes every 5 s.
@@ -7590,7 +7698,7 @@ export default function App() {
       const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
       selectContext();
       setQueueError(null);
-      setWorkers((w) => [...w, item]);
+      setAllQueue((w) => [...w, item]);
       setBriefId(item.id);
       setShowBrief(false);
       return true;
@@ -7778,6 +7886,7 @@ export default function App() {
         </div>
         {loadError && <p className="error">{loadError}</p>}
         {collapsedFailed && <p className="error">{collapsedFailed}</p>}
+        {seenError && <p className="error">{seenError}</p>}
         <ul
           ref={projectList}
           className="list"
@@ -7830,6 +7939,7 @@ export default function App() {
               rows={projectRows(p)}
               dependabot={projectRows(p).some((r) => r.cwds.some((c) => !!swept[c]?.prs.some(isDependabot) || !!prCache.get(c)?.some(isDependabot)))}
               waiting={waiting(p)}
+              unread={unread(p)}
               onSelect={() => {
                 // A click opens the project in the sidebar and points the queue at it; choosing one of its rows selects it.
                 // With nothing selected yet it selects the project, as the middle pane has nothing to keep.
@@ -8115,6 +8225,7 @@ export default function App() {
             }}
             onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
             onPr={(pr, cwd) => (setSelectedId(context.id), setView({ session: "project", pr, cwd }), closeQueue())}
+            unread={unread(context)}
           />
         </>
       )}

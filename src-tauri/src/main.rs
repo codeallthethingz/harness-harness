@@ -679,6 +679,37 @@ fn check_collapsed_groups(groups: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What the user last saw of each thing that can turn blue (`unreadKey` → rank, see `seen` in App.tsx), shared by
+/// the Mac's window and the phone; None when never saved.
+#[tauri::command]
+fn get_seen(db: State<Db>) -> Result<Option<std::collections::BTreeMap<String, u8>>, String> {
+    let saved = with_db(&db, |c| db::get_setting(c, "seen"))?;
+    saved.map(|v| serde_json::from_str(&v).map_err(|e| e.to_string())).transpose()
+}
+
+/// Merges the changed entries into the map stored under `seen`, under the database lock, so two devices saving at
+/// once each keep the other's entries.
+#[tauri::command]
+fn save_seen(db: State<Db>, changed: std::collections::BTreeMap<String, u8>) -> Result<(), String> {
+    check_seen(&changed)?;
+    with_db(&db, |c| {
+        let mut seen: std::collections::BTreeMap<String, u8> = match db::get_setting(c, "seen")? {
+            Some(v) => serde_json::from_str(&v).map_err(|e| e.to_string())?,
+            None => Default::default(),
+        };
+        seen.extend(changed);
+        db::set_setting(c, "seen", &serde_json::to_string(&seen).map_err(|e| e.to_string())?)
+    })
+}
+
+/// A key holds a session id, a tmux session or a sub-agent name; ranks run 0 to 2 (itemRank in App.tsx).
+fn check_seen(changed: &std::collections::BTreeMap<String, u8>) -> Result<(), String> {
+    if changed.iter().any(|(k, &r)| k.is_empty() || k.len() > 1000 || r > 2) {
+        return Err("Each seen key must be 1 to 1000 bytes, and each rank 0 to 2.".into());
+    }
+    Ok(())
+}
+
 /// The project's rules for a queue worker: the project's instructions, and the Production rules when it is set to
 /// production quality. A worker gets the rules from Settings first, then these, then the secrets rules and
 /// queue::WORKER_RULES.
@@ -1313,14 +1344,14 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
     tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
 }
 
-/// The items being worked on now, and the conversations, in every project.
+/// Every project's queue items and conversations; the page takes its workers from them and marks the unseen ones blue.
 #[tauri::command]
-fn list_workers(db: State<Db>) -> Result<Vec<db::QueueItem>, String> {
-    Ok(with_db(&db, db::all_queue_items)?.into_iter().filter(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")).collect())
+fn list_all_queue(db: State<Db>) -> Result<Vec<db::QueueItem>, String> {
+    with_db(&db, db::all_queue_items)
 }
 
 /// Starts a conversation in the project, outside the queue, whose first message is `text` with `images` (paths
-/// `save_attachment` returned); returns its row, which list_workers lists.
+/// `save_attachment` returned); returns its row, which list_all_queue lists.
 #[tauri::command]
 async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>) -> Result<db::QueueItem, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1729,6 +1760,8 @@ fn main() {
             set_project_production,
             get_collapsed_groups,
             save_collapsed_groups,
+            get_seen,
+            save_seen,
             remote_access,
             set_remote_access,
             new_remote_token,
@@ -1797,7 +1830,7 @@ fn main() {
             save_secret,
             cancel_secret,
             list_queue,
-            list_workers,
+            list_all_queue,
             start_conversation,
             queue_ahead,
             queue_paused,
@@ -1860,6 +1893,14 @@ mod tests {
         assert!(all.len() > 1000);
         assert!(check_collapsed_groups(&["".to_string()]).is_err());
         assert!(check_collapsed_groups(&["x".repeat(101)]).is_err());
+    }
+
+    #[test]
+    fn seen_rejects_empty_keys_and_unknown_ranks() {
+        let one = |k: &str, r: u8| std::collections::BTreeMap::from([(k.to_string(), r)]);
+        assert_eq!(check_seen(&one("q\n1", 2)), Ok(()));
+        assert!(check_seen(&one("", 1)).is_err());
+        assert!(check_seen(&one("q\n1", 3)).is_err());
     }
 
     #[test]
