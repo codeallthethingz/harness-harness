@@ -908,6 +908,25 @@ li.muted,
   background: var(--accent);
 }
 
+.hands-on-bars {
+  display: flex;
+  gap: 2px;
+  height: 20px;
+  margin-top: 4px;
+}
+
+.hands-on-bars > div {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  background: var(--border);
+}
+
+.hands-on-bars span {
+  width: 100%;
+  background: var(--accent);
+}
+
 .main {
   flex: 1;
   min-width: 0;
