@@ -25,7 +25,7 @@ mod workspace;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use db::{instructions_key, Project};
+use db::{instructions_key, state_key, Project};
 use rusqlite::Connection;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, RunEvent, State};
@@ -327,6 +327,36 @@ struct ProjectSettings {
 fn get_project_settings(db: State<Db>, id: String) -> Result<ProjectSettings, String> {
     let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&id)))?.unwrap_or_default();
     Ok(ProjectSettings { instructions })
+}
+
+/// The saved JSON object of a project's state, `{}` when none.
+fn read_project_state(c: &Connection, id: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    Ok(db::get_setting(c, &state_key(id))?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+}
+
+/// A project's last view and unsent text, read by each device when it opens the project.
+#[tauri::command]
+fn get_project_state(db: State<Db>, id: String) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    with_db(&db, |c| read_project_state(c, &id))
+}
+
+/// Merges `state` into the saved object: each key given replaces the saved one, and null removes it,
+/// so a device saving its view does not overwrite text typed on another.
+#[tauri::command]
+fn save_project_state(db: State<Db>, id: String, state: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    // The id names a settings key, so only a real id may be saved.
+    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
+    with_db(&db, |c| {
+        let mut saved = read_project_state(c, &id)?;
+        for (k, v) in state {
+            if v.is_null() {
+                saved.remove(&k);
+            } else {
+                saved.insert(k, v);
+            }
+        }
+        db::set_setting(c, &state_key(&id), &serde_json::Value::Object(saved).to_string())
+    })
 }
 
 /// Phone access (see remote.rs), looked up again each time Settings asks.
@@ -1755,6 +1785,8 @@ fn main() {
             save_settings,
             get_project_settings,
             save_project_settings,
+            get_project_state,
+            save_project_state,
             list_claude_accounts,
             list_paused_claude_accounts,
             set_claude_account_paused,
