@@ -824,7 +824,7 @@ fn last_hit(usage: &Path) -> Option<std::time::SystemTime> {
         .max()
 }
 
-/// Names of the session panel's collapsed groups; None when never saved.
+/// Names of the session panel's collapsed groups, shared by the Mac's window and the phone; None when never saved.
 #[tauri::command]
 fn get_collapsed_groups(db: State<Db>) -> Result<Option<Vec<String>>, String> {
     let saved = with_db(&db, |c| db::get_setting(c, "collapsed_groups"))?;
@@ -834,11 +834,17 @@ fn get_collapsed_groups(db: State<Db>) -> Result<Option<Vec<String>>, String> {
 /// Stored as a JSON array of strings under `collapsed_groups`.
 #[tauri::command]
 fn save_collapsed_groups(db: State<Db>, groups: Vec<String>) -> Result<(), String> {
-    if groups.len() > 50 || groups.iter().any(|g| g.is_empty() || g.len() > 100) {
-        return Err("At most 50 group names of 1 to 100 bytes each.".into());
-    }
+    check_collapsed_groups(&groups)?;
     let value = serde_json::to_string(&groups).map_err(|e| e.to_string())?;
     with_db(&db, |c| db::set_setting(c, "collapsed_groups", &value))
+}
+
+/// No count limit: each project adds up to 9 entries (see seedCollapsed in App.tsx), and a cap made saves fail.
+fn check_collapsed_groups(groups: &[String]) -> Result<(), String> {
+    if groups.iter().any(|g| g.is_empty() || g.len() > 100) {
+        return Err("Each group name must be 1 to 100 bytes.".into());
+    }
+    Ok(())
 }
 
 /// The tmux session of the project's Orchestrator if it runs: its own, or one an older version started in a folder,
@@ -1736,6 +1742,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_groups_have_no_count_limit() {
+        // The panel stores `<project id>/` plus `<project id>/<group>` for each of its 8 groups, and "/".
+        let groups = ["", "Orchestrator", "Pull requests", "Sub-agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
+        let mut all = vec!["/".to_string()];
+        for p in 0..200 {
+            let id = format!("{p:08}-0000-0000-0000-000000000000");
+            all.extend(groups.iter().map(|g| format!("{id}/{g}")));
+        }
+        assert_eq!(check_collapsed_groups(&all), Ok(()));
+        assert!(all.len() > 1000);
+        assert!(check_collapsed_groups(&["".to_string()]).is_err());
+        assert!(check_collapsed_groups(&["x".repeat(101)]).is_err());
+    }
 
     #[test]
     fn unread_counts_places_not_replies() {
