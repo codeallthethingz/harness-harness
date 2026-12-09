@@ -2298,8 +2298,14 @@ li.muted,
   background: var(--menu-bg);
 }
 
-.queue-item[draggable="true"] {
+.queue-item.movable {
   cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.queue-item.dragging {
+  opacity: 0.5;
 }
 
 .queue-item.drop {
