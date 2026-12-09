@@ -825,11 +825,13 @@ function LogView({
   transcript,
   agent,
   assistant,
+  conversation,
 }: {
   sessionId: string;
   transcript: string;
   agent: Agent;
   assistant?: AssistantParts;
+  conversation?: boolean;
 }) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -870,7 +872,9 @@ function LogView({
 
   // A research agent's page is a conversation: its question, its text and the user's messages, and while it
   // works its latest tool call since then.
-  const research = agent.name.startsWith("research-") || !!assistant;
+  const research = agent.name.startsWith("research-") || !!assistant || !!conversation;
+  // A conversation is always passed working: derive it from the log: working until the agent's text arrives.
+  const working = conversation ? !!log?.length && log[log.length - 1].kind !== "text" : agent.working;
   const who = assistant ? "Meta" : "the sub-agent";
   let rows = log;
   let live: Extract<Entry, { kind: "tool" }> | undefined;
@@ -955,11 +959,11 @@ function LogView({
           ? rows.map((e, i) => (
               <div key={e.key} className="log-row">
                 {times && e.time && <Time iso={e.time} />}
-                {research && !assistant && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
+                {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
               </div>
             ))
           : (assistant?.intro ?? "No messages yet.")}
-        {research && agent.working && (
+        {research && working && (
           <div className="log-row" aria-live="off">
             <div className="log-live">
               <span className="spinner" role="img" aria-label="Working" />
@@ -7188,6 +7192,7 @@ export default function App() {
           sessionId={openWorker.worker_session_id}
           transcript={openWorker.worker_session_id}
           agent={{ name: itemTitle(openWorker), working: true, pane: openWorker.worker_pane, persona: openWorker.persona }}
+          conversation={openWorker.state === "talking"}
         />
       );
     if (briefId !== null)
