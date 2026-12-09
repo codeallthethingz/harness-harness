@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { copyText } from "./clipboard";
+import { CopyIcon } from "./CopyIcon";
 import { connectionLog, lines, logText, summary } from "./connlog";
 import { checkConnection, connection } from "./transport";
 
@@ -110,8 +111,8 @@ function ConnectionLog() {
   return (
     <div className="connection-log">
       <div className="settings-row">
-        <button className="close" onClick={copy}>
-          Copy
+        <button className="close" aria-label="Copy" title="Copy" onClick={copy}>
+          <CopyIcon done={copied === "Copied"} />
         </button>
         <span role="status" className="muted">
           {copied}

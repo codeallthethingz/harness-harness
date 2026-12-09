@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type CSSProperties, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Channel, checkConnection, connection, invoke, isRemote, poll, shown, UNREACHABLE, WELCOME_KEY } from "./transport";
 import { copyText } from "./clipboard";
+import { CopyIcon } from "./CopyIcon";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -449,9 +450,11 @@ function Setup({ check }: { check: SetupCheck }) {
         <div className="setup-command">
           <code>{CLAUDE_INSTALL}</code>
           <button
+            aria-label={copied ? "Copied" : "Copy"}
+            title={copied ? "Copied" : "Copy"}
             onClick={() => navigator.clipboard.writeText(CLAUDE_INSTALL).then(() => setCopied(true), () => {})}
           >
-            {copied ? "Copied" : "Copy"}
+            <CopyIcon done={copied} />
           </button>
         </div>
         <p className="muted">
@@ -754,16 +757,7 @@ function CopyButton({ text, pos }: { text: string; pos: "top" | "bottom" }) {
         setTimeout(() => setDone(false), 1000);
       }}
     >
-      <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-        {done ? (
-          <path d="M2 6.5l2.5 2.5L10 3" />
-        ) : (
-          <>
-            <rect x="4" y="4" width="6.5" height="6.5" rx="1.2" />
-            <path d="M8 4V2.7C8 2.3 7.7 2 7.3 2H2.7C2.3 2 2 2.3 2 2.7v4.6c0 .4.3.7.7.7H4" />
-          </>
-        )}
-      </svg>
+      <CopyIcon done={done} />
     </button>
   );
 }
@@ -2055,6 +2049,18 @@ function Icon({ children, label }: { children: ReactNode; label?: string }) {
     </svg>
   );
 }
+
+const PauseIcon = () => (
+  <Icon>
+    <path d="M4 2.5v7M8 2.5v7" />
+  </Icon>
+);
+
+const PlayIcon = () => (
+  <Icon>
+    <path d="M3.5 2.2v7.6L9.5 6z" />
+  </Icon>
+);
 
 const ReviewIcon = () => (
   <Icon label="You are a reviewer">
@@ -4983,10 +4989,11 @@ function ClaudeAccounts() {
                   <button
                     className="close"
                     aria-label={`${paused.includes(n) ? "Resume" : "Pause"} ${n}`}
+                    title={`${paused.includes(n) ? "Resume" : "Pause"} ${n}`}
                     disabled={busy}
                     onClick={() => run(() => invoke("set_claude_account_paused", { name: n, paused: !paused.includes(n) }))}
                   >
-                    {paused.includes(n) ? "Resume" : "Pause"}
+                    {paused.includes(n) ? <PlayIcon /> : <PauseIcon />}
                   </button>
                   <button className="close" aria-label={`Remove ${n}`} onClick={() => setConfirming(n)}>
                     Remove
@@ -5108,8 +5115,8 @@ function AboutDialog({ version, updating, onClose }: { version: string; updating
       <label id="share-link-label">Share link</label>
       <div className="settings-row about-link" role="group" aria-labelledby="share-link-label">
         <span className="about-url">{SHARE_LINK}</span>
-        <button className="close" onClick={copy}>
-          Copy link
+        <button className="close" aria-label="Copy link" title="Copy link" onClick={copy}>
+          <CopyIcon done={copied === "Copied"} />
         </button>
       </div>
       <p role="status" className="muted about-copied">
@@ -6685,8 +6692,14 @@ function QueueColumn({
               </button>
             </span>
           )}
-          <button className="queue-brief" aria-pressed={paused} onClick={() => call("set_queue_paused", { on: !paused })}>
-            {paused ? "Resume" : "Pause"}
+          <button
+            className="queue-brief"
+            aria-label={paused ? "Resume the queue" : "Pause the queue"}
+            title={paused ? "Resume the queue" : "Pause the queue"}
+            aria-pressed={paused}
+            onClick={() => call("set_queue_paused", { on: !paused })}
+          >
+            {paused ? <PlayIcon /> : <PauseIcon />}
           </button>
         </span>
       </div>
