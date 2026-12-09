@@ -87,8 +87,9 @@ const REMOTE: &[&str] = &[
     "restart_to_update",
     "get_project_settings",
     "save_project_settings",
-    // Not add_claude_account or remove_claude_account: tokens are added and removed at the Mac only.
+    // Not add_claude_account, remove_claude_account or set_claude_account_paused: accounts are managed at the Mac only.
     "list_claude_accounts",
+    "list_paused_claude_accounts",
     // The phone can paste a secret an agent asked for; it only ever sends one, and reads back names and reasons.
     "secret_requests",
     "save_secret",
