@@ -1554,6 +1554,34 @@ fn set_queue_item(db: State<Db>, id: i64, field: String, value: String) -> Resul
     })
 }
 
+const USAGE: &str = "\
+Usage: harness [command]
+
+With no command, opens the Harness app. Commands:
+  secret request <name> \"<why it is needed>\"   Ask the user for a secret; prints the path of a file that holds it.
+  secret done <path>                           Delete that file.
+  queue add <file>                             Propose the file's text as a queue item of this conversation's project.
+  queue cleanup <file>                         Add the file's text to this project's queue as a chore.
+  -h, --help                                   Show this text.
+";
+
+#[derive(Debug, PartialEq)]
+enum Launch {
+    Open,
+    Help,
+    Unknown,
+}
+
+/// What to do with arguments no command took: open the window only for none, or for those macOS adds (`-psn_…`).
+/// Tauri's "Restart to update" passes on the arguments this process had, which already got here.
+fn launch(args: &[String]) -> Launch {
+    match args.first().map(String::as_str) {
+        Some("--help" | "-h") => Launch::Help,
+        _ if args.iter().all(|a| a.starts_with("-psn_")) => Launch::Open,
+        _ => Launch::Unknown,
+    }
+}
+
 fn main() {
     // Claude Code runs this binary as a session's status line and hook (see usage.rs): no window then.
     let args: Vec<String> = std::env::args().collect();
@@ -1576,6 +1604,14 @@ fn main() {
             }
         }
         return;
+    }
+    match launch(&args[1..]) {
+        Launch::Open => {}
+        Launch::Help => return print!("{USAGE}"),
+        Launch::Unknown => {
+            eprint!("{USAGE}");
+            std::process::exit(2);
+        }
     }
     // First, while this is the only thread: it sets PATH, which other threads may be reading.
     shell_path::fix();
@@ -1773,6 +1809,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_launcher_arguments_open_the_window() {
+        let launch = |a: &[&str]| launch(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(launch(&[]), Launch::Open);
+        assert_eq!(launch(&["-psn_0_123"]), Launch::Open);
+        assert_eq!(launch(&["--help"]), Launch::Help);
+        assert_eq!(launch(&["-h"]), Launch::Help);
+        for a in [&["queue"][..], &["queue", "list"], &["bogus"], &["statusline"]] {
+            assert_eq!(launch(a), Launch::Unknown);
+        }
+    }
 
     #[test]
     fn collapsed_groups_have_no_count_limit() {
