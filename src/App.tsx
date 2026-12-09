@@ -2582,20 +2582,38 @@ function sendMergeNotices(sessions: Session[], asked: number) {
 
 const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
-// Pull requests (`cwd#number`) that have been ready to merge. After a merge the Orchestrator updates
-// the others from the default branch, which re-runs their checks; they keep counting meanwhile.
-const wasReady = new Set<string>();
+// Pull requests (`cwd#number`) that have been ready to merge, with the head commit they had then. After a merge the
+// Orchestrator merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
+const wasReady = new Map<string, string>();
+// `cwd#number ready head`: whether `head` adds nothing since `ready` but the default branch; undefined while asking.
+const defaultOnly = new Map<string, boolean | undefined>();
 
 // Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent working on it;
-// or once that held, only checks running again or a sub-agent on it. Failed checks, a conflict or a draft end it.
+// or once that held, checks running again on a head that only merged in the default branch. Failed checks, a conflict, a draft,
+// a sub-agent on it or any other new commit end it.
 const readyToMerge = (p: PullRequest, agents: Agent[], cwd: string, worktrees: Repo["worktrees"]) => {
   const key = `${cwd}#${p.number}`;
-  if (p.checks.state === "failed" || p.isDraft || p.mergeable === "CONFLICTING") {
+  const head = p.headRefOid ?? "";
+  if (p.checks.state === "failed" || p.isDraft || p.mergeable === "CONFLICTING" || agentsOn(agents, cwd, worktrees, p.headRefName).length > 0) {
     wasReady.delete(key);
     return false;
   }
-  if (p.checks.state !== "pending" && agentsOn(agents, cwd, worktrees, p.headRefName).length === 0) wasReady.add(key);
-  return wasReady.has(key);
+  if (p.checks.state !== "pending") wasReady.set(key, head);
+  const ready = wasReady.get(key);
+  if (ready === undefined || ready === head) return ready !== undefined;
+  const asked = `${key} ${ready} ${head}`;
+  if (!defaultOnly.has(asked)) {
+    defaultOnly.set(asked, undefined);
+    invoke<boolean>("only_default_merged", { cwd, number: p.number, ready, head }).then(
+      (yes) => defaultOnly.set(asked, yes),
+      () => defaultOnly.set(asked, false),
+    );
+  }
+  const yes = defaultOnly.get(asked);
+  // Still counted while asking: it was ready a poll ago, and git answers within seconds.
+  if (yes === false) wasReady.delete(key);
+  else if (yes) wasReady.set(key, head);
+  return yes !== false;
 };
 
 // A pull request with the folder of the repository it belongs to; numbers repeat across repositories.
