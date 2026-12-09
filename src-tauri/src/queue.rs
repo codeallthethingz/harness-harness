@@ -680,6 +680,8 @@ pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize, night: b
     let busy: Vec<&QueueItem> = items.iter().filter(|i| i.state == "working").collect();
     let can_start = |i: &QueueItem, picked: &[&QueueItem]| {
         i.state == "queued" && busy.len() + picked.len() < limit && ready(i.id) && !busy.iter().chain(picked).any(|b| b.overlaps.contains(&i.id) || i.overlaps.contains(&b.id))
+            // Clean-ups of one repository run one at a time; later merges join the queued one.
+            && !(i.kind.as_deref() == Some("merged") && busy.iter().chain(picked).any(|b| b.kind.as_deref() == Some("merged") && b.pr_folder == i.pr_folder))
     };
     let Some(first) = projects.iter().find(|p| items.iter().any(|i| &i.project_id == *p && holds(i))) else {
         if !night {
@@ -1408,6 +1410,21 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn one_merged_clean_up_runs_per_repository() {
+        let projects = vec!["a".to_string()];
+        let merged = |id, state, folder: &str| {
+            let mut i = item(id, "a", state, &[]);
+            i.kind = Some("merged".into());
+            i.pr_folder = Some(folder.into());
+            i
+        };
+        let running = vec![merged(1, "working", "/r"), merged(2, "queued", "/r"), merged(3, "queued", "/other")];
+        assert_eq!(to_start(&projects, &running, 5, false, &|_| true).0, vec![3]);
+        let idle = vec![merged(1, "queued", "/r"), merged(2, "queued", "/r")];
+        assert_eq!(to_start(&projects, &idle, 5, false, &|_| true).0, vec![1]);
+    }
 
     #[test]
     fn starts_only_the_first_waiting_project_top_to_bottom() {
