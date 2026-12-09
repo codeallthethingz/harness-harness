@@ -407,6 +407,13 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Stri
     .map_err(err)
 }
 
+/// Deletes saved rules written for the Orchestrator older versions started, so `tmux::DEFAULT_RULES` applies.
+pub fn forget_orchestrator_rules(conn: &Connection) -> Result<(), String> {
+    conn.execute("DELETE FROM settings WHERE key = 'rules' AND instr(value, 'You are the Orchestrator') > 0", [])
+        .map(drop)
+        .map_err(err)
+}
+
 /// Whether pull request `number`, read in `folder`, may merge without the user at head commit `head`, and why.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Verdict {
@@ -1053,6 +1060,17 @@ fn err(e: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_rules_for_an_orchestrator_are_deleted_and_others_kept() {
+        let conn = open(":memory:").unwrap();
+        set_setting(&conn, "rules", "# Rules\nYou are the Orchestrator: the session the user talks to.").unwrap();
+        forget_orchestrator_rules(&conn).unwrap();
+        assert_eq!(get_setting(&conn, "rules").unwrap(), None);
+        set_setting(&conn, "rules", "# Rules\nNever push to main.").unwrap();
+        forget_orchestrator_rules(&conn).unwrap();
+        assert_eq!(get_setting(&conn, "rules").unwrap().as_deref(), Some("# Rules\nNever push to main."));
+    }
 
     #[test]
     fn a_new_head_replaces_the_verdict_and_a_refusal_keeps_its_head() {
