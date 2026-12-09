@@ -1102,7 +1102,6 @@ function LogView({
               aria-label={`Message to ${agent.name}`}
               aria-describedby={sendError ? "log-send-error" : undefined}
               autoFocus={!!assistant}
-              placeholder={`Message ${agent.name}`}
               value={text}
               readOnly={sending}
               spellCheck
