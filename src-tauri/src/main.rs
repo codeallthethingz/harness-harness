@@ -1739,15 +1739,15 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
     tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
 }
 
-/// Starts a sorter on an item already marked Sorting under `session`; a sorter that cannot start marks it failed.
-fn start_sorter(app: &AppHandle, id: i64, session: &str) -> Result<(), String> {
+/// Starts a triager on an item already marked Triaging under `session`; a triager that cannot start marks it failed.
+fn start_triager(app: &AppHandle, id: i64, session: &str) -> Result<(), String> {
     if let Err(e) = queue::start(app, id, session) {
-        with_db(&app.state::<Db>(), |c| db::fail_sorting(c, id, session, &e))?;
+        with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, session, &e))?;
     }
     Ok(())
 }
 
-/// Adds an item at the bottom of the project's queue and starts its sorter. `images` are paths `save_attachment`
+/// Adds an item at the bottom of the project's queue and starts its triager. `images` are paths `save_attachment`
 /// returned.
 #[tauri::command]
 async fn add_queue_item(app: AppHandle, project: String, text: String, images: Vec<String>) -> Result<(), String> {
@@ -1760,25 +1760,25 @@ async fn add_queue_item(app: AppHandle, project: String, text: String, images: V
         }
         let session = uuid::Uuid::new_v4().to_string();
         let item = with_db(&app.state::<Db>(), |c| db::add_queue_item(c, &project, text.trim(), &images, &session))?;
-        start_sorter(&app, item.id, &session)
+        start_triager(&app, item.id, &session)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Runs the sorter again on an item whose sorter failed.
+/// Runs the triager again on an item whose triager failed.
 #[tauri::command]
 async fn retry_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let session = uuid::Uuid::new_v4().to_string();
-        with_db(&app.state::<Db>(), |c| db::start_sorting(c, id, &session, None))?;
-        start_sorter(&app, id, &session)
+        with_db(&app.state::<Db>(), |c| db::start_triage(c, id, &session, None))?;
+        start_triager(&app, id, &session)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Gives the sorter the user's note and the current brief; the new brief puts the item at the bottom of the queue.
+/// Gives the triager the user's note and the current brief; the new brief puts the item at the bottom of the queue.
 #[tauri::command]
 async fn revise_queue_item(app: AppHandle, id: i64, note: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1786,8 +1786,8 @@ async fn revise_queue_item(app: AppHandle, id: i64, note: String) -> Result<(), 
             return Err("Write what to change.".to_string());
         }
         let session = uuid::Uuid::new_v4().to_string();
-        with_db(&app.state::<Db>(), |c| db::start_sorting(c, id, &session, Some(note.trim())))?;
-        start_sorter(&app, id, &session)
+        with_db(&app.state::<Db>(), |c| db::start_triage(c, id, &session, Some(note.trim())))?;
+        start_triager(&app, id, &session)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1890,8 +1890,8 @@ fn main() {
             if let (Ok(dir), Ok(s)) = (data_dir(app.handle()), personas::sync(&conn)) {
                 let _ = std::fs::write(dir.join(AGENTS_FILE), personas::agents_json(&s.personas));
             }
-            // A sorter does not outlive the app (see queue.rs).
-            let _ = db::fail_all_sorting(&conn);
+            // A triager does not outlive the app (see queue.rs).
+            let _ = db::fail_all_triage(&conn);
             app.manage::<Db>(Mutex::new(conn));
             // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
             // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.

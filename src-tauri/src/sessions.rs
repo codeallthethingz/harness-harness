@@ -302,7 +302,7 @@ fn read_head(path: &Path) -> Option<impl Iterator<Item = Value>> {
     Some(lines.filter_map(|l| serde_json::from_slice(&l).ok()))
 }
 
-/// The newest tool call in a transcript, as its name and argument cut to `max` characters; the queue's sorter step.
+/// The newest tool call in a transcript, as its name and argument cut to `max` characters; the queue's triager step.
 pub fn last_tool(path: &Path, max: usize) -> Option<String> {
     let lines = read_tail(path)?;
     let call = lines.iter().rev().find_map(|v| {

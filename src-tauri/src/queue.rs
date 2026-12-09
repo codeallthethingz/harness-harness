@@ -1,4 +1,4 @@
-//! A project's queue of work. Each item is the user's text and images plus a brief, which a sorter writes: a short
+//! A project's queue of work. Each item is the user's text and images plus a brief, which a triager writes: a short
 //! `claude -p` run in the project's main folder that reads a little of the code and returns the brief as structured
 //! output. Its opening (system prompt, tools, schema) is the same on every run so the prompt cache holds; all that
 //! varies goes in the message, on stdin.
@@ -14,10 +14,10 @@ use crate::{accounts, data_dir, home, personas, sessions, tmux, with_db, workspa
 
 pub const SIZES: &[&str] = &["paper cut", "small", "large", "x-large"];
 pub const WHENS: &[&str] = &["now", "tonight"];
-/// How much of the sorter's newest step a row shows.
+/// How much of the triager's newest step a row shows.
 const STEP_CHARS: usize = 60;
 
-const RULES: &str = "You sort one item of work for a software project's queue. You do not do the work and you change \
+const RULES: &str = "You triage one item of work for a software project's queue. You do not do the work and you change \
 no file: you read the item, look at the code just enough to plan it, and return a brief for whoever does it.
 
 Keep the look short: at most five searches or file reads in all (Grep, Glob or Read), then answer. Read every image \
@@ -43,7 +43,7 @@ says when, follow it.
 When the message asks for changes to a brief, start from the current brief, change what the note asks and keep the \
 rest.";
 
-/// The project's main folder, where its sorters start: its first folder, else its own folder under the home folder.
+/// The project's main folder, where its triagers start: its first folder, else its own folder under the home folder.
 fn main_folder(app: &AppHandle, project: &db::Project) -> Result<String, String> {
     match project.folders.first() {
         Some(f) => Ok(f.path.clone()),
@@ -59,7 +59,7 @@ fn brief_path(app: &AppHandle, id: i64) -> Result<PathBuf, String> {
     Ok(brief_dir(app)?.join(format!("{id}.md")))
 }
 
-/// The brief's long text: its files and approach, in markdown. Empty before the sorter has written one.
+/// The brief's long text: its files and approach, in markdown. Empty before the triager has written one.
 pub fn brief(app: &AppHandle, id: i64) -> String {
     brief_path(app, id).and_then(|p| std::fs::read_to_string(p).map_err(|e| e.to_string())).unwrap_or_default()
 }
@@ -79,18 +79,18 @@ fn brief_files(brief: &str) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// The project's queue, each sorting item with its sorter's newest step.
+/// The project's queue, each triaging item with its triager's newest step.
 pub fn list(app: &AppHandle, project: &str) -> Result<Vec<QueueItem>, String> {
     let db = app.state::<Db>();
     let mut items = with_db(&db, |c| db::queue_items(c, project))?;
-    if items.iter().any(|i| i.state == "sorting") {
+    if items.iter().any(|i| i.state == "triaging") {
         let project = with_db(&db, |c| db::list_projects(c, true))?.into_iter().find(|p| p.id == project);
         let dir = match project {
             Some(p) => sessions::records_dir(&home(app)?.join(".claude"), &main_folder(app, &p)?),
             None => return Ok(items),
         };
-        for item in items.iter_mut().filter(|i| i.state == "sorting") {
-            if let Some(s) = &item.session_id {
+        for item in items.iter_mut().filter(|i| i.state == "triaging") {
+            if let Some(s) = &item.triager_session_id {
                 item.step = sessions::last_tool(&dir.join(format!("{s}.jsonl")), STEP_CHARS);
             }
         }
@@ -98,8 +98,8 @@ pub fn list(app: &AppHandle, project: &str) -> Result<Vec<QueueItem>, String> {
     Ok(items)
 }
 
-/// Starts a sorter for the item, which must already be Sorting under `session_id`, on its own thread.
-pub fn start(app: &AppHandle, id: i64, session_id: &str) -> Result<(), String> {
+/// Starts a triager for the item, which must already be Triaging under `triager_session_id`, on its own thread.
+pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), String> {
     let db = app.state::<Db>();
     let item = with_db(&db, |c| db::queue_item(c, id))?;
     let project = with_db(&db, |c| db::list_projects(c, true))?
@@ -139,7 +139,7 @@ pub fn start(app: &AppHandle, id: i64, session_id: &str) -> Result<(), String> {
     let message = message(app, &item, &others);
     let mut cmd = Command::new("claude");
     cmd.current_dir(&folder)
-        .args(["-p", "--session-id", session_id, "--model", tmux::MODELS[0]])
+        .args(["-p", "--session-id", triager_session_id, "--model", tmux::MODELS[0]])
         .args(["--output-format", "json", "--json-schema", &schema.to_string()])
         .args(["--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk"])
         .args(["--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"])
@@ -155,18 +155,18 @@ pub fn start(app: &AppHandle, id: i64, session_id: &str) -> Result<(), String> {
     let mut child = cmd.spawn().map_err(|e| format!("Could not start Claude Code: {e}"))?;
     let stdin = child.stdin.take();
     let app = app.clone();
-    let session_id = session_id.to_string();
+    let triager_session_id = triager_session_id.to_string();
     let ids: Vec<i64> = others.iter().map(|o| o.id).filter(|&o| o != id).collect();
-    // shortcut: a sorter runs to its end even if its item is deleted meanwhile; its result is then dropped.
+    // shortcut: a triager runs to its end even if its item is deleted meanwhile; its result is then dropped.
     std::thread::spawn(move || {
         if let Some(mut stdin) = stdin {
             use std::io::Write;
             let _ = stdin.write_all(message.as_bytes());
         }
         let out = child.wait_with_output();
-        let result = out.map_err(|e| e.to_string()).and_then(|o| finish(&app, id, &session_id, &o.stdout, &o.stderr, &ids));
+        let result = out.map_err(|e| e.to_string()).and_then(|o| finish(&app, id, &triager_session_id, &o.stdout, &o.stderr, &ids));
         if let Err(e) = result {
-            let _ = with_db(&app.state::<Db>(), |c| db::fail_sorting(c, id, &session_id, &e));
+            let _ = with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, &triager_session_id, &e));
         }
     });
     Ok(())
@@ -175,7 +175,7 @@ pub fn start(app: &AppHandle, id: i64, session_id: &str) -> Result<(), String> {
 /// What varies from run to run, after the fixed opening: the item, its images, the rest of the queue, and on a
 /// revision the note and the current brief.
 fn message(app: &AppHandle, item: &QueueItem, others: &[QueueItem]) -> String {
-    let mut m = format!("The item to sort:\n\n{}\n", item.text.trim());
+    let mut m = format!("The item to triage:\n\n{}\n", item.text.trim());
     if !item.images.is_empty() {
         m.push_str("\nImages that come with it; Read each one:\n");
         item.images.iter().for_each(|i| m.push_str(&format!("- {i}\n")));
@@ -208,17 +208,17 @@ fn message(app: &AppHandle, item: &QueueItem, others: &[QueueItem]) -> String {
     m
 }
 
-/// Saves the brief from the sorter's output, or returns why there is none.
-fn finish(app: &AppHandle, id: i64, session_id: &str, stdout: &[u8], stderr: &[u8], ids: &[i64]) -> Result<(), String> {
+/// Saves the brief from the triager's output, or returns why there is none.
+fn finish(app: &AppHandle, id: i64, triager_session_id: &str, stdout: &[u8], stderr: &[u8], ids: &[i64]) -> Result<(), String> {
     let out: Value = serde_json::from_slice(stdout).map_err(|_| {
         let err = String::from_utf8_lossy(stderr);
         let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it gave no answer");
-        format!("The sorter stopped: {last}")
+        format!("The triager stopped: {last}")
     })?;
     let b = &out["structured_output"];
     if out["is_error"] == true || !b.is_object() {
         let why = out["result"].as_str().filter(|r| !r.is_empty()).unwrap_or("it returned no brief");
-        return Err(format!("The sorter failed: {why}"));
+        return Err(format!("The triager failed: {why}"));
     }
     let text = |k: &str| b[k].as_str().unwrap_or_default().trim().to_string();
     let files: Vec<String> = b["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(|f| format!("- {f}\n")).collect();
@@ -227,7 +227,7 @@ fn finish(app: &AppHandle, id: i64, session_id: &str, stdout: &[u8], stderr: &[u
     let dir = brief_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save the brief: {e}"))?;
     // Under a new name and renamed only once the row takes it, so a dropped run never replaces a kept brief.
-    let tmp = dir.join(format!("{id}-{session_id}.md"));
+    let tmp = dir.join(format!("{id}-{triager_session_id}.md"));
     std::fs::write(&tmp, md).map_err(|e| format!("Could not save the brief: {e}"))?;
     let brief = db::Brief {
         description: &text("description"),
@@ -240,7 +240,7 @@ fn finish(app: &AppHandle, id: i64, session_id: &str, stdout: &[u8], stderr: &[u
     };
     let db = app.state::<Db>();
     let kept = with_db(&db, |c| {
-        let kept = db::finish_sorting(c, id, session_id, &brief)?;
+        let kept = db::finish_triage(c, id, triager_session_id, &brief)?;
         // Inside the lock, so the list never shows the new brief's row with the old file.
         if kept {
             std::fs::rename(&tmp, brief_path(app, id)?).map_err(|e| format!("Could not save the brief: {e}"))?;

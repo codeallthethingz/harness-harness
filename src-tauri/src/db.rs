@@ -37,7 +37,7 @@ pub struct Project {
     pub unread: usize,
     /// Those places: `orchestrator` or a research agent's name; set by `list_projects` only.
     pub unread_places: Vec<String>,
-    /// Its queue items still sorting or waiting to be worked on.
+    /// Its queue items still triaging or waiting to be worked on.
     pub queue: usize,
 }
 
@@ -129,7 +129,7 @@ const MIGRATIONS: &[&str] = &[
         run_when TEXT NOT NULL DEFAULT 'now',
         overlaps TEXT NOT NULL DEFAULT '[]',
         note TEXT,
-        session_id TEXT,
+        triager_session_id TEXT,
         error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -421,13 +421,13 @@ pub fn clear_push_subscriptions(conn: &Connection) -> Result<(), String> {
     conn.execute("DELETE FROM push_subscriptions", []).map(drop).map_err(err)
 }
 
-/// One piece of work in a project's queue: the user's text and images, and the brief the sorter wrote (queue.rs).
+/// One piece of work in a project's queue: the user's text and images, and the brief the triager wrote (queue.rs).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct QueueItem {
     pub id: i64,
     pub project_id: String,
     pub position: i64,
-    /// `sorting`, `queued`, `hold` (changes being written) or `failed` (the sorter failed; `error` says why).
+    /// `triaging`, `queued`, `hold` (changes being written) or `failed` (the triager failed; `error` says why).
     pub state: String,
     pub text: String,
     pub images: Vec<String>,
@@ -442,17 +442,17 @@ pub struct QueueItem {
     pub when: String,
     /// Other items of the queue that touch the same files.
     pub overlaps: Vec<i64>,
-    /// The change the user asked for, while the sorter rewrites the brief.
+    /// The change the user asked for, while the triager rewrites the brief.
     pub note: Option<String>,
-    pub session_id: Option<String>,
+    pub triager_session_id: Option<String>,
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
-    /// While sorting, the sorter's newest step; set by the `list_queue` command only.
+    /// While triaging, the triager's newest step; set by the `list_queue` command only.
     pub step: Option<String>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, session_id, error, created_at, updated_at";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -471,7 +471,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         when: r.get(11)?,
         overlaps: serde_json::from_str(&json(12)?).unwrap_or_default(),
         note: r.get(13)?,
-        session_id: r.get(14)?,
+        triager_session_id: r.get(14)?,
         error: r.get(15)?,
         created_at: r.get(16)?,
         updated_at: r.get(17)?,
@@ -494,22 +494,22 @@ pub fn queue_item(conn: &Connection, id: i64) -> Result<QueueItem, String> {
         .ok_or_else(|| "This item is no longer in the queue.".to_string())
 }
 
-/// Adds an item at the bottom of the project's queue, sorting under `session_id`.
-pub fn add_queue_item(conn: &Connection, project: &str, text: &str, images: &[String], session_id: &str) -> Result<QueueItem, String> {
+/// Adds an item at the bottom of the project's queue, triaging under `triager_session_id`.
+pub fn add_queue_item(conn: &Connection, project: &str, text: &str, images: &[String], triager_session_id: &str) -> Result<QueueItem, String> {
     let images = serde_json::to_string(images).map_err(|e| e.to_string())?;
     let sql = format!(
-        "INSERT INTO queue_items (project_id, position, state, text, images, session_id, created_at, updated_at)
-         VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'sorting', ?2, ?3, ?4, {NOW}, {NOW})
+        "INSERT INTO queue_items (project_id, position, state, text, images, triager_session_id, created_at, updated_at)
+         VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'triaging', ?2, ?3, ?4, {NOW}, {NOW})
          RETURNING {QUEUE_COLUMNS}"
     );
-    conn.query_row(&sql, params![project, text, images, session_id], to_queue_item).map_err(err)
+    conn.query_row(&sql, params![project, text, images, triager_session_id], to_queue_item).map_err(err)
 }
 
 pub fn delete_queue_item(conn: &Connection, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM queue_items WHERE id = ?1", [id]).map(|_| ()).map_err(err)
 }
 
-/// Sets the state and clears the error; `queued` from `hold` only, so a Cancel never undoes a sorter's run.
+/// Sets the state and clears the error; `queued` from `hold` only, so a Cancel never undoes a triager's run.
 pub fn set_queue_state(conn: &Connection, id: i64, state: &str) -> Result<(), String> {
     let from = if state == "queued" { "hold" } else { "queued" };
     conn.execute(&format!("UPDATE queue_items SET state = ?2, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = ?3"), params![id, state, from])
@@ -517,18 +517,18 @@ pub fn set_queue_state(conn: &Connection, id: i64, state: &str) -> Result<(), St
         .map_err(err)
 }
 
-/// Starts a sorter run on the item: Sorting under `session_id`, with the change asked for (None for a first brief,
+/// Starts a triager run on the item: Triaging under `triager_session_id`, with the change asked for (None for a first brief,
 /// or to keep the note of a run being retried).
-pub fn start_sorting(conn: &Connection, id: i64, session_id: &str, note: Option<&str>) -> Result<(), String> {
+pub fn start_triage(conn: &Connection, id: i64, triager_session_id: &str, note: Option<&str>) -> Result<(), String> {
     conn.execute(
-        &format!("UPDATE queue_items SET state = 'sorting', session_id = ?2, note = COALESCE(?3, note), error = NULL, updated_at = {NOW} WHERE id = ?1"),
-        params![id, session_id, note],
+        &format!("UPDATE queue_items SET state = 'triaging', triager_session_id = ?2, note = COALESCE(?3, note), error = NULL, updated_at = {NOW} WHERE id = ?1"),
+        params![id, triager_session_id, note],
     )
     .map(|_| ())
     .map_err(err)
 }
 
-/// The brief a sorter wrote, saved unless a later run (Retry or Request changes) has taken the item since.
+/// The brief a triager wrote, saved unless a later run (Retry or Request changes) has taken the item since.
 /// A rewritten brief goes to the bottom of the queue.
 pub struct Brief<'a> {
     pub description: &'a str,
@@ -540,7 +540,7 @@ pub struct Brief<'a> {
     pub overlaps: &'a [i64],
 }
 
-pub fn finish_sorting(conn: &Connection, id: i64, session_id: &str, b: &Brief) -> Result<bool, String> {
+pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &Brief) -> Result<bool, String> {
     let overlaps = serde_json::to_string(b.overlaps).map_err(|e| e.to_string())?;
     let sql = format!(
         "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
@@ -548,27 +548,27 @@ pub fn finish_sorting(conn: &Connection, id: i64, session_id: &str, b: &Brief) -
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
             note = NULL
-         WHERE id = ?1 AND session_id = ?2 AND state = 'sorting'"
+         WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"
     );
     let n = conn
-        .execute(&sql, params![id, session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.when, overlaps])
+        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.when, overlaps])
         .map_err(err)?;
     Ok(n > 0)
 }
 
-pub fn fail_sorting(conn: &Connection, id: i64, session_id: &str, error: &str) -> Result<(), String> {
+pub fn fail_triage(conn: &Connection, id: i64, triager_session_id: &str, error: &str) -> Result<(), String> {
     conn.execute(
-        &format!("UPDATE queue_items SET state = 'failed', error = ?3, updated_at = {NOW} WHERE id = ?1 AND session_id = ?2 AND state = 'sorting'"),
-        params![id, session_id, error],
+        &format!("UPDATE queue_items SET state = 'failed', error = ?3, updated_at = {NOW} WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"),
+        params![id, triager_session_id, error],
     )
     .map(|_| ())
     .map_err(err)
 }
 
-/// At app start: a sorter does not outlive the app, so a row still sorting has lost it.
-pub fn fail_all_sorting(conn: &Connection) -> Result<(), String> {
+/// At app start: a triager does not outlive the app, so a row still triaging has lost it.
+pub fn fail_all_triage(conn: &Connection) -> Result<(), String> {
     conn.execute(
-        &format!("UPDATE queue_items SET state = 'failed', error = 'Harness quit before the brief was written.', updated_at = {NOW} WHERE state = 'sorting'"),
+        &format!("UPDATE queue_items SET state = 'failed', error = 'Harness quit before the brief was written.', updated_at = {NOW} WHERE state = 'triaging'"),
         [],
     )
     .map(|_| ())
@@ -662,7 +662,7 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
     };
     project.production = get_setting(conn, &production_key(&project.id))?.as_deref() == Some("1");
     project.queue = conn
-        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state IN ('sorting', 'queued')", [&project.id], |r| r.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state IN ('triaging', 'queued')", [&project.id], |r| r.get::<_, i64>(0))
         .map_err(err)? as usize;
     Ok(project)
 }

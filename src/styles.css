@@ -2208,7 +2208,7 @@ li.muted,
 
 
 /* The selected project's queue, right of the main area. Each item has a strip on its left in its state's colour,
-   and its state in words: Sorting grey, Queued blue, Changing amber, Sorting failed red. */
+   and its state in words: Triaging grey, Queued blue, Changing amber, Triage failed red. */
 .queue {
   width: 300px;
   flex: none;
@@ -2282,7 +2282,7 @@ li.muted,
   outline: 1px solid var(--accent);
 }
 
-.queue-item.sorting {
+.queue-item.triaging {
   border-left-color: var(--muted);
   opacity: 0.7;
 }
@@ -2300,8 +2300,8 @@ li.muted,
   color: var(--accent);
 }
 
-.sorting .queue-state,
-.queue-state.sorting {
+.triaging .queue-state,
+.queue-state.triaging {
   color: var(--muted);
 }
 

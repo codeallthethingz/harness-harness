@@ -42,7 +42,7 @@ type Project = {
   unread: number;
   // Where those replies are: "orchestrator" or a research agent's name.
   unread_places: string[];
-  // Items waiting in its queue: sorting or queued.
+  // Items waiting in its queue: triaging or queued.
   queue: number;
 };
 
@@ -6011,12 +6011,12 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
 const queueLabel = (n: number) => `${n} ${n === 1 ? "item waits" : "items wait"} in the queue`;
 const unreadLabel = (n: number) => `Replies you have not seen in ${n} ${n === 1 ? "place" : "places"}`;
 
-// An item of a project's queue (queue.rs): the user's text and images, and the brief its sorter wrote.
+// An item of a project's queue (queue.rs): the user's text and images, and the brief its triager wrote.
 type QueueItem = {
   id: number;
   project_id: string;
-  // "hold": the user is writing what to change; "failed": the sorter stopped, `error` says why.
-  state: "sorting" | "queued" | "hold" | "failed";
+  // "hold": the user is writing what to change; "failed": the triager stopped, `error` says why.
+  state: "triaging" | "queued" | "hold" | "failed";
   text: string;
   images: string[];
   description: string | null;
@@ -6030,18 +6030,18 @@ type QueueItem = {
   note: string | null;
   error: string | null;
   updated_at: string;
-  // While sorting, what the sorter is doing.
+  // While triaging, what the triager is doing.
   step: string | null;
 };
 
-const QUEUE_LABEL: Record<QueueItem["state"], string> = { sorting: "Sorting", queued: "Queued", hold: "Changing", failed: "Sorting failed" };
+const QUEUE_LABEL: Record<QueueItem["state"], string> = { triaging: "Triaging", queued: "Queued", hold: "Changing", failed: "Triage failed" };
 
-// What a row and the brief's heading call an item: the sorter's description, else the start of the user's text.
+// What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
 const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "Images only";
 
 type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean>;
 
-// Adds an item at the bottom of a project's queue; a sorter then writes its brief.
+// Adds an item at the bottom of a project's queue; a triager then writes its brief.
 function NewItemDialog({ name, error, onAdd, onClose }: { name: string; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -6223,9 +6223,9 @@ function QueueColumn({
         {...dropTarget(`item-${item.id}`, item.id, item.when)}
       >
         <div className="queue-state">
-          {item.state === "sorting" && <span className="spinner" aria-hidden="true" />}
+          {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
           {QUEUE_LABEL[item.state]}
-          {item.state === "sorting" && item.step && <span className="queue-step">: {item.step}</span>}
+          {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
         </div>
         <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
           {itemTitle(item)}
@@ -6321,9 +6321,9 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
     <div className="brief">
       <h2>{itemTitle(item)}</h2>
       <p className={`queue-state ${item.state}`}>
-        {item.state === "sorting" && <span className="spinner" aria-hidden="true" />}
+        {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
         {QUEUE_LABEL[item.state]}
-        {item.state === "sorting" && item.step && `: ${item.step}`}
+        {item.state === "triaging" && item.step && `: ${item.step}`}
       </p>
       {item.error && item.state === "failed" && <p className="error">{item.error}</p>}
       <h3>What you asked for</h3>
@@ -6342,7 +6342,7 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         </>
       )}
       <h3>Brief</h3>
-      {item.state === "sorting" && !item.description ? (
+      {item.state === "triaging" && !item.description ? (
         <p className="muted">Not written yet.</p>
       ) : (
         <>
