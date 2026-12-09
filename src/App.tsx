@@ -3537,6 +3537,7 @@ type Persona = { name: string; description: string; model: string; tools: string
 type PersonaStore = { personas: Persona[]; newer: Record<string, Persona> };
 
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
+const SIZES = ["paper cut", "small", "large", "x-large"];
 // The modes `claude --permission-mode` accepts (main.rs PERMISSION_MODES).
 const PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
 const isMac = navigator.platform.startsWith("Mac");
@@ -5622,7 +5623,7 @@ function DeleteItemDialog({ item, error, onDelete, onClose }: { item: QueueItem;
   );
 }
 
-// An item's model and persona, each a menu that changes it in place, its size, and whether it is a bug or a feature.
+// An item's model, persona and size, each a menu that changes it in place, and whether it is a bug or a feature.
 function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Persona[] | null; call: QueueCall }) {
   const set = (field: string, value: string) => call("set_queue_item", { id: item.id, field, value });
   return (
@@ -5644,7 +5645,15 @@ function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Perso
         ))}
         {item.persona && !personas?.some((p) => p.name === item.persona) && <option value={item.persona}>{item.persona}</option>}
       </select>
-      {item.size && <span className="queue-badge" title="Size">{item.size}</span>}
+      {item.size && (
+        <select className="queue-badge" aria-label="Size" value={item.size} onChange={(e) => set("size", e.target.value)}>
+          {SIZES.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+        </select>
+      )}
       {item.category && <span className="queue-badge">{CATEGORY_LABEL[item.category]}</span>}
     </span>
   );
