@@ -4877,7 +4877,7 @@ function AccountUsageRows() {
     const pct = Math.min(100, Math.round(used));
     return (
       <div className="account-usage-cell" role="group" aria-label={`${label}: ${pct}% used, resets ${when}`}>
-        {pct}% {when}
+        {when}
         <div className="account-usage-bar">
           <span style={{ width: `${pct}%`, background: `var(${pct >= 90 ? "--error" : pct >= 70 ? "--warn" : "--accent"})` }} />
         </div>

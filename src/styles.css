@@ -842,6 +842,7 @@ li.muted,
 
 .account-usage-cell {
   white-space: nowrap;
+  text-align: right;
 }
 
 .account-usage-bar {
