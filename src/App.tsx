@@ -5961,7 +5961,10 @@ function ProjectRow({
   workers,
   openWorker,
   onWorker,
+  dragClass,
 }: {
+  // Set while a project is dragged in the sidebar: "dragging" on it, "drop-before" or "drop-after" where it will land.
+  dragClass?: string;
   view: View | null;
   onView: (v: View) => void;
   // The selected project's queue items being worked on, listed under its sub-agents.
@@ -6083,7 +6086,8 @@ function ProjectRow({
 
   return (
     <li
-      className="row"
+      className={dragClass ? `row ${dragClass}` : "row"}
+      data-id={project.id}
       onKeyDown={onRowKeyDown}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -6937,6 +6941,40 @@ export default function App() {
 
   const active = projects.filter((p) => !p.archived);
   const archived = projects.filter((p) => p.archived);
+
+  // Dragging a project's name in the sidebar moves it; `to` is the index in `active` it goes in front of.
+  const [drag, setDrag] = useState<{ id: string; to: number } | null>(null);
+  const dragStart = useRef<{ id: string; y: number } | null>(null);
+  const dragged = useRef(false);
+  const dragFrom = drag ? active.findIndex((p) => p.id === drag.id) : -1;
+  const dragMoves = drag && drag.to !== dragFrom && drag.to !== dragFrom + 1;
+  const dragClass = (i: number) =>
+    !drag ? undefined
+    : i === dragFrom ? "dragging"
+    : dragMoves && i === drag.to ? "drop-before"
+    : dragMoves && drag.to === active.length && i === active.length - 1 ? "drop-after"
+    : undefined;
+  function dropIndex(list: Element, y: number) {
+    const i = [...list.children].findIndex((li) => {
+      const r = li.getBoundingClientRect();
+      return y < r.top + r.height / 2;
+    });
+    return i < 0 ? list.children.length : i;
+  }
+  function endDrag() {
+    dragStart.current = null;
+    setDrag(null);
+  }
+  function dropProject() {
+    if (!drag || !dragMoves) return endDrag();
+    const ids = active.map((p) => p.id);
+    ids.splice(dragFrom, 1);
+    ids.splice(drag.to > dragFrom ? drag.to - 1 : drag.to, 0, drag.id);
+    loads.current++; // a list_projects answer already on its way holds the old order: ignore it
+    setProjects((ps) => [...ids.map((id) => ps.find((p) => p.id === id)!), ...ps.filter((p) => p.archived)]);
+    invoke("reorder_projects", { ids }).catch((e) => setLoadError(String(e))).finally(() => load());
+    endDrag();
+  }
   const selected = active.find((p) => p.id === selectedId);
   // The setup-finished message stays until a project is picked or created.
   useEffect(() => setSetup((s) => (s?.done ? null : s)), [selectedId]);
@@ -7242,10 +7280,38 @@ export default function App() {
         </div>
         {loadError && <p className="error">{loadError}</p>}
         {collapsedFailed && <p className="error">{collapsedFailed}</p>}
-        <ul className="list" aria-label="Projects" inert={setupLocked}>
-          {active.map((p) => (
+        <ul
+          className="list"
+          aria-label="Projects"
+          inert={setupLocked}
+          // Pointer events, not HTML drag and drop: Tauri's window takes drag events for dropped files. Mouse only,
+          // so a finger on the phone still scrolls the list.
+          onPointerDown={(e) => {
+            const li = (e.target as Element).closest(".row-main .name")?.closest("li.row[data-id]");
+            if (e.button === 0 && e.pointerType === "mouse" && li) dragStart.current = { id: li.getAttribute("data-id")!, y: e.clientY };
+          }}
+          onPointerMove={(e) => {
+            const start = dragStart.current;
+            if (start && !(e.buttons & 1)) return endDrag(); // released outside the list before the drag began
+            if (!start || (!drag && Math.abs(e.clientY - start.y) < 5)) return;
+            if (!drag) e.currentTarget.setPointerCapture(e.pointerId);
+            setDrag({ id: start.id, to: dropIndex(e.currentTarget, e.clientY) });
+          }}
+          onPointerUp={() => {
+            dragged.current = !!drag;
+            setTimeout(() => (dragged.current = false));
+            dropProject();
+          }}
+          onPointerCancel={endDrag}
+          // The click that ends a drag does not open the project.
+          onClickCapture={(e) => {
+            if (dragged.current) e.stopPropagation();
+          }}
+        >
+          {active.map((p, i) => (
             <ProjectRow
               key={p.id}
+              dragClass={dragClass(i)}
               project={p}
               selected={p.id === (navProject ?? selectedId)}
               rows={projectRows(p)}

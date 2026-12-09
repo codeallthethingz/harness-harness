@@ -163,6 +163,34 @@ input[aria-invalid="true"] {
   overflow-y: auto;
 }
 
+/* A project being dragged in the sidebar, and a line where it will land. */
+.list > .row.dragging {
+  opacity: 0.5;
+}
+
+.list > .row:is(.drop-before, .drop-after) {
+  position: relative;
+}
+
+/* Drawn above the row, so the selected row's band does not cover it. */
+.list > .row:is(.drop-before, .drop-after)::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+  z-index: 1;
+}
+
+.list > .row.drop-before::before {
+  top: 0;
+}
+
+.list > .row.drop-after::before {
+  bottom: 0;
+}
+
 .row-main {
   position: relative;
   display: flex;

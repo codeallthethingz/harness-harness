@@ -105,6 +105,10 @@ const MIGRATIONS: &[&str] = &[
         path TEXT NOT NULL,
         PRIMARY KEY (project_id, path)
     );",
+    // The sidebar order, set by dragging. Filled from the old order (most recently updated first) so nothing moves.
+    "ALTER TABLE projects ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+    UPDATE projects SET position = (SELECT COUNT(*) FROM projects p
+        WHERE p.updated_at > projects.updated_at OR (p.updated_at = projects.updated_at AND p.rowid > projects.rowid));",
     // The project's queue of work (see queue.rs). The brief's files and approach are a markdown file per item.
     "CREATE TABLE queue_items (
         id INTEGER PRIMARY KEY,
@@ -184,11 +188,11 @@ pub fn validate_name(name: &str) -> Result<&str, String> {
     }
 }
 
-/// Most recently updated first.
+/// In the sidebar order the user set by dragging; a new project goes first.
 pub fn list_projects(conn: &Connection, include_archived: bool) -> Result<Vec<Project>, String> {
     let sql = format!(
         "SELECT {COLUMNS} FROM projects WHERE archived = 0 OR ?1
-         ORDER BY updated_at DESC, rowid DESC"
+         ORDER BY position, rowid DESC"
     );
     let mut stmt = conn.prepare(&sql).map_err(err)?;
     let rows = stmt
@@ -201,8 +205,8 @@ pub fn list_projects(conn: &Connection, include_archived: bool) -> Result<Vec<Pr
 pub fn create_project(conn: &Connection, name: &str) -> Result<Project, String> {
     let name = validate_name(name)?;
     let sql = format!(
-        "INSERT INTO projects (id, name, archived, created_at, updated_at)
-         VALUES (?1, ?2, 0, {NOW}, {NOW}) RETURNING {COLUMNS}"
+        "INSERT INTO projects (id, name, archived, created_at, updated_at, position)
+         VALUES (?1, ?2, 0, {NOW}, {NOW}, (SELECT COALESCE(MIN(position), 0) - 1 FROM projects)) RETURNING {COLUMNS}"
     );
     conn.query_row(
         &sql,
@@ -215,6 +219,15 @@ pub fn create_project(conn: &Connection, name: &str) -> Result<Project, String> 
 pub fn rename_project(conn: &Connection, id: &str, name: &str) -> Result<Project, String> {
     let name = validate_name(name)?;
     update(conn, id, "name = ?2", params![id, name])
+}
+
+/// Saves the sidebar order: each id's position is its index in `ids`. Ids left out keep their positions.
+pub fn reorder_projects(conn: &Connection, ids: &[String]) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    for (i, id) in ids.iter().enumerate() {
+        tx.execute("UPDATE projects SET position = ?1 WHERE id = ?2", params![i as i64, id]).map_err(err)?;
+    }
+    tx.commit().map_err(err)
 }
 
 pub fn archive_project(conn: &Connection, id: &str) -> Result<Project, String> {
