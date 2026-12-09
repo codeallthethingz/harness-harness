@@ -6029,7 +6029,7 @@ function ItemBadges({ item, personas, call, children }: { item: QueueItem; perso
   );
 }
 
-// The project's queue, at the right of the window, or a panel from the right on the phone. Queued and triaging items move by
+// The project's queue, at the right of the window, or a panel from the right on the phone. Queued, triaging and failed items move by
 // dragging within Next, or on the phone by Move to top and Move to bottom. Dragging
 // one to Working starts it as soon as a place is free. A selected (clicked) queued item does not start until a click
 // elsewhere lets it go.
@@ -6113,8 +6113,8 @@ function QueueColumn({
   }
 
   function row(item: QueueItem, section: QueueItem[], n: number) {
-    // A triaging item moves too: it still holds every item below it from agents wherever it lands.
-    const canMove = item.state === "queued" || item.state === "triaging";
+    // A triaging item moves too: it still holds every item below it from agents wherever it lands. So does a failed one.
+    const canMove = item.state === "queued" || item.state === "triaging" || item.state === "failed";
     const movable = !phone && canMove;
     const into = !hasWorker(item);
     const blocked = item.state === "queued" ? blockers(item) : "";
@@ -6263,7 +6263,10 @@ function QueueColumn({
       onPointerUp={() => {
         dragged.current = !!drag;
         setTimeout(() => (dragged.current = false));
-        if (drag?.to === "working") call("start_queue_item", { id: drag.id });
+        // A failed item has no brief to start: dropping it on Working does nothing.
+        if (drag?.to === "working") {
+          if (items.find((i) => i.id === drag.id)?.state !== "failed") call("start_queue_item", { id: drag.id });
+        }
         else if (drag?.to && drag.before !== drag.id) move(drag.id, drag.before);
         endDrag();
       }}
@@ -6795,7 +6798,7 @@ function ProjectRow({
                 e.currentTarget.focus();
               }}
             >
-              Automatic
+              Automatic account switching
               <span className="switch" aria-hidden="true" />
             </button>
           </div>
