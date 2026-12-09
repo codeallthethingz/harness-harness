@@ -1987,46 +1987,41 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
 // Panel groups whose contents are hidden, as `<project id>/<group name>`, shared by every session panel of
 // the project. `<project id>/` marks a project whose groups were set up (see seedCollapsed), and "/" that
 // the plain names an older version kept for every project were copied to each project.
-// Kept in the database's settings table; localStorage keeps a copy so the first paint is right
-// before the database answers.
-const COLLAPSED_KEY = "collapsedGroups";
-let collapsed: string[] = (() => {
-  try {
-    const v = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
-    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-})();
+// Kept only in the database's settings table, so the Mac's window and the phone show the same groups shut.
+let collapsed: string[] = [];
 const collapsedListeners = new Set<() => void>();
-let collapsedToggled = false;
+// The last failed load or save, shown above the project list until the next save works.
+let collapsedError: string | null = null;
+function setCollapsedError(e: string | null) {
+  collapsedError = e;
+  collapsedListeners.forEach((l) => l());
+}
 function setCollapsed(next: string[]) {
   collapsed = next;
-  try {
-    localStorage.setItem(COLLAPSED_KEY, JSON.stringify(collapsed));
-  } catch {}
   collapsedListeners.forEach((l) => l());
 }
 function saveCollapsed() {
-  invoke("save_collapsed_groups", { groups: collapsed }).catch((e) => console.error("Saving collapsed groups:", e));
-}
-function toggleCollapsed(name: string) {
-  collapsedToggled = true;
-  setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
-  saveCollapsed();
+  invoke("save_collapsed_groups", { groups: collapsed }).then(
+    () => collapsedError && setCollapsedError(null),
+    (e) => setCollapsedError(`Could not save which groups are collapsed: ${e}`),
+  );
 }
 const collapsedReady = invoke<string[] | null>("get_collapsed_groups").then(
   (saved) => {
-    if (collapsedToggled) return true; // a click before the database answered wins
-    if (saved === null) saveCollapsed(); // first run: carry over the localStorage list
-    else if (JSON.stringify(saved) !== JSON.stringify(collapsed)) setCollapsed(saved);
+    if (saved) setCollapsed(saved);
     return true;
   },
   (e) => {
-    console.error("Loading collapsed groups:", e);
+    setCollapsedError(`Could not load which groups are collapsed: ${e}`);
     return false;
   },
 );
+// Waits for the database's list, so a click before it answers cannot save a list missing the saved entries.
+async function toggleCollapsed(name: string) {
+  if (!(await collapsedReady)) return;
+  setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
+  saveCollapsed();
+}
 // A new project shows its Orchestrator, Pull requests, Sub-agents and Contexts; its other groups start collapsed.
 const NEW_PROJECT_SHUT = ["Important files", "Artifacts", "Branches", "Working trees"];
 // Sets up the groups of projects not seen before: the first time, every project keeps the names an older version
@@ -6171,6 +6166,7 @@ export default function App() {
   const [creating, setCreating] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const collapsedFailed = useSyncExternalStore(subscribeCollapsed, () => collapsedError);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
   const [addError, setAddError] = useState<{ id: string; message: string } | null>(null);
   // What the app is doing for a cloud session the user added, or why it stopped, under the project's row.
@@ -6985,6 +6981,7 @@ export default function App() {
           )}
         </div>
         {loadError && <p className="error">{loadError}</p>}
+        {collapsedFailed && <p className="error">{collapsedFailed}</p>}
         <ul className="list" aria-label="Projects" inert={setupLocked}>
           {active.map((p) => (
             <ProjectRow
