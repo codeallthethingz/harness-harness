@@ -1297,6 +1297,20 @@ async fn queue_ahead(app: AppHandle, project: String) -> Result<Option<(String, 
     tauri::async_runtime::spawn_blocking(move || queue::ahead(&app, &project)).await.map_err(|e| e.to_string())?
 }
 
+/// Whether the queue is paused: no new worker starts until it is resumed.
+#[tauri::command]
+fn queue_paused(db: State<Db>) -> Result<bool, String> {
+    with_db(&db, queue::paused)
+}
+
+/// Pauses or resumes the queue; workers already running carry on either way.
+#[tauri::command]
+fn set_queue_paused(db: State<Db>, on: bool) -> Result<(), String> {
+    with_db(&db, |c| db::set_setting(c, queue::QUEUE_PAUSED, if on { "1" } else { "0" }))?;
+    queue::nudge();
+    Ok(())
+}
+
 /// Starts a triager on an item already marked Triaging under `session`; a triager that cannot start marks it failed.
 fn start_triager(app: &AppHandle, id: i64, session: &str) -> Result<(), String> {
     if let Err(e) = queue::start(app, id, session) {
@@ -1692,6 +1706,8 @@ fn main() {
             list_workers,
             start_conversation,
             queue_ahead,
+            queue_paused,
+            set_queue_paused,
             add_queue_item,
             confirm_queue_item,
             retry_queue_item,

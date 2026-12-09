@@ -97,6 +97,8 @@ const REMOTE: &[&str] = &[
     "list_workers",
     "start_conversation",
     "queue_ahead",
+    "queue_paused",
+    "set_queue_paused",
     "add_queue_item",
     "confirm_queue_item",
     "retry_queue_item",

@@ -2486,6 +2486,12 @@ li.muted,
   cursor: help;
 }
 
+.queue-automerge {
+  margin-left: 6px;
+  font-size: 11px;
+  cursor: help;
+}
+
 .queue-item .error {
   margin: 4px 0;
   font-size: 12px;
