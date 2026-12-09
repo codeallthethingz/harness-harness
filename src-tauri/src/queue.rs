@@ -21,7 +21,7 @@ use crate::db::{self, QueueItem};
 use crate::{accounts, data_dir, home, personas, sessions, tmux, with_db, workspace, Db};
 
 pub const SIZES: &[&str] = &["paper cut", "small", "large", "x-large"];
-pub const CATEGORIES: &[&str] = &["bug", "feature"];
+pub const CATEGORIES: &[&str] = &["bug", "feature", "chore"];
 pub const WHENS: &[&str] = &["now", "tonight"];
 /// How much of the triager's newest step a row shows.
 const STEP_CHARS: usize = 60;
@@ -48,7 +48,8 @@ after investigation and involves timing or concurrency. Most queues should have 
 - size: paper cut (a line or two), small (one file or a short change), large (several files), x-large (big enough \
 to split).
 - category: bug (something that worked, or should work, does not) or feature (something new, or a change in how \
-something works).
+something works) or chore (upkeep that is neither: clean up after a merge, resolve conflicts, bump dependencies, \
+roll a release).
 - when: now, unless the work needs nobody watching and can wait for the night (large work, or a paper cut that is \
 not urgent); then tonight. If the item says when, follow it.
 - overlaps: the numbers of the other items in the message that will change any of the same files.

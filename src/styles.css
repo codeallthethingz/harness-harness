@@ -2390,6 +2390,26 @@ li.muted,
   overflow-wrap: anywhere;
 }
 
+/* Bug, Feature or Chore, after the state. White text: 4.8:1 on --badge, 5.2:1 on --unread, 5.5:1 on the teal. */
+.queue-kind {
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 4px;
+  color: #fff;
+}
+
+.kind-bug {
+  background: var(--badge);
+}
+
+.kind-feature {
+  background: var(--unread);
+}
+
+.kind-chore {
+  background: #0f766e;
+}
+
 .queue-title {
   display: block;
   width: 100%;

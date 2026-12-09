@@ -5504,12 +5504,12 @@ type QueueItem = {
   pr_number: number | null;
   pr_url: string | null;
   // From the triager; null for items triaged before it said.
-  category: "bug" | "feature" | null;
+  category: "bug" | "feature" | "chore" | null;
   // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
   wait: number | null;
 };
 
-const CATEGORY_LABEL = { bug: "Bug", feature: "Feature" };
+const CATEGORY_LABEL = { bug: "Bug", feature: "Feature", chore: "Chore" };
 
 // A working queue item as the Sub-agents panel lists it: `label` names its project.
 type Worker = QueueItem & { label: string };
@@ -5629,8 +5629,7 @@ function DeleteItemDialog({ item, error, onDelete, onClose }: { item: QueueItem;
   );
 }
 
-// An item's model, persona and size, each a menu that changes it in place, whether it is a bug or a feature,
-// and `children` after them.
+// An item's model, persona and size, each a menu that changes it in place, and `children` after them.
 function ItemBadges({ item, personas, call, children }: { item: QueueItem; personas: Persona[] | null; call: QueueCall; children?: ReactNode }) {
   const set = (field: string, value: string) => call("set_queue_item", { id: item.id, field, value });
   return (
@@ -5661,7 +5660,6 @@ function ItemBadges({ item, personas, call, children }: { item: QueueItem; perso
           ))}
         </select>
       )}
-      {item.category && <span className="queue-badge">{CATEGORY_LABEL[item.category]}</span>}
       {children}
     </span>
   );
@@ -5761,6 +5759,7 @@ function QueueColumn({
           {QUEUE_LABEL[item.state]}
           {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
           {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
+          {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
         </div>
         <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
           {itemTitle(item)}
@@ -5795,7 +5794,7 @@ function QueueColumn({
         {hasWorker(item) && (
           <div className="queue-meta">
             <span className="queue-badges">
-              {[item.model, item.persona, item.size, item.category && CATEGORY_LABEL[item.category]].filter(Boolean).map((t) => (
+              {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
                 <span key={t} className="queue-badge">
                   {t}
                 </span>
@@ -5936,6 +5935,7 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
         {QUEUE_LABEL[item.state]}
         {item.state === "triaging" && item.step && `: ${item.step}`}
+        {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
       </p>
       {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
       <div className="brief-actions">
