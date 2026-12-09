@@ -1,6 +1,7 @@
 //! Keeps an installed Harness up to date: a few seconds after start and every 10 seconds, asks GitHub for this
-//! repository's latest release and, when it is newer, says so. Only when the user clicks the upgrade button does it
-//! download that release's .dmg, put the app inside in place of the installed one, and restart into it.
+//! repository's latest release and, when it is newer, says so. When the user clicks the upgrade button, or at once when
+//! the "Restart automatically" setting (`AUTO`) is on, it downloads that release's .dmg, puts the app inside in place of
+//! the installed one, and restarts into it.
 //!
 //! There is no signature of our own on a release: the download is trusted because GitHub serves it over HTTPS from
 //! this repository's releases, and its checksum matches the one GitHub lists for it. Anyone who can publish a release
@@ -31,6 +32,8 @@ const MAX_ITEMS: usize = 50;
 const MAX_ITEM_CHARS: usize = 200;
 const DOWNLOADS: &str = "https://github.com/codeallthethingz/harness-harness/releases/download/";
 const IDENTIFIER: &str = "dev.harness.desktop";
+/// The setting key of Settings' "Restart automatically when a new version is available"; off when never saved.
+pub const AUTO: &str = "auto_update";
 const FIRST_CHECK: Duration = Duration::from_secs(5);
 const RECHECK: Duration = Duration::from_secs(10);
 /// Fetching the notes again for a version already shown picks up an older release published after it.
@@ -101,6 +104,11 @@ pub fn start(app: AppHandle) {
         loop {
             if matches!(*lock(&app), State::Unchecked | State::UpToDate | State::Available { .. }) {
                 look(&app);
+            }
+            // Not after a failed install: `look` clears `failed` when a newer version appears, so each version is tried once.
+            let ready = matches!(*lock(&app), State::Available { failed: None, .. });
+            if ready && crate::with_db(&app.state::<crate::Db>(), |c| crate::db::get_setting(c, AUTO)).ok().flatten().as_deref() == Some("true") {
+                let _ = install(&app);
             }
             std::thread::sleep(RECHECK);
         }
