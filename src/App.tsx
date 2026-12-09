@@ -6634,12 +6634,11 @@ function ProjectRow({
               <span className="waiting" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)}>
                 {waiting.questions + waiting.prs}
               </span>
-            ) : (
-              unreadCount > 0 && (
-                <span className="waiting unread" role="img" aria-label={unreadLabel(unreadCount)} title={unreadLabel(unreadCount)}>
-                  {unreadCount > 9 ? "9+" : unreadCount}
-                </span>
-              )
+            ) : null}
+            {unreadCount > 0 && (
+              <span className="waiting unread" role="img" aria-label={unreadLabel(unreadCount)} title={unreadLabel(unreadCount)}>
+                {unreadCount > 9 ? "9+" : unreadCount}
+              </span>
             )}
             {project.queue > 0 && (
               <span className="queue-count" role="img" aria-label={queueLabel(project.queue)} title={queueLabel(project.queue)}>

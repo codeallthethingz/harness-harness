@@ -462,7 +462,7 @@ span.name {
   text-align: center;
 }
 
-/* How many replies wait unseen in a project, shown in place of .waiting when nothing is waiting. */
+/* How many replies wait unseen in a project, shown after .waiting when both apply. */
 .unread {
   background: var(--unread);
 }
@@ -983,6 +983,19 @@ li.muted,
   display: flex;
   align-items: flex-end;
   gap: 8px;
+}
+
+/* One height for the field and both buttons; the field grows past it, the buttons stay at the bottom. */
+.log-send-row > textarea,
+.log-send-row > button {
+  box-sizing: border-box;
+  min-height: 32px;
+}
+
+.log-send-row > .add-image {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .log-send textarea {
@@ -2773,7 +2786,9 @@ li.muted,
   .connect select,
   .settings-row label,
   .session,
-  .repo-options li {
+  .repo-options li,
+  .log-send-row > textarea,
+  .log-send-row > button {
     min-height: 44px;
   }
 
