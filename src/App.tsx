@@ -5937,6 +5937,12 @@ function QueueColumn({
           state
         )}
         <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
+          {/* Only Fable conversations get `harness queue cleanup`, the one way an item gets added_by. */}
+          {item.added_by && (
+            <span className="queue-fable" title="Added by Fable" aria-label="Added by Fable" role="img">
+              🤖
+            </span>
+          )}
           {itemTitle(item)}
         </button>
         {item.state === "failed" && (

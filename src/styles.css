@@ -2480,6 +2480,13 @@ li.muted,
   cursor: help;
 }
 
+/* An item a Fable conversation added without the user. */
+.queue-fable {
+  margin-right: 4px;
+  font-size: 11px;
+  cursor: help;
+}
+
 .queue-item .error {
   margin: 4px 0;
   font-size: 12px;
