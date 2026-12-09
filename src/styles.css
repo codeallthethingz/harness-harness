@@ -2311,6 +2311,10 @@ li.muted,
   background: var(--menu-bg);
 }
 
+.queue-item.fable {
+  background: color-mix(in srgb, var(--menu-bg), white 6%);
+}
+
 .queue-item.movable {
   cursor: grab;
   -webkit-user-select: none;
@@ -2478,7 +2482,11 @@ li.muted,
   flex-wrap: nowrap;
 }
 
-.queue-lead .queue-badge {
+.queue-lead .queue-item.fable .queue-badge.model {
+  color: var(--file);
+}
+
+.queue-badge {
   min-width: 0;
 }
 
