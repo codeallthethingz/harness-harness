@@ -5905,6 +5905,11 @@ function QueueColumn({
         {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
         {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
+        {item.verdict === "yes" && (
+          <span className="queue-automerge" title="Can merge automatically" aria-label="Can merge automatically" role="img">
+            🔀
+          </span>
+        )}
       </div>
     );
     return (
