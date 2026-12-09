@@ -1,11 +1,9 @@
 # Harness
 
 A desktop app for keeping a list of projects and the Claude Code sessions that work on them. Each
-project has folders; the app starts one Claude Code session per project (the "Orchestrator") inside
-tmux, in the project's first folder with the others as extra working directories, and shows its
-terminal, its sub-agents, and the repositories' pull requests, branches and files.
-
-![The Harness window: four projects in the sidebar, the Checkout service project's Orchestrator working in its terminal, its four sub-agents, and its pull requests with checks running, passed and failed](docs/screenshots/hero.png)
+project has folders and a queue of tasks. Harness writes a brief for each task you add, then starts a
+Claude Code worker for it inside tmux, in its own git working tree, and shows the queue, the workers,
+and the repositories' pull requests, branches and files.
 
 It is built with [Tauri 2](https://v2.tauri.app/): a React + TypeScript front end in `src/` and a
 Rust back end in `src-tauri/`.
@@ -21,16 +19,16 @@ Every session Harness shows is a Claude Code session. These tables list only wha
 | The open pull requests of all of a project's repositories in one list under the project, by default only the ones you wrote, are asked to review, have reviewed or commented on, or have checked out in a working tree; Show all adds the rest. Each shows its CI state and marks for your reviews and comments | ✅ | 🟡 |
 | Merge, Update and merge, Update branch and Ready for review on any pull request in that list | ✅ | 🟡 |
 | LGTM: approve a pull request on GitHub, adding yourself as a reviewer first if needed | ✅ | — |
-| A Resolve conflicts button that asks the Orchestrator to fix a pull request's conflicts | ✅ | 🟡 |
+| A Resolve conflicts button that hands a pull request's conflicts to the worker on it, or to a new task at the front of the queue | ✅ | 🟡 |
 | After a merge, including one made on GitHub, the branch deleted on GitHub and locally, its working tree removed and the local default branch brought up to date | ✅ | 🟡 |
-| After a merge, a message to the project's Orchestrator saying which pull request merged | ✅ | 🟡 |
+| After a merge, a task at the front of the project's queue that finishes the clean-up and makes the release | ✅ | 🟡 |
 | The local branches and linked working trees of all of a project's repositories in one list under the project, leaving out the default branch and any branch already listed as a pull request | ✅ | — |
 | The `CLAUDE.md` and other Markdown files that steer a project's agents, in one list next to its sessions, so you can review them often | ✅ | 🟡 |
 | A New item button that adds an item to the project's queue, and a Conversation button that starts a research agent, with the conversation's draft kept through a reload | ✅ | 🟡 |
 | A research agent's page as a conversation: its question, its answers and your messages, with a message field | ✅ | 🟡 |
 | A Production switch per project that sends code review rules to its running sessions and adds them to new ones | ✅ | 🟡 |
 | Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
-| A Meta button that creates projects, adds repositories, switches Production and hands an Orchestrator a task from one typed instruction | ✅ | 🟡 |
+| A Meta button that creates projects, adds repositories, switches Production and adds a task to a project's queue from one typed instruction | ✅ | 🟡 |
 | When an agent needs a key or password, a paste box for it; the agent gets only the path of a file that holds it, so the key never enters the chat or Claude's history | ✅ | 🟡 |
 
 ### On the phone
@@ -40,7 +38,7 @@ Compared with Claude Code on a phone: Remote Control and the Claude mobile app.
 | Feature | Harness | Claude Code |
 | --- | :---: | :---: |
 | Connects straight to your Mac over your own Tailscale network, with no Claude sign-in on the phone | ✅ | — |
-| Notifications on the phone once you have left the Mac (no use of the Harness window for a minute), when something needs you: an Orchestrator asks a question, an agent asks for a key, or a pull request you wrote, review or have checked out becomes ready to merge | ✅ | 🟡 |
+| Notifications on the phone once you have left the Mac (no use of the Harness window for a minute), when something needs you: a worker or conversation asks a question, an agent asks for a key, or a pull request you wrote, review or have checked out becomes ready to merge | ✅ | 🟡 |
 | Each project's open pull requests, by default only the ones you wrote, review, commented on or have checked out, with CI state | ✅ | 🟡 |
 | Merge, Update and merge, and LGTM on a pull request | ✅ | — |
 | Pasting a key an agent asked for, which goes to a file on the Mac and never into the chat | ✅ | — |
@@ -150,32 +148,27 @@ with "Add repository…" are cloned into the project folder.
   terse pull request descriptions, and screenshots of interface changes.
   Harness installs the `/deklonk` skill into `~/.claude/skills` when it starts, unless a copy is already
   there. The skill needs two command-line tools, `crapper` and `mutator`, and asks before installing them.
-- Each project has one Orchestrator line, with a "start" button when its tmux session is not
-  running. An Orchestrator an older version of the app started in a single folder shows as
-  "<folder> (old Orchestrator)" until it ends, so you can open and stop it.
+- Selecting a project opens its queue. The panel under the project lists its workers, pull requests,
+  contexts, files, branches and working trees.
 
 **Settings** (Cmd+, or Ctrl+, from anywhere, or the button at the bottom of the sidebar)
-- Rules for agents: instructions added to every Claude Code session the app starts.
-- Starting model for those sessions.
-- Notifications on this Mac: a checkbox, on by default, for the Mac's own notifications when an Orchestrator asks a question or a pull request is ready to merge. Phones get theirs either way.
+- Rules for agents: instructions given to every queue worker and conversation the app starts.
+- Model for Meta, the in-app assistant. Each queue task gets its model when its brief is written.
+- Notifications on this Mac: a checkbox, on by default, for the Mac's own notifications when a worker or conversation asks a question or a pull request is ready to merge. Phones get theirs either way.
 - Multiple Claude accounts: add another Claude account by pasting a token from `claude setup-token`, or remove
   one. Adding and removing work only in the window on the Mac.
-- Project settings…: instructions for one project's sessions, and "Move to CLAUDE.md", which asks
-  the Orchestrator to move them into the repository's `CLAUDE.md` through a pull request. Also the
-  project's Claude account: Main login, an added account, or Automatic, which moves the Orchestrator
-  to the next account (Main login first, then the order in Settings) when one reaches its usage
-  limit, continuing the same conversation, and back once the earlier account has usage again.
-  The move happens within a few seconds of any of the project's sessions being refused at the limit,
-  and the Orchestrator's teammates move with it, each continuing its own conversation. Sub-agents
-  run inside the Orchestrator and restart with it.
+- Project settings…: instructions for one project's agents, and "Move to CLAUDE.md", which adds a
+  task to the queue that moves them into the repository's `CLAUDE.md` through a pull request. Also the
+  project's Claude account: Main login, an added account, or Automatic, which starts each new worker
+  on the first account (Main login first, then the order in Settings) that has not reached its usage limit.
   A project fixed to an added account shows that account's name under the project's name.
 
 ![Project settings for the Event pipeline project with the Claude account set to Automatic](docs/screenshots/accounts.png)
 
 **Secrets**
 - When an agent needs a key, token or password, it asks Harness for it by name and says why, instead of asking you
-  to paste it into the chat. Every Orchestrator Harness starts gets this rule, and is told to put it in the brief of
-  any sub-agent that may need a key.
+  to paste it into the chat. Every worker and conversation Harness starts gets this rule, and is told to put it in the
+  brief of any sub-agent that may need a key.
 - Harness shows a paste box with the name and the reason, on the Mac and on a paired phone. What you paste is saved to
   a file on the Mac that only your user can read, and the agent gets only the file's path. The key does not appear in
   the chat, the terminal or Claude's history.
@@ -187,11 +180,11 @@ with "Add repository…" are cloned into the project folder.
 **Meta** (the button at the top of the sidebar: perform workspace actions, report bugs, ask for features)
 - Opens a conversation page: type what you want, and Meta's answers appear above the field. It can list, create,
   rename, archive and unarchive projects, add or create repositories, create a new folder inside the folders location set
-  in Settings and add it to a project, switch Production on or off, start an Orchestrator and hand it a task, and file a
+  in Settings and add it to a project, switch Production on or off, add a task to a project's queue, start a
+  conversation, and file a
   feature request for Harness. Archiving, creating a GitHub repository and filing a request ask you first, in its
   terminal, which "Show terminal" opens.
 
-![Meta's conversation page: the request to make a Billing project with a new billing-api folder and have its Orchestrator add a Copy link button, its one-sentence answer, its send_task call in progress, and Billing in the sidebar](docs/screenshots/assistant.png)
 
 **Phone** ("Pair phone" at the bottom of the sidebar)
 - Shows a QR code for opening Harness on a phone signed in to the same Tailscale network. The phone gets the same
@@ -202,7 +195,6 @@ with "Add repository…" are cloned into the project folder.
 
 <p>
   <img src="docs/screenshots/phone-sidebar.png" width="300" alt="Harness on a phone: the project list open, with the Checkout service project's sub-agents and pull requests">
-  <img src="docs/screenshots/phone-terminal.png" width="300" alt="Harness on a phone: the Orchestrator's terminal, with Esc, Tab, arrow and Ctrl+C keys below it">
 </p>
 
 **Session panel** (opens under the selected session)
@@ -210,10 +202,10 @@ with "Add repository…" are cloned into the project folder.
 - Sub-agents and teammates, each showing its transcript. A teammate running in its own tmux pane has a message
   field under its transcript, and a research agent's page (its name starts with `research-`) shows only its question,
   its answers and your messages, as a conversation.
-- New item and Conversation buttons above the Orchestrator's terminal. New item opens the same box as the queue
-  column and adds the item to the project's queue. Conversation opens a box whose text goes to the Orchestrator,
-  which starts a research agent; its page opens by itself.
-- Contexts: the project's folders, under the Orchestrator.
+- New item and Conversation buttons above every page of the project. New item opens the same box as the queue
+  column and adds the item to the project's queue. Conversation starts a conversation with its own Claude, outside
+  the queue; its page opens by itself.
+- Contexts: the project's folders.
 - Open pull requests with their CI state and marks for your reviews and comments.
 - Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered.
 - Local branches and linked git working trees.
@@ -227,8 +219,6 @@ with "Add repository…" are cloned into the project folder.
 
 ![The page of a research agent: its question, an answer with a table of card decline codes, a follow-up message and its answer, and a message field at the bottom](docs/screenshots/research-agent.png)
 
-![The Research task box over the Orchestrator's terminal, with a question typed in and Cancel and Send buttons](docs/screenshots/research-task.png)
-
 **Pull request view**
 - The diff with syntax colouring, the description, and an "Open on GitHub" button.
 - Merge pull request, Update and merge, Update branch, Ready for review, LGTM, and Request changes.
@@ -237,15 +227,14 @@ with "Add repository…" are cloned into the project folder.
 
 ## What it changes outside the app
 
-- **Starting the Orchestrator** creates a tmux session named `harness-<project name>` and types the
-  `claude` command into it, naming the session `<project name>-orchestrator`.
-- **Each Orchestrator it starts** gets a status line and a `StopFailure` hook (through `--settings`)
+- **Each worker and conversation** runs `claude` in its own tmux pane; a worker works in its own git
+  working tree under `~/harness-harness/worktrees/`.
+- **Each Claude session it starts** gets a status line and a `StopFailure` hook (through `--settings`)
   that run the Harness binary, which writes the account's usage percentages and reset times to the
   `usage` folder in the app's data folder; the status line you set up yourself still runs and shows.
-- **Adding a folder or linking a session** while the Orchestrator runs types a line about it into its
-  terminal once it is idle. A new folder becomes one of its working directories at its next start.
-- **Request changes** (on a file or a pull request) types your text into the Orchestrator's
-  terminal and presses Enter.
+- **Request changes** on a file adds your text to the project's queue. On a pull request it types your
+  text into the terminal of the worker kept for that pull request while its checks run, and otherwise
+  adds a task for it at the front of the queue.
 - **Merge pull request** squash-merges with `gh pr merge`. "Update and merge" updates the branch on
   GitHub and can switch on GitHub's auto-merge, which merges later even if the app is closed.
 - **Update branch**, **Ready for review** and **LGTM** change the pull request on GitHub without
@@ -253,11 +242,11 @@ with "Add repository…" are cloned into the project folder.
 - **After a merge**, including one made outside the app, it fast-forwards the local default branch,
   deletes the merged branch on GitHub and locally, and removes its working tree, leaving any of them
   that has changes the merge does not contain.
-- **After a merge** it also types a line into the project's Orchestrator saying the pull request was
-  merged, once the session is idle. Half-typed text in that terminal is sent with it.
-- **Flipping Prototype / Production** types the change, and the Production rules when turned on, into
-  the project's running Orchestrators once each is idle. Half-typed text there is sent with it.
-- **Move to CLAUDE.md** sends the instructions to the Orchestrator and clears them in the app.
+- **After a merge** of a pull request you wrote or review it adds a task at the front of the project's
+  queue that finishes the clean-up and makes the release if the project's instructions ask for one.
+- **Flipping Prototype / Production** applies to workers started after the flip; running workers keep
+  their rules.
+- **Move to CLAUDE.md** adds a task to the queue that moves the instructions into `CLAUDE.md`.
 
 ## Known limits
 
@@ -269,8 +258,6 @@ with "Add repository…" are cloned into the project folder.
 - Folders cannot be removed from a project, and the app never stops or renames a tmux session.
 - Folder paths are compared as text, so a path reached through a symlink does not match.
 - Cloud sessions show only their terminal: no working mark, sub-agents or panel.
-- An Orchestrator started by an older Harness reports no usage, so Automatic may not notice when its
-  account reaches a limit; start it again once from this version.
 - Session and transcript details come from Claude Code's undocumented files under `~/.claude`, so a
   Claude Code update can break them.
 
