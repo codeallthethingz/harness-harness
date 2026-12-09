@@ -58,7 +58,7 @@ export default function Offline() {
         </ul>
       </div>
       <p className="muted">Trying again every 5 seconds…</p>
-      <button onClick={tryNow} disabled={trying}>
+      <button onClick={tryNow} disabled={trying} data-primary>
         {trying ? "Trying…" : "Try now"}
       </button>
       <details className="connection-details" open>

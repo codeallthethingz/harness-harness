@@ -167,6 +167,15 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// Opens the app's existing database from outside the app (`harness queue add`), waiting up to 5 seconds for the
+/// app's writes rather than failing with "database is locked".
+pub fn open_existing(path: impl AsRef<Path>) -> Result<Connection, String> {
+    let mut conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(err)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(err)?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
 pub fn migrate(conn: &mut Connection) -> Result<(), String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -448,7 +457,8 @@ pub struct QueueItem {
     /// `working` (a worker has it), `checks` (its pull request is open and its worker kept while the checks run),
     /// `merging` (a judge said yes: Harness merges its pull request once the checks pass), `judged` (a judge said no, or
     /// the merge was refused; `error` says why), `work_failed` (its worker failed to start or died twice; `error` says why) or
-    /// `stopped` (the user ended its worker).
+    /// `stopped` (the user ended its worker), or `proposed` (a conversation proposed it; nothing happens until the user
+    /// adds or discards it).
     pub state: String,
     pub text: String,
     pub images: Vec<String>,
@@ -566,6 +576,42 @@ pub fn add_queue_item(conn: &Connection, project: &str, text: &str, images: &[St
          RETURNING {QUEUE_COLUMNS}"
     );
     conn.query_row(&sql, params![project, text, images, triager_session_id], to_queue_item).map_err(err)
+}
+
+/// Adds an item a conversation proposed, at the bottom of the project's queue: state `proposed`, which nothing starts
+/// until the user confirms it (`confirm_queue_item`). Returns its number.
+pub fn add_proposed_queue_item(conn: &Connection, project: &str, text: &str) -> Result<i64, String> {
+    conn.query_row(
+        &format!(
+            "INSERT INTO queue_items (project_id, position, state, text, images, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'proposed', ?2, '[]', {NOW}, {NOW})
+             RETURNING id"
+        ),
+        params![project, text],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
+/// The project of the conversation running in tmux pane `pane`, if one does.
+pub fn talking_project(conn: &Connection, pane: &str) -> Result<Option<String>, String> {
+    conn.query_row("SELECT project_id FROM queue_items WHERE state = 'talking' AND worker_pane = ?1", [pane], |r| r.get(0))
+        .optional()
+        .map_err(err)
+}
+
+/// Moves a proposed item to Triaging under `triager_session_id`; refused for an item in any other state.
+pub fn confirm_proposed(conn: &Connection, id: i64, triager_session_id: &str) -> Result<(), String> {
+    let n = conn
+        .execute(
+            &format!("UPDATE queue_items SET state = 'triaging', triager_session_id = ?2, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'proposed'"),
+            params![id, triager_session_id],
+        )
+        .map_err(err)?;
+    if n == 0 {
+        return Err("This item is no longer waiting to be added.".into());
+    }
+    Ok(())
 }
 
 /// Adds a conversation: a row of kind `conversation`, in state `talking`, outside the queue and its limit.
@@ -945,4 +991,34 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
 
 fn err(e: rusqlite::Error) -> String {
     format!("Database error: {e}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proposed_item_is_added_only_from_proposed() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let id = add_proposed_queue_item(&conn, &p.id, "Do a thing").unwrap();
+        let item = queue_item(&conn, id).unwrap();
+        assert_eq!((item.state.as_str(), item.triager_session_id), ("proposed", None));
+        confirm_proposed(&conn, id, "s1").unwrap();
+        let item = queue_item(&conn, id).unwrap();
+        assert_eq!((item.state.as_str(), item.triager_session_id.as_deref()), ("triaging", Some("s1")));
+        // Already triaging: refused, and the triager's session is kept.
+        assert!(confirm_proposed(&conn, id, "s2").is_err());
+        assert_eq!(queue_item(&conn, id).unwrap().triager_session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn only_a_conversation_pane_names_a_project() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let talk = add_conversation(&conn, &p.id, "hi", &[], "").unwrap();
+        set_talking(&conn, talk.id, "%7", "sess").unwrap();
+        assert_eq!(talking_project(&conn, "%7").unwrap(), Some(p.id));
+        assert_eq!(talking_project(&conn, "%8").unwrap(), None);
+    }
 }
