@@ -3881,6 +3881,8 @@ function SettingsForm<T>({
 
 // `onSaved` gets the values once they are stored, so the app applies them without a restart.
 function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s: Settings) => void }) {
+  const [tab, setTab] = useState<SettingsTab>("General");
+  const tabsId = useId();
   return (
     <SettingsForm
       title="Settings"
@@ -3903,100 +3905,148 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
     >
       {(settings, setSettings) => (
         <>
-          {/* Reset is disabled while loading, so showModal still puts focus on the box below. */}
-          <div className="settings-row rules-head">
-            <h3 id="rules-title">Rules for agents</h3>
-            <button
-              className="close"
-              disabled={!settings}
-              onClick={() => settings && setSettings({ ...settings, rules: settings.default_rules })}
-            >
-              Reset to default
-            </button>
-          </div>
-          <p id="rules-help" className="muted">
-            These instructions are given to every Claude Code session this app starts. Sessions that are already
-            running keep the rules they started with.
-          </p>
-          <textarea
-            className="rules"
-            aria-labelledby="rules-title"
-            aria-describedby="rules-help"
-            spellCheck={false}
-            // Read-only, not disabled, while loading, so showModal still puts focus here.
-            readOnly={!settings}
-            value={settings?.rules ?? ""}
-            onChange={(e) => settings && setSettings({ ...settings, rules: e.target.value })}
-          />
-          <div className="settings-row">
-            <label>
-              Starting model{" "}
-              <select
+          <SettingsTabs tab={tab} setTab={setTab} id={tabsId} />
+          {/* Every panel stays mounted, so an open persona edit keeps its text when the tab changes. */}
+          <div role="tabpanel" id={`${tabsId}-General`} aria-labelledby={`${tabsId}-General-tab`} hidden={tab !== "General"}>
+            <div className="settings-row rules-head">
+              <h3 id="rules-title">Rules for agents</h3>
+              <button
+                className="close"
                 disabled={!settings}
-                value={settings?.model ?? ""}
-                onChange={(e) => settings && setSettings({ ...settings, model: e.target.value })}
+                onClick={() => settings && setSettings({ ...settings, rules: settings.default_rules })}
               >
-                <option value="">Claude Code's default</option>
-                {MODELS.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <div className="settings-row">
-            <label>
-              <input
-                type="checkbox"
-                aria-describedby="relevant-prs-help"
-                disabled={!settings}
-                checked={settings?.relevant_prs_only ?? true}
-                onChange={(e) => settings && setSettings({ ...settings, relevant_prs_only: e.target.checked })}
-              />{" "}
-              Only relevant pull requests
-            </label>
-          </div>
-          <p id="relevant-prs-help" className="muted">
-            Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
-            whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
-          </p>
-          {isRemote ? (
-            <PhoneNotifications />
-          ) : (
+                Reset to default
+              </button>
+            </div>
+            <p id="rules-help" className="muted">
+              These instructions are given to every Claude Code session this app starts. Sessions that are already
+              running keep the rules they started with.
+            </p>
+            <textarea
+              className="rules"
+              aria-labelledby="rules-title"
+              aria-describedby="rules-help"
+              spellCheck={false}
+              readOnly={!settings}
+              value={settings?.rules ?? ""}
+              onChange={(e) => settings && setSettings({ ...settings, rules: e.target.value })}
+            />
+            <div className="settings-row">
+              <label>
+                Starting model{" "}
+                <select
+                  disabled={!settings}
+                  value={settings?.model ?? ""}
+                  onChange={(e) => settings && setSettings({ ...settings, model: e.target.value })}
+                >
+                  <option value="">Claude Code's default</option>
+                  {MODELS.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
             <div className="settings-row">
               <label>
                 <input
                   type="checkbox"
+                  aria-describedby="relevant-prs-help"
                   disabled={!settings}
-                  checked={settings?.notify_mac ?? true}
-                  onChange={(e) => settings && setSettings({ ...settings, notify_mac: e.target.checked })}
+                  checked={settings?.relevant_prs_only ?? true}
+                  onChange={(e) => settings && setSettings({ ...settings, relevant_prs_only: e.target.checked })}
                 />{" "}
-                Notifications on this Mac
+                Only relevant pull requests
               </label>
             </div>
-          )}
-          <div className="settings-row">
-            <label className="folders-location">
-              Folders location{" "}
-              <input
-                aria-describedby="folders-location-help"
-                autoComplete="off"
-                spellCheck={false}
-                disabled={!settings}
-                value={settings?.folders_location ?? ""}
-                onChange={(e) => settings && setSettings({ ...settings, folders_location: e.target.value })}
-              />
-            </label>
+            <p id="relevant-prs-help" className="muted">
+              Pull request lists show only those you opened, reviewed, were asked to review or commented on, and those
+              whose branch is checked out in a working tree on this computer. "Show all" in a list shows the rest.
+            </p>
+            {isRemote ? (
+              <PhoneNotifications />
+            ) : (
+              <div className="settings-row">
+                <label>
+                  <input
+                    type="checkbox"
+                    disabled={!settings}
+                    checked={settings?.notify_mac ?? true}
+                    onChange={(e) => settings && setSettings({ ...settings, notify_mac: e.target.checked })}
+                  />{" "}
+                  Notifications on this Mac
+                </label>
+              </div>
+            )}
+            <div className="settings-row">
+              <label className="folders-location">
+                Folders location{" "}
+                <input
+                  aria-describedby="folders-location-help"
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={!settings}
+                  value={settings?.folders_location ?? ""}
+                  onChange={(e) => settings && setSettings({ ...settings, folders_location: e.target.value })}
+                />
+              </label>
+            </div>
+            <p id="folders-location-help" className="muted">
+              Add context on your phone lists the folders inside this one.
+            </p>
           </div>
-          <p id="folders-location-help" className="muted">
-            Add context on your phone lists the folders inside this one.
-          </p>
-          <Personas settings={settings} setSettings={setSettings} />
-          <ClaudeAccounts />
+          <div role="tabpanel" id={`${tabsId}-Accounts`} aria-labelledby={`${tabsId}-Accounts-tab`} hidden={tab !== "Accounts"}>
+            <ClaudeAccounts />
+          </div>
+          <div role="tabpanel" id={`${tabsId}-Personas`} aria-labelledby={`${tabsId}-Personas-tab`} hidden={tab !== "Personas"}>
+            <Personas settings={settings} setSettings={setSettings} />
+          </div>
         </>
       )}
     </SettingsForm>
+  );
+}
+
+const SETTINGS_TABS = ["General", "Accounts", "Personas"] as const;
+type SettingsTab = (typeof SETTINGS_TABS)[number];
+
+// The tab row at the top of Settings. Arrow keys, Home and End move between tabs and select them.
+function SettingsTabs({ tab, setTab, id }: { tab: SettingsTab; setTab: (t: SettingsTab) => void; id: string }) {
+  const row = useRef<HTMLDivElement>(null);
+  const go = (t: SettingsTab) => {
+    setTab(t);
+    row.current?.querySelector<HTMLElement>(`#${CSS.escape(`${id}-${t}-tab`)}`)?.focus();
+  };
+  return (
+    <div
+      ref={row}
+      className="settings-tabs"
+      role="tablist"
+      aria-label="Settings"
+      onKeyDown={(e) => {
+        const i = SETTINGS_TABS.indexOf(tab);
+        const n = SETTINGS_TABS.length;
+        const to = { ArrowRight: (i + 1) % n, ArrowLeft: (i + n - 1) % n, Home: 0, End: n - 1 }[e.key];
+        if (to === undefined) return;
+        e.preventDefault();
+        go(SETTINGS_TABS[to]);
+      }}
+    >
+      {SETTINGS_TABS.map((t) => (
+        <button
+          key={t}
+          id={`${id}-${t}-tab`}
+          role="tab"
+          aria-selected={tab === t}
+          aria-controls={`${id}-${t}`}
+          tabIndex={tab === t ? 0 : -1}
+          onClick={() => setTab(t)}
+        >
+          {t}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -4031,9 +4081,12 @@ function NewerDefault({ what, text, useNew, keep }: { what: string; text: string
   );
 }
 
-// The Personas section of Settings. Edits are kept with the other settings and stored by the dialog's Save.
+// The Personas section of Settings. An open persona is edited as a draft: its Save puts the draft in the list,
+// Cancel drops it. The list and buttons are kept with the other settings and stored by the dialog's Save.
 function Personas({ settings, setSettings }: { settings: Settings | null; setSettings: (s: Settings) => void }) {
+  // open: the persona's place in the list, or -1 for one added and not yet saved.
   const [open, setOpen] = useState<number | null>(null);
+  const [draft, setDraft] = useState<Persona | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [confirming, setConfirming] = useState<number | null>(null);
   if (!settings) return null;
@@ -4043,7 +4096,15 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
   const setList = (personas: Persona[]) => setStore({ personas });
   // Either choice settles the newer default: it is dropped from newer, and the save records the choice.
   const settle = (name: string) => Object.fromEntries(Object.entries(store.newer).filter(([n]) => n !== name));
-  const edit = (i: number, change: Partial<Persona>) => setList(list.map((p, j) => (j === i ? { ...p, ...change } : p)));
+  const edit = (change: Partial<Persona>) => setDraft((d) => d && { ...d, ...change });
+  const close = () => {
+    setOpen(null);
+    setDraft(null);
+  };
+  const openPersona = (i: number, p: Persona) => {
+    setOpen(i);
+    setDraft(p);
+  };
   const missing = settings.default_personas.filter((d) => !list.some((p) => p.name === d.name));
   const buttons = store.buttons;
   // Keeps only the buttons that are in the list, so no persona names a deleted one.
@@ -4055,7 +4116,7 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
     setButtons(next);
   };
   const missingButtons = settings.default_buttons.filter((d) => !buttons.some((b) => b.id === d.id));
-  const p = open === null ? null : list[open];
+  const p = draft;
   return (
     <div className="accounts">
       <div className="settings-row rules-head">
@@ -4106,7 +4167,7 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
                     onClick={() => {
                       setList(list.filter((_, j) => j !== i));
                       setConfirming(null);
-                      setOpen(null);
+                      close();
                     }}
                   >
                     Delete
@@ -4123,8 +4184,8 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
                   {store.newer[q.name] && <span className="muted"> (a newer default is available)</span>}
                 </span>
                 <span className="accounts-confirm">
-                  <button className="close" aria-expanded={open === i} onClick={() => setOpen(open === i ? null : i)}>
-                    {open === i ? "Close" : "Open"}
+                  <button className="close" aria-expanded={open === i} disabled={open === i} onClick={() => openPersona(i, q)}>
+                    Open
                   </button>
                   <button className="close" aria-label={`Delete ${q.name}`} onClick={() => setConfirming(i)}>
                     Delete
@@ -4140,11 +4201,11 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
           <div className="settings-row">
             <label className="folders-location">
               Name{" "}
-              <input aria-describedby="persona-name-help" autoComplete="off" spellCheck={false} value={p.name} onChange={(e) => edit(open, { name: e.target.value })} />
+              <input aria-describedby="persona-name-help" autoComplete="off" spellCheck={false} value={p.name} onChange={(e) => edit({ name: e.target.value })} />
             </label>
             <label>
               Model{" "}
-              <select value={p.model} onChange={(e) => edit(open, { model: e.target.value })}>
+              <select value={p.model} onChange={(e) => edit({ model: e.target.value })}>
                 <option value="">Same as the Orchestrator</option>
                 {MODELS.map((m) => (
                   <option key={m} value={m}>
@@ -4159,13 +4220,13 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
           </p>
           <div className="settings-row">
             <label className="folders-location">
-              Description <input autoComplete="off" value={p.description} onChange={(e) => edit(open, { description: e.target.value })} />
+              Description <input autoComplete="off" value={p.description} onChange={(e) => edit({ description: e.target.value })} />
             </label>
           </div>
           <div className="settings-row">
             <label className="folders-location">
               Tools{" "}
-              <input aria-describedby="persona-tools-help" autoComplete="off" spellCheck={false} value={p.tools} onChange={(e) => edit(open, { tools: e.target.value })} />
+              <input aria-describedby="persona-tools-help" autoComplete="off" spellCheck={false} value={p.tools} onChange={(e) => edit({ tools: e.target.value })} />
             </label>
           </div>
           <p id="persona-tools-help" className="muted">
@@ -4178,7 +4239,7 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
                 <input
                   type="checkbox"
                   checked={p.buttons.includes(id)}
-                  onChange={(e) => edit(open, { buttons: e.target.checked ? [...p.buttons, id] : p.buttons.filter((b) => b !== id) })}
+                  onChange={(e) => edit({ buttons: e.target.checked ? [...p.buttons, id] : p.buttons.filter((b) => b !== id) })}
                 />{" "}
                 {label || "(no label)"}
               </label>
@@ -4190,24 +4251,40 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
             aria-label={`Instructions for ${p.name}`}
             spellCheck={false}
             value={p.body}
-            onChange={(e) => edit(open, { body: e.target.value })}
+            onChange={(e) => edit({ body: e.target.value })}
           />
           {store.newer[p.name] && (
             <NewerDefault
               what="this persona"
               text={personaText(store.newer[p.name])}
-              useNew={() => setStore({ personas: list.map((q, j) => (j === open ? known(store.newer[p.name]) : q)), newer: settle(p.name) })}
+              useNew={() => {
+                setStore({ personas: list.map((q, j) => (j === open ? known(store.newer[p.name]) : q)), newer: settle(p.name) });
+                setDraft(known(store.newer[p.name]));
+              }}
               keep={() => setStore({ newer: settle(p.name) })}
             />
           )}
+          <div className="settings-row settings-actions">
+            <button className="close" onClick={close}>
+              Cancel
+            </button>
+            <button
+              className="close"
+              onClick={() => {
+                setList(open >= 0 ? list.map((q, j) => (j === open ? known(p) : q)) : [...list, known(p)]);
+                close();
+              }}
+            >
+              Save
+            </button>
+          </div>
         </div>
       )}
       <div className="settings-row">
         <button
           className="close"
           onClick={() => {
-            setList([...list, { name: "", description: "", model: "opus", tools: "Bash, Read, Edit, Write, SendMessage", buttons: [], body: "" }]);
-            setOpen(list.length);
+            openPersona(-1, { name: "", description: "", model: "opus", tools: "Bash, Read, Edit, Write, SendMessage", buttons: [], body: "" });
           }}
         >
           Add persona
