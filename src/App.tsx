@@ -577,6 +577,18 @@ const MD_COMPONENTS: Components = {
       </code>
     );
   },
+  // A code block gets its own copy buttons, holding only its code.
+  pre: ({ node, children }) => {
+    const code = node?.children[0];
+    const text = (code?.type === "element" && code.children[0]?.type === "text" ? code.children[0].value : "").replace(/\n$/, "");
+    return (
+      <div className={`copy-box${text.includes("\n") ? " tall" : ""}`}>
+        <CopyButton text={text} pos="top" />
+        <CopyButton text={text} pos="bottom" />
+        <pre>{children}</pre>
+      </div>
+    );
+  },
   img: ({ alt }) => <>{alt}</>,
   a: ({ href, children }) =>
     /^https?:\/\//.test(href ?? "") ? (
@@ -714,7 +726,7 @@ const Question = memo(function Question({ text }: { text: string }) {
   );
 });
 
-// Copies one transcript entry; the button says "Copied" for a second.
+// Copies one transcript entry or code block (its .copy-box parent); the button says "Copied" for a second.
 function CopyButton({ text, pos }: { text: string; pos: "top" | "bottom" }) {
   const [done, setDone] = useState(false);
   return (
@@ -722,7 +734,7 @@ function CopyButton({ text, pos }: { text: string; pos: "top" | "bottom" }) {
       className={`log-copy ${pos}`}
       aria-label="Copy"
       onClick={async (ev) => {
-        if (!(await copyText(text, ev.currentTarget.closest(".log-row") as HTMLElement))) return;
+        if (!(await copyText(text, ev.currentTarget.parentElement!))) return;
         setDone(true);
         setTimeout(() => setDone(false), 1000);
       }}
@@ -985,7 +997,6 @@ function LogView({
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // shortcut: same localStorage store as showClosed.
-  const [tapped, setTapped] = useState<string | null>(null);
   const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
 
   useEffect(() => {
@@ -1106,15 +1117,13 @@ function LogView({
           ? rows.map((e, i) => {
             const copy = e.kind === "gap" ? null : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}` : e.text;
             return (
-              <div
-                key={e.key}
-                className={`log-row${tapped === e.key ? " tapped" : ""}${copy && /\n/.test(copy) ? " tall" : ""}`}
-                onClick={(ev) => !(ev.target as HTMLElement).closest("a, button") && setTapped(e.key)}
-              >
-                {copy != null && <CopyButton text={copy} pos="top" />}
-                {copy != null && <CopyButton text={copy} pos="bottom" />}
+              <div key={e.key} className="log-row">
                 {times && e.time && <Time iso={e.time} />}
-                {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
+                <div className={`copy-box${copy && /\n/.test(copy) ? " tall" : ""}`}>
+                  {copy != null && <CopyButton text={copy} pos="top" />}
+                  {copy != null && <CopyButton text={copy} pos="bottom" />}
+                  {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
+                </div>
               </div>
             );
           })

@@ -3013,6 +3013,7 @@ li.muted,
 
 .log-send .muted {
   margin: 0 0 6px;
+}
 
 /* An agent's unanswered question (AskCard): its choices as a row of buttons, the chosen ones marked. */
 .ask fieldset {
@@ -3033,8 +3034,9 @@ li.muted,
   background: var(--hover);
 }
 
-/* Copy buttons at an entry's top and bottom right: on hover, on a tapped row, or when focused. */
-.log-row {
+/* Copy buttons over the top and bottom right corners of an entry or a code block (.copy-box): on a desktop they
+   show while the pointer is over that box and not over a code block inside it; on a phone they are always there, faint. */
+.copy-box {
   position: relative;
 }
 
@@ -3045,6 +3047,12 @@ li.muted,
   pointer-events: none;
   font-size: 11px;
   padding: 1px 6px;
+  background: var(--bg);
+  border-color: var(--border);
+}
+
+.log-copy:hover {
+  background: var(--hover);
 }
 
 .log-copy.top {
@@ -3056,19 +3064,29 @@ li.muted,
 }
 
 /* shortcut: a one-line entry (no line break in its text) hides the bottom button, which would sit on the top one; a long wrapped line still hides it. */
-.log-row:not(.tall) .log-copy.bottom {
+.copy-box:not(.tall) > .log-copy.bottom {
   display: none;
 }
 
-.log-row.tapped .log-copy,
-.log-row:focus-within .log-copy {
+.copy-box:focus-within > .log-copy {
   opacity: 1;
   pointer-events: auto;
 }
 
 @media (hover: hover) {
-  .log-row:hover .log-copy {
+  .copy-box:hover:not(:has(.copy-box:hover)) > .log-copy {
     opacity: 1;
     pointer-events: auto;
+  }
+}
+
+@media (hover: none) {
+  .log-copy {
+    opacity: 0.35;
+    pointer-events: auto;
+  }
+
+  .log-copy:active {
+    opacity: 1;
   }
 }
