@@ -5996,8 +5996,8 @@ function QueueColumn({
     const state = (
       <div className="queue-state">
         {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
-        {QUEUE_LABEL[item.state]}
-        {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
+        {item.state === "queued" && held !== item.id && item.wait ? `Paused for analysis for ${item.wait} s` : QUEUE_LABEL[item.state]}
+        {item.state === "queued" && held === item.id && ": held while selected"}
         {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
       </div>
