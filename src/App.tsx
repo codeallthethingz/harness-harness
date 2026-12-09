@@ -5945,7 +5945,7 @@ function ItemBadges({ item, personas, call, children }: { item: QueueItem; perso
   const set = (field: string, value: string) => call("set_queue_item", { id: item.id, field, value });
   return (
     <span className="queue-badges">
-      <select className="queue-badge" aria-label="Model" title={item.model_reason ?? "Model"} value={item.model ?? ""} onChange={(e) => set("model", e.target.value)}>
+      <select className="queue-badge model" aria-label="Model" title={item.model_reason ?? "Model"} value={item.model ?? ""} onChange={(e) => set("model", e.target.value)}>
         {!item.model && <option value="">No model</option>}
         {MODELS.map((m) => (
           <option key={m} value={m}>
@@ -6080,7 +6080,7 @@ function QueueColumn({
     return (
       <li
         key={item.id}
-        className={`queue-item ${item.state}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
+        className={`queue-item ${item.state}${item.model === "fable" ? " fable" : ""}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
         data-id={item.id}
         data-to={into ? "next" : undefined}
         data-movable={movable || undefined}
@@ -6092,7 +6092,7 @@ function QueueColumn({
               {state}
               <span className="queue-badges">
                 {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
-                  <span key={t} className="queue-badge">
+                  <span key={t} className={t === item.model ? "queue-badge model" : "queue-badge"}>
                     {t}
                   </span>
                 ))}
