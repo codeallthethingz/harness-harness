@@ -5663,7 +5663,6 @@ type QueueItem = {
   model: string | null;
   model_reason: string | null;
   size: string | null;
-  when: "now" | "tonight";
   // Other items that will change some of the same files.
   overlaps: number[];
   note: string | null;
@@ -5876,7 +5875,7 @@ function ItemBadges({ item, personas, call, children }: { item: QueueItem; perso
 }
 
 // The project's queue, at the right of the window, or a panel from the right on the phone. Queued and triaging items move by
-// dragging, within a section or between Next and Tonight, or on the phone by Move to top and Move to bottom. Dragging
+// dragging within Next, or on the phone by Move to top and Move to bottom. Dragging
 // one to Working starts it as soon as a place is free. A selected (clicked) queued item does not start until a click
 // elsewhere lets it go.
 function QueueColumn({
@@ -5906,12 +5905,12 @@ function QueueColumn({
   onDelete: (item: QueueItem) => void;
   onPr: (number: number, cwd: string) => void;
 }) {
-  // The item being dragged and where it would land: before the row `before`, or at the bottom of section `when`.
-  const [drag, setDrag] = useState<{ id: number; before: number | null; when: string } | null>(null);
+  // The item being dragged and where it would land: before the row `before`, or at the bottom of section `to`.
+  const [drag, setDrag] = useState<{ id: number; before: number | null; to: string } | null>(null);
   const dragStart = useRef<{ id: number; y: number } | null>(null);
   const verdicts = useVerdicts();
   const dragged = useRef(false);
-  const move = (id: number, before: number | null, when: string) => call("move_queue_item", { id, before, when });
+  const move = (id: number, before: number | null) => call("move_queue_item", { id, before });
   const working = items.filter(hasWorker);
   const [held, setHeld] = useState<number | null>(null);
   useEffect(() => {
@@ -5932,24 +5931,23 @@ function QueueColumn({
 
   // The items a queued item waits for, as pick-up decides it (queue.rs `to_start`): a working item, or a queued item
   // above it, that changes some of the same files. Either item may list the other. Empty when nothing blocks it.
-  // shortcut: a Next item ignores Tonight items above it, which block it only during a night run the UI does not know of.
   function blockers(item: QueueItem) {
     const above = items.slice(0, items.indexOf(item));
     const by = items.filter(
       (b) =>
         (item.overlaps.includes(b.id) || b.overlaps.includes(item.id)) &&
-        (b.state === "working" || (b.state === "queued" && above.includes(b) && (b.when === "now" || item.when === "tonight"))),
+        (b.state === "working" || (b.state === "queued" && above.includes(b))),
     );
     return by.length ? `Waiting for ${by.map((b) => `${b.id}: ${itemTitle(b)}`).join("; ")}` : "";
   }
 
-  // A row of Next or Tonight under the pointer puts the item before it; the rest of a section, at its bottom.
+  // A row of Next under the pointer puts the item before it; the rest of a section, at its bottom.
   function dropAt(x: number, y: number, id: number) {
     const el = document.elementFromPoint(x, y);
-    const li = el?.closest<HTMLElement>("li.queue-item[data-when]");
-    if (li) return { id, before: Number(li.dataset.id), when: li.dataset.when! };
-    const sec = el?.closest<HTMLElement>(".queue-section[data-when]");
-    return sec ? { id, before: null, when: sec.dataset.when! } : { id, before: null, when: "" };
+    const li = el?.closest<HTMLElement>("li.queue-item[data-to]");
+    if (li) return { id, before: Number(li.dataset.id), to: li.dataset.to! };
+    const sec = el?.closest<HTMLElement>(".queue-section[data-to]");
+    return sec ? { id, before: null, to: sec.dataset.to! } : { id, before: null, to: "" };
   }
   function endDrag() {
     dragStart.current = null;
@@ -5976,7 +5974,7 @@ function QueueColumn({
         key={item.id}
         className={`queue-item ${item.state}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
         data-id={item.id}
-        data-when={into ? item.when : undefined}
+        data-to={into ? "next" : undefined}
         data-movable={movable || undefined}
         onClick={() => item.state === "queued" && setHeld(item.id)}
       >
@@ -6068,10 +6066,10 @@ function QueueColumn({
         )}
         {phone && canMove && (
           <div className="queue-actions">
-            <button disabled={n === 0} onClick={() => move(item.id, section[0].id, item.when)}>
+            <button disabled={n === 0} onClick={() => move(item.id, section[0].id)}>
               Move to top
             </button>
-            <button disabled={n === section.length - 1} onClick={() => move(item.id, null, item.when)}>
+            <button disabled={n === section.length - 1} onClick={() => move(item.id, null)}>
               Move to bottom
             </button>
           </div>
@@ -6080,15 +6078,7 @@ function QueueColumn({
     );
   }
 
-  function section(title: string, when: string) {
-    const list = items.filter((i) => i.when === when && !hasWorker(i));
-    return (
-      <section className={drag?.when === when && drag.before === null ? "queue-section drop" : "queue-section"} data-when={when}>
-        <h3>{title}</h3>
-        {list.length ? <ol className="list">{list.map((i, n) => row(i, list, n))}</ol> : <p className="muted queue-empty">Nothing here.</p>}
-      </section>
-    );
-  }
+  const next = items.filter((i) => !hasWorker(i));
 
   return (
     <aside
@@ -6112,8 +6102,8 @@ function QueueColumn({
       onPointerUp={() => {
         dragged.current = !!drag;
         setTimeout(() => (dragged.current = false));
-        if (drag?.when === "working") call("start_queue_item", { id: drag.id });
-        else if (drag?.when && drag.before !== drag.id) move(drag.id, drag.before, drag.when);
+        if (drag?.to === "working") call("start_queue_item", { id: drag.id });
+        else if (drag?.to && drag.before !== drag.id) move(drag.id, drag.before);
         endDrag();
       }}
       onPointerCancel={endDrag}
@@ -6139,13 +6129,14 @@ function QueueColumn({
           {error}
         </p>
       )}
-      <section className={drag?.when === "working" ? "queue-section drop" : "queue-section"} data-when="working">
+      <section className={drag?.to === "working" ? "queue-section drop" : "queue-section"} data-to="working">
         <h3>Working</h3>
         {working.length ? <ol className="list">{working.map((i, n) => row(i, working, n))}</ol> : <p className="muted queue-empty">Nothing is being worked on.</p>}
       </section>
-      {section("Next", "now")}
-      <hr className="queue-divider" />
-      {section("Tonight", "tonight")}
+      <section className={drag?.to === "next" && drag.before === null ? "queue-section drop" : "queue-section"} data-to="next">
+        <h3>Next</h3>
+        {next.length ? <ol className="list">{next.map((i, n) => row(i, next, n))}</ol> : <p className="muted queue-empty">Nothing here.</p>}
+      </section>
     </aside>
   );
 }

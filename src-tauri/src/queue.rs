@@ -22,7 +22,6 @@ use crate::{accounts, data_dir, home, personas, sessions, tmux, with_db, workspa
 
 pub const SIZES: &[&str] = &["paper cut", "small", "large", "x-large"];
 pub const CATEGORIES: &[&str] = &["bug", "feature", "chore"];
-pub const WHENS: &[&str] = &["now", "tonight"];
 /// How much of the triager's newest step a row shows.
 const STEP_CHARS: usize = 60;
 
@@ -50,8 +49,6 @@ to split).
 - category: bug (something that worked, or should work, does not) or feature (something new, or a change in how \
 something works) or chore (upkeep that is neither: clean up after a merge, resolve conflicts, bump dependencies, \
 roll a release).
-- when: now, unless the work needs nobody watching and can wait for the night (large work, or a paper cut that is \
-not urgent); then tonight. If the item says when, follow it.
 - overlaps: the numbers of the other items in the message that will change any of the same files.
 
 When the message asks for changes to a brief, start from the current brief, change what the note asks and keep the \
@@ -310,10 +307,9 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
             "model_reason": { "type": "string" },
             "size": { "enum": SIZES },
             "category": { "enum": CATEGORIES },
-            "when": { "enum": WHENS },
             "overlaps": { "type": "array", "items": { "type": "integer" } },
         },
-        "required": ["description", "files", "approach", "persona", "model", "model_reason", "size", "category", "when", "overlaps"],
+        "required": ["description", "files", "approach", "persona", "model", "model_reason", "size", "category", "overlaps"],
         "additionalProperties": false,
     });
 
@@ -430,14 +426,13 @@ fn message(app: &AppHandle, item: &QueueItem, others: &[QueueItem]) -> String {
     }
     let current = || {
         format!(
-            "The current brief:\n\nDescription: {}\nPersona: {}\nModel: {} ({})\nSize: {}\nCategory: {}\nWhen: {}\n\n{}\n",
+            "The current brief:\n\nDescription: {}\nPersona: {}\nModel: {} ({})\nSize: {}\nCategory: {}\n\n{}\n",
             item.description.as_deref().unwrap_or_default(),
             item.persona.as_deref().filter(|p| !p.is_empty()).unwrap_or("none"),
             item.model.as_deref().unwrap_or_default(),
             item.model_reason.as_deref().unwrap_or_default(),
             item.size.as_deref().unwrap_or_default(),
             item.category.as_deref().unwrap_or_default(),
-            item.when,
             brief(app, item.id).trim(),
         )
     };
@@ -489,7 +484,6 @@ fn finish(app: &AppHandle, id: i64, triager_session_id: &str, stdout: &[u8], std
         model_reason: &text("model_reason"),
         size: &text("size"),
         category: &text("category"),
-        when: &text("when"),
         overlaps: &overlaps,
     };
     let db = app.state::<Db>();
@@ -545,7 +539,7 @@ pub fn start_now(app: &AppHandle, id: i64) -> Result<(), String> {
     with_db(&db, |c| {
         let item = db::queue_item(c, id)?;
         let first = db::queue_items(c, &item.project_id)?.first().map(|i| i.id).filter(|&f| f != id);
-        db::move_queue_item(c, id, first, "now")
+        db::move_queue_item(c, id, first)
     })?;
     WAITS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     hold(id, false);
@@ -572,79 +566,9 @@ pub fn paused(c: &rusqlite::Connection) -> Result<bool, String> {
     Ok(db::get_setting(c, QUEUE_PAUSED)?.as_deref() == Some("1"))
 }
 
-/// Whether a queued item may start: it is for now, or for tonight in a project whose night run has started.
-fn runs_now(i: &QueueItem, tonight: &[String]) -> bool {
-    i.state == "queued" && (i.when == "now" || tonight.contains(&i.project_id))
-}
-
-/// Items that count as waiting: Triaging, or Queued to run now (`runs_now`). On hold, failed and tonight items before
-/// their night run do not.
-fn waiting(i: &QueueItem, tonight: &[String]) -> bool {
-    i.state == "triaging" || runs_now(i, tonight)
-}
-
-/// Whether a project's night run is on, from the setting that records it (`fired`: the local date it started, with
-/// ` done` once it ended), the local date and hour, its tonight items queued and running, and the percent of its
-/// account's five-hour window used. It starts when 5 or more tonight items wait, from 2:00 to 6:00 at night, or with
-/// the five-hour window under 30% used; it ends when no tonight item is left, and may start again the next day.
-/// Returns whether it is on and the setting's new value, if it changes.
-/// shortcut: keyed on the date, so a run started before midnight pauses at midnight unless a trigger still holds;
-/// key it on the night (the date 6 hours ago) if that matters.
-fn night_run(fired: Option<&str>, today: &str, hour: u32, waiting: usize, running: usize, five_hour: Option<f64>) -> (bool, Option<String>) {
-    match fired {
-        Some(f) if f == today => if waiting + running > 0 { (true, None) } else { (false, Some(format!("{today} done"))) },
-        Some(f) if f.strip_suffix(" done") == Some(today) => (false, None),
-        _ if waiting > 0 && (waiting >= 5 || (2..6).contains(&hour) || five_hour.is_some_and(|u| u < 30.0)) => (true, Some(today.to_string())),
-        _ => (false, None),
-    }
-}
-
-/// The local date (`YYYY-MM-DD`) and hour.
-fn local_now() -> (String, u32) {
-    // SAFETY: localtime_r writes only the zeroed `tm` it is given.
-    let tm = unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        tm
-    };
-    (format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday), tm.tm_hour as u32)
-}
-
-/// The projects whose night run is on, as the last `step` found; read by `ahead`.
-static TONIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// The setting that records a project's night run (`night_run`).
-fn night_key(project: &str) -> String {
-    format!("night_run_{project}")
-}
-
-/// Works out each project's night run (`night_run`), saving any change, and returns the projects whose run is on.
-fn night_runs(app: &AppHandle, projects: &[db::Project], items: &[QueueItem]) -> Result<Vec<String>, String> {
-    let db = app.state::<Db>();
-    let (today, hour) = local_now();
-    let usage = crate::usage_dir(app)?;
-    let now = crate::usage::now();
-    let mut on = Vec::new();
-    for p in projects {
-        let tonight = |s: &[&str]| items.iter().filter(|i| i.project_id == p.id && i.when == "tonight" && s.contains(&i.state.as_str())).count();
-        let (waiting, running) = (tonight(&["queued"]), tonight(&["working", "checks"]));
-        let fired = with_db(&db, |c| db::get_setting(c, &night_key(&p.id)))?;
-        if waiting + running == 0 && fired.is_none() {
-            continue;
-        }
-        let five_hour = with_db(&db, |c| accounts::pick(c, p.choice(), &usage))
-            .ok()
-            .and_then(|a| crate::usage::windows(&usage, &a).into_iter().find(|w| w.2 == "five-hour" && w.1 > now).map(|w| w.0));
-        let (run, save) = night_run(fired.as_deref(), &today, hour, waiting, running, five_hour);
-        if let Some(v) = save {
-            with_db(&db, |c| db::set_setting(c, &night_key(&p.id), &v))?;
-        }
-        if run {
-            on.push(p.id.clone());
-        }
-    }
-    Ok(on)
+/// Items that count as waiting: Triaging or Queued. On hold and failed items do not.
+fn waiting(i: &QueueItem) -> bool {
+    matches!(i.state.as_str(), "triaging" | "queued")
 }
 
 /// Which queued items start now, given every item (each project's in queue order), the projects in the order of the
@@ -653,18 +577,17 @@ fn night_runs(app: &AppHandle, projects: &[db::Project], items: &[QueueItem]) ->
 /// runs now, is `ready` (not held, nor newly briefed) and touches no file a running item does. Any item, whatever its
 /// state, stops every item below it until it leaves the queue. Also returns that first project and its count of
 /// waiting items.
-/// `tonight` lists the projects whose night run is on, where tonight items count as queued for now.
 /// shortcut: workers kept while their checks run (`checks`) take no place, so more panes than the limit may be open;
 /// count them if memory runs short.
-pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize, tonight: &[String], ready: &dyn Fn(i64) -> bool) -> (Vec<i64>, Option<(String, usize)>) {
+pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize, ready: &dyn Fn(i64) -> bool) -> (Vec<i64>, Option<(String, usize)>) {
     let busy: Vec<&QueueItem> = items.iter().filter(|i| i.state == "working").collect();
-    let Some(first) = projects.iter().find(|p| items.iter().any(|i| &i.project_id == *p && waiting(i, tonight))) else {
+    let Some(first) = projects.iter().find(|p| items.iter().any(|i| &i.project_id == *p && waiting(i))) else {
         return (Vec::new(), None);
     };
-    let count = items.iter().filter(|i| &i.project_id == first && waiting(i, tonight)).count();
+    let count = items.iter().filter(|i| &i.project_id == first && waiting(i)).count();
     // A conversation, and an item it proposed that the user has not added yet, take no place in the order.
     let top = items.iter().find(|i| &i.project_id == first && !matches!(i.state.as_str(), "talking" | "proposed"));
-    let start = top.filter(|i| runs_now(i, tonight) && busy.len() < limit && ready(i.id) && !busy.iter().any(|b| b.overlaps.contains(&i.id) || i.overlaps.contains(&b.id)));
+    let start = top.filter(|i| i.state == "queued" && busy.len() < limit && ready(i.id) && !busy.iter().any(|b| b.overlaps.contains(&i.id) || i.overlaps.contains(&b.id)));
     (start.map(|i| i.id).into_iter().collect(), Some((first.clone(), count)))
 }
 
@@ -676,11 +599,10 @@ pub fn ahead(app: &AppHandle, project: &str) -> Result<Option<(String, usize)>, 
     let items = with_db(&db, db::all_queue_items)?;
     let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
     let mine = |i: &&QueueItem| i.project_id == project;
-    let tonight = TONIGHT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if items.iter().filter(mine).any(|i| i.state == "working") || !items.iter().filter(mine).any(|i| runs_now(i, &tonight)) {
+    if items.iter().filter(mine).any(|i| i.state == "working") || !items.iter().filter(mine).any(|i| i.state == "queued") {
         return Ok(None);
     }
-    Ok(match to_start(&ids, &items, usize::MAX, &tonight, &|_| true).1 {
+    Ok(match to_start(&ids, &items, usize::MAX, &|_| true).1 {
         Some((id, n)) if id != project => projects.into_iter().find(|p| p.id == id).map(|p| (p.name, n)),
         _ => None,
     })
@@ -738,8 +660,6 @@ fn step(app: &AppHandle) -> Result<(), String> {
     let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
     let items = with_db(&db, db::all_queue_items)?;
     let limit = with_db(&db, agents_at_once)?;
-    let tonight = night_runs(app, &projects, &items)?;
-    *TONIGHT.lock().unwrap_or_else(|e| e.into_inner()) = tonight.clone();
     let now = Instant::now();
     let waits = {
         let mut w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
@@ -750,7 +670,7 @@ fn step(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for id in to_start(&ids, &items, limit, &tonight, &|id| ready(id, &held, &waits, now)).0 {
+    for id in to_start(&ids, &items, limit, &|id| ready(id, &held, &waits, now)).0 {
         if let Err(e) = start_worker(app, &projects, id) {
             remove_worker_files(app, id);
             with_db(&db, |c| db::fail_work(c, id, "queued", &format!("The worker could not start: {e}")))?;
@@ -914,9 +834,6 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     };
     if resumed {
         prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
-    }
-    if item.when == "tonight" {
-        prompt.push_str("\nThis is a night run: stop at an open pull request; never merge.\n");
     }
     if let Some(failure) = &item.pr_failure {
         prompt.push_str(&format!("\nThis item's pull request is open, and its checks failed after the last worker stopped. {failure}\nOnce pushed, report `done` with the number again.\n"));
@@ -1287,12 +1204,12 @@ fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{front_position, model_unavailable, night_run, ready, report_pr, to_start, WAIT};
+    use super::{front_position, model_unavailable, ready, report_pr, to_start, WAIT};
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
     use crate::db::QueueItem;
 
-    fn item(id: i64, project: &str, state: &str, when: &str, overlaps: &[i64]) -> QueueItem {
+    fn item(id: i64, project: &str, state: &str, overlaps: &[i64]) -> QueueItem {
         QueueItem {
             id,
             project_id: project.into(),
@@ -1305,7 +1222,6 @@ mod tests {
             model: None,
             model_reason: None,
             size: None,
-            when: when.into(),
             overlaps: overlaps.to_vec(),
             note: None,
             triager_session_id: None,
@@ -1335,29 +1251,29 @@ mod tests {
     #[test]
     fn starts_only_the_first_waiting_project_top_to_bottom() {
         let projects = vec!["a".to_string(), "b".to_string()];
-        let items = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
+        let items = vec![item(1, "a", "queued", &[]), item(2, "a", "queued", &[]), item(3, "b", "queued", &[])];
         // One item at a time, and spare places do not pass down to b.
-        assert_eq!(to_start(&projects, &items, 5, &[], &|_| true), (vec![1], Some(("a".into(), 2))));
-        assert_eq!(to_start(&projects, &items, 1, &[], &|_| true), (vec![1], Some(("a".into(), 2))));
+        assert_eq!(to_start(&projects, &items, 5, &|_| true), (vec![1], Some(("a".into(), 2))));
+        assert_eq!(to_start(&projects, &items, 1, &|_| true), (vec![1], Some(("a".into(), 2))));
     }
 
     #[test]
     fn running_workers_take_places_and_an_item_waits_for_the_ones_above_it() {
         let projects = vec!["a".to_string()];
-        let items = vec![item(1, "b", "working", "now", &[]), item(2, "a", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &items, 2, &[], &|_| true).0, vec![2]);
-        assert_eq!(to_start(&projects, &items, 1, &[], &|_| true).0, Vec::<i64>::new());
-        let below = vec![item(1, "a", "working", "now", &[]), item(2, "a", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &below, 4, &[], &|_| true).0, Vec::<i64>::new());
+        let items = vec![item(1, "b", "working", &[]), item(2, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &items, 2, &|_| true).0, vec![2]);
+        assert_eq!(to_start(&projects, &items, 1, &|_| true).0, Vec::<i64>::new());
+        let below = vec![item(1, "a", "working", &[]), item(2, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &below, 4, &|_| true).0, Vec::<i64>::new());
     }
 
     #[test]
-    fn a_triaging_item_holds_lower_projects_but_hold_and_tonight_do_not() {
+    fn a_triaging_item_holds_lower_projects_but_hold_and_failed_do_not() {
         let projects = vec!["a".to_string(), "b".to_string()];
-        let triaging = vec![item(1, "a", "triaging", "now", &[]), item(2, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &triaging, 4, &[], &|_| true), (vec![], Some(("a".into(), 1))));
-        let idle = vec![item(1, "a", "hold", "now", &[]), item(3, "a", "queued", "tonight", &[]), item(4, "a", "failed", "now", &[]), item(2, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &idle, 4, &[], &|_| true), (vec![2], Some(("b".into(), 1))));
+        let triaging = vec![item(1, "a", "triaging", &[]), item(2, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &triaging, 4, &|_| true), (vec![], Some(("a".into(), 1))));
+        let idle = vec![item(1, "a", "hold", &[]), item(4, "a", "failed", &[]), item(2, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &idle, 4, &|_| true), (vec![2], Some(("b".into(), 1))));
     }
 
     #[test]
@@ -1372,64 +1288,40 @@ mod tests {
         assert!(!ready(2, &held, &waits, now) && !ready(3, &held, &waits, now));
         // A waiting item still counts as waiting, so lower projects do not start in its place.
         let projects = vec!["a".to_string(), "b".to_string()];
-        let items = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(4, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &items, 4, &[], &|id| ready(id, &none, &waits, now)), (vec![], Some(("a".into(), 2))));
+        let items = vec![item(1, "a", "queued", &[]), item(2, "a", "queued", &[]), item(4, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &items, 4, &|id| ready(id, &none, &waits, now)), (vec![], Some(("a".into(), 2))));
     }
 
     #[test]
     fn an_untriaged_item_stops_the_items_below_it_and_lower_projects() {
         let projects = vec!["a".to_string(), "b".to_string()];
-        let untriaged = vec![item(1, "a", "triaging", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &untriaged, 4, &[], &|_| true), (vec![], Some(("a".into(), 2))));
-        let triaged = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &triaged, 1, &[], &|_| true).0, vec![1]);
+        let untriaged = vec![item(1, "a", "triaging", &[]), item(2, "a", "queued", &[]), item(3, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &untriaged, 4, &|_| true), (vec![], Some(("a".into(), 2))));
+        let triaged = vec![item(1, "a", "queued", &[]), item(2, "a", "queued", &[]), item(3, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &triaged, 1, &|_| true).0, vec![1]);
         // Items above it still start.
-        let below = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "triaging", "now", &[]), item(3, "a", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &below, 4, &[], &|_| true).0, vec![1]);
+        let below = vec![item(1, "a", "queued", &[]), item(2, "a", "triaging", &[]), item(3, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &below, 4, &|_| true).0, vec![1]);
     }
 
     #[test]
     fn a_blocked_top_item_stops_every_item_below_it() {
         let projects = vec!["a".to_string()];
-        let overlap = vec![item(9, "b", "working", "now", &[]), item(1, "a", "queued", "now", &[9]), item(2, "a", "queued", "now", &[]), item(3, "a", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &overlap, 4, &[], &|_| true).0, Vec::<i64>::new());
-        let tonight = vec![item(1, "a", "queued", "tonight", &[]), item(2, "a", "queued", "now", &[]), item(3, "a", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &tonight, 4, &[], &|_| true).0, Vec::<i64>::new());
+        let overlap = vec![item(9, "b", "working", &[]), item(1, "a", "queued", &[9]), item(2, "a", "queued", &[]), item(3, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &overlap, 4, &|_| true).0, Vec::<i64>::new());
+        let held = vec![item(1, "a", "hold", &[]), item(2, "a", "queued", &[]), item(3, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &held, 4, &|_| true).0, Vec::<i64>::new());
         // Once the top item is done it leaves the queue, and the next one starts.
-        assert_eq!(to_start(&projects, &tonight[1..], 4, &[], &|_| true).0, vec![2]);
+        assert_eq!(to_start(&projects, &held[1..], 4, &|_| true).0, vec![2]);
     }
 
     #[test]
     fn a_proposed_item_neither_starts_nor_counts_nor_holds_lower_items() {
         let projects = vec!["a".to_string(), "b".to_string()];
-        let only = vec![item(1, "a", "proposed", "now", &[]), item(2, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &only, 4, &[], &|_| true), (vec![2], Some(("b".into(), 1))));
-        let above = vec![item(1, "a", "proposed", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "a", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &above, 2, &[], &|_| true), (vec![2], Some(("a".into(), 2))));
-    }
-
-    #[test]
-    fn tonight_items_start_in_a_project_whose_night_run_is_on() {
-        let projects = vec!["a".to_string(), "b".to_string()];
-        let items = vec![item(1, "a", "queued", "tonight", &[]), item(2, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &items, 4, &["a".into()], &|_| true), (vec![1], Some(("a".into(), 1))));
-    }
-
-    #[test]
-    fn a_night_run_starts_on_any_trigger_and_once_a_day() {
-        let day = "2026-12-08";
-        // 5 waiting, 2:00 to 6:00, or under 30% of the five-hour window used.
-        assert_eq!(night_run(None, day, 14, 5, 0, Some(80.0)), (true, Some(day.into())));
-        assert_eq!(night_run(None, day, 2, 1, 0, None), (true, Some(day.into())));
-        assert_eq!(night_run(None, day, 14, 1, 0, Some(29.0)), (true, Some(day.into())));
-        assert_eq!(night_run(None, day, 6, 4, 0, Some(30.0)), (false, None));
-        assert_eq!(night_run(Some("2026-12-07 done"), day, 3, 0, 0, None), (false, None));
-        // On while anything is left; done when nothing is, and not again that day.
-        assert_eq!(night_run(Some(day), day, 9, 0, 1, None), (true, None));
-        assert_eq!(night_run(Some(day), day, 9, 0, 0, None), (false, Some(format!("{day} done"))));
-        assert_eq!(night_run(Some("2026-12-08 done"), day, 3, 6, 0, Some(1.0)), (false, None));
-        // The next day it may start again.
-        assert_eq!(night_run(Some("2026-12-07"), day, 3, 1, 0, None), (true, Some(day.into())));
+        let only = vec![item(1, "a", "proposed", &[]), item(2, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &only, 4, &|_| true), (vec![2], Some(("b".into(), 1))));
+        let above = vec![item(1, "a", "proposed", &[]), item(2, "a", "queued", &[]), item(3, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &above, 2, &|_| true), (vec![2], Some(("a".into(), 2))));
     }
 
     #[test]

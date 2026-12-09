@@ -1505,13 +1505,10 @@ fn queue_image(app: AppHandle, path: String) -> Result<String, String> {
     git::data_url(&std::fs::read(&path).map_err(|e| e.to_string())?)
 }
 
-/// Moves an item before `before`, or to the bottom when None, and sets when it runs: `now` or `tonight`.
+/// Moves an item before `before`, or to the bottom when None.
 #[tauri::command]
-fn move_queue_item(db: State<Db>, id: i64, before: Option<i64>, when: String) -> Result<(), String> {
-    if !queue::WHENS.contains(&when.as_str()) {
-        return Err(format!("An item cannot run at {when}."));
-    }
-    with_db(&db, |c| db::move_queue_item(c, id, before, &when))?;
+fn move_queue_item(db: State<Db>, id: i64, before: Option<i64>) -> Result<(), String> {
+    with_db(&db, |c| db::move_queue_item(c, id, before))?;
     queue::nudge();
     Ok(())
 }

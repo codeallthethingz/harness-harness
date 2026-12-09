@@ -29,7 +29,7 @@ pub struct Project {
     pub production: bool,
     /// Its estimated percent of its account's five-hour and weekly limits (see `usage::shares`); set by `list_projects` only.
     pub usage: Option<[f64; 2]>,
-    /// Its queue items in every section (working, Next and Tonight): the rows `queue_items` returns.
+    /// Its queue items in every section (working and Next): the rows `queue_items` returns.
     pub queue: usize,
 }
 
@@ -531,8 +531,6 @@ pub struct QueueItem {
     pub model_reason: Option<String>,
     /// `paper cut`, `small`, `large` or `x-large`.
     pub size: Option<String>,
-    /// `now` or `tonight`.
-    pub when: String,
     /// Other items of the queue that touch the same files.
     pub overlaps: Vec<i64>,
     /// The change the user asked for, while the triager rewrites the brief.
@@ -570,7 +568,7 @@ pub struct QueueItem {
     pub wait: Option<u64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -586,27 +584,26 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         model: r.get(8)?,
         model_reason: r.get(9)?,
         size: r.get(10)?,
-        when: r.get(11)?,
-        overlaps: serde_json::from_str(&json(12)?).unwrap_or_default(),
-        note: r.get(13)?,
-        triager_session_id: r.get(14)?,
-        error: r.get(15)?,
-        created_at: r.get(16)?,
-        updated_at: r.get(17)?,
-        worker_pane: r.get(18)?,
-        worker_session_id: r.get(19)?,
-        branch: r.get(20)?,
-        worktree: r.get(21)?,
-        attempts: r.get(22)?,
-        worker_report: r.get(23)?,
-        kind: r.get(24)?,
-        pr_number: r.get(25)?,
-        pr_url: r.get(26)?,
-        pr_folder: r.get(27)?,
-        checks_head: r.get(28)?,
-        pr_failure: r.get(29)?,
-        category: r.get(30)?,
-        added_by: r.get(31)?,
+        overlaps: serde_json::from_str(&json(11)?).unwrap_or_default(),
+        note: r.get(12)?,
+        triager_session_id: r.get(13)?,
+        error: r.get(14)?,
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
+        worker_pane: r.get(17)?,
+        worker_session_id: r.get(18)?,
+        branch: r.get(19)?,
+        worktree: r.get(20)?,
+        attempts: r.get(21)?,
+        worker_report: r.get(22)?,
+        kind: r.get(23)?,
+        pr_number: r.get(24)?,
+        pr_url: r.get(25)?,
+        pr_folder: r.get(26)?,
+        checks_head: r.get(27)?,
+        pr_failure: r.get(28)?,
+        category: r.get(29)?,
+        added_by: r.get(30)?,
         step: None,
         wait: None,
     })
@@ -754,7 +751,6 @@ pub struct Brief<'a> {
     pub model_reason: &'a str,
     pub size: &'a str,
     pub category: &'a str,
-    pub when: &'a str,
     pub overlaps: &'a [i64],
 }
 
@@ -762,14 +758,14 @@ pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &B
     let overlaps = serde_json::to_string(b.overlaps).map_err(|e| e.to_string())?;
     let sql = format!(
         "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
-            run_when = ?8, overlaps = ?9, category = CASE WHEN added_by IS NULL THEN NULLIF(?10, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
+            overlaps = ?8, category = CASE WHEN added_by IS NULL THEN NULLIF(?9, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
             note = NULL, worker_report = NULL, attempts = 0
          WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"
     );
     let n = conn
-        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.when, overlaps, b.category])
+        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, overlaps, b.category])
         .map_err(err)?;
     Ok(n > 0)
 }
@@ -928,9 +924,9 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
     let id = tx
         .query_row(
             &format!(
-                "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, run_when, overlaps,
+                "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, overlaps,
                     branch, worktree, kind, pr_number, pr_folder, triager_session_id, created_at, updated_at)
-                 VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, 'coder', ?4, 'small', 'now', '[]',
+                 VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, 'coder', ?4, 'small', '[]',
                     ?5, ?6, ?7, ?8, ?9, ?10, {NOW}, {NOW}) RETURNING id"
             ),
             params![n.project, n.position, n.text, n.model, n.branch, n.worktree, n.kind, n.number, n.folder, n.triager],
@@ -941,8 +937,8 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
     Ok(id)
 }
 
-/// Moves an item before `before` (an item of the same project), or to the bottom when None, and sets when it runs.
-pub fn move_queue_item(conn: &Connection, id: i64, before: Option<i64>, when: &str) -> Result<(), String> {
+/// Moves an item before `before` (an item of the same project), or to the bottom when None.
+pub fn move_queue_item(conn: &Connection, id: i64, before: Option<i64>) -> Result<(), String> {
     let item = queue_item(conn, id)?;
     let mut ids: Vec<i64> = queue_items(conn, &item.project_id)?.into_iter().map(|i| i.id).filter(|&i| i != id).collect();
     let at = before.and_then(|b| ids.iter().position(|&i| i == b)).unwrap_or(ids.len());
@@ -951,7 +947,7 @@ pub fn move_queue_item(conn: &Connection, id: i64, before: Option<i64>, when: &s
     for (n, i) in ids.iter().enumerate() {
         tx.execute("UPDATE queue_items SET position = ?2 WHERE id = ?1", params![i, n as i64 + 1]).map_err(err)?;
     }
-    tx.execute(&format!("UPDATE queue_items SET run_when = ?2, updated_at = {NOW} WHERE id = ?1"), params![id, when]).map_err(err)?;
+    tx.execute(&format!("UPDATE queue_items SET updated_at = {NOW} WHERE id = ?1"), params![id]).map_err(err)?;
     tx.commit().map_err(err)
 }
 
@@ -1125,7 +1121,7 @@ mod tests {
         start_triage(&conn, id, "s1", None).unwrap();
         assert!(untriaged(&conn).unwrap().is_empty());
         // The triager cannot make it anything but a chore; the user's items keep the triager's category.
-        let brief = Brief { description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature", when: "now", overlaps: &[] };
+        let brief = Brief { description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature", overlaps: &[] };
         assert!(finish_triage(&conn, id, "s1", &brief).unwrap());
         assert!(finish_triage(&conn, mine, "s0", &brief).unwrap());
         assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));
