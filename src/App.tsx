@@ -20,8 +20,6 @@ type Project = {
   archived: boolean;
   created_at: string;
   updated_at: string;
-  // The tmux session the app last started the project's Orchestrator in (it may have ended).
-  tmux_session: string | null;
   session_ids: string[];
   folders: Folder[];
   // Files the user added under Important files, in the order added.
@@ -32,16 +30,12 @@ type Project = {
   account: string | null;
   // On Automatic: its own switch in the project menu if flipped, else the one in Settings.
   automatic: boolean;
-  // Its Orchestrator starts with the Production rules; the 💪 on the project heading.
+  // Its workers start with the Production rules; the 💪 on the project heading.
   production: boolean;
-  // Its Orchestrator is not running and an earlier conversation of it can be resumed, so Start reads Reconnect.
-  reconnect: boolean;
   // Its estimated percent of its Claude account's 5-hour and weekly limits; null when it has used none.
   usage: [number, number] | null;
-  // Replies from its Orchestrator and live research agents not yet seen on the Mac or the phone.
-  unread: number;
-  // Where those replies are: "orchestrator" or a research agent's name.
-  unread_places: string[];
+  // Items waiting in its queue: triaging or queued.
+  queue: number;
 };
 
 const usagePercent = (u: number) => (u === 0 ? "none" : u < 1 ? "less than 1%" : `about ${Math.round(u)}%`);
@@ -54,8 +48,7 @@ function accountTag(project: Project): [string, string] | null {
   return !project.automatic && project.account ? [project.account, `On the Claude account ${project.account}`] : null;
 }
 
-// A folder added to a project, with the tmux session an older version of the app last started in it,
-// one Orchestrator per folder (it may have ended).
+// A folder added to a project, with the tmux session an older version of the app last started in it (it may have ended).
 type Folder = { path: string; tmux_session: string | null };
 
 // A Claude Code session on this computer with Remote Control on, or one of the app's cloud sessions.
@@ -96,7 +89,7 @@ type Agent = {
   // A teammate's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
   pane?: string | null;
   cold?: Cold | null;
-  // What the Orchestrator last gave it to do, in a few words.
+  // What it was last given to do, in a few words.
   intent?: string | null;
   // Its persona (coder, researcher, ...), from the agent type it was started with.
   persona?: string | null;
@@ -113,12 +106,11 @@ type Asked = {
   screen?: boolean;
 };
 
-// A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
-// any; one an older version of the app started in one of its folders (`old`), while it runs; a
-// running cloud session (`cloud`), or a hand-linked session. `tmux` is the tmux session its terminal
-// attaches to, if one is running. `cwds` are the folders whose pull requests stand for the row.
-// `adopted`: the Orchestrator row shows a hand-linked session, as Harness's own Orchestrator is not running.
-type Row = { key: string; orchestrator?: true; adopted?: boolean; old?: Folder; cloud?: Folder; session?: Session; tmux: string | null; cwds: string[] };
+// A line under a project: the project itself (`project`), which holds its folders, workers and pull requests; a
+// session an older version of the app started in one of its folders (`old`), while it runs; a running cloud session
+// (`cloud`), or a hand-linked session. `tmux` is the tmux session its terminal attaches to, if one is running. `cwds`
+// are the folders whose pull requests stand for the row.
+type Row = { key: string; project?: true; old?: Folder; cloud?: Folder; session?: Session; tmux: string | null; cwds: string[] };
 
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
 // the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
@@ -717,7 +709,7 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
   }
 }, (a, b) => a.e.key === b.e.key);
 
-// A research agent's task: the user's question, which the Orchestrator puts first, then the rest of its brief.
+// A research agent's task: the user's question first, then the rest of its brief.
 const Question = memo(function Question({ text }: { text: string }) {
   const m = /\n\s*\n/.exec(text);
   const brief = m ? text.slice(m.index + m[0].length) : "";
@@ -838,7 +830,7 @@ function AskCard({ asked, pane }: { asked: Asked; pane: string | null | undefine
 }
 
 // A sub-agent's or teammate's transcript as a log, newest at the bottom, refreshed every second.
-// On a touch screen Return adds a line, as in the Bug and Feature boxes, and the Send button sends.
+// On a touch screen Return adds a line, as in the Conversation box, and the Send button sends.
 const touch = matchMedia("(pointer: coarse)").matches;
 
 // `assistant`: the Assistant's page (see AssistantView), a conversation with these parts; the field stays while it has no pane.
@@ -988,13 +980,13 @@ function LogView({
   transcript,
   agent,
   assistant,
-  projectId,
+  conversation,
 }: {
   sessionId: string;
   transcript: string;
   agent: Agent;
   assistant?: AssistantParts;
-  projectId?: string;
+  conversation?: boolean;
 }) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -1035,7 +1027,9 @@ function LogView({
 
   // A research agent's page is a conversation: its question, its text and the user's messages, and while it
   // works its latest tool call since then.
-  const research = agent.name.startsWith("research-") || !!assistant;
+  const research = agent.name.startsWith("research-") || !!assistant || !!conversation;
+  // A conversation is always passed working: derive it from the log: working until the agent's text arrives.
+  const working = conversation ? !!log?.length && log[log.length - 1].kind !== "text" : agent.working;
   const who = assistant ? "Meta" : "the sub-agent";
   let rows = log;
   let live: Extract<Entry, { kind: "tool" }> | undefined;
@@ -1046,18 +1040,8 @@ function LogView({
 
   // Follow new lines unless the reader has scrolled up.
   const atBottom = useRef(true);
-  // A research agent's page at the bottom has shown its last text: tell the Mac, which counts the replies not yet seen.
-  const seen = useRef<string | null>(null);
-  const markSeen = () => {
-    // The question card sits below the last text, so it is seen with it; ISO times sort as text.
-    const time = [log?.filter((e) => e.kind === "text").pop()?.time, agent.asked?.time].filter((t) => t).sort().pop();
-    if (!research || assistant || !projectId || !atBottom.current || !time || time === seen.current) return;
-    seen.current = time;
-    invoke("research_seen", { id: projectId, name: agent.name, time }).catch(() => (seen.current = null));
-  };
   useEffect(() => {
     if (atBottom.current && el.current) el.current.scrollTop = el.current.scrollHeight;
-    markSeen();
   }, [log]);
   // The field growing, or a phone's keyboard opening, shortens the log: keep its last line in view.
   useEffect(() => {
@@ -1127,7 +1111,6 @@ function LogView({
         onScroll={(e) => {
           const p = e.currentTarget;
           atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
-          markSeen();
         }}
       >
         {rows?.length
@@ -1139,7 +1122,7 @@ function LogView({
                 <div className={`copy-box${copy && /\n/.test(copy) ? " tall" : ""}`}>
                   {copy != null && <CopyButton text={copy} pos="top" />}
                   {copy != null && <CopyButton text={copy} pos="bottom" />}
-                  {research && !assistant && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
+                  {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
                 </div>
               </div>
             );
@@ -1150,7 +1133,7 @@ function LogView({
             <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
           </div>
         )}
-        {research && agent.working && !agent.asked && (
+        {research && working && !agent.asked && (
           <div className="log-row" aria-live="off">
             <div className="log-live">
               <span className="spinner" role="img" aria-label="Working" />
@@ -1221,13 +1204,13 @@ const ASSISTANT_INTRO = (
   <div className="md">
     <p>
       Tell Harness what to do in your own words. It can create, rename and archive projects, add folders and GitHub
-      repositories to them as contexts, make new folders inside the folders location set in Settings, and start a project's
-      Orchestrator and give it a task.
+      repositories to them as contexts, make new folders inside the folders location set in Settings, add tasks to a
+      project's queue and start conversations.
     </p>
     <p>For example:</p>
     <ul>
       <li>Create a project called Garden and add the repository my-name/garden to it.</li>
-      <li>Ask the Garden Orchestrator to fix the broken sign-in page.</li>
+      <li>Add a task to Garden: fix the broken sign-in page.</li>
       <li>Make a new folder called taxes for the Taxes project.</li>
     </ul>
   </div>
@@ -1447,10 +1430,9 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 
 // A pull request's diff, one column, refreshed every 30 seconds (5 while waiting to merge), with a
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
-// `cwd` is its repository's folder; `to` is the session that gets requests and the merge notice;
-// `multi` names the repository wherever the number is shown, for a project with several folders.
-function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: string; number: number; to: { cwd: string; pane: string | null }; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void }) {
-  const pane = to.pane;
+// `cwd` is its repository's folder; `workers` are the queue's items with a worker, so a change goes to the one kept
+// for this pull request; `multi` names the repository wherever the number is shown, for a project with several folders.
+function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { cwd: string; number: number; workers: QueueItem[]; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void }) {
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
   // Bumped to reload the pull request at once.
@@ -1478,8 +1460,9 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const [approveError, setApproveError] = useState<string | null>(null);
   const [readying, setReadying] = useState(false);
   const [scheduling, setScheduling] = useState(false);
-  // The head commit the Orchestrator was last asked to resolve conflicts on, so one press sends one message per commit.
+  // The head commit conflicts were last asked to be resolved on, so one press sends one request per commit, and where it went.
   const [resolveAsked, setResolveAsked] = useState("");
+  const [resolveSent, setResolveSent] = useState("");
   const worktrees = useSyncExternalStore(subscribeWorktrees, () => worktreesOf)[cwd];
 
   // Three seconds on the merged screen, then back to the session's terminal.
@@ -1493,10 +1476,11 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
   const mergeAt = (head: string) => {
     setMerge("merging");
     setMergeError(null);
-    invoke<{ reviewer: string; note: string }>("merge_pull_request", { cwd, number, head }).then(
-      ({ reviewer, note }) => {
+    invoke<{ reviewer: string; note: string; conflicts: Conflict[] }>("merge_pull_request", { cwd, number, head }).then(
+      ({ reviewer, note, conflicts }) => {
         // The session is told only about the clean-up; the reviewer step is the user's.
-        if (pr !== null && typeof pr === "object" && (pr.mine || pr.reviewRequested)) queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, note);
+        if (pr !== null && typeof pr === "object" && (pr.mine || pr.reviewRequested)) queueMergeNotice(cwd, number, pr.title, pr.headRefName, note);
+        queueConflicts(cwd, conflicts);
         setMergeNote([reviewer, note].filter(Boolean).join(" "));
         setMerge("merged");
       },
@@ -1543,11 +1527,19 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
         ? "Blocked by branch rules"
         : null;
   const context = `In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`;
+  // To the worker kept for this pull request while its checks run, else a new item at the front of the queue.
+  const holder = workers.find((w) => w.state === "checks" && w.branch === pr.headRefName && w.worker_pane);
+  const request = (instruction: string) =>
+    holder
+      ? invoke("send_to_pane", { pane: holder.worker_pane, text: `${context}: ${instruction}` }).then(() => "Sent to the agent working on it.")
+      : invoke("add_finishing_item", { cwd, kind: "change", number, title: pr.title, branch: pr.headRefName, note: instruction }).then(
+          () => "Added to the front of the queue.",
+        );
   const running = pr.checks.running ?? [];
   const busy = [
     running.length > 0 &&
       `Checks running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? ` and ${running.length - 3} more` : ""}`,
-    ...agentsOn(agents, cwd, worktrees ?? [], pr.headRefName).map(workingOn),
+    ...workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName),
   ].filter((t) => t !== false);
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
@@ -1564,10 +1556,11 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
     setMerge("updating");
     setMergeError(null);
     setUpdatedFrom(pr.headRefOid);
-    invoke<{ state: "merged" | "scheduled" | "wait"; note?: string }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
+    invoke<{ state: "merged" | "scheduled" | "wait"; note?: string; conflicts?: Conflict[] }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
       (r) => {
         if (r.state === "merged") {
-          if (pr.mine || pr.reviewRequested) queueMergeNotice(to, multi ? cwd : undefined, number, pr.title, pr.headRefName, r.note ?? "");
+          if (pr.mine || pr.reviewRequested) queueMergeNotice(cwd, number, pr.title, pr.headRefName, r.note ?? "");
+          queueConflicts(cwd, r.conflicts);
           setMergeNote(r.note ?? "");
           setMerge("merged");
         } else if (r.state === "wait") {
@@ -1681,13 +1674,12 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
                 {blocked === "Has conflicts" && (
                   <button
                     className="open"
-                    disabled={!pane || resolveAsked === pr.headRefOid}
+                    disabled={resolveAsked === pr.headRefOid}
                     onClick={() => {
-                      const head = pr.headRefOid;
-                      setResolveAsked(head);
+                      setResolveAsked(pr.headRefOid);
                       setMergeError(null);
-                      confirmCold(pane)
-                        .then((send) => (send ? invoke("send_to_pane", { pane, text: `${context}: Resolve conflicts.` }) : setResolveAsked("")))
+                      request("Resolve conflicts.")
+                        .then(setResolveSent)
                         .catch((e) => {
                           setMergeError(String(e));
                           setResolveAsked("");
@@ -1699,7 +1691,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
                 )}
                 {blocked === "Has conflicts" && resolveAsked === pr.headRefOid && (
                   <span className="muted" role="status">
-                    Asked the Orchestrator to resolve the conflicts.
+                    {resolveSent}
                   </span>
                 )}
               </>
@@ -1754,10 +1746,9 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
             >
               Open on GitHub
             </button>
-            <button ref={requestButton} className="open" disabled={!pane} onClick={() => setAsking(true)}>
+            <button ref={requestButton} className="open" onClick={() => setAsking(true)}>
               Request changes
             </button>
-            {!pane && <span className="muted">This session is not running in tmux</span>}
           </div>
           {mergeError && <p className="error">{mergeError}</p>}
           {approveError && <p className="error">{approveError}</p>}
@@ -1773,7 +1764,7 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
               {pr.author && ` by ${who(pr.author)}`}
             </div>
             {Array.isArray(tokens) && tokens.some((t) => t > 0) && (
-              <div className="muted" title="Tokens used by the Claude sessions that worked on this branch. The Orchestrator session is not counted. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.">
+              <div className="muted" title="Tokens used by the Claude sessions that worked on this branch. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.">
                 {(() => {
                   const n = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format;
                   // Price weights as in `assistant_tokens` in src-tauri/src/usage.rs.
@@ -1834,11 +1825,11 @@ function DiffView({ cwd, number, to, agents, multi, onMerged, onSent }: { cwd: s
           );
         })}
       </div>
-      {asking && pane && (
+      {asking && (
         <RequestDialog
           label={`What should change in pull request ${ref}?`}
-          context={context}
-          pane={pane}
+          note={holder ? "Sent to the agent working on this pull request." : "Added to the front of the project's queue."}
+          onSend={request}
           onSent={onSent}
           onClose={() => {
             setAsking(false);
@@ -1855,10 +1846,10 @@ const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
   <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
 );
 
-// A small dot on the row that needs the user: red where something waits on them, blue where a reply is unseen.
-const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge", unread: "A reply you have not seen" };
+// A small red dot on the row that needs the user.
+const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge" };
 const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
-  <span className={kind === "unread" ? "dot unread" : "dot"} role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
+  <span className="dot" role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
 );
 
 // A session or sub-agent line in the sidebar; the name truncates, the marks do not.
@@ -1970,14 +1961,6 @@ const AgentIcon = () => (
   </Icon>
 );
 
-const NoteIcon = () => (
-  <Icon>
-    <path d="M4.5 9V2.5l5-1V8" />
-    <circle cx="3.2" cy="9" r="1.3" />
-    <circle cx="8.2" cy="8" r="1.3" />
-  </Icon>
-);
-
 const QrIcon = () => (
   <Icon>
     <path d="M1.5 1.5h3v3h-3zM7.5 1.5h3v3h-3zM1.5 7.5h3v3h-3zM7.5 7.5h1M10 7.5v1M7.5 10h3" />
@@ -2039,6 +2022,12 @@ const ImageIcon = () => (
   </Icon>
 );
 
+const QueueIcon = () => (
+  <Icon>
+    <path d="M2 3h8M2 6h8M2 9h5" />
+  </Icon>
+);
+
 const BranchIcon = () => (
   <Icon>
     <circle cx="3" cy="2.5" r="1.2" />
@@ -2059,8 +2048,19 @@ const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], br
 
 const workingOn = (a: Agent) => `Sub-agent ${a.name} is working on this${a.intent ? `: ${a.intent}` : ""}`;
 
+// Queue workers are their own Claude sessions, never in a session's agents: those whose worker runs on `branch`, checked out
+// in a linked working tree of this repository. An item without a branch works in the repository's own folder and never counts.
+const workersOn = (workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
+  workers.filter((i) => i.state === "working" && i.branch === branch && worktrees.some((w) => w.path !== cwd && w.branch === branch));
+
+// One line for each sub-agent and queue worker working on a pull request's branch.
+const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string) => [
+  ...agentsOn(agents, cwd, worktrees, branch).map(workingOn),
+  ...workersOn(workers, cwd, worktrees, branch).map((i) => `A queue worker is working on this: ${itemTitle(i)}`),
+];
+
 // Each repository's working trees as the open session panel last polled them, so the pull request
-// page can call agentsOn without polling git a second time.
+// page can call workOn without polling git a second time.
 let worktreesOf: Record<string, Repo["worktrees"]> = {};
 const worktreesListeners = new Set<() => void>();
 function setWorktrees(cwd: string, worktrees: Repo["worktrees"]) {
@@ -2195,7 +2195,7 @@ async function toggleCollapsed(name: string) {
   setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
   saveCollapsed();
 }
-// A new project shows its Orchestrator, Pull requests, Sub-agents and Contexts; its other groups start collapsed.
+// A new project shows its Pull requests, Sub-agents and Contexts; its other groups start collapsed.
 const NEW_PROJECT_SHUT = ["Important files", "Artifacts", "Branches", "Working trees"];
 // Sets up the groups of projects not seen before: the first time, every project keeps the names an older version
 // shared between projects; after that, a project is new and gets NEW_PROJECT_SHUT.
@@ -2308,8 +2308,8 @@ const prCache = new Map<string, PullRequest[]>(
   })(),
 );
 
-// Folder and pull request number -> the head commit whose failed checks the Orchestrator was told
-// about, so the 5 s poll tells it once per push. Entries go once their pull request leaves the list.
+// Folder and pull request number -> the head commit whose failed checks were last queued for fixing, so the 5 s
+// poll adds one item per push. Entries go once their pull request leaves the list.
 const CHECKS_TOLD_KEY = "checksTold";
 const checksTold: Record<string, string> = (() => {
   try {
@@ -2320,211 +2320,22 @@ const checksTold: Record<string, string> = (() => {
   }
 })();
 
-// Notices to type into the pane of a project's Orchestrator: that a pull request was merged, so it
-// shuts down the sub-agent it kept and updates its other pull requests, that its project's
-// Prototype / Production toggle flipped, or that a folder or session was added to the project (`text`). Stored, as a merge in this repository often
-// restarts the app; a sent merge notice stays (`sent`) so the second path that reports the same merge
-// does not queue it again. Unreadable or day-old entries are dropped.
-type Notice = { pane: string; cwd: string; at: number; sent?: true } & (
-  | { kind?: undefined; repo?: string; number: number; title: string; branch: string; note?: string }
-  | { kind: "quality"; production: boolean }
-  | { kind: "text"; text: string }
-);
-type MergeNotice = Extract<Notice, { number: number }>;
-const MERGE_NOTICES_KEY = "mergeNotices";
-const DAY = 24 * 60 * 60 * 1000;
-let mergeNotices: Notice[] = (() => {
-  try {
-    const v = JSON.parse(localStorage.getItem(MERGE_NOTICES_KEY) ?? "[]");
-    const ok = (n: any) =>
-      typeof n?.pane === "string" && typeof n.cwd === "string" && typeof n.at === "number" && Date.now() - n.at < DAY &&
-      (n.kind === "quality"
-        ? typeof n.production === "boolean"
-        : n.kind === "text"
-          ? typeof n.text === "string"
-          : typeof n.number === "number" && typeof n.title === "string" && typeof n.branch === "string" && (n.note === undefined || typeof n.note === "string") &&
-          (n.repo === undefined || typeof n.repo === "string"));
-    return Array.isArray(v) ? v.filter(ok) : [];
-  } catch {
-    return [];
-  }
-})();
-const saveMergeNotices = (q: Notice[]) => {
-  mergeNotices = q;
-  try {
-    localStorage.setItem(MERGE_NOTICES_KEY, JSON.stringify(q));
-  } catch {}
-};
-// Called by both the Merge button and the pull request list, for the session `to`; one outside tmux
-// gets no notice. `repo` is the pull request's folder, named in the notice, when the project has more
-// than one. `note` is what the clean-up left undone, empty if nothing.
-const queueMergeNotice = (
-  to: { cwd: string; pane: string | null },
-  repo: string | undefined,
-  number: number,
-  title: string,
-  branch: string,
-  note: string,
-) => {
-  const { cwd, pane } = to;
-  if (!pane || mergeNotices.some((n) => n.cwd === cwd && !n.kind && n.repo === repo && n.number === number)) return;
-  saveMergeNotices([...mergeNotices, { pane, cwd, ...(repo ? { repo } : {}), number, title, branch, ...(note ? { note } : {}), at: Date.now() }]);
-};
-// A one-line notice for a running Orchestrator; one outside tmux gets none.
-const queueTextNotice = (to: Session | undefined, text: string) => {
-  if (to?.tmuxPane) saveMergeNotices([...mergeNotices, { kind: "text", pane: to.tmuxPane, cwd: to.cwd, text, at: Date.now() }]);
-};
-// On a flip of the toggle, for each of the project's sessions in tmux. A session holds at most one
-// unsent quality notice, and it always says the opposite of what the session was last told (or of the
-// toggle's state before the first flip), so a second flip before it is sent cancels it.
-const flipQualityNotices = (targets: { cwd: string; pane: string }[], production: boolean) => {
-  const pending = (n: Notice, t: { cwd: string; pane: string }) => n.kind === "quality" && !n.sent && n.pane === t.pane && n.cwd === t.cwd;
-  const fresh = targets.filter((t) => !mergeNotices.some((n) => pending(n, t)));
-  saveMergeNotices([
-    ...mergeNotices.filter((n) => !targets.some((t) => pending(n, t))),
-    ...fresh.map((t): Notice => ({ kind: "quality", ...t, production, at: Date.now() })),
-  ]);
-};
-// Pane -> when the last notice was typed there; cleared once a later poll shows the session working.
-const mergeNoticeHolds = new Map<string, number>();
+// Called by both the Merge button and the pull request list for a merge in folder `cwd`: an item at the front of
+// its project's queue does the rest of the clean-up and the release (queue.rs `add_finishing`), once per pull
+// request. `note` is what Harness's clean-up left undone, empty if nothing.
+const queueMergeNotice = (cwd: string, number: number, title: string, branch: string, note: string) =>
+  void invoke("add_finishing_item", { cwd, kind: "merged", number, title, branch, note }).catch(() => {});
 
-// The notices to type now, by pane, judged from a sessions poll started at `asked`: unsent ones queued
-// before that poll started, for a session it shows neither working nor asking (typing into a question
-// or permission prompt could answer it), and no sooner than 30 s after the last notice to that pane.
-function mergeNoticesDue(queue: Notice[], sessions: Session[], asked: number, now: number, holds: Map<string, number>) {
-  const due = new Map<string, Notice[]>();
-  for (const n of queue) {
-    const s = sessions.find((s) => s.tmuxPane === n.pane && s.cwd === n.cwd);
-    if (n.sent || n.at >= asked || !s || s.working || s.asking || now - (holds.get(n.pane) ?? -Infinity) < 30000) continue;
-    due.set(n.pane, [...(due.get(n.pane) ?? []), n]);
-  }
-  return due;
-}
+// The open pull requests a merge's clean-up found in conflict with their base branch (git.rs `update_open`); the others
+// it updated itself.
+type Conflict = { number: number; title: string; headRefName: string; baseRefName: string };
 
-const mergeNoticeText = (ns: MergeNotice[]) => {
-  const ref = (n: MergeNotice) => `${n.repo ? `${baseName(n.repo)} ` : ""}#${n.number}`;
-  const pr = (n: MergeNotice) => `${ref(n)} (${n.title}, branch ${n.branch})`;
-  const one = ns.length === 1;
-  // A pull request whose clean-up left something gets the app's note instead of the claim that all was removed.
-  const done = ns.every((n) => !n.note)
-    ? `The Harness app has already removed ${one ? "its branch and working tree" : "their branches and working trees"} and updated the default branch.`
-    : ns
-        .map((n) =>
-          !n.note
-            ? `The Harness app has removed the branch and working tree of ${ref(n)}.`
-            : one
-              ? `The app's clean-up reported: ${n.note}`
-              : `For ${ref(n)}, the app's clean-up reported: ${n.note}`,
-        )
-        .join(" ");
-  return `${one ? "Pull request" : "Pull requests"} ${ns.map(pr).join("; ")} ${one ? "was" : "were"} merged. ${done} Do the rest of your clean-up after a merge now: shut down the ${one ? "sub-agent kept for that pull request" : "sub-agents kept for those pull requests"}, then bring your other open pull requests up to date with the default branch.`;
+// An item at the front of the queue for each conflicting pull request, to merge the base branch in and resolve it.
+const queueConflicts = (cwd: string, conflicts: Conflict[] | undefined) => {
+  for (const c of conflicts ?? [])
+    void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: c.baseRefName }).catch(() => {});
 };
 
-// Messages from a project's nav buttons (Bug, Feature, Conversation and those the user adds in Settings) for its
-// Orchestrator. Their drafts are saved on every keystroke on this device, as a reload or a lost connection must lose
-// nothing, and cleared only once the Mac has them. An Ask is a button's id.
-type Ask = string;
-// The wording of the shipped buttons, used while the button keeps its shipped label.
-const ASKS: Record<string, { title: string; button: string; menu: string; noun: string; prefix: string; placeholder: string; hint?: string }> = {
-  bug: { title: "Report a bug", button: "Bug", menu: "Report a bug…", noun: "bug report", prefix: "Bug", placeholder: "What happened, and what did you expect to happen?" },
-  feature: { title: "Request a feature", button: "Feature", menu: "Request a feature…", noun: "feature request", prefix: "Feature", placeholder: "What should it do, and why?" },
-  research: { title: "New conversation", button: "Conversation", menu: "New conversation…", noun: "conversation", prefix: "Research", placeholder: "What do you want to talk through?", hint: "A focused conversation in its own tab that stays open, without the noise of the Orchestrator." },
-};
-const ASK_KINDS = Object.keys(ASKS);
-// A button that sends a request to the Orchestrator (see personas.rs); the user's list, in nav bar order.
-type Button = { id: string; label: string };
-// The buttons as last loaded or saved; null until loaded.
-let buttonsNow: Button[] | null = null;
-// A button's wording. One the user added or renamed sends its label as the kind of request; Research keeps its
-// prefix, as the Orchestrator's rules name it.
-const askInfo = (kind: Ask) => {
-  const label = buttonsNow?.find((b) => b.id === kind)?.label ?? ASKS[kind]?.button ?? kind;
-  const shipped = ASKS[kind]?.button === label ? ASKS[kind] : undefined;
-  return (
-    shipped ?? { title: label, button: label, menu: `${label}…`, noun: `${label} request`, prefix: kind === "research" ? "Research" : label, placeholder: "", hint: undefined }
-  );
-};
-// How long after a Research request is sent the app waits for its sub-agent before it stops looking.
-const RESEARCH_WAIT = 5 * 60 * 1000;
-const isAsk = (k: unknown): k is Ask => typeof k === "string";
-const draftKey = (project: string, kind: Ask) => `draft:${project}:${kind}`;
-const readDraft = (project: string, kind: Ask) => {
-  try {
-    return localStorage.getItem(draftKey(project, kind)) ?? "";
-  } catch {
-    return "";
-  }
-};
-const saveDraft = (project: string, kind: Ask, text: string) => {
-  try {
-    if (text) localStorage.setItem(draftKey(project, kind), text);
-    else localStorage.removeItem(draftKey(project, kind));
-  } catch {}
-};
-const addToDraft = (project: string, kind: Ask, text: string) => {
-  const draft = readDraft(project, kind);
-  saveDraft(project, kind, draft.trim() ? `${draft}\n\n${text}` : text);
-};
-// The prefix goes on the text alone, so each image path stays a line of its own that attachments.rs sends as an image.
-const askText = (kind: Ask, text: string, images: string[] = []) => {
-  const names = personasFor(kind);
-  const persona = names.length ? `(Start its sub-agent with ${names.length === 1 ? "the persona" : "one of the personas"} ${names.join(" or ")}.)` : "";
-  return [`${askInfo(kind).prefix}: ${text}`, persona, ...images].filter(Boolean).join("\n\n");
-};
-
-// The open Bug or Feature dialog, with its caret, scroll and focus, so a reload opens it again as it was.
-type AskOpen = { project: string; kind: Ask; start?: number; end?: number; scroll?: number; focused?: boolean };
-const ASK_OPEN_KEY = "askOpen";
-const readAskOpen = (): AskOpen | null => {
-  try {
-    const v = JSON.parse(localStorage.getItem(ASK_OPEN_KEY) ?? "null");
-    const n = (x: unknown) => (typeof x === "number" ? x : undefined);
-    return typeof v?.project === "string" && isAsk(v.kind)
-      ? { project: v.project, kind: v.kind, start: n(v.start), end: n(v.end), scroll: n(v.scroll), focused: v.focused === true }
-      : null;
-  } catch {
-    return null;
-  }
-};
-const saveAskOpen = (a: AskOpen | null) => {
-  try {
-    if (a) localStorage.setItem(ASK_OPEN_KEY, JSON.stringify(a));
-    else localStorage.removeItem(ASK_OPEN_KEY);
-  } catch {}
-};
-
-// Messages held while the Orchestrator showed a question or permission prompt, where typed text and Enter
-// would answer it. Kept in this device's storage and sent only from here, so a Mac window and a phone that
-// are both open never send one twice. `gone`: its pane closed first, and the text went back to the draft.
-// `images`: the saved paths of its images.
-type Held = { project: string; kind: Ask; pane: string; text: string; images?: string[]; at: number; gone?: true };
-const HELD_KEY = "heldMessages";
-let heldMessages: Held[] = (() => {
-  try {
-    const v = JSON.parse(localStorage.getItem(HELD_KEY) ?? "[]");
-    const ok = (h: any) => typeof h?.project === "string" && isAsk(h.kind) && typeof h.pane === "string" && typeof h.text === "string" && (h.images === undefined || Array.isArray(h.images) && h.images.every((i: unknown) => typeof i === "string")) && typeof h.at === "number";
-    return Array.isArray(v) ? v.filter(ok) : [];
-  } catch {
-    return [];
-  }
-})();
-const heldListeners = new Set<() => void>();
-const subscribeHeld = (l: () => void) => (heldListeners.add(l), () => void heldListeners.delete(l));
-const saveHeld = (q: Held[]) => {
-  heldMessages = q;
-  try {
-    localStorage.setItem(HELD_KEY, JSON.stringify(q));
-  } catch {}
-  heldListeners.forEach((l) => l());
-};
-// Back in the draft, the images' paths are lines of its text, so a send from there still carries them.
-const heldDraft = (h: Held) => [h.text, ...(h.images ?? [])].filter(Boolean).join("\n\n");
-const cancelHeld = (h: Held) => {
-  if (heldDraft(h)) addToDraft(h.project, h.kind, heldDraft(h));
-  saveHeld(heldMessages.filter((m) => m.at !== h.at));
-};
-// The held messages being sent now, so a poll that comes while a send is answering does not send it again.
-const delivering = new Set<number>();
 // The idle sessions and teammates of the last sessions poll, by pane, so every send button can warn without new props.
 let coldPanes = new Map<string, Cold>();
 function noteCold(sessions: Session[]) {
@@ -2687,87 +2498,21 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
   );
 }
 
-// Run with each sessions poll that answered: per pane, the oldest held message is sent once the prompt is gone.
-function deliverHeld(sessions: Session[]) {
-  const panes = new Set<string>();
-  for (const h of heldMessages) {
-    if (h.gone || panes.has(h.pane)) continue;
-    panes.add(h.pane);
-    if (delivering.has(h.at)) continue;
-    if (!sessions.some((s) => s.tmuxPane === h.pane)) {
-      addToDraft(h.project, h.kind, heldDraft(h));
-      saveHeld(heldMessages.map((m) => (m.at === h.at ? { ...m, text: "", images: undefined, gone: true as const } : m)));
-      continue;
-    }
-    delivering.add(h.at);
-    invoke<boolean>("pane_prompting", { pane: h.pane })
-      .then((prompting) => prompting ? undefined : invoke("send_to_pane", { pane: h.pane, text: askText(h.kind, h.text, h.images) }).then(() => saveHeld(heldMessages.filter((m) => m.at !== h.at))))
-      .catch(() => {})
-      .finally(() => delivering.delete(h.at));
-  }
-}
-
-// The bullets of the Production rules, read from the backend so the text lives only there; asked
-// again after a failure.
-let productionBullets: Promise<string> | null = null;
-const getProductionBullets = () =>
-  (productionBullets ??= invoke<Settings>("get_settings").then(
-    (s) => s.production_rules.split("\n").filter((l) => l.startsWith("- ")).join("\n"),
-    (e) => {
-      productionBullets = null;
-      throw e;
-    },
-  ));
-
-// Merge notices, a quality notice and added folders or sessions for the same pane go as one message.
-async function noticeText(ns: Notice[]) {
-  const merges = ns.filter((n): n is MergeNotice => !n.kind);
-  const quality = ns.find((n) => n.kind === "quality");
-  return [
-    merges.length ? mergeNoticeText(merges) : "",
-    !quality
-      ? ""
-      : quality.production
-        ? `This project is now in Production mode. From now on, follow these rules for everything new you build:\n${await getProductionBullets()}`
-        : "This project is back in Prototype mode. The Production quality rules no longer apply.",
-    ...ns.flatMap((n) => (n.kind === "text" ? [n.text] : [])),
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-// Run with each sessions poll that answered. A notice whose session is gone is dropped; one whose
-// send failed is kept for a later poll. A sent quality or text notice is dropped, as nothing checks it again.
-function sendMergeNotices(sessions: Session[], asked: number) {
-  for (const s of sessions) if (s.working && s.tmuxPane && (mergeNoticeHolds.get(s.tmuxPane) ?? Infinity) < asked) mergeNoticeHolds.delete(s.tmuxPane);
-  const now = Date.now();
-  saveMergeNotices(mergeNotices.filter((n) => now - n.at < DAY && (n.sent || sessions.some((s) => s.tmuxPane === n.pane && s.cwd === n.cwd))));
-  for (const [pane, ns] of mergeNoticesDue(mergeNotices, sessions, asked, now, mergeNoticeHolds)) {
-    mergeNoticeHolds.set(pane, now);
-    noticeText(ns)
-      .then((text) => invoke("send_to_pane", { pane, text }))
-      .then(
-        () => saveMergeNotices(mergeNotices.flatMap((n) => (!ns.includes(n) ? [n] : n.kind ? [] : [{ ...n, sent: true as const }]))),
-        () => mergeNoticeHolds.delete(pane),
-      );
-  }
-}
-
 const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
 // Pull requests (`cwd#number`) that have been ready to merge, with the head commit they had then. After a merge the
-// Orchestrator merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
+// queue's clean-up item merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
 const wasReady = new Map<string, string>();
 // `cwd#number ready head`: whether `head` adds nothing since `ready` but the default branch; undefined while asking.
 const defaultOnly = new Map<string, boolean | undefined>();
 
-// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent working on it;
+// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent or queue worker working on it;
 // or once that held, checks running again on a head that only merged in the default branch. Failed checks, a conflict, a draft,
 // a sub-agent on it or any other new commit end it.
-const readyToMerge = (p: PullRequest, agents: Agent[], cwd: string, worktrees: Repo["worktrees"]) => {
+const readyToMerge = (p: PullRequest, agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"]) => {
   const key = `${cwd}#${p.number}`;
   const head = p.headRefOid ?? "";
-  if (p.checks.state === "failed" || p.isDraft || p.mergeable === "CONFLICTING" || agentsOn(agents, cwd, worktrees, p.headRefName).length > 0) {
+  if (p.checks.state === "failed" || p.isDraft || p.mergeable === "CONFLICTING" || workOn(agents, workers, cwd, worktrees, p.headRefName).length > 0) {
     wasReady.delete(key);
     return false;
   }
@@ -2832,7 +2577,7 @@ function usePolls<T>(cmd: string, cwds: string[], open: boolean, ms: number) {
   return [results, fetches, inFlight > 0] as const;
 }
 
-// Slides open under the selected session: its agents, the project's folders (for its Orchestrator),
+// Slides open under the selected row: its session's agents, the project's folders (for the project row),
 // then, merged across `cwds`, the pull requests of their repositories, their Markdown and CLAUDE.md
 // files, the repositories' branches (less those with an open pull request) and linked working trees.
 // With more than one folder each row starts with its repository's folder name.
@@ -2854,15 +2599,19 @@ function SessionPanel({
   view,
   onView,
   onPrs,
-  unreadPlaces,
+  workers = [],
+  openWorker,
+  onWorker,
 }: {
+  workers?: Worker[];
+  openWorker?: number | null;
+  onWorker?: (id: number) => void;
   // Its project's id, for the groups' collapsed state.
   project: string;
-  // The research agents with a reply not yet seen, for its Orchestrator.
-  unreadPlaces?: string[];
-  session: Session;
+  // None for the project row.
+  session?: Session;
   rowKey: string;
-  // The project's folders, listed for its Orchestrator.
+  // The project's folders, listed for the project row.
   folders?: string[];
   onRemoveFolder?: (path: string) => void;
   // The files added under Important files, listed after the ones found in the folders.
@@ -2902,7 +2651,6 @@ function SessionPanel({
   const cwdsKey = cwds.join("\n");
   useEffect(() => {
     if (!open) return;
-    const to = { cwd: session.cwd, pane: session.tmuxPane };
     const list = cwdsKey ? cwdsKey.split("\n") : [];
     let stopped = false;
     const timers: ReturnType<typeof setTimeout>[] = [];
@@ -2928,29 +2676,28 @@ function SessionPanel({
               // is cleaned up on the folder's first fetch. shortcut: only for pull requests in the last list
               // stored for the folder, and only once a panel for it is fetching; a merge from the app's own
               // button also comes through here once and finds nothing left. Only pull requests I am involved in, as the
-              // list's filter decides: a colleague's merge is no news to the Orchestrator and its branches are not mine to delete.
+              // list's filter decides: a colleague's merge is no news to the queue and its branches are not mine to delete.
               for (const old of prCache.get(cwd) ?? []) {
                 if (r.some((p) => p.number === old.number) || !relevantRef.current({ ...old, cwd })) continue;
                 // null: not merged (closed), so no notice.
-                invoke<string | null>("clean_up_merged", { cwd, number: old.number }).then(
-                  (note) => {
-                    if (note !== null) queueMergeNotice(to, list.length > 1 ? cwd : undefined, old.number, old.title, old.headRefName, note);
+                invoke<{ note: string; conflicts: Conflict[] } | null>("clean_up_merged", { cwd, number: old.number }).then(
+                  (r) => {
+                    if (r === null) return;
+                    queueMergeNotice(cwd, old.number, old.title, old.headRefName, r.note);
+                    queueConflicts(cwd, r.conflicts);
                   },
                   (e) => !stopped && setError(cwd, String(e)),
                 );
               }
-              // Failed checks on a pull request I opened: the Orchestrator is asked to look at the failed runs.
+              // Failed checks on a pull request I opened: an item at the front of the queue fixes them, unless a queue
+              // worker already has the pull request (queue.rs `add_finishing`).
               // shortcut: only while a panel for the folder is fetching, like the merge clean-up above.
               const key = (n: number) => `${cwd}\n${n}`;
               for (const k of Object.keys(checksTold)) if (k.startsWith(`${cwd}\n`) && !r.some((p) => key(p.number) === k)) delete checksTold[k];
               for (const p of r) {
                 if (!p.mine || p.checks.state !== "failed" || !p.headRefOid || checksTold[key(p.number)] === p.headRefOid) continue;
                 checksTold[key(p.number)] = p.headRefOid;
-                const where = list.length > 1 ? `${baseName(cwd)} ` : "";
-                queueTextNotice(
-                  session,
-                  `Pull request ${where}#${p.number} (${p.title}, branch ${p.headRefName}) has failed checks: ${p.checks.failing.join(", ")}. Look at the failed GitHub Actions runs, find the cause and fix it on that branch.`,
-                );
+                void invoke("add_finishing_item", { cwd, kind: "checks", number: p.number, title: p.title, branch: p.headRefName, note: p.checks.failing.join(", ") }).catch(() => {});
               }
               try {
                 localStorage.setItem(CHECKS_TOLD_KEY, JSON.stringify(checksTold));
@@ -2991,12 +2738,13 @@ function SessionPanel({
   // Relaxed: a first scan reads the whole transcript, and artifacts are published rarely.
   const [artifactsResult, artifactsFetches, artifactsBusy] = usePoll<{ title: string; url: string }[]>(
     "session_artifacts",
-    session.sessionId ?? "",
-    open && !!session.sessionId,
+    session?.sessionId ?? "",
+    open && !!session?.sessionId,
     15000,
   );
   const artifacts = Array.isArray(artifactsResult) ? artifactsResult : [];
-  const agents = showClosed ? session.agents : session.agents.filter((a) => !a.closed);
+  const allAgents = session?.agents ?? [];
+  const agents = showClosed ? allAgents : allAgents.filter((a) => !a.closed);
   const row = (key: string | number, label: ReactNode, title?: string, className = "item", mark?: ReactNode) => (
     <li key={key} className={className} title={title}>
       {mark}
@@ -3022,6 +2770,7 @@ function SessionPanel({
   const relevant = (p: FolderPr) => p.involved !== false || commentedOn(p) || trees.includes(at(p.cwd, p.headRefName));
   // The pull request poll above outlives this render; it reads the latest test through the ref.
   const relevantRef = useRef(relevant);
+  const verdicts = useVerdicts();
   relevantRef.current = relevant;
   const involvedPrs = prs && worktreePrsOnly && repoList.length ? prs.filter((p) => relevant(p) || isOpen(p)) : prs;
   const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
@@ -3040,13 +2789,13 @@ function SessionPanel({
   useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
   const agentsOnPr = (p: FolderPr) => {
     const r = repoList.find((r) => r.cwd === p.cwd);
-    return r ? agentsOn(session.agents, r.cwd, r.worktrees, p.headRefName) : [];
+    return r ? workOn(allAgents, workers, r.cwd, r.worktrees, p.headRefName) : [];
   };
   const agentOn = (p: FolderPr) => agentsOnPr(p).length > 0;
-  const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, session.agents, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []);
+  const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, allAgents, workers, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []);
   const spinnerLabel = (p: FolderPr) => {
     const on = agentsOnPr(p);
-    return on.length === 1 && on[0].intent ? workingOn(on[0]) : "A sub-agent is working on this";
+    return on.length === 1 ? on[0] : "Agents are working on this";
   };
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
   const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentOn(p));
@@ -3076,7 +2825,7 @@ function SessionPanel({
   return (
     <div className="slide" data-open={open} inert={!open}>
       <div className="panel">
-        {session.cold && <p className="muted">{coldNote(session.cold)}</p>}
+        {session?.cold && <p className="muted">{coldNote(session.cold)}</p>}
         {/* Always rendered, so collapsing it also hides a folder's error or the loading note. */}
         <Group
           project={project}
@@ -3127,6 +2876,10 @@ function SessionPanel({
                         <ChecksMark checks={p.checks} gap={markGap} />
                       )}
                       <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
+                      {(() => {
+                        const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
+                        return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
+                      })()}
                       {ready(p) && <Dot kind="ready" />}
                       {p.reviewer && <ReviewIcon />}
                       {commentedOn(p) && <CommentIcon />}
@@ -3173,15 +2926,31 @@ function SessionPanel({
           icon={<AgentIcon />}
           fetches={sessionsFetches}
           busy={sessionsBusy}
-          count={agents.length}
+          count={agents.length + workers.length}
           alert={agents.some((a) => a.asking && !a.closed)}
         >
           <ul>
+            {/* Queue workers, from Harness's own record of each item's pane and transcript. */}
+            {workers.map((w) => (
+              <li key={`worker-${w.id}`} className="agent-row">
+                <AgentLine name={w.label} working selected={openWorker === w.id} onSelect={() => onWorker?.(w.id)} />
+                {w.worker_pane && (
+                  <button
+                    className="remove"
+                    aria-label={w.state === "talking" ? `End the conversation ${w.label}` : `End the worker on ${w.label}`}
+                    title={w.state === "talking" ? "End this conversation" : "End this worker; its item goes to Stopped"}
+                    onClick={() => invoke("end_teammate", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
+                  >
+                    <TrashIcon />
+                  </button>
+                )}
+              </li>
+            ))}
             {agents.map((a, i) => (
               <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
-                  dot={a.asking && !a.closed ? <Dot kind="asking" /> : unreadPlaces?.includes(a.name) && <Dot kind="unread" />}
+                  dot={a.asking && !a.closed && <Dot kind="asking" />}
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => {
                     onView({ session: rowKey, agent: a.name });
@@ -3950,30 +3719,28 @@ type Settings = {
   relevant_prs_only: boolean;
   folders_location: string;
   notify_mac: boolean;
+  // How many queue workers run at the same time, across all projects.
+  agents_at_once: number;
+  // The --permission-mode workers and conversations start with; empty for Claude's default.
+  permission_mode: string;
   // Saved at once by set_automatic, not with Save.
   automatic: boolean;
   default_rules: string;
   production_rules: string;
   personas: PersonaStore;
   default_personas: Persona[];
-  default_buttons: Button[];
-  default_persona_guide: string;
 };
 
-// A teammate type the Orchestrator starts sub-agents as (see personas.rs). tools: comma-separated, empty for all.
-// buttons: the project nav buttons whose requests it takes.
-type Persona = { name: string; description: string; model: string; tools: string; buttons: Ask[]; body: string };
-// The user's personas and guide as saved. newer: defaults that changed in an update after the user edited their copy,
-// by name, kept until the user chooses; newer_guide likewise.
-type PersonaStore = { personas: Persona[]; guide: string; newer: Record<string, Persona>; newer_guide: string | null; buttons: Button[] };
-
-// The personas as last loaded or saved, for the line askText adds; null until loaded.
-let personasNow: Persona[] | null = null;
-const personasFor = (kind: Ask) => (personasNow ?? []).filter((p) => p.buttons.includes(kind)).map((p) => p.name);
-// The buttons a persona takes requests from, in the list's order; the shipped ones until the personas are loaded.
-const askKindsShown = (personas: Persona[] | null) => (buttonsNow?.map((b) => b.id) ?? ASK_KINDS).filter((k) => !personas || personas.some((p) => p.buttons.includes(k)));
+// An agent type queue workers and conversations run as (see personas.rs). tools: comma-separated, empty for all.
+type Persona = { name: string; description: string; model: string; tools: string; body: string };
+// The user's personas as saved. newer: defaults that changed in an update after the user edited their copy,
+// by name, kept until the user chooses.
+type PersonaStore = { personas: Persona[]; newer: Record<string, Persona> };
 
 const MODELS = ["fable", "opus", "sonnet", "haiku"];
+const SIZES = ["paper cut", "small", "large", "x-large"];
+// The modes `claude --permission-mode` accepts (main.rs PERMISSION_MODES).
+const PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
 const isMac = navigator.platform.startsWith("Mac");
 const SETTINGS_SHORTCUT = isMac ? "⌘," : "Ctrl+,";
 
@@ -4059,11 +3826,10 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           relevantPrsOnly: s.relevant_prs_only,
           foldersLocation: s.folders_location,
           notifyMac: s.notify_mac,
+          agentsAtOnce: s.agents_at_once,
+          permissionMode: s.permission_mode,
           personas: s.personas.personas,
-          personaGuide: s.personas.guide,
-          buttons: s.personas.buttons,
           newerPending: Object.keys(s.personas.newer),
-          newerGuidePending: s.personas.newer_guide !== null,
         }).then(() => onSaved(s))
       }
       onClose={onClose}
@@ -4084,8 +3850,8 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
               </button>
             </div>
             <p id="rules-help" className="muted">
-              These instructions are given to every Claude Code session this app starts. Sessions that are already
-              running keep the rules they started with.
+              These instructions are given to every agent this app starts for a project's queue and to every
+              conversation. Agents that are already running keep the rules they started with.
             </p>
             <textarea
               className="rules"
@@ -4098,7 +3864,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             />
             <div className="settings-row">
               <label>
-                Starting model{" "}
+                Model for Meta{" "}
                 <select
                   disabled={!settings}
                   value={settings?.model ?? ""}
@@ -4160,6 +3926,43 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             <p id="folders-location-help" className="muted">
               Add context on your phone lists the folders inside this one.
             </p>
+            <div className="settings-row">
+              <label className="folders-location">
+                Agents at once{" "}
+                <input
+                  type="number"
+                  min={1}
+                  aria-describedby="agents-at-once-help"
+                  disabled={!settings}
+                  value={settings?.agents_at_once ?? 1}
+                  onChange={(e) => settings && setSettings({ ...settings, agents_at_once: Math.max(1, Math.floor(Number(e.target.value)) || 1) })}
+                />
+              </label>
+            </div>
+            <p id="agents-at-once-help" className="muted">
+              How many queue items are worked on at the same time, across all projects. Each runs its own Claude Code.
+            </p>
+            <div className="settings-row">
+              <label className="folders-location">
+                Permission mode for workers{" "}
+                <select
+                  aria-describedby="permission-mode-help"
+                  disabled={!settings}
+                  value={settings?.permission_mode ?? ""}
+                  onChange={(e) => settings && setSettings({ ...settings, permission_mode: e.target.value })}
+                >
+                  <option value="">Claude's default</option>
+                  {PERMISSION_MODES.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <p id="permission-mode-help" className="muted">
+              The permission mode queue workers and conversations start in.
+            </p>
           </div>
           <div role="tabpanel" id={`${tabsId}-Accounts`} aria-labelledby={`${tabsId}-Accounts-tab`} hidden={tab !== "Accounts"}>
             <ClaudeAccounts />
@@ -4219,9 +4022,8 @@ function SettingsTabs({ tab, setTab, id }: { tab: SettingsTab; setTab: (t: Setti
 const personaText = (p: Persona) =>
   [
     `Description: ${p.description}`,
-    `Model: ${p.model || "Same as the Orchestrator"}`,
+    `Model: ${p.model || "No model of its own"}`,
     `Tools: ${p.tools || "Every tool"}`,
-    `Takes requests from: ${p.buttons.map((k) => askInfo(k).button).join(", ") || "None"}`,
     "",
     p.body,
   ].join("\n");
@@ -4247,12 +4049,11 @@ function NewerDefault({ what, text, useNew, keep }: { what: string; text: string
 }
 
 // The Personas section of Settings. An open persona is edited as a draft: its Save puts the draft in the list,
-// Cancel drops it. The list and buttons are kept with the other settings and stored by the dialog's Save.
+// Cancel drops it. The list is kept with the other settings and stored by the dialog's Save.
 function Personas({ settings, setSettings }: { settings: Settings | null; setSettings: (s: Settings) => void }) {
   // open: the persona's place in the list, or -1 for one added and not yet saved.
   const [open, setOpen] = useState<number | null>(null);
   const [draft, setDraft] = useState<Persona | null>(null);
-  const [guideOpen, setGuideOpen] = useState(false);
   const [confirming, setConfirming] = useState<number | null>(null);
   if (!settings) return null;
   const store = settings.personas;
@@ -4271,55 +4072,15 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
     setDraft(p);
   };
   const missing = settings.default_personas.filter((d) => !list.some((p) => p.name === d.name));
-  const buttons = store.buttons;
-  // Keeps only the buttons that are in the list, so no persona names a deleted one.
-  const known = (p: Persona) => ({ ...p, buttons: p.buttons.filter((id) => buttons.some((b) => b.id === id)) });
-  const setButtons = (next: Button[]) => setStore({ buttons: next });
-  const moveButton = (i: number, by: number) => {
-    const next = [...buttons];
-    [next[i], next[i + by]] = [next[i + by], next[i]];
-    setButtons(next);
-  };
-  const missingButtons = settings.default_buttons.filter((d) => !buttons.some((b) => b.id === d.id));
   const p = draft;
   return (
     <div className="accounts">
-      <div className="settings-row rules-head">
-        <h3 id="personas-title">Personas</h3>
-        <button className="close" aria-expanded={guideOpen} onClick={() => setGuideOpen(!guideOpen)}>
-          When to use each persona
-        </button>
-      </div>
+      <h3 id="personas-title">Personas</h3>
       <p className="muted">
-        The kinds of agent the Orchestrator starts for a task. Each has its own model, its own instructions and a short list
-        of tools, so it starts with less in its context than an agent with every tool. Changes take effect when an
-        Orchestrator next starts.
+        The kinds of agent that work on a project's queue. The agent that sorts a new item picks one for it. Each has its
+        own model, its own instructions and a short list of tools, so it starts with less in its context than an agent
+        with every tool. Changes take effect when an agent next starts.
       </p>
-      {guideOpen && (
-        <>
-          <div className="settings-row">
-            <span className="muted">The Orchestrator reads this to choose a persona for each task.</span>
-            <button className="close" onClick={() => setStore({ guide: settings.default_persona_guide })}>
-              Reset to default
-            </button>
-          </div>
-          <textarea
-            className="rules"
-            aria-label="When to use each persona"
-            spellCheck={false}
-            value={store.guide}
-            onChange={(e) => setStore({ guide: e.target.value })}
-          />
-          {store.newer_guide !== null && (
-            <NewerDefault
-              what="this text"
-              text={store.newer_guide}
-              useNew={() => setStore({ guide: store.newer_guide ?? store.guide, newer_guide: null })}
-              keep={() => setStore({ newer_guide: null })}
-            />
-          )}
-        </>
-      )}
       <ul className="list accounts-list" aria-labelledby="personas-title">
         {list.map((q, i) => (
           <li key={i} className="settings-row">
@@ -4371,7 +4132,7 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
             <label>
               Model{" "}
               <select value={p.model} onChange={(e) => edit({ model: e.target.value })}>
-                <option value="">Same as the Orchestrator</option>
+                <option value="">No model of its own</option>
                 {MODELS.map((m) => (
                   <option key={m} value={m}>
                     {m}
@@ -4397,20 +4158,6 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
           <p id="persona-tools-help" className="muted">
             Claude Code tool names, separated by commas, for example Bash, Read, Edit. Leave empty for every tool.
           </p>
-          <div className="settings-row">
-            <span>Takes requests from</span>
-            {buttons.map(({ id, label }) => (
-              <label key={id}>
-                <input
-                  type="checkbox"
-                  checked={p.buttons.includes(id)}
-                  onChange={(e) => edit({ buttons: e.target.checked ? [...p.buttons, id] : p.buttons.filter((b) => b !== id) })}
-                />{" "}
-                {label || "(no label)"}
-              </label>
-            ))}
-          </div>
-          <p className="muted">A project's button shows only when a persona takes its requests. Add buttons under Buttons below.</p>
           <textarea
             className="rules"
             aria-label={`Instructions for ${p.name}`}
@@ -4423,8 +4170,8 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
               what="this persona"
               text={personaText(store.newer[p.name])}
               useNew={() => {
-                setStore({ personas: list.map((q, j) => (j === open ? known(store.newer[p.name]) : q)), newer: settle(p.name) });
-                setDraft(known(store.newer[p.name]));
+                setStore({ personas: list.map((q, j) => (j === open ? store.newer[p.name] : q)), newer: settle(p.name) });
+                setDraft(store.newer[p.name]);
               }}
               keep={() => setStore({ newer: settle(p.name) })}
             />
@@ -4436,7 +4183,7 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
             <button
               className="close"
               onClick={() => {
-                setList(open >= 0 ? list.map((q, j) => (j === open ? known(p) : q)) : [...list, known(p)]);
+                setList(open >= 0 ? list.map((q, j) => (j === open ? p : q)) : [...list, p]);
                 close();
               }}
             >
@@ -4449,62 +4196,14 @@ function Personas({ settings, setSettings }: { settings: Settings | null; setSet
         <button
           className="close"
           onClick={() => {
-            openPersona(-1, { name: "", description: "", model: "opus", tools: "Bash, Read, Edit, Write, SendMessage", buttons: [], body: "" });
+            openPersona(-1, { name: "", description: "", model: "opus", tools: "Bash, Read, Edit, Write, SendMessage", body: "" });
           }}
         >
           Add persona
         </button>
         {missing.length > 0 && (
-          <button className="close" onClick={() => setList([...list, ...missing.map(known)])}>
+          <button className="close" onClick={() => setList([...list, ...missing])}>
             Restore {missing.map((d) => d.name).join(", ")}
-          </button>
-        )}
-      </div>
-      <h3 id="buttons-title">Buttons</h3>
-      <p className="muted">
-        The buttons on each project's bar that send a request to the Orchestrator, in the order shown there. A message
-        starts with the button's label, as in "Bug: the sign-in page is blank". A button shows only when a persona takes
-        its requests.
-      </p>
-      <ul className="list accounts-list" aria-labelledby="buttons-title">
-        {buttons.map((b, i) => (
-          <li key={b.id} className="settings-row">
-            <input
-              aria-label={`Label of button ${i + 1}`}
-              autoComplete="off"
-              value={b.label}
-              onChange={(e) => setButtons(buttons.map((c, j) => (j === i ? { ...c, label: e.target.value } : c)))}
-            />
-            <span className="accounts-confirm">
-              <button className="close" aria-label={`Move ${b.label} up`} disabled={i === 0} onClick={() => moveButton(i, -1)}>
-                Up
-              </button>
-              <button className="close" aria-label={`Move ${b.label} down`} disabled={i === buttons.length - 1} onClick={() => moveButton(i, 1)}>
-                Down
-              </button>
-              <button
-                className="close"
-                aria-label={`Delete ${b.label}`}
-                onClick={() =>
-                  setStore({
-                    buttons: buttons.filter((c) => c.id !== b.id),
-                    personas: list.map((q) => ({ ...q, buttons: q.buttons.filter((id) => id !== b.id) })),
-                  })
-                }
-              >
-                Delete
-              </button>
-            </span>
-          </li>
-        ))}
-      </ul>
-      <div className="settings-row">
-        <button className="close" onClick={() => setButtons([...buttons, { id: `b-${Date.now().toString(36)}`, label: "" }])}>
-          Add button
-        </button>
-        {missingButtons.length > 0 && (
-          <button className="close" onClick={() => setButtons([...buttons, ...missingButtons])}>
-            Restore {missingButtons.map((d) => d.label).join(", ")}
           </button>
         )}
       </div>
@@ -4588,7 +4287,7 @@ function PhoneNotifications() {
     "home-screen":
       "To get notifications on an iPhone, first add Harness to the Home Screen: tap Share, then Add to Home Screen, and open it from there.",
     blocked: "Notifications are blocked for this page. Allow them in the phone's settings, then come back here.",
-    off: "Get a notification on this phone when an Orchestrator asks a question, and when a pull request is ready to merge.",
+    off: "Get a notification on this phone when an agent working on a project asks a question, and when a pull request is ready to merge.",
     on: "Notifications are on for this phone.",
   };
   return (
@@ -4733,7 +4432,7 @@ function PhoneWelcome() {
       {step === "notify" && (
         <>
           <p>
-            Harness can tell you on this phone when a project's Orchestrator asks you a question, and when a pull request
+            Harness can tell you on this phone when an agent working on a project asks you a question, and when a pull request
             you wrote or review opens or its checks fail or pass.
           </p>
           <p>Nothing else sends one, so routine work in your projects stays quiet.</p>
@@ -5443,7 +5142,7 @@ const AUTO = "@auto";
 // `account` is AUTO, "" for the main login, or a saved account; `accounts` are the saved names to choose from.
 type ProjectSettings = { instructions: string; account: string; accounts: string[] };
 
-// The prompt that asks an Orchestrator to move a project's instructions into its repository's CLAUDE.md.
+// The queue item that asks a worker to move a project's instructions into its repository's CLAUDE.md.
 const moveToClaudeMdPrompt = (path: string, text: string) => `Please add the standing instructions below to the CLAUDE.md at the root of the repository in ${path}. Create CLAUDE.md if it does not exist.
 
 Background: the user wrote these instructions in the Harness app, which until now added them to the startup rules of every Claude Code session it started in this project, so you may recognise them from your own rules. They are not in CLAUDE.md yet. The app has now removed them from its settings, so CLAUDE.md will be the only place they live.
@@ -5458,17 +5157,13 @@ The instructions are everything between the BEGIN and END lines:
 ${text}
 ----- END INSTRUCTIONS -----`;
 
-// `orchestrators`: each of the project's folders with the pane of its Orchestrator, while that runs in tmux.
-// `onAccount` stores a changed account; Harness restarts a running Orchestrator on it, in the same conversation, if
-// that changes the account it runs on.
+// `onAccount` stores a changed account.
 function ProjectSettingsDialog({
   project,
-  orchestrators,
   onAccount,
   onClose,
 }: {
   project: Project;
-  orchestrators: { path: string; pane: string }[];
   onAccount: (account: string) => Promise<void>;
   onClose: () => void;
 }) {
@@ -5476,7 +5171,7 @@ function ProjectSettingsDialog({
   const [moving, setMoving] = useState(false);
   const [moveError, setMoveError] = useState<string | null>(null);
   const [moved, setMoved] = useState(false);
-  const target = orchestrators.find((o) => o.path === choice) ?? orchestrators[0];
+  const target = project.folders.find((f) => f.path === choice) ?? project.folders[0];
 
   async function move(settings: ProjectSettings, setSettings: (s: ProjectSettings) => void) {
     if (!target) return;
@@ -5484,8 +5179,7 @@ function ProjectSettingsDialog({
     setMoveError(null);
     setMoved(false);
     try {
-      if (!(await confirmCold(target.pane))) return setMoving(false);
-      await invoke("send_to_pane", { pane: target.pane, text: moveToClaudeMdPrompt(target.path, settings.instructions) });
+      await invoke("add_queue_item", { project: project.id, text: moveToClaudeMdPrompt(target.path, settings.instructions), images: [] });
     } catch (e) {
       setMoveError(String(e));
       setMoving(false);
@@ -5496,7 +5190,7 @@ function ProjectSettingsDialog({
     try {
       await invoke("save_project_settings", { id: project.id, instructions: "" });
     } catch (e) {
-      setMoveError(`Sent to the Orchestrator, but clearing the saved instructions failed: ${e}`);
+      setMoveError(`Added to the queue, but clearing the saved instructions failed: ${e}`);
     }
     setMoving(false);
   }
@@ -5517,9 +5211,9 @@ function ProjectSettingsDialog({
       onClose={onClose}
       actions={(settings, setSettings) => (
         <span className="settings-move">
-          {orchestrators.length > 1 && (
+          {project.folders.length > 1 && (
             <select aria-label="Folder whose CLAUDE.md gets the text" value={target?.path} onChange={(e) => setChoice(e.target.value)}>
-              {orchestrators.map((o) => (
+              {project.folders.map((o) => (
                 <option key={o.path} value={o.path}>
                   {baseName(o.path)}
                 </option>
@@ -5531,7 +5225,7 @@ function ProjectSettingsDialog({
             disabled={!target || !settings?.instructions.trim() || moving}
             onClick={() => settings && move(settings, setSettings)}
           >
-            {moving ? "Sending…" : "Move to CLAUDE.md"}
+            {moving ? "Adding…" : "Move to CLAUDE.md"}
           </button>
         </span>
       )}
@@ -5540,11 +5234,10 @@ function ProjectSettingsDialog({
         <>
           <h3 id="instructions-title">Project-specific instructions</h3>
           <p id="instructions-help" className="muted">
-            These instructions are given to the Orchestrator of every session started in this project, after the
-            app-wide rules.
+            These instructions are given to every agent Harness starts in this project, after the app-wide rules.
           </p>
           <p id="instructions-running" className="muted">
-            Sessions that are already running keep the instructions they were started with.
+            Agents that are already running keep the instructions they were started with.
           </p>
           <textarea
             aria-labelledby="instructions-title"
@@ -5555,9 +5248,9 @@ function ProjectSettingsDialog({
             value={settings?.instructions ?? ""}
             onChange={(e) => settings && setSettings({ ...settings, instructions: e.target.value })}
           />
-          {orchestrators.length === 0 && <p className="muted">Start the Orchestrator of this project to move the text.</p>}
+          {project.folders.length === 0 && <p className="muted">Add a folder to this project to move the text.</p>}
           <p className="muted" role="status">
-            {moved && "Sent to the Orchestrator. It will open a pull request that adds this to CLAUDE.md."}
+            {moved && "Added to the queue. Its agent will open a pull request that adds this to CLAUDE.md."}
           </p>
           {moveError && <p className="error">{moveError}</p>}
           <div className="settings-row">
@@ -5587,9 +5280,8 @@ function ProjectSettingsDialog({
           )}
           <p id="account-help" className="muted">
             Automatic starts sessions on the first account with usage left and moves to the next when one reaches its
-            limit; the project's menu turns it on or off too. When saving changes the account a running Orchestrator is
-            on, it restarts on the new one in the same conversation; other sessions of the project pick it up when they
-            next start. Sessions on an added account cannot use Remote Control or the claude.ai connectors.
+            limit; the project's menu turns it on or off too. Agents already running keep their account; the ones started
+            after saving use the new one. Sessions on an added account cannot use Remote Control or the claude.ai connectors.
           </p>
         </>
       )}
@@ -5643,7 +5335,7 @@ function ArtifactView({ url }: { url: string }) {
 
 // A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
-function FileView({ cwd, path, name, pane, onSent }: { cwd: string; path: string; name: string; pane: string | null; onSent: () => void }) {
+function FileView({ cwd, path, name, project, onSent }: { cwd: string; path: string; name: string; project: string; onSent: () => void }) {
   const [file] = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
   const [asking, setAsking] = useState(false);
   // Focus returns here when the dialog closes; WebKit does not focus a button on click, so it is not
@@ -5657,21 +5349,20 @@ function FileView({ cwd, path, name, pane, onSent }: { cwd: string; path: string
       <header className="diff-head">
         <h2>{name}</h2>
         <div className="actions">
-          <button ref={button} className="primary" disabled={!pane} onClick={() => setAsking(true)}>
+          <button ref={button} className="primary" onClick={() => setAsking(true)}>
             Request changes
           </button>
-          {!pane && <span className="muted">This session is not running in tmux</span>}
         </div>
       </header>
       <div className="log" tabIndex={0} aria-label={`Contents of ${name}`}>
         <Markdown text={file.text} />
         {file.truncated && <p className="muted">This file is longer than 256 KB; the rest is not shown.</p>}
       </div>
-      {asking && pane && (
+      {asking && (
         <RequestDialog
           label={`What should change in ${name}?`}
-          context={`In ${path}`}
-          pane={pane}
+          note="Added to the bottom of the project's queue."
+          onSend={(text) => invoke("add_queue_item", { project, text: `${path}: ${text}`, images: [] })}
           onSent={onSent}
           onClose={() => {
             setAsking(false);
@@ -5683,17 +5374,17 @@ function FileView({ cwd, path, name, pane, onSent }: { cwd: string; path: string
   );
 }
 
-// Asks what should change and types it into the session's Orchestrator, after `context` and a colon.
+// Asks what should change and hands it to `onSend`; `note` says where it goes.
 function RequestDialog({
   label,
-  context,
-  pane,
+  note,
+  onSend,
   onSent,
   onClose,
 }: {
   label: string;
-  context: string;
-  pane: string;
+  note: string;
+  onSend: (instruction: string) => Promise<unknown>;
   onSent: () => void;
   onClose: () => void;
 }) {
@@ -5710,8 +5401,7 @@ function RequestDialog({
     if (!instruction || sending) return;
     setSending(true);
     try {
-      if (!(await confirmCold(pane))) return setSending(false);
-      await invoke("send_to_pane", { pane, text: `${context}: ${instruction}` });
+      await onSend(instruction);
       onSent();
       dialog.current?.close();
     } catch (e) {
@@ -5728,6 +5418,7 @@ function RequestDialog({
       onClose={onClose}
     >
       <h2 id="request-title">{label}</h2>
+      <p className="muted">{note}</p>
       <textarea aria-labelledby="request-title" value={text} onChange={(e) => setText(e.target.value)} />
       {error && <p className="error">{error}</p>}
       <div className="settings-row settings-actions">
@@ -5735,7 +5426,7 @@ function RequestDialog({
           Cancel
         </button>
         <button className="close" disabled={!instruction || sending} data-primary onClick={send}>
-          {sending ? "Sending…" : "Send to Orchestrator"}
+          {sending ? "Sending…" : "Send"}
         </button>
       </div>
     </dialog>
@@ -5743,7 +5434,7 @@ function RequestDialog({
 }
 
 const QUALITY_HELP =
-  "Production adds three rules for new work: run the code clean-up skill (deklonk) on it, keep pull request descriptions short and factual, and attach before and after screenshots of screen changes. Orchestrators already running are told when the switch flips, once they are idle.";
+  "Production adds three rules for new work: run the code clean-up skill (deklonk) on it, keep pull request descriptions short and factual, and attach before and after screenshots of screen changes.";
 
 // Prototype, the drawn switch, Production; the word for the state that is not chosen is muted.
 function QualityLabel({ production }: { production: boolean }) {
@@ -5756,27 +5447,21 @@ function QualityLabel({ production }: { production: boolean }) {
   );
 }
 
-// kinds: the buttons to show, those a persona takes requests from.
-type AskProps = { project: string; onOpen: (kind: Ask) => void; production: boolean; onToggleProduction: () => void; kinds: Ask[] };
+// onNewItem: opens the New item dialog of the project's queue.
+type AskProps = { onTalk: () => void; onNewItem: () => void; production: boolean; onToggleProduction: () => void };
 
-// The selected project's name, its Bug and Feature buttons and the Production switch, over every view of the project
-// (the phone layout hides all three for AskMenu), and any message of the project waiting to be sent, or back in its
-// draft as the Orchestrator closed.
-function AskControls({ project, name, onOpen, production, onToggleProduction, kinds }: AskProps & { name: string }) {
-  const held = useSyncExternalStore(subscribeHeld, () => heldMessages).filter((h) => h.project === project);
-  const waiting = held.filter((h) => !h.gone);
+// The selected project's name, its New item and Conversation buttons and the Production switch, over every view of the
+// project (the phone layout hides all three for AskMenu).
+function AskControls({ name, onTalk, onNewItem, production, onToggleProduction }: AskProps & { name: string }) {
   return (
-    <div className="ask-bar" role="group" aria-label="Send to the Orchestrator">
+    <div className="ask-bar" role="group" aria-label="New item or conversation">
       <strong className="ask-project">{name}</strong>
-      {kinds.map((kind) => {
-        const draft = !!readDraft(project, kind);
-        return (
-          <button key={kind} className="ask-open" title={askInfo(kind).hint} aria-label={`${askInfo(kind).title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen(kind)}>
-            {askInfo(kind).button}
-            {draft && <span className="muted" aria-hidden="true"> •</span>}
-          </button>
-        );
-      })}
+      <button className="ask-open" title="Add an item to the project's queue." onClick={onNewItem}>
+        New item
+      </button>
+      <button className="ask-open" title={TALK_HINT} onClick={onTalk}>
+        Conversation
+      </button>
       <div className="quality-row">
         <button role="switch" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-bar" onClick={onToggleProduction}>
           <QualityLabel production={production} />
@@ -5788,38 +5473,15 @@ function AskControls({ project, name, onOpen, production, onToggleProduction, ki
           {QUALITY_HELP}
         </span>
       </div>
-      {waiting.length > 0 && (
-        <div className="ask-status" role="status">
-          <p>
-            {waiting.length === 1 ? "1 message is" : `${waiting.length} messages are`} waiting to be sent: the Orchestrator is
-            showing a question or a permission prompt. {waiting.length === 1 ? "It goes" : "They go"} as soon as that is answered.
-          </p>
-          {waiting.map((h) => (
-            <button key={h.at} onClick={() => cancelHeld(h)}>
-              Cancel {askInfo(h.kind).noun}
-            </button>
-          ))}
-        </div>
-      )}
-      {held
-        .filter((h) => h.gone)
-        .map((h) => (
-          <div key={h.at} className="ask-status" role="alert">
-            <p className="error">The Orchestrator closed before your {askInfo(h.kind).noun} was sent. Its text is back in the draft.</p>
-            <button onClick={() => cancelHeld(h)}>Dismiss</button>
-          </div>
-        ))}
     </div>
   );
 }
 
-// The phone layout's Bug and Feature entries and Production switch: a "⋯" button at the right of the top bar, its
-// dot for a saved draft. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
-function AskMenu({ project, onOpen, production, onToggleProduction, kinds }: AskProps) {
+// The phone layout's New item and Conversation entries and Production switch: a "⋯" button at the right of the top bar. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
+function AskMenu({ onTalk, onNewItem, production, onToggleProduction }: AskProps) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  const drafts = kinds.filter((k) => readDraft(project, k));
   useLayoutEffect(() => {
     if (!open) return;
     const r = trigger.current!.getBoundingClientRect();
@@ -5836,31 +5498,36 @@ function AskMenu({ project, onOpen, production, onToggleProduction, kinds }: Ask
       <button
         ref={trigger}
         className="ask-menu-button"
-        aria-label={`Send to the Orchestrator${drafts.length ? ", draft saved" : ""}`}
+        aria-label="New item or conversation"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(true)}
       >
-        ⋯{drafts.length > 0 && <span className="ask-dot" aria-hidden="true" />}
+        ⋯
       </button>
       {open &&
         createPortal(
           <>
             <div className="menu-backdrop" onClick={close} />
-            <div ref={menu} role="menu" aria-label="Send to the Orchestrator" className="menu" onKeyDown={(e) => e.key === "Escape" && close()}>
-              {kinds.map((k) => (
-                <button
-                  key={k}
-                  role="menuitem"
-                  onClick={() => {
-                    setOpen(false);
-                    onOpen(k);
-                  }}
-                >
-                  {askInfo(k).menu}
-                  {drafts.includes(k) && <span className="muted"> (draft)</span>}
-                </button>
-              ))}
+            <div ref={menu} role="menu" aria-label="New item or conversation" className="menu" onKeyDown={(e) => e.key === "Escape" && close()}>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onNewItem();
+                }}
+              >
+                New item…
+              </button>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onTalk();
+                }}
+              >
+                New conversation…
+              </button>
               <hr />
               {/* Stays open on a flip, so the new state shows. */}
               <button role="menuitemcheckbox" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-menu" onClick={onToggleProduction}>
@@ -5877,134 +5544,6 @@ function AskMenu({ project, onOpen, production, onToggleProduction, kinds }: Ask
   );
 }
 
-// Writes a bug report or feature request for a project's Orchestrator. Every change is saved as the
-// draft; Cancel keeps it, and only a send the Mac accepted (or handed to the waiting queue) clears it.
-function AskDialog({
-  project,
-  name,
-  kind,
-  onSend,
-  onClose,
-}: {
-  project: string;
-  name: string;
-  kind: Ask;
-  onSend: (text: string, images: string[]) => Promise<void>;
-  onClose: () => void;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const box = useRef<HTMLTextAreaElement>(null);
-  const [text, setText] = useState(() => readDraft(project, kind));
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // Set at once, so a second click before the first re-render does not send again.
-  const busy = useRef(false);
-  const a = askInfo(kind);
-  const message = text.trim();
-  const pictures = useImages(box);
-  const canSend = (!!message || pictures.ready) && !pictures.uploading;
-
-  // While the phone's "Can't connect" screen covers the app it takes the focus; the box had it before.
-  const remember = (focused = document.activeElement === box.current || !connection.reachable() && !!readAskOpen()?.focused) => {
-    const t = box.current;
-    if (t) saveAskOpen({ project, kind, start: t.selectionStart, end: t.selectionEnd, scroll: t.scrollTop, focused });
-  };
-
-  useEffect(() => {
-    const d = dialog.current!;
-    const t = box.current!;
-    const was = readAskOpen();
-    const restore = was?.project === project && was.kind === kind && was.start !== undefined ? was : null;
-    // After a reload the box gets the focus back only if it had it, so a phone's keyboard does not pop up uninvited.
-    d.autofocus = !!restore && !restore.focused;
-    d.showModal();
-    t.setSelectionRange(restore?.start ?? t.value.length, restore?.end ?? t.value.length);
-    t.scrollTop = restore?.scroll ?? t.scrollHeight;
-    remember(restore ? restore.focused : true);
-    document.addEventListener("selectionchange", onSelection);
-    return () => document.removeEventListener("selectionchange", onSelection);
-  }, []);
-  const onSelection = () => document.activeElement === box.current && remember();
-
-  async function send() {
-    if (!canSend || busy.current) return;
-    busy.current = true;
-    setSending(true);
-    setError(null);
-    try {
-      await onSend(message, pictures.images.flatMap((i) => (i.path ? [i.path] : [])));
-      dialog.current?.close();
-    } catch (e) {
-      setError(`Not sent: ${String(e)} Your text is kept.`);
-      busy.current = false;
-      setSending(false);
-    }
-  }
-
-  return (
-    <dialog
-      ref={dialog}
-      className="connect settings request ask"
-      tabIndex={-1}
-      aria-labelledby="ask-title"
-      aria-describedby="ask-note"
-      onClose={onClose}
-    >
-      <h2 id="ask-title">{a.title}</h2>
-      <p id="ask-note" className="muted">
-        Sent to the Orchestrator of {name}. What you type is saved on this device as you go; added images are kept only while this window is open.
-      </p>
-      <ImageField state={pictures} disabled={sending} />
-      <textarea
-        ref={box}
-        aria-labelledby="ask-title"
-        aria-describedby={error ? "ask-error" : undefined}
-        placeholder={a.placeholder}
-        value={text}
-        readOnly={sending}
-        spellCheck
-        autoCorrect="on"
-        autoCapitalize="sentences"
-        onChange={(e) => {
-          setText(e.target.value);
-          saveDraft(project, kind, e.target.value);
-          remember();
-        }}
-        onPaste={pictures.onPaste}
-        onScroll={() => remember()}
-        onFocus={() => remember()}
-        onBlur={() => remember()}
-      />
-      <AddImageButton state={pictures} disabled={sending} />
-      {error && (
-        <p id="ask-error" className="error" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="settings-row settings-actions">
-        {text && (
-          <button
-            className="close clear"
-            disabled={sending}
-            onClick={() => {
-              setText("");
-              saveDraft(project, kind, "");
-              box.current?.focus();
-            }}
-          >
-            Clear
-          </button>
-        )}
-        <button className="close" onClick={() => dialog.current?.close()}>
-          Cancel
-        </button>
-        <button className="close" disabled={!canSend || sending} data-primary onClick={send}>
-          {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
-        </button>
-      </div>
-    </dialog>
-  );
-}
 
 // Confirms deleting a project. Cancel comes first, so it has the focus and Enter on opening does not delete.
 function DeleteDialog({ project, onDelete, onClose }: { project: Project; onDelete: () => Promise<string | null>; onClose: () => void }) {
@@ -6087,10 +5626,10 @@ function ArchiveDialog({ project, onArchive, onClose }: { project: Project; onAr
     >
       <h2 id="archive-title">Archive {project.name}?</h2>
       <p>
-        This stops the project's Orchestrator, its sub-agents and its cloud sessions. Any work they are doing is
+        This stops the project's queue workers, its conversations and its cloud sessions. Any work they are doing is
         interrupted.
       </p>
-      <p>Unarchiving brings the project back. Starting its Orchestrator then continues the conversation it was having.</p>
+      <p>Unarchiving brings the project back with its queue.</p>
       {error && <p className="error">{error}</p>}
       <div className="settings-row settings-actions">
         <button type="button" className="close" disabled={archiving} onClick={() => dialog.current?.close()}>
@@ -6098,44 +5637,6 @@ function ArchiveDialog({ project, onArchive, onClose }: { project: Project; onAr
         </button>
         <button type="button" className="close" disabled={archiving} data-primary onClick={archive}>
           {archiving ? "Archiving…" : "Archive"}
-        </button>
-      </div>
-    </dialog>
-  );
-}
-
-// Confirms making a session the user started the project's Orchestrator. Cancel comes first, so Enter on opening
-// does not restart it.
-function MakeOrchestratorDialog({ name, onConfirm, onClose }: { name: string; onConfirm: () => Promise<void>; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => dialog.current?.showModal(), []);
-
-  return (
-    <dialog ref={dialog} className="connect" aria-labelledby="make-orchestrator-title" onClose={onClose} onCancel={(e) => busy && e.preventDefault()}>
-      <h2 id="make-orchestrator-title">Make “{name}” the Orchestrator?</h2>
-      <p>
-        Claude in this session is restarted in the same terminal and carries on with the same conversation, now with
-        the Orchestrator's rules. Anything it is doing right now is cut off.
-      </p>
-      <p>Its row becomes this project's Orchestrator row.</p>
-      <div className="settings-row settings-actions">
-        <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
-          Cancel
-        </button>
-        <button
-          type="button"
-          className="close"
-          disabled={busy}
-          data-primary
-          onClick={async () => {
-            setBusy(true);
-            await onConfirm();
-            dialog.current?.close();
-          }}
-        >
-          {busy ? "Restarting…" : "Make it the Orchestrator"}
         </button>
       </div>
     </dialog>
@@ -6151,7 +5652,621 @@ const waitingLabel = ({ questions, prs }: { questions: number; prs: number }) =>
     .filter(Boolean)
     .join(", ")}`;
 
-const unreadLabel = (n: number) => `Replies you have not seen in ${n} ${n === 1 ? "place" : "places"}`;
+const queueLabel = (n: number) => `${n} ${n === 1 ? "item is" : "items are"} in the queue`;
+
+// An item of a project's queue (queue.rs): the user's text and images, and the brief its triager wrote.
+type QueueItem = {
+  id: number;
+  project_id: string;
+  // "hold": the user is writing what to change; "failed": the triager stopped, `error` says why;
+  // "working": a worker (its own Claude Code in tmux pane `worker_pane`) is doing the brief;
+  // "work_failed": its worker failed to start or stopped without a report too often, `error` says why;
+  // "stopped": the user ended its worker; "checks": its pull request is open and its worker is kept while the checks run;
+  // "talking": a conversation from the Conversation button, never in the queue;
+  // "proposed": a conversation proposed it, and nothing happens until the user adds or discards it.
+  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "proposed";
+  text: string;
+  images: string[];
+  description: string | null;
+  persona: string | null;
+  model: string | null;
+  model_reason: string | null;
+  size: string | null;
+  // Other items that will change some of the same files.
+  overlaps: number[];
+  note: string | null;
+  error: string | null;
+  updated_at: string;
+  // While triaging, what the triager is doing.
+  step: string | null;
+  worker_pane: string | null;
+  worker_session_id: string | null;
+  branch: string | null;
+  worktree: string | null;
+  // What the last worker wrote when it stopped without finishing, until the triager rewrites the brief.
+  worker_report: string | null;
+  // The item's pull request, while its checks run.
+  pr_number: number | null;
+  pr_url: string | null;
+  pr_folder: string | null;
+  // From the triager; null for items triaged before it said.
+  category: "bug" | "feature" | "chore" | null;
+  // The first line of the conversation that added the item without the user (a cleanup chore); null for the rest.
+  added_by: string | null;
+  // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
+  wait: number | null;
+};
+
+// The judge's verdict on an open pull request at head commit `head` (queue.rs `judge_prs`); `yes` merges it by itself.
+type Verdict = { folder: string; number: number; head: string; yes: boolean; reason: string };
+
+// The judge's verdicts, read every 5 s while the component that asks is shown.
+function useVerdicts() {
+  const [verdicts, setVerdicts] = useState<Verdict[]>([]);
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () =>
+      shown()
+        .then(() => invoke<Verdict[]>("pr_verdicts"))
+        .then((r) => !stopped && setVerdicts(r), () => {})
+        .then(() => {
+          if (!stopped) timer = setTimeout(load, 5000);
+        });
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, []);
+  return verdicts;
+}
+
+// The 🤖 for Fable's work: an item a Fable conversation added, or a pull request the judge lets merge by itself.
+function RobotHead({ title }: { title: string }) {
+  return (
+    <span className="robot-head" title={title} aria-label={title} role="img">
+      🤖
+    </span>
+  );
+}
+
+const CATEGORY_LABEL = { bug: "Bug", feature: "Feature", chore: "Chore" };
+
+// A working queue item as the Sub-agents panel lists it: `label` names its project.
+type Worker = QueueItem & { label: string };
+
+const QUEUE_LABEL: Record<QueueItem["state"], string> = {
+  triaging: "Triaging",
+  queued: "Queued",
+  hold: "Changing",
+  failed: "Triage failed",
+  working: "Working",
+  checks: "Checks running",
+  work_failed: "Work failed",
+  stopped: "Stopped",
+  talking: "Conversation",
+  proposed: "Proposed",
+};
+
+// What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
+// An item whose worker runs: working, or kept while its pull request's checks run.
+const hasWorker = (i: QueueItem) => i.state === "working" || i.state === "checks";
+
+const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "Images only";
+
+type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean>;
+
+const TALK_HINT = "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it.";
+
+// Adds an item at the bottom of a project's queue, where a triager then writes its brief; with talk, starts a conversation instead.
+function NewItemDialog({ name, talk, error, onAdd, onClose }: { name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const pictures = useImages(box);
+  const canAdd = (!!text.trim() || pictures.ready) && !pictures.uploading && !sending;
+  useEffect(() => dialog.current?.showModal(), []);
+
+  async function add() {
+    if (!canAdd) return;
+    setSending(true);
+    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])))) dialog.current?.close();
+    else setSending(false);
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      className="connect settings request ask"
+      aria-labelledby="new-item-title"
+      onClose={onClose}
+    >
+      <h2 id="new-item-title">{talk ? "New conversation" : "New item"}</h2>
+      <p className="muted">{talk ? `${TALK_HINT} It works in ${name}.` : `Added to the bottom of the queue of ${name}. Harness then reads a little of the code and writes a brief for it.`}</p>
+      <ImageField state={pictures} disabled={sending} />
+      <textarea
+        ref={box}
+        aria-labelledby="new-item-title"
+        placeholder={talk ? "What do you want to talk through?" : "What should be done?"}
+        value={text}
+        readOnly={sending}
+        autoFocus
+        spellCheck
+        onChange={(e) => setText(e.target.value)}
+        onPaste={pictures.onPaste}
+      />
+      <AddImageButton state={pictures} disabled={sending} />
+      {error && !sending && (
+        <p className="error" role="alert">
+          Not added: {error} Your text is kept.
+        </p>
+      )}
+      <div className="settings-row settings-actions">
+        <button className="close" onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button className="close" disabled={!canAdd} data-primary onClick={add}>
+          {sending ? (talk ? "Starting…" : "Adding…") : pictures.uploading ? "Uploading…" : talk ? "Start" : "Add"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+// Confirms deleting a queue item. Cancel comes first, so Enter on opening does not delete.
+function DeleteItemDialog({ item, error, onDelete, onClose }: { item: QueueItem; error: string | null; onDelete: () => Promise<boolean>; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [deleting, setDeleting] = useState(false);
+  useEffect(() => dialog.current?.showModal(), []);
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="delete-item-title" onClose={onClose} onCancel={(e) => deleting && e.preventDefault()}>
+      <h2 id="delete-item-title">Delete “{itemTitle(item)}”?</h2>
+      <p>This removes the item and its brief from the queue and cannot be undone.</p>
+      {error && !deleting && <p className="error">{error}</p>}
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" disabled={deleting} onClick={() => dialog.current?.close()}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="close"
+          disabled={deleting}
+          data-primary
+          onClick={async () => {
+            setDeleting(true);
+            if (await onDelete()) dialog.current?.close();
+            else setDeleting(false);
+          }}
+        >
+          {deleting ? "Deleting…" : "Delete item"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+// An item's model, persona and size, each a menu that changes it in place, and `children` after them.
+function ItemBadges({ item, personas, call, children }: { item: QueueItem; personas: Persona[] | null; call: QueueCall; children?: ReactNode }) {
+  const set = (field: string, value: string) => call("set_queue_item", { id: item.id, field, value });
+  return (
+    <span className="queue-badges">
+      <select className="queue-badge" aria-label="Model" title={item.model_reason ?? "Model"} value={item.model ?? ""} onChange={(e) => set("model", e.target.value)}>
+        {!item.model && <option value="">No model</option>}
+        {MODELS.map((m) => (
+          <option key={m} value={m}>
+            {m}
+          </option>
+        ))}
+      </select>
+      <select className="queue-badge" aria-label="Persona" value={item.persona ?? ""} onChange={(e) => set("persona", e.target.value)}>
+        <option value="">No persona</option>
+        {(personas ?? []).map((p) => (
+          <option key={p.name} value={p.name}>
+            {p.name}
+          </option>
+        ))}
+        {item.persona && !personas?.some((p) => p.name === item.persona) && <option value={item.persona}>{item.persona}</option>}
+      </select>
+      {item.size && (
+        <select className="queue-badge" aria-label="Size" value={item.size} onChange={(e) => set("size", e.target.value)}>
+          {SIZES.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+        </select>
+      )}
+      {children}
+    </span>
+  );
+}
+
+// The project's queue, at the right of the window, or a panel from the right on the phone. Queued and triaging items move by
+// dragging within Next, or on the phone by Move to top and Move to bottom. Dragging
+// one to Working starts it as soon as a place is free. A selected (clicked) queued item does not start until a click
+// elsewhere lets it go.
+function QueueColumn({
+  name,
+  items,
+  error,
+  personas,
+  phone,
+  open,
+  ahead,
+  paused,
+  call,
+  onOpen,
+  onDelete,
+  onPr,
+}: {
+  name: string;
+  items: QueueItem[];
+  error: string | null;
+  personas: Persona[] | null;
+  phone: boolean;
+  open: number | null;
+  ahead: [string, number] | null;
+  paused: boolean;
+  call: QueueCall;
+  onOpen: (id: number, brief?: boolean) => void;
+  onDelete: (item: QueueItem) => void;
+  onPr: (number: number, cwd: string) => void;
+}) {
+  // The item being dragged and where it would land: before the row `before`, or at the bottom of section `to`.
+  const [drag, setDrag] = useState<{ id: number; before: number | null; to: string } | null>(null);
+  const dragStart = useRef<{ id: number; y: number } | null>(null);
+  const verdicts = useVerdicts();
+  const dragged = useRef(false);
+  const move = (id: number, before: number | null) => call("move_queue_item", { id, before });
+  const working = items.filter(hasWorker);
+  const [held, setHeld] = useState<number | null>(null);
+  useEffect(() => {
+    if (held === null) return;
+    invoke("select_queue_item", { id: held, on: true }).catch(() => {});
+    // Capture phase, so a click in a terminal, which stops its events, still lets the item go.
+    const away = (e: PointerEvent) => !(e.target as Element).closest?.(`li.queue-item[data-id="${held}"]`) && setHeld(null);
+    document.addEventListener("pointerdown", away, true);
+    return () => {
+      document.removeEventListener("pointerdown", away, true);
+      invoke("select_queue_item", { id: held, on: false }).catch(() => {});
+    };
+  }, [held]);
+  // An item that started, moved to another state, or belongs to another project is no longer held.
+  useEffect(() => {
+    if (held !== null && !items.some((i) => i.id === held && i.state === "queued")) setHeld(null);
+  }, [items, held]);
+
+  // The items a queued item waits for, as pick-up decides it (queue.rs `to_start`): a working item, or a queued item
+  // above it, that changes some of the same files. Either item may list the other. Empty when nothing blocks it.
+  function blockers(item: QueueItem) {
+    const above = items.slice(0, items.indexOf(item));
+    const by = items.filter(
+      (b) =>
+        (item.overlaps.includes(b.id) || b.overlaps.includes(item.id)) &&
+        (b.state === "working" || (b.state === "queued" && above.includes(b))),
+    );
+    return by.length ? `Waiting for ${by.map((b) => `${b.id}: ${itemTitle(b)}`).join("; ")}` : "";
+  }
+
+  // A row of Next under the pointer puts the item before it; the rest of a section, at its bottom.
+  function dropAt(x: number, y: number, id: number) {
+    const el = document.elementFromPoint(x, y);
+    const li = el?.closest<HTMLElement>("li.queue-item[data-to]");
+    if (li) return { id, before: Number(li.dataset.id), to: li.dataset.to! };
+    const sec = el?.closest<HTMLElement>(".queue-section[data-to]");
+    return sec ? { id, before: null, to: sec.dataset.to! } : { id, before: null, to: "" };
+  }
+  function endDrag() {
+    dragStart.current = null;
+    setDrag(null);
+  }
+
+  function row(item: QueueItem, section: QueueItem[], n: number) {
+    // A triaging item moves too: it still holds every item below it from agents wherever it lands.
+    const canMove = item.state === "queued" || item.state === "triaging";
+    const movable = !phone && canMove;
+    const into = !hasWorker(item);
+    const blocked = item.state === "queued" ? blockers(item) : "";
+    const state = (
+      <div className="queue-state">
+        {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
+        {QUEUE_LABEL[item.state]}
+        {item.state === "queued" && (held === item.id ? ": held while selected" : item.wait ? `: starts in ${item.wait} s at the earliest` : "")}
+        {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
+        {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
+      </div>
+    );
+    return (
+      <li
+        key={item.id}
+        className={`queue-item ${item.state}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
+        data-id={item.id}
+        data-to={into ? "next" : undefined}
+        data-movable={movable || undefined}
+        onClick={() => item.state === "queued" && setHeld(item.id)}
+      >
+        {hasWorker(item) ? (
+          <div className="queue-meta">
+            <span className="queue-lead">
+              {state}
+              <span className="queue-badges">
+                {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
+                  <span key={t} className="queue-badge">
+                    {t}
+                  </span>
+                ))}
+              </span>
+            </span>
+            <span className="queue-badges">
+              <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
+                Brief
+              </button>
+              <button className="queue-brief" onClick={() => onOpen(item.id)}>
+                Agent
+              </button>
+            </span>
+          </div>
+        ) : item.state === "queued" || item.state === "hold" ? (
+          <div className="queue-meta">
+            <span className="queue-lead">
+              {state}
+              <ItemBadges item={item} personas={personas} call={call}>
+                {blocked && (
+                  <span className="queue-blocked" title={blocked} aria-label={blocked} role="img">
+                    ⏳
+                  </span>
+                )}
+              </ItemBadges>
+            </span>
+            <button className="queue-brief" onClick={() => onOpen(item.id)}>
+              Brief
+            </button>
+          </div>
+        ) : (
+          state
+        )}
+        <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
+          {/* Only Fable conversations get `harness queue cleanup`, the one way an item gets added_by. */}
+          {(() => {
+            const verdict = verdicts.find((v) => v.yes && v.number === item.pr_number && v.folder === item.pr_folder);
+            const why = [item.added_by && "Added by Fable", verdict && `Merges by itself: ${verdict.reason}`].filter(Boolean).join(". ");
+            return why && <RobotHead title={why} />;
+          })()}
+          {itemTitle(item)}
+        </button>
+        {item.state === "failed" && (
+          <>
+            {item.error && <p className="error">{item.error}</p>}
+            <div className="queue-actions">
+              <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>
+              <button onClick={() => onDelete(item)}>Delete</button>
+            </div>
+          </>
+        )}
+        {item.state === "proposed" && (
+          <div className="queue-actions">
+            <button onClick={() => call("confirm_queue_item", { id: item.id })}>Add</button>
+            <button onClick={() => call("delete_queue_item", { id: item.id })}>Discard</button>
+          </div>
+        )}
+        {(item.state === "work_failed" || item.state === "stopped") && (
+          <>
+            {item.error && item.state === "work_failed" && <p className="error">{item.error}</p>}
+            <div className="queue-actions">
+              <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>
+              <button onClick={() => onDelete(item)}>Delete</button>
+            </div>
+          </>
+        )}
+        {item.state === "checks" && item.pr_number && (
+          <a
+            className="queue-pr"
+            href={item.pr_url ?? undefined}
+            onClick={(e) => {
+              e.preventDefault();
+              if (item.pr_folder && !isRemote) onPr(item.pr_number!, item.pr_folder);
+              else if (item.pr_url) invoke("open_url", { url: item.pr_url }).catch(() => {});
+            }}
+          >
+            Pull request #{item.pr_number}
+          </a>
+        )}
+        {phone && canMove && (
+          <div className="queue-actions">
+            <button disabled={n === 0} onClick={() => move(item.id, section[0].id)}>
+              Move to top
+            </button>
+            <button disabled={n === section.length - 1} onClick={() => move(item.id, null)}>
+              Move to bottom
+            </button>
+          </div>
+        )}
+      </li>
+    );
+  }
+
+  const next = items.filter((i) => !hasWorker(i));
+
+  return (
+    <aside
+      id="queue"
+      className="queue"
+      aria-label={`Queue of ${name}`}
+      tabIndex={-1}
+      // Pointer events, not HTML drag and drop: Tauri's window takes drag events for dropped files. Mouse only.
+      onPointerDown={(e) => {
+        const li = (e.target as Element).closest<HTMLElement>("li.queue-item[data-movable]");
+        if (e.button === 0 && e.pointerType === "mouse" && li && !(e.target as Element).closest("select, input, a"))
+          dragStart.current = { id: Number(li.dataset.id), y: e.clientY };
+      }}
+      onPointerMove={(e) => {
+        const start = dragStart.current;
+        if (start && !(e.buttons & 1)) return endDrag(); // released outside the queue before the drag began
+        if (!start || (!drag && Math.abs(e.clientY - start.y) < 5)) return;
+        if (!drag) e.currentTarget.setPointerCapture(e.pointerId);
+        setDrag(dropAt(e.clientX, e.clientY, start.id));
+      }}
+      onPointerUp={() => {
+        dragged.current = !!drag;
+        setTimeout(() => (dragged.current = false));
+        if (drag?.to === "working") call("start_queue_item", { id: drag.id });
+        else if (drag?.to && drag.before !== drag.id) move(drag.id, drag.before);
+        endDrag();
+      }}
+      onPointerCancel={endDrag}
+      // The click that ends a drag does not open the item.
+      onClickCapture={(e) => {
+        if (dragged.current) e.stopPropagation();
+      }}
+    >
+      <div className="queue-head">
+        <h2>Queue</h2>
+        <button className="queue-brief" aria-pressed={paused} onClick={() => call("set_queue_paused", { on: !paused })}>
+          {paused ? "Resume" : "Pause"}
+        </button>
+      </div>
+      {paused && <p className="muted queue-ahead">Paused: no new item starts. Items already working carry on.</p>}
+      {!paused && ahead && (
+        <p className="muted queue-ahead">
+          Waiting for {ahead[0]}: {plural(ahead[1], "item", "items")} ahead
+        </p>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      <section className={drag?.to === "working" ? "queue-section drop" : "queue-section"} data-to="working">
+        <h3>Working</h3>
+        {working.length ? <ol className="list">{working.map((i, n) => row(i, working, n))}</ol> : <p className="muted queue-empty">Nothing is being worked on.</p>}
+      </section>
+      <section className={drag?.to === "next" && drag.before === null ? "queue-section drop" : "queue-section"} data-to="next">
+        <h3>Next</h3>
+        {next.length ? <ol className="list">{next.map((i, n) => row(i, next, n))}</ol> : <p className="muted queue-empty">Nothing here.</p>}
+      </section>
+    </aside>
+  );
+}
+
+// One of an item's images, read from the Mac.
+function QueueImage({ path, n }: { path: string; n: number }) {
+  const [shown, setShown] = useState<{ url?: string; error?: string }>({});
+  useEffect(() => {
+    let live = true;
+    invoke<string>("queue_image", { path }).then((url) => live && setShown({ url }), (e) => live && setShown({ error: String(e) }));
+    return () => void (live = false);
+  }, [path]);
+  if (shown.url) return <img src={shown.url} alt={`Image ${n}`} />;
+  return <p className={shown.error ? "error" : "muted"}>{shown.error ? `Image ${n} not shown: ${shown.error}` : `Loading image ${n}…`}</p>;
+}
+
+// An item in the middle pane: Request changes and Delete, then what the user wrote, then the brief.
+function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; items: QueueItem[]; error: string | null; call: QueueCall; onDelete: () => void }) {
+  const [brief, setBrief] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  const [sending, setSending] = useState(false);
+  useEffect(() => {
+    let live = true;
+    invoke<string>("queue_brief", { id: item.id }).then((b) => live && setBrief(b), (e) => live && setBrief(`The brief could not be read: ${String(e)}`));
+    return () => void (live = false);
+  }, [item.id, item.updated_at]);
+  const overlaps = items.filter((i) => item.overlaps.includes(i.id));
+
+  return (
+    <div className="brief">
+      <h2>{itemTitle(item)}</h2>
+      <p className={`queue-state ${item.state}`}>
+        {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
+        {QUEUE_LABEL[item.state]}
+        {item.state === "triaging" && item.step && `: ${item.step}`}
+        {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
+      </p>
+      {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
+      <div className="brief-actions">
+        {item.state === "queued" && <button className="primary" onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
+        {item.state === "hold" && (
+          <>
+            <button disabled={sending} onClick={() => (setNote(""), call("unhold_queue_item", { id: item.id }))}>
+              Cancel
+            </button>
+            <button
+              disabled={!note.trim() || sending}
+              onClick={async () => {
+                setSending(true);
+                if (await call("revise_queue_item", { id: item.id, note: note.trim() })) setNote("");
+                setSending(false);
+              }}
+            >
+              {sending ? "Sending…" : "Send"}
+            </button>
+          </>
+        )}
+        {item.state === "proposed" && (
+          <button className="primary" onClick={() => call("confirm_queue_item", { id: item.id })}>
+            Add
+          </button>
+        )}
+        {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
+        {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
+        <button className="close" onClick={onDelete}>Delete</button>
+      </div>
+      <h3>{item.added_by ? "What a conversation added" : "What you asked for"}</h3>
+      {item.added_by && <p className="muted">Added without asking you, by the conversation “{item.added_by}”.</p>}
+      {item.text && <p className="brief-text">{item.text}</p>}
+      {item.images.length > 0 && (
+        <div className="brief-images">
+          {item.images.map((p, n) => (
+            <QueueImage key={p} path={p} n={n + 1} />
+          ))}
+        </div>
+      )}
+      {item.note && (
+        <>
+          <h3>Changes asked for</h3>
+          <p className="brief-text">{item.note}</p>
+        </>
+      )}
+      {item.worker_report && (
+        <>
+          <h3>The worker's report</h3>
+          <p className="brief-text">{item.worker_report}</p>
+        </>
+      )}
+      <h3>Brief</h3>
+      {(item.state === "triaging" || item.state === "proposed") && !item.description ? (
+        <p className="muted">Not written yet.</p>
+      ) : (
+        <>
+          {item.model_reason && <p className="muted">Model: {item.model_reason}</p>}
+          {brief ? <Markdown text={brief} /> : <p className="muted">No brief.</p>}
+          {overlaps.length > 0 && (
+            <>
+              <p>Changes some of the same files as:</p>
+              <ul>
+                {overlaps.map((o) => (
+                  <li key={o.id}>{itemTitle(o)}</li>
+                ))}
+              </ul>
+            </>
+          )}
+        </>
+      )}
+      {item.state === "hold" && (
+        <div className="brief-change">
+          <label htmlFor="brief-note">What should change?</label>
+          <textarea id="brief-note" value={note} autoFocus readOnly={sending} onChange={(e) => setNote(e.target.value)} />
+        </div>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
 
 function ProjectRow({
   project,
@@ -6171,8 +6286,6 @@ function ProjectRow({
   onConnect,
   onAddCloud,
   onSettings,
-  onStart,
-  onMakeOrchestrator,
   showClosed,
   worktreePrsOnly,
   sessionsFetches,
@@ -6185,12 +6298,19 @@ function ProjectRow({
   onView,
   onPrs,
   note,
+  workers,
+  openWorker,
+  onWorker,
   dragClass,
 }: {
   // Set while a project is dragged in the sidebar: "dragging" on it, "drop-before" or "drop-after" where it will land.
   dragClass?: string;
   view: View | null;
   onView: (v: View) => void;
+  // The selected project's queue items being worked on, listed under its sub-agents.
+  workers?: Worker[];
+  openWorker?: number | null;
+  onWorker?: (id: number) => void;
   onPrs: (cwd: string, prs: PullRequest[]) => void;
   note: { message: string; error?: true } | null;
   project: Project;
@@ -6212,8 +6332,6 @@ function ProjectRow({
   onConnect: () => void;
   onAddCloud: () => void;
   onSettings: () => void;
-  onStart: () => Promise<string | null>;
-  onMakeOrchestrator: (s: Session) => Promise<string | null>;
   showClosed: boolean;
   worktreePrsOnly: boolean;
   sessionsFetches: number;
@@ -6227,18 +6345,6 @@ function ProjectRow({
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [startError, setStartError] = useState<string | null>(null);
-  const [starting, setStarting] = useState(false);
-  // The linked session whose "Make … the Orchestrator" confirmation is open.
-  const [making, setMaking] = useState<Session | null>(null);
-  // Linked sessions in tmux on this Mac, offered as the Orchestrator while the project's own is not running; a linked
-  // session the Orchestrator row shows still is, as that gives it the Orchestrator's name and rules.
-  const adoptedRow = rows.find((r) => r.adopted);
-  const makeable = adoptedRow?.session
-    ? [adoptedRow.session]
-    : rows.some((r) => r.orchestrator && r.tmux)
-    ? []
-    : rows.flatMap((r) => (!r.orchestrator && !r.old && !r.cloud && r.session?.tmuxPane && r.session.tmuxSession && !r.session.tmuxSession.startsWith("harness-cloud-") ? [r.session] : []));
   // The view whose session panel the user hid; any new view (a later click) shows it again.
   const [hidden, setHidden] = useState<View | null>(null);
   // A click on the open project's row hides its list; opening another project resets it.
@@ -6318,12 +6424,6 @@ function ProjectRow({
     setError(await onRemoveFolder(path));
   }
 
-  async function start() {
-    setStarting(true);
-    setStartError(await onStart());
-    setStarting(false);
-  }
-
   return (
     <li
       className={dragClass ? `row ${dragClass}` : "row"}
@@ -6369,16 +6469,15 @@ function ProjectRow({
               rows.some((r) => r.session) && <Orb state="connected" />
             )}
             {project.name}
-            {waiting.questions + waiting.prs > 0 ? (
+            {waiting.questions + waiting.prs > 0 && (
               <span className="waiting" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)}>
                 {waiting.questions + waiting.prs}
               </span>
-            ) : (
-              project.unread > 0 && (
-                <span className="waiting unread" role="img" aria-label={unreadLabel(project.unread)} title={unreadLabel(project.unread)}>
-                  {project.unread > 9 ? "9+" : project.unread}
-                </span>
-              )
+            )}
+            {project.queue > 0 && (
+              <span className="queue-count" role="img" aria-label={queueLabel(project.queue)} title={queueLabel(project.queue)}>
+                {project.queue}
+              </span>
             )}
             {productionQuality && (
               <span className="fable" role="img" aria-label="Production quality">
@@ -6472,31 +6571,6 @@ function ProjectRow({
             >
               Add Claude cloud session…
             </button>
-            {!rows.some((r) => r.orchestrator) && (
-              <button
-                role="menuitem"
-                tabIndex={-1}
-                onClick={async () => {
-                  setMenuOpen(false);
-                  setError(await onStart());
-                }}
-              >
-                {project.reconnect ? "Reconnect Orchestrator" : "Start Orchestrator"}
-              </button>
-            )}
-            {makeable.map((s) => (
-              <button
-                key={s.pid}
-                role="menuitem"
-                tabIndex={-1}
-                onClick={() => {
-                  setMenuOpen(false);
-                  setMaking(s);
-                }}
-              >
-                Make “{s.name ?? "Untitled session"}” the Orchestrator…
-              </button>
-            ))}
             <button
               role="menuitem"
               tabIndex={-1}
@@ -6563,14 +6637,37 @@ function ProjectRow({
         <ul className="sessions">
           {rows.map((r) => {
             const s = r.session;
-            const name = r.orchestrator
-              ? "Orchestrator"
-              : r.old
+            // The project's own row has no line of its own: its lists sit under the project's name, open while it is.
+            if (r.project)
+              return (
+                <li key={r.key}>
+                  <SessionPanel
+                    project={project.id}
+                    rowKey={r.key}
+                    folders={project.folders.map((f) => f.path)}
+                    onRemoveFolder={removeFolder}
+                    addedFiles={project.files}
+                    onAddFile={onAddFile}
+                    onRemoveFile={async (path) => setError(await onRemoveFile(path))}
+                    cwds={r.cwds}
+                    open={projectSelected}
+                    showClosed={showClosed}
+                    worktreePrsOnly={worktreePrsOnly}
+                    sessionsFetches={sessionsFetches}
+                    sessionsBusy={sessionsBusy}
+                    view={view}
+                    onView={onView}
+                    onPrs={onPrs}
+                    workers={workers}
+                    openWorker={openWorker}
+                    onWorker={onWorker}
+                  />
+                </li>
+              );
+            const name = r.old
                 ? s?.name ?? baseName(r.old.path)
                 : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
-            const errorFor = r.orchestrator ? startError : null;
-            // The Orchestrator's panel stays open while its project is; gated on that so closed projects do not poll.
-            const open = !!s && projectSelected && (r.orchestrator || (view?.session === r.key && hidden !== view));
+            const open = !!s && projectSelected && view?.session === r.key && hidden !== view;
             const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined;
             return (
               <li key={r.key}>
@@ -6581,49 +6678,31 @@ function ProjectRow({
                     fable={!!s?.fable}
                     waiting={s?.agents.some((a) => a.working && !a.closed)}
                     mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
-                    icon={r.orchestrator && <NoteIcon />}
-                    dot={s?.asking ? <Dot kind="asking" /> : r.orchestrator && project.unread_places.includes("orchestrator") && <Dot kind="unread" />}
+                    dot={s?.asking && <Dot kind="asking" />}
                     selected={selected}
-                    expanded={s && !r.orchestrator ? open : undefined}
+                    expanded={s ? open : undefined}
                     // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
                     onSelect={() => {
-                      if (open && selected && !r.orchestrator && !phoneLayout.matches) return setHidden(view);
+                      if (open && selected && !phoneLayout.matches) return setHidden(view);
                       onView({ session: r.key });
                       focusMessageBox();
                     }}
                   />
-                  {r.orchestrator && !r.tmux && (
-                    <button
-                      className="start"
-                      aria-label={project.reconnect ? "Reconnect the Orchestrator to its earlier conversation" : "Start the Orchestrator"}
-                      disabled={starting}
-                      onClick={start}
-                    >
-                      {project.reconnect ? "reconnect" : "start"}
-                    </button>
-                  )}
                 </div>
-                {errorFor && <p className="error">{errorFor}</p>}
                 {s && (
                   <SessionPanel
                     project={project.id}
                     session={s}
                     rowKey={r.key}
-                    folders={r.orchestrator ? project.folders.map((f) => f.path) : undefined}
-                    onRemoveFolder={removeFolder}
-                    addedFiles={project.files}
-                    onAddFile={onAddFile}
-                    onRemoveFile={async (path) => setError(await onRemoveFile(path))}
                     cwds={r.cwds}
                     open={open}
                     showClosed={showClosed}
                     worktreePrsOnly={worktreePrsOnly}
                     sessionsFetches={sessionsFetches}
-              sessionsBusy={sessionsBusy}
+                    sessionsBusy={sessionsBusy}
                     view={view}
                     onView={onView}
                     onPrs={onPrs}
-                    unreadPlaces={r.orchestrator ? project.unread_places : undefined}
                   />
                 )}
               </li>
@@ -6638,16 +6717,6 @@ function ProjectRow({
         </p>
       )}
       {note && <p className={note.error ? "error" : "muted"}>{note.message}</p>}
-      {making && (
-        <MakeOrchestratorDialog
-          name={making.name ?? "Untitled session"}
-          onConfirm={async () => setError(await onMakeOrchestrator(making))}
-          onClose={() => {
-            setMaking(null);
-            trigger.current?.focus();
-          }}
-        />
-      )}
     </li>
   );
 }
@@ -6724,8 +6793,6 @@ navigator.serviceWorker?.addEventListener("message", (e) => typeof e.data?.open 
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
-  // The project whose Research request is waiting for its sub-agent, and the names listed when it was sent; see sendAsk.
-  const researchWatch = useRef<{ project: string; known: Set<string>; until: number } | null>(null);
   // Each folder's open pull requests and working trees, as the sweep below last found them.
   const [swept, setSwept] = useState<Record<string, { prs: PullRequest[]; worktrees: Repo["worktrees"] }>>({});
   // The open project's 5 s poll replaces the sweep's older list, so the sidebar counts what the project shows.
@@ -6784,17 +6851,6 @@ export default function App() {
       clearTimeout(timer);
     };
   }, []);
-  // The project whose Bug or Feature dialog is open, saved so a reload opens it again.
-  const [ask, setAsk] = useState(() => {
-    const a = readAskOpen();
-    return a && { project: a.project, kind: a.kind };
-  });
-  const openAsk = (project: string, kind: Ask) => {
-    saveAskOpen({ project, kind });
-    // Opening the draft is where a text that came back from a closed Orchestrator is seen.
-    saveHeld(heldMessages.filter((h) => !(h.gone && h.project === project && h.kind === kind)));
-    setAsk({ project, kind });
-  };
   const [pairOpen, setPairOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
@@ -6830,6 +6886,10 @@ export default function App() {
   pageNow.current = page;
   const navNow = useRef(navOpen);
   navNow.current = navOpen;
+  // The phone's queue panel, from the right; a history entry like the drawer's, so Back closes it.
+  const [queueOpen, setQueueOpen] = useState(false);
+  const queueNow = useRef(queueOpen);
+  queueNow.current = queueOpen;
   const entry = useRef(0);
   const undoing = useRef(false);
   const samePage = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -6858,6 +6918,11 @@ export default function App() {
         return;
       }
       entry.current = s?.i ?? 0;
+      if (queueNow.current) {
+        queueNow.current = false;
+        setQueueOpen(false);
+        return;
+      }
       if (navNow.current) {
         // The drawer's entry is gone (Back, the backdrop, or a row chosen in it): a new page takes its place.
         navNow.current = false;
@@ -6890,6 +6955,98 @@ export default function App() {
   const closeNav = () => {
     if (navOpen) history.back();
   };
+  const openQueue = () => {
+    if (queueOpen) return;
+    history.pushState({ i: ++entry.current, page }, "");
+    setQueueOpen(true);
+  };
+  const closeQueue = () => {
+    if (queueOpen) history.back();
+  };
+  useEffect(() => {
+    if (queueOpen) document.getElementById("queue")?.focus();
+  }, [queueOpen]);
+
+  // The selected project's queue, loaded every 2 seconds, and the item whose brief the middle pane shows.
+  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [queueListError, setQueueListError] = useState<string | null>(null);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [queueReload, setQueueReload] = useState(0);
+  const [briefId, setBriefId] = useState<number | null>(null);
+  // A working item's Brief button shows its brief instead of its worker's page.
+  const [showBrief, setShowBrief] = useState(false);
+  // Working items of every project, for the Sub-agents panel.
+  const [workers, setWorkers] = useState<QueueItem[]>([]);
+  // The project higher in the list whose queue must empty before this one's starts, and its item count.
+  const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [newItemOpen, setNewItemOpen] = useState<"item" | "talk" | null>(null);
+  const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
+  const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
+  const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
+  useEffect(() => {
+    setBriefId(null);
+  }, [selectedId, view]);
+  useEffect(() => setQueueError(null), [selectedId]);
+  useEffect(() => {
+    if (!selectedId) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () =>
+      shown()
+        .then(() =>
+          Promise.all([
+            poll<QueueItem[]>("list_queue", { project: selectedId }),
+            poll<[string, number] | null>("queue_ahead", { project: selectedId }),
+            poll<QueueItem[]>("list_workers"),
+            poll<boolean>("queue_paused"),
+          ]),
+        )
+        .then(
+          ([q, a, w, p]) => !stopped && (setQueue(q), setQueueAhead(a), setWorkers(w), setQueuePaused(p), setQueueListError(null)),
+          (e) => !stopped && e !== UNREACHABLE && setQueueListError(`The queue could not be loaded: ${String(e)}`),
+        )
+        .then(() => void (!stopped && (timer = setTimeout(load, 2000))));
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [selectedId, queueReload]);
+  const queueHere = queue.filter((i) => i.project_id === selectedId);
+  const briefItem = queueHere.find((i) => i.id === briefId);
+  // The open worker, also when its project's queue is not loaded yet.
+  const openWorker = showBrief ? undefined : workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
+  // A Claude Code dialog in the open worker's pane, such as a choice of model, which its transcript never holds.
+  const workerPane = openWorker?.worker_pane;
+  const [workerAsked, setWorkerAsked] = useState<Asked | null>(null);
+  useEffect(() => {
+    setWorkerAsked(null);
+    if (!workerPane) return;
+    let stopped = false;
+    const load = () => invoke<Asked | null>("pane_dialog", { pane: workerPane }).then((a) => !stopped && setWorkerAsked(a), () => {});
+    load();
+    const timer = setInterval(load, 2000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [workerPane]);
+  const projectWorkers = workers.filter((w) => w.project_id === selectedId);
+  const workerRows: Worker[] = projectWorkers.map((w) => ({ ...w, label: itemTitle(w) }));
+  // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
+  const queueCall: QueueCall = async (cmd, args) => {
+    try {
+      await invoke(cmd, args);
+      setQueueError(null);
+      return true;
+    } catch (e) {
+      setQueueError(String(e));
+      return false;
+    } finally {
+      setQueueReload((n) => n + 1);
+    }
+  };
 
   // Capture phase on the window, so the shortcut works inside a terminal and never reaches xterm.
   useEffect(() => {
@@ -6913,8 +7070,7 @@ export default function App() {
   useEffect(() => {
     invoke<Settings>("get_settings").then((s) => {
       setRelevantPrsOnly(s.relevant_prs_only);
-      buttonsNow = s.personas.buttons;
-      setPersonas((personasNow = s.personas.personas));
+      setPersonas(s.personas.personas);
     }, () => {});
     // The per-project ids of the "Only Relevant PRs" menu switch this setting replaced.
     try {
@@ -6922,17 +7078,14 @@ export default function App() {
     } catch {}
   }, []);
 
-  // Both fail only when the phone loses the Mac: the last lists stay, so the Orchestrator's terminal stays on screen.
+  // Both fail only when the phone loses the Mac: the last lists stay, so the terminal on screen stays.
   const loadSessions = useCallback(
     () => {
       setSessionsFetches((n) => n + 1);
-      const asked = Date.now();
       return invoke<Session[]>("list_remote_sessions")
         .then((s) => {
           setSessions(s);
           noteCold(s);
-          sendMergeNotices(s, asked);
-          deliverHeld(s);
         }, () => {})
         .finally(() => setSessionsDone((n) => n + 1));
     },
@@ -6947,11 +7100,9 @@ export default function App() {
   // Only the latest call's answer is shown, so a poll that answers after a change cannot put back the list from before it.
   // The poll's (quiet) keeps the last list and shows no error when the Mac cannot be reached.
   const loads = useRef(0);
-  // The project id and place (the Orchestrator or a research agent) on screen, whose replies the Mac counts as seen.
-  const looking = useRef<[string, string] | null>(null);
   const load = useCallback((quiet = false) => {
     const n = ++loads.current;
-    return invoke<Project[]>("list_projects", { includeArchived: true, looking: looking.current }).then(
+    return invoke<Project[]>("list_projects", { includeArchived: true }).then(
       (p) => {
         if (n !== loads.current) return;
         setProjects(p);
@@ -6984,7 +7135,7 @@ export default function App() {
     ).then(() => load());
   }, [load]);
 
-  // Poll so the orb goes out when a linked session ends, and the Orchestrator's start button returns when its tmux session does.
+  // Poll so the orb goes out when a linked session ends.
   useEffect(() => {
     let busy = false;
     // Skipped while the last one still waits: for the page to be shown again, or for a slow answer.
@@ -7034,33 +7185,6 @@ export default function App() {
     setCreating(false);
   }
 
-  // Restarts a linked session as the project's Orchestrator, then shows it in the Orchestrator row.
-  async function makeOrchestrator(p: Project, s: Session): Promise<string | null> {
-    try {
-      await invoke("make_orchestrator", { id: p.id, sessionId: s.sessionId });
-      await Promise.all([load(), loadTmux(), loadSessions()]);
-      setSelectedId(p.id);
-      setView({ session: "orchestrator" });
-      return null;
-    } catch (e) {
-      return String(e);
-    }
-  }
-
-  // Starts the project's Orchestrator, then shows its terminal straight away, before Claude Code has
-  // written the session record that sessions are otherwise found by.
-  async function startOrchestrator(p: Project): Promise<string | null> {
-    try {
-      await invoke<string>("start_orchestrator", { id: p.id });
-      await Promise.all([load(), loadTmux()]);
-      setSelectedId(p.id);
-      setView({ session: "orchestrator" });
-      return null;
-    } catch (e) {
-      return String(e);
-    }
-  }
-
   async function startCloud(p: Project, path: string, text: string): Promise<string | null> {
     try {
       const started = await invoke<{ name: string; teleport: boolean }>("start_cloud", { id: p.id, path, text });
@@ -7098,7 +7222,7 @@ export default function App() {
         if (!dir) {
           setCloudNote({ id: p.id, message: `Cloning ${repo} to open the cloud session in it…` });
           dir = await invoke<string>("clone_repo", { id: p.id, repo });
-          const err = await addPath(p, dir, false);
+          const err = await addPath(p, dir);
           if (err) throw err;
         }
         if (viewNow.current?.session !== key) return setCloudNote(null);
@@ -7134,37 +7258,21 @@ export default function App() {
     }
   }
 
-  // Adds the folder to the project and tells its running Orchestrator, or starts the Orchestrator (unless `start` is
-  // false), which then gets the folder with the others; a folder already there is left alone.
-  // `/add-dir` is not typed: it asks whether to remember the folder, and typing could answer that.
-  async function addPath(p: Project, path: string, start = true): Promise<string | null> {
-    const added = await invoke<boolean>("add_folder", { id: p.id, path });
+  // Adds the folder to the project; a folder already there is left alone. Workers started from then on get it.
+  async function addPath(p: Project, path: string): Promise<string | null> {
+    await invoke<boolean>("add_folder", { id: p.id, path });
     await load();
-    if (!added) return null;
-    const o = orchestrator(p);
-    if (!o.tmux) return start ? await startOrchestrator(p) : null;
-    queueTextNotice(
-      o.session,
-      `The user added the folder ${path} to this project. It becomes one of your working directories the next time the Orchestrator is started; until then, use its full path.`,
-    );
     return null;
   }
 
-  // Takes the folder off the project only; nothing on disk changes. A running Orchestrator keeps it as a
-  // working directory until restarted, so it is told; an Orchestrator started in it by an older version keeps running.
+  // Takes the folder off the project only; nothing on disk changes, and running workers keep it.
   async function removePath(p: Project, path: string): Promise<string | null> {
     try {
       const removed = await invoke<boolean>("remove_folder", { id: p.id, path });
       await load();
       if (!removed) return null;
-      // A pull request or file of the folder open from the Orchestrator's panel would stay on screen.
-      setView((v) => (v?.session === "orchestrator" && v.cwd === path ? { session: v.session } : v));
-      const o = orchestrator(p);
-      if (o.tmux)
-        queueTextNotice(
-          o.session,
-          `The user removed the folder ${path} from this project. It stays on disk, and stays one of your working directories until the Orchestrator is restarted; do not start new work in it.`,
-        );
+      // A pull request or file of the folder open from the project's panel would stay on screen.
+      setView((v) => (v?.session === "project" && v.cwd === path ? null : v));
       return null;
     } catch (e) {
       return String(e);
@@ -7236,10 +7344,9 @@ export default function App() {
   // The setup-finished message stays until a project is picked or created.
   useEffect(() => setSetup((s) => (s?.done ? null : s)), [selectedId]);
   const dialogProject = active.find((p) => p.id === dialog?.id);
-  // The Orchestrator first, then the other Orchestrators an older version started per folder while they run,
-  // then running cloud sessions, then hand-linked running sessions. A row whose tmux session is
-  // running matches the Claude session in it; an Orchestrator that is not matches a session in the
-  // project's first folder. A session matched to a row is not listed again.
+  // The project's own row first, then the sessions an older version started per folder while they run, then running
+  // cloud sessions, then hand-linked running sessions. A row's tmux session matches the Claude session in it. A
+  // session matched to a row is not listed again.
   function projectRows(p: Project): Row[] {
     const claimed = new Set<Session>();
     const claim = (match: (s: Session) => boolean) => {
@@ -7248,39 +7355,17 @@ export default function App() {
       return session;
     };
     const live = (t: string | null) => (t && tmuxSessions.includes(t) ? t : null);
-    // An old session's name may since have been taken by an Orchestrator of this version.
     const old = p.folders.flatMap((f): Row[] => {
       const alive = live(f.tmux_session);
-      if (!alive || projects.some((q) => q.tmux_session === alive)) return [];
-      return [{ key: `old:${alive}`, old: f, session: claim((s) => s.tmuxSession === alive), tmux: alive, cwds: [f.path] }];
+      return alive ? [{ key: `old:${alive}`, old: f, session: claim((s) => s.tmuxSession === alive), tmux: alive, cwds: [f.path] }] : [];
     });
-    // Before the Orchestrator, whose fallback match by folder could otherwise take a cloud session.
     const cloud = p.cloud_sessions
       .filter((c) => live(c.tmux_session))
       .map((c): Row => {
         const session = claim((s) => s.tmuxSession === c.tmux_session);
         return { key: `cloud:${c.tmux_session}`, cloud: c, session, tmux: c.tmux_session, cwds: session ? [session.cwd] : [] };
       });
-    // With none of its own running, the first old one is the project's Orchestrator, so no second one is started beside it.
-    const adopted = live(p.tmux_session) ? undefined : old.shift();
-    // With neither running, the first linked session in tmux on this Mac, outside Harness's own tmux sessions, as
-    // `running_orchestrator` in main.rs finds it.
-    const linkedOrch = live(p.tmux_session) || adopted
-      ? undefined
-      : p.session_ids
-          .map((id) => sessions.find((s) => s.bridgeSessionId === id))
-          .find((s) => s?.tmuxPane && live(s.tmuxSession) && !s.tmuxSession!.startsWith("harness-") && !projects.some((q) => q.id !== p.id && q.tmux_session === s.tmuxSession));
-    if (linkedOrch) claimed.add(linkedOrch);
-    const alive = live(p.tmux_session) ?? adopted?.tmux ?? linkedOrch?.tmuxSession ?? null;
-    // In a tmux session the user started, the Orchestrator is the session named `-orchestrator` by its restart.
-    const session = adopted
-      ? adopted.session
-      : linkedOrch ??
-        (alive
-          ? claim((s) => s.tmuxSession === alive && !!s.name?.endsWith("-orchestrator")) ?? claim((s) => s.tmuxSession === alive)
-          : claim((s) => s.cwd === p.folders[0]?.path));
-    const cwds = p.folders.length ? p.folders.map((f) => f.path) : session ? [session.cwd] : [];
-    const own: Row = { key: "orchestrator", orchestrator: true, adopted: !!linkedOrch, session, tmux: alive ?? session?.tmuxSession ?? null, cwds };
+    const own: Row = { key: "project", project: true, tmux: null, cwds: p.folders.map((f) => f.path) };
     const linked = sessions
       .flatMap((s): Row[] =>
         !claimed.has(s) && s.bridgeSessionId && p.session_ids.includes(s.bridgeSessionId)
@@ -7289,8 +7374,6 @@ export default function App() {
       );
     return [own, ...old, ...cloud, ...linked];
   }
-  // Always the first row.
-  const orchestrator = (p: Project) => projectRows(p)[0];
   const waiting = (p: Project) => {
     const sessions = projectRows(p).flatMap((r) => (r.session ? [r.session] : []));
     const agents = sessions.flatMap((s) => s.agents);
@@ -7300,15 +7383,9 @@ export default function App() {
       const trees = worktreesOf[c] ?? swept[c]?.worktrees ?? [];
       // As SessionPanel's `relevant`, less "commented on", which the sweep does not fetch.
       const involved = (pr: PullRequest) => pr.involved !== false || trees.some((w) => w.branch === pr.headRefName);
-      return list.filter((pr) => involved(pr) && readyToMerge(pr, agents, c, trees));
+      return list.filter((pr) => involved(pr) && readyToMerge(pr, agents, workers.filter((w) => w.project_id === p.id), c, trees));
     });
     return { questions: sessions.filter((s) => s.asking).length + agents.filter((a) => a.asking && !a.closed).length, prs: prs.length };
-  };
-  // The rows the sidebar lists: an Orchestrator that is not running is left out beside a running
-  // cloud session, and is started from the project's menu instead.
-  const shownRows = (p: Project) => {
-    const [own, ...rest] = projectRows(p);
-    return !own.tmux && !own.session && rest.some((r) => r.cloud) ? rest : [own, ...rest];
   };
   // Every sidebar project's folders, checked one after another every 5 minutes, from when the
   // projects have loaded, for open pull requests (a Dependabot one, and those ready to merge); kept in memory.
@@ -7337,7 +7414,7 @@ export default function App() {
       clearTimeout(timer);
     };
   }, [projectsLoaded]);
-  // A tapped notification's target, once the projects have loaded: its project's Orchestrator, or the pull request
+  // A tapped notification's target, once the projects have loaded: its project's queue, or the pull request
   // in the project's checkout of its repository; only the project when that is not found, nothing when the project is not.
   const [target, setTarget] = useState(readTarget);
   useEffect(() => {
@@ -7359,7 +7436,7 @@ export default function App() {
             ? await invoke<string | null>("checkout_folder", { paths: p.folders.map((f) => f.path), repo }).catch(() => null)
             : null;
         setSelectedId(p.id);
-        setView(cwd ? { session: "orchestrator", pr, cwd } : { session: "orchestrator" });
+        setView(cwd ? { session: "project", pr, cwd } : null);
         setAssistantShown(false);
         if (navNow.current) history.back();
       }
@@ -7384,11 +7461,7 @@ export default function App() {
     }
     invoke("open_url", { url }).catch(() => {});
   }
-  const askProject = active.find((p) => p.id === ask?.project);
-  const orchestratorPane = (p: Project) => orchestrator(p).session?.tmuxPane ?? null;
-  // The phone's AskMenu shows on the selected project's running Orchestrator only; the desktop's AskControls on every view.
-  const askHere = !!selected && !!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected);
-  // Ignores a second click until the first is saved, so both cannot send the same value and cancel each other's notices.
+  // Ignores a second click until the first is saved, so both cannot send the same value.
   const qualitySaving = useRef(new Set<string>());
   async function toggleQuality(p: Project) {
     if (qualitySaving.current.has(p.id)) return;
@@ -7396,61 +7469,24 @@ export default function App() {
     const production = !p.production;
     const err = await mutate("set_project_production", { id: p.id, production });
     qualitySaving.current.delete(p.id);
+    // shortcut: workers already running keep the rules they started with; tell them if a mid-task switch matters.
     if (err) return setLoadError(err);
-    flipQualityNotices(
-      projectRows(p).flatMap((r) => (r.session?.tmuxPane ? [{ cwd: r.session.cwd, pane: r.session.tmuxPane }] : [])),
-      production,
-    );
   }
-  // Typed at once while the Orchestrator is idle or working (Claude Code queues it); held while it shows a prompt.
-  async function sendAsk(p: Project, kind: Ask, text: string, images: string[]) {
-    const pane = orchestratorPane(p);
-    if (!pane) throw "The Orchestrator of this project is not running in tmux.";
-    if (!(await confirmCold(pane))) throw "you chose Cancel.";
-    // Behind a message already waiting for the same Orchestrator, so the two arrive in order.
-    if (heldMessages.some((h) => h.pane === pane && !h.gone) || (await invoke<boolean>("pane_prompting", { pane })))
-      saveHeld([...heldMessages, { project: p.id, kind, pane, text, images, at: Date.now() }]);
-    else await invoke("send_to_pane", { pane, text: askText(kind, text, images) });
-    saveDraft(p.id, kind, "");
-    if (kind === "research") researchWatch.current = { project: p.id, known: new Set(orchestrator(p).session?.agents.map((a) => a.name)), until: Date.now() + RESEARCH_WAIT };
+  // Starts a conversation agent in its own tmux session, outside the queue, and opens its page.
+  async function startConversation(p: Project, text: string, images: string[]) {
+    try {
+      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
+      setQueueError(null);
+      setWorkers((w) => [...w, item]);
+      setBriefId(item.id);
+      setShowBrief(false);
+      return true;
+    } catch (e) {
+      setQueueError(String(e));
+      return false;
+    }
   }
-  // After a Research request, open the first `research-…` sub-agent of that project's Orchestrator that was not
-  // listed at submit, once. Waits while a dialog or menu is open or a field outside a terminal has the focus;
-  // stops if another project is selected. A held request keeps the watch going until it is sent.
-  // shortcut: the watch lives in memory, so a reload drops it; the agent's row is still there to click.
-  useEffect(() => {
-    const w = researchWatch.current;
-    if (!w) return;
-    if (heldMessages.some((h) => h.project === w.project && h.kind === "research" && !h.gone)) w.until = Date.now() + RESEARCH_WAIT;
-    const p = projects.find((p) => p.id === w.project);
-    if (!p || selectedId !== w.project || Date.now() > w.until) return void (researchWatch.current = null);
-    const agent = orchestrator(p).session?.agents.find((a) => a.name.startsWith("research-") && !w.known.has(a.name));
-    const focus = document.activeElement;
-    const busy = document.querySelector('dialog[open], [role="menu"]') || (focus?.matches("input, textarea, select, [contenteditable]") && !focus.closest(".term"));
-    if (!agent || busy) return;
-    researchWatch.current = null;
-    setView({ session: orchestrator(p).key, agent: agent.name });
-  }, [sessions]);
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
-  // While the selected project's Orchestrator terminal is shown, the Mac checks every 3 s whether its newest reply is on
-  // the screen. Never for a project not shown: Claude Code draws its newest reply in its pane whether or not anyone looks.
-  const onScreen =
-    selected && !setup && viewRow?.tmux && viewRow.key === orchestrator(selected).key && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined
-      ? selected.id
-      : null;
-  looking.current = onScreen
-    ? [onScreen, "orchestrator"]
-    : selected && viewAgent?.name.startsWith("research-") && view?.session === orchestrator(selected).key
-      ? [selected.id, viewAgent.name]
-      : null;
-  useEffect(() => {
-    if (!onScreen) return;
-    const check = () => document.visibilityState === "visible" && invoke("orchestrator_on_screen", { id: onScreen }).catch(() => {});
-    check();
-    const timer = setInterval(check, 3000);
-    return () => clearInterval(timer);
-  }, [onScreen]);
-
   // The project menu's Add items, shared with the buttons shown for an empty project.
   function adds(p: Project) {
     return {
@@ -7479,8 +7515,25 @@ export default function App() {
   }
 
   function paneContent() {
-    // Nothing in it: no folder, and no session running but perhaps the Orchestrator's row.
-    if (selected && !selected.folders.length && projectRows(selected).every((r) => r.orchestrator && !r.tmux)) {
+    // A working item shows its worker's page instead of its brief; an open brief switches when the worker starts.
+    if (openWorker?.worker_session_id)
+      return (
+        <LogView
+          key={`worker-${openWorker.id}`}
+          sessionId={openWorker.worker_session_id}
+          transcript={openWorker.worker_session_id}
+          agent={{ name: itemTitle(openWorker), working: true, pane: openWorker.worker_pane, persona: openWorker.persona, asked: workerAsked }}
+          conversation={openWorker.state === "talking"}
+        />
+      );
+    if (briefId !== null)
+      return briefItem ? (
+        <BriefView key={briefItem.id} item={briefItem} items={queueHere} error={queueError} call={queueCall} onDelete={() => (setQueueError(null), setDeleteItem(briefItem))} />
+      ) : (
+        <p className="muted">This item is no longer in the queue.</p>
+      );
+    // Nothing in it: no folder and no session running.
+    if (selected && !selected.folders.length && projectRows(selected).every((r) => r.project)) {
       const a = adds(selected);
       const id = selected.id;
       return (
@@ -7514,19 +7567,19 @@ export default function App() {
           cwd={view.cwd ?? viewSession?.cwd ?? viewRow.cwds[0] ?? ""}
           path={view.file}
           name={view.label ?? view.file}
-          pane={viewSession?.tmuxPane ?? null}
+          project={selected!.id}
           onSent={showTerminal}
         />
       );
     if (view?.artifact !== undefined) return <ArtifactView url={view.artifact} />;
     if (view?.pr !== undefined)
-      return viewSession && view.cwd ? (
+      return view.cwd ? (
         <DiffView
           key={`${view.cwd}#${view.pr}`}
           cwd={view.cwd}
           number={view.pr}
-          to={{ cwd: viewSession.cwd, pane: viewSession.tmuxPane }}
-          agents={viewSession.agents}
+          workers={projectWorkers}
+          agents={viewSession?.agents ?? []}
           multi={viewRow.cwds.length > 1}
           onMerged={showTerminal}
           onSent={showTerminal}
@@ -7546,7 +7599,7 @@ export default function App() {
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
     if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
-      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} projectId={selected?.id} />;
+      return <LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} />;
     return (
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}
@@ -7555,7 +7608,7 @@ export default function App() {
   }
 
   return (
-    <div className={navOpen ? "app nav-open" : "app"}>
+    <div className={["app", navOpen && "nav-open", queueOpen && "queue-open"].filter(Boolean).join(" ")}>
       <aside
         id="nav"
         className={setupLocked ? "sidebar setup-locked" : "sidebar"}
@@ -7628,21 +7681,27 @@ export default function App() {
               dragClass={dragClass(i)}
               project={p}
               selected={p.id === (navProject ?? selectedId)}
-              rows={shownRows(p)}
+              rows={projectRows(p)}
               dependabot={projectRows(p).some((r) => r.cwds.some((c) => !!swept[c]?.prs.some(isDependabot) || !!prCache.get(c)?.some(isDependabot)))}
               waiting={waiting(p)}
               onSelect={() => {
                 // On the phone a tap only opens the project in the drawer; choosing one of its rows selects it.
                 if (navOpen) return setNavProject(p.id);
                 if (p.id === selectedId) return;
-                const first = shownRows(p)[0];
+                // A project opens on its queue.
                 setSelectedId(p.id);
-                setView(first ? { session: first.key } : null);
-                focusMessageBox();
+                setView(null);
               }}
               view={p.id === selectedId ? view : null}
               onPrs={onPrs}
               note={cloudNote?.id === p.id ? cloudNote : null}
+              workers={p.id === selectedId ? workerRows : undefined}
+              openWorker={briefId}
+              onWorker={(id) => {
+                setBriefId(id);
+                setShowBrief(false);
+                closeNav();
+              }}
               onView={(v) => {
                 setSelectedId(p.id);
                 setView(v);
@@ -7667,8 +7726,6 @@ export default function App() {
                 }
               }}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
-              onStart={() => startOrchestrator(p)}
-              onMakeOrchestrator={(s) => makeOrchestrator(p, s)}
               showClosed={showClosed.includes(p.id)}
               worktreePrsOnly={relevantPrsOnly}
               sessionsFetches={sessionsFetches}
@@ -7732,8 +7789,7 @@ export default function App() {
         {settingsOpen && (
           <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={(s) => {
               setRelevantPrsOnly(s.relevant_prs_only);
-              buttonsNow = s.personas.buttons;
-      setPersonas((personasNow = s.personas.personas));
+              setPersonas(s.personas.personas);
             }} />
         )}
         <AccountUsageRows />
@@ -7759,18 +7815,23 @@ export default function App() {
                 ·{" "}
                 {view.label ??
                   view.agent ??
-                  (view.pr !== undefined ? `Pull request #${view.pr}` : viewRow.orchestrator ? "Orchestrator" : viewSession?.name ?? "Session")}
+                  (view.pr !== undefined ? `Pull request #${view.pr}` : viewSession?.name ?? "Session")}
               </span>
             )}
           </h1>
-          {selected && askHere && !setupLocked && (
+          {selected && !setupLocked && (
             <AskMenu
-              project={selected.id}
-              onOpen={(k) => openAsk(selected.id, k)}
+              onTalk={openTalk}
               production={selected.production}
               onToggleProduction={() => toggleQuality(selected)}
-              kinds={askKindsShown(personas)}
+              onNewItem={openNewItem}
             />
+          )}
+          {selected && !setupLocked && (
+            <button className="queue-open-button" aria-label="Queue" aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
+              <QueueIcon />
+              {selected.queue > 0 && <span className="queue-count">{selected.queue}</span>}
+            </button>
           )}
         </div>
         {dialog?.kind === "connect" && dialogProject && (
@@ -7778,14 +7839,7 @@ export default function App() {
             sessions={sessions.filter((s): s is Session & { bridgeSessionId: string } => !!s.bridgeSessionId)}
             linked={dialogProject.session_ids}
             onToggle={(sessionId, connected) =>
-              mutate("set_project_session", { id: dialogProject.id, sessionId, connected }, () => {
-                const s = sessions.find((s) => s.bridgeSessionId === sessionId);
-                if (connected && s)
-                  queueTextNotice(
-                    orchestrator(dialogProject).session,
-                    `The user linked the session "${s.name ?? "Untitled session"}" in ${s.cwd} to this project.`,
-                  );
-              })
+              mutate("set_project_session", { id: dialogProject.id, sessionId, connected })
             }
             onClose={closeDialog}
           />
@@ -7793,19 +7847,6 @@ export default function App() {
         <ColdDialog />
         <SecretDialog />
         {isRemote && <PhoneWelcome />}
-        {ask && askProject && !setupLocked && (
-          <AskDialog
-            key={`${ask.project}:${ask.kind}`}
-            project={ask.project}
-            name={askProject.name}
-            kind={ask.kind}
-            onSend={(text, images) => sendAsk(askProject, ask.kind, text, images)}
-            onClose={() => {
-              saveAskOpen(null);
-              setAsk(null);
-            }}
-          />
-        )}
         {dialog?.kind === "repo" && dialogProject && (
           <RepoDialog onAdd={(repo) => addRepo(dialogProject, repo)} onClose={closeDialog} />
         )}
@@ -7862,10 +7903,6 @@ export default function App() {
         {dialog?.kind === "settings" && dialogProject && (
           <ProjectSettingsDialog
             project={dialogProject}
-            orchestrators={dialogProject.folders.flatMap((f) => {
-              const pane = orchestrator(dialogProject).session?.tmuxPane;
-              return pane ? [{ path: f.path, pane }] : [];
-            })}
             onAccount={async (account) => {
               await invoke("set_project_account", { id: dialogProject.id, account });
               await Promise.all([load(), loadTmux()]);
@@ -7875,12 +7912,11 @@ export default function App() {
         )}
         {selected && !setupLocked && (
           <AskControls
-            project={selected.id}
             name={selected.name}
-            onOpen={(k) => openAsk(selected.id, k)}
+            onTalk={openTalk}
             production={selected.production}
             onToggleProduction={() => toggleQuality(selected)}
-            kinds={askKindsShown(personas)}
+            onNewItem={openNewItem}
           />
         )}
         {setup && !setup.done ? (
@@ -7899,15 +7935,60 @@ export default function App() {
           </div>
         )}
         {/* Inert under the phone's open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
-        <div className="panes" inert={navOpen && phoneLayout.matches}>
+        <div className="panes" inert={(navOpen || queueOpen) && phoneLayout.matches}>
           {assistant && (
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
           {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={!setup && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />
+            <SessionTerminal key={t} tmuxSession={t} shown={!setup && briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined} onLink={openTerminalLink} />
           ))}
         </div>
       </main>
+      {selected && !setup && (
+        <>
+          {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
+          <QueueColumn
+            name={selected.name}
+            items={queueHere}
+            error={queueError ?? queueListError}
+            personas={personas}
+            phone={phoneLayout.matches}
+            open={briefId}
+            ahead={queueAhead}
+            paused={queuePaused}
+            call={queueCall}
+            onOpen={(id, brief = false) => {
+              setBriefId(id);
+              setShowBrief(brief);
+              closeQueue();
+            }}
+            onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
+            onPr={(pr, cwd) => (setView({ session: "project", pr, cwd }), closeQueue())}
+          />
+        </>
+      )}
+      {selected && newItemOpen && (
+        <NewItemDialog
+          key={newItemOpen}
+          name={selected.name}
+          talk={newItemOpen === "talk"}
+          error={queueError}
+          onAdd={(text, images) => (newItemOpen === "talk" ? startConversation(selected, text, images) : queueCall("add_queue_item", { project: selected.id, text, images }))}
+          onClose={() => setNewItemOpen(null)}
+        />
+      )}
+      {deleteItem && (
+        <DeleteItemDialog
+          item={deleteItem}
+          error={queueError}
+          onDelete={async () => {
+            const ok = await queueCall("delete_queue_item", { id: deleteItem.id });
+            if (ok && briefId === deleteItem.id) setBriefId(null);
+            return ok;
+          }}
+          onClose={() => setDeleteItem(null)}
+        />
+      )}
     </div>
   );
 }

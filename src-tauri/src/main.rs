@@ -9,13 +9,13 @@ mod git;
 mod notify;
 mod personas;
 mod push;
+mod queue;
 mod remote;
 mod secrets;
 mod sessions;
 mod setup;
 mod shell_path;
 mod terminal;
-mod teammate;
 mod tmux;
 mod tools;
 mod update;
@@ -41,27 +41,10 @@ fn home(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().home_dir().map_err(|e| e.to_string())
 }
 
-/// Off the main thread: it asks tmux, and reads the start of Claude Code's records, for each project.
-/// `looking`: the project id and the place (`orchestrator` or a research agent's name) the page is showing, whose
-/// replies are seen as they arrive.
 #[tauri::command]
-async fn list_projects(app: AppHandle, include_archived: bool, looking: Option<(String, String)>) -> Result<Vec<Project>, String> {
+async fn list_projects(app: AppHandle, include_archived: bool) -> Result<Vec<Project>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, include_archived))?;
-        let home = home(&app)?;
-        let running: Vec<Option<String>> =
-            projects.iter().map(|p| (!p.archived).then(|| running_orchestrator(&projects, p)).flatten()).collect();
-        let reconnect: Vec<bool> =
-            projects.iter().zip(&running).map(|(p, r)| !p.archived && r.is_none() && earlier_orchestrator(&home, p).is_some()).collect();
-        let records = sessions::list(&home.join(".claude"));
-        let counts: Vec<Vec<String>> = with_db(&app.state::<Db>(), |c| {
-            Ok(projects
-                .iter()
-                .zip(&running)
-                .map(|(p, r)| r.as_ref().and_then(|t| orchestrator_record(&records, p, t)).map_or(Vec::new(), |s| unread(c, &p.id, s, looking.as_ref().filter(|l| l.0 == p.id).map(|l| l.1.as_str()))))
-                .collect())
-        })?;
-        projects.iter_mut().zip(reconnect.into_iter().zip(counts)).for_each(|(p, (r, u))| (p.reconnect, p.unread, p.unread_places) = (r, u.len(), u));
         let shares = usage::SHARES.lock().map_err(|e| e.to_string())?;
         for p in &mut projects {
             p.usage = shares.iter().find(|s| s.0 == p.id && s.1.iter().any(|&u| u > 0.0)).map(|s| s.1);
@@ -70,72 +53,6 @@ async fn list_projects(app: AppHandle, include_archived: bool, looking: Option<(
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-/// The places (`orchestrator` or a research agent's name) that hold a reply newer than the `seen:<project>:…` time saved for it: the Orchestrator `s` and each
-/// of its live research agents are listed once, however many such replies they hold. An Orchestrator with no saved time starts from its newest reply, so
-/// replies from before this count existed are not counted. The place `looking` is on screen: its replies are seen.
-/// A place still working is not counted: a turn can end while a background job runs, which wakes it again. An unanswered
-/// AskUserQuestion counts from its own time, working or not, as its turn ends on the tool call.
-fn unread(c: &Connection, project: &str, s: &sessions::Session, looking: Option<&str>) -> Vec<String> {
-    let after = |place: &str, times: &[String], asked: Option<&str>, start: bool, working: bool| {
-        let key = format!("seen:{project}:{place}");
-        // Claude Code writes every timestamp in one ISO 8601 UTC form, so text order is time order.
-        let newest = times.first().map(String::as_str).max(asked);
-        if looking == Some(place) {
-            let _ = newest.map(|t| see(c, &key, t));
-            return false;
-        }
-        if working && asked.is_none() {
-            return false;
-        }
-        let Some(seen) = db::get_setting(c, &key).ok().flatten() else {
-            // "0" sorts before any timestamp, so every later reply counts.
-            let _ = db::set_setting(c, &key, newest.filter(|_| start).unwrap_or("0"));
-            return !start && newest.is_some();
-        };
-        newest.is_some_and(|t| *t > *seen)
-    };
-    let asked = s.asked.as_ref().map(|q| q.time.as_str());
-    let orchestrator = after("orchestrator", &s.replies.times, asked, true, s.working).then_some("orchestrator");
-    let research = s.research_replies().filter(|(name, times, working, asked)| after(name, times, *asked, false, *working)).map(|r| r.0);
-    orchestrator.into_iter().chain(research).map(String::from).collect()
-}
-
-/// Saves `time` as `key`'s seen time unless a later one is saved.
-fn see(c: &Connection, key: &str, time: &str) -> Result<(), String> {
-    if db::get_setting(c, key)?.is_some_and(|seen| *seen >= *time) {
-        return Ok(());
-    }
-    db::set_setting(c, key, time)
-}
-
-/// The page shows project `id`'s Orchestrator terminal: if its newest reply is on the pane's screen, it is seen.
-/// Off the main thread, as it asks tmux.
-#[tauri::command]
-async fn orchestrator_on_screen(app: AppHandle, id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, true))?;
-        let project = projects.iter().find(|p| p.id == id).ok_or("No such project.")?;
-        let Some(session) = running_orchestrator(&projects, project) else { return Ok(()) };
-        let records = sessions::list(&home(&app)?.join(".claude"));
-        let Some(s) = orchestrator_record(&records, project, &session) else { return Ok(()) };
-        let (Some(pane), Some(time), Some(last)) = (&s.tmux_pane, s.replies.times.first(), &s.replies.last_lines) else {
-            return Ok(());
-        };
-        if sessions::shows(&tmux::screen_lines(pane)?.join("\n"), last) {
-            with_db(&app.state::<Db>(), |c| see(c, &format!("seen:{id}:orchestrator"), time))?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Project `id`'s research agent `name` has been read, scrolled to the bottom, up to `time`.
-#[tauri::command]
-fn research_seen(db: State<Db>, id: String, name: String, time: String) -> Result<(), String> {
-    with_db(&db, |c| see(c, &format!("seen:{id}:{name}"), &time))
 }
 
 #[tauri::command]
@@ -159,17 +76,14 @@ fn reorder_projects(db: State<Db>, ids: Vec<String>) -> Result<(), String> {
     with_db(&db, |c| db::reorder_projects(c, &ids))
 }
 
-/// Archives the project, then ends the tmux sessions Harness started for it: its Orchestrator (with the sub-agents in
-/// its panes), any an older version started per folder, and its cloud sessions. A terminal attached to one exits with it.
-/// Archived first so a failure ends nothing; ending a session cannot fail.
+/// Archives the project, then closes its queue workers' and conversations' panes and ends its cloud sessions. A
+/// terminal attached to one exits with it. Archived first so a failure ends nothing; closing a pane cannot fail.
 #[tauri::command]
 fn archive_project(db: State<Db>, id: String) -> Result<Project, String> {
-    let projects = with_db(&db, |c| db::list_projects(c, true))?;
     let project = with_db(&db, |c| db::archive_project(c, &id))?;
-    // Skip a name another project's Orchestrator has since taken, as `running_orchestrator` does.
-    let others = |t: &String| projects.iter().any(|q| q.id != id && q.tmux_session.as_ref() == Some(t));
-    let owned = project.tmux_session.iter().chain(project.folders.iter().filter_map(|f| f.tmux_session.as_ref()));
-    owned.filter(|t| !others(t)).chain(project.cloud_sessions.iter().filter_map(|f| f.tmux_session.as_ref())).for_each(|t| tmux::kill(t));
+    let items = with_db(&db, db::all_queue_items)?;
+    items.iter().filter(|i| i.project_id == id).filter_map(|i| i.worker_pane.as_deref()).for_each(|p| drop(tmux::kill_pane(p)));
+    project.cloud_sessions.iter().filter_map(|f| f.tmux_session.as_ref()).for_each(|t| tmux::kill(t));
     Ok(project)
 }
 
@@ -178,18 +92,11 @@ fn unarchive_project(db: State<Db>, id: String) -> Result<Project, String> {
     with_db(&db, |c| db::unarchive_project(c, &id))
 }
 
-/// Forgets the project. Its folders, its folder under ~/harness-harness/projects and its tmux
-/// sessions are left as they are; only its rules file goes, since nothing else reads it.
+/// Forgets the project. Its folders, its folder under ~/harness-harness/projects and its tmux sessions are left as
+/// they are.
 #[tauri::command]
-fn delete_project(app: AppHandle, db: State<Db>, id: String) -> Result<(), String> {
-    // The id names the rules file, so only a real id may.
-    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
-    with_db(&db, |c| db::delete_project(c, &id))?;
-    // Best effort: the project is gone either way, and a leftover file is never read again.
-    if let Ok(dir) = data_dir(&app) {
-        let _ = std::fs::remove_file(dir.join(format!("rules-{id}.md")));
-    }
-    Ok(())
+fn delete_project(db: State<Db>, id: String) -> Result<(), String> {
+    with_db(&db, |c| db::delete_project(c, &id))
 }
 
 #[tauri::command]
@@ -311,7 +218,7 @@ async fn folder_options(app: AppHandle, db: State<'_, Db>) -> Result<FolderOptio
 }
 
 /// The personas as JSON for Claude Code's `--agents`, in the app's data folder; written at app start and on each
-/// Settings save, and read by each Orchestrator start.
+/// Settings save, and read by each queue worker's and conversation's start.
 const AGENTS_FILE: &str = "agents.json";
 
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -326,15 +233,21 @@ struct Settings {
     relevant_prs_only: bool,
     folders_location: String,
     notify_mac: bool,
+    /// How many queue workers run at the same time (queue.rs).
+    agents_at_once: usize,
+    /// The `--permission-mode` workers and conversations start with (one of PERMISSION_MODES), or empty for none.
+    permission_mode: String,
     /// The app-wide Automatic switch (`db::AUTOMATIC`), saved by `set_automatic`, not `save_settings`.
     automatic: bool,
     default_rules: &'static str,
     production_rules: &'static str,
     personas: personas::Store,
     default_personas: Vec<personas::Persona>,
-    default_buttons: Vec<personas::Button>,
-    default_persona_guide: &'static str,
 }
+
+/// The setting key of Settings' permission mode, and the modes `claude --permission-mode` accepts.
+const PERMISSION_MODE: &str = "permission_mode";
+const PERMISSION_MODES: &[&str] = &["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
 
 fn read_settings(c: &Connection) -> Result<Settings, String> {
     Ok(Settings {
@@ -346,14 +259,15 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         folders_location: folders_location(c)?,
         // Never saved: on.
         notify_mac: db::get_setting(c, notify::MAC)?.as_deref() != Some("false"),
+        agents_at_once: queue::agents_at_once(c)?,
+        // Never saved: empty, Claude Code's default.
+        permission_mode: db::get_setting(c, PERMISSION_MODE)?.unwrap_or_default(),
         // Never saved: on.
         automatic: db::get_setting(c, db::AUTOMATIC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
         production_rules: tmux::PRODUCTION_RULES,
         personas: personas::load(c)?,
         default_personas: personas::defaults(),
-        default_buttons: personas::default_buttons(),
-        default_persona_guide: personas::DEFAULT_GUIDE,
     })
 }
 
@@ -371,28 +285,35 @@ fn save_settings(
     relevant_prs_only: bool,
     folders_location: String,
     notify_mac: bool,
+    agents_at_once: usize,
+    permission_mode: String,
     personas: Vec<personas::Persona>,
-    persona_guide: String,
-    buttons: Vec<personas::Button>,
-    // The newer defaults the user has not yet chosen for, by persona name, and whether the guide's is one.
+    // The newer defaults the user has not yet chosen for, by persona name.
     newer_pending: Vec<String>,
-    newer_guide_pending: bool,
 ) -> Result<(), String> {
     if !model.is_empty() && !tmux::MODELS.contains(&model.as_str()) {
         return Err(format!("Unknown model {model}."));
     }
-    personas::validate(&personas, &buttons, tmux::MODELS)?;
+    personas::validate(&personas, tmux::MODELS)?;
+    if agents_at_once == 0 {
+        return Err("Agents at once must be at least 1.".into());
+    }
+    if !permission_mode.is_empty() && !PERMISSION_MODES.contains(&permission_mode.as_str()) {
+        return Err(format!("Unknown permission mode {permission_mode}."));
+    }
     std::fs::write(data_dir(&app)?.join(AGENTS_FILE), personas::agents_json(&personas)).map_err(|e| format!("Could not save the personas file: {e}"))?;
     tmux::write_rules(&data_dir(&app)?, "rules.md", &rules)?;
     with_db(&db, |c| {
-        personas::save(c, personas, persona_guide.trim(), buttons, &newer_pending, newer_guide_pending)?;
+        personas::save(c, personas, &newer_pending)?;
         db::set_setting(c, "rules", &rules)?;
         db::set_setting(c, "model", &model)?;
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
         db::set_setting(c, "folders_location", &folders_location)?;
-        db::set_setting(c, notify::MAC, &notify_mac.to_string())
+        db::set_setting(c, notify::MAC, &notify_mac.to_string())?;
+        db::set_setting(c, queue::AGENTS_AT_ONCE, &agents_at_once.to_string())?;
+        db::set_setting(c, PERMISSION_MODE, &permission_mode)
     })?;
-    update_rules_when_idle(app, None);
+    queue::nudge();
     Ok(())
 }
 
@@ -604,12 +525,10 @@ async fn restart_to_update(app: AppHandle) -> Result<(), String> {
 
 /// Empty instructions are saved as "", which means none.
 #[tauri::command]
-fn save_project_settings(app: AppHandle, db: State<Db>, id: String, instructions: String) -> Result<(), String> {
-    // The id names the project's rules file, so only a real id may be saved.
+fn save_project_settings(db: State<Db>, id: String, instructions: String) -> Result<(), String> {
+    // The id names a settings key, so only a real id may be saved.
     uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
-    with_db(&db, |c| db::set_setting(c, &instructions_key(&id), instructions.trim()))?;
-    update_rules_when_idle(app, Some(id));
-    Ok(())
+    with_db(&db, |c| db::set_setting(c, &instructions_key(&id), instructions.trim()))
 }
 
 /// Names of the saved Claude accounts, oldest first; never their tokens.
@@ -631,21 +550,20 @@ fn remove_claude_account(db: State<Db>, name: String) -> Result<(), String> {
 }
 
 /// Puts the project on Automatic (`account` is `accounts::AUTO`), or turns Automatic off for it and puts it on the main
-/// login (`account` empty) or a saved account, saving both in one step. True when its Orchestrator restarted (see
-/// `apply_account`).
+/// login (`account` empty) or a saved account, saving both in one step (see `apply_account`).
 #[tauri::command]
-fn set_project_account(app: AppHandle, db: State<Db>, id: String, account: String) -> Result<bool, String> {
+fn set_project_account(app: AppHandle, db: State<Db>, id: String, account: String) -> Result<(), String> {
     let auto = account == accounts::AUTO;
     if !auto && !account.is_empty() && !with_db(&db, accounts::names)?.contains(&account) {
         return Err(format!("There is no saved account named {account}."));
     }
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
-    let mut project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
+    let mut project = projects.into_iter().find(|p| p.id == id).ok_or_else(|| format!("No project with id {id}."))?;
     project.automatic = auto;
     if !auto {
         project.account = Some(account.clone()).filter(|a| !a.is_empty());
     }
-    apply_account(&app, &projects, &project, |c| {
+    apply_account(&app, &project, |c| {
         if !auto {
             db::set_setting(c, &db::account_key(&id), &account)?;
         }
@@ -653,132 +571,36 @@ fn set_project_account(app: AppHandle, db: State<Db>, id: String, account: Strin
     })
 }
 
-/// Turns Automatic on or off for this project alone, over the app-wide switch. True when its Orchestrator restarted.
+/// Turns Automatic on or off for this project alone, over the app-wide switch.
 #[tauri::command]
-fn set_project_automatic(app: AppHandle, db: State<Db>, id: String, on: bool) -> Result<bool, String> {
+fn set_project_automatic(app: AppHandle, db: State<Db>, id: String, on: bool) -> Result<(), String> {
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
-    let mut project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
+    let mut project = projects.into_iter().find(|p| p.id == id).ok_or_else(|| format!("No project with id {id}."))?;
     project.automatic = on;
-    apply_account(&app, &projects, &project, |c| db::set_setting(c, &db::automatic_key(&id), if on { "1" } else { "0" }))
+    apply_account(&app, &project, |c| db::set_setting(c, &db::automatic_key(&id), if on { "1" } else { "0" }))
 }
 
-/// The app-wide Automatic switch, for every project without its own; their running Orchestrators follow as in `apply_account`.
+/// The app-wide Automatic switch, for every project without its own.
 #[tauri::command]
-fn set_automatic(app: AppHandle, db: State<Db>, on: bool) -> Result<(), String> {
-    let before = with_db(&db, |c| db::list_projects(c, true))?;
-    with_db(&db, |c| db::set_setting(c, db::AUTOMATIC, &on.to_string()))?;
-    let projects = with_db(&db, |c| db::list_projects(c, true))?;
-    for p in projects.iter().filter(|p| before.iter().any(|b| b.id == p.id && b.automatic != p.automatic)) {
-        let _ = apply_account(&app, &projects, p, |_| Ok(()));
-    }
-    Ok(())
+fn set_automatic(db: State<Db>, on: bool) -> Result<(), String> {
+    with_db(&db, |c| db::set_setting(c, db::AUTOMATIC, &on.to_string()))
 }
 
-/// Saves with `save` the account settings `project` already holds, and if its Orchestrator runs on another account than
-/// the one that now applies, starts it again in place on that one, continuing its conversation. True when it did.
-fn apply_account(app: &AppHandle, projects: &[db::Project], project: &db::Project, save: impl FnOnce(&Connection) -> Result<(), String>) -> Result<bool, String> {
+/// Saves with `save` the account settings `project` already holds, once the account that now applies has its token.
+/// Workers and conversations take the account when they start.
+/// shortcut: a running worker stays on its account, even one at a usage limit; restart workers on a limit hit if they stall there.
+fn apply_account(app: &AppHandle, project: &db::Project, save: impl FnOnce(&Connection) -> Result<(), String>) -> Result<(), String> {
     let db = app.state::<Db>();
     let usage = usage_dir(app)?;
     let now_on = with_db(&db, |c| accounts::pick(c, project.choice(), &usage))?;
-    // Read before anything changes, so a missing token leaves the project and its Orchestrator as they were.
-    let token = accounts::token_for(&now_on)?;
-    with_db(&db, save)?;
-    let Some(session) = running_orchestrator(projects, project) else { return Ok(false) };
-    // Already on it (Main login → Automatic while Main login has usage): a restart would only cut a turn short.
-    if tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into()) == now_on {
-        return Ok(false);
-    }
-    restart_orchestrator(app, project, &session, None, &now_on, token.as_deref(), None)?;
-    Ok(true)
+    // Read before anything changes, so a missing token leaves the project as it was.
+    accounts::token_for(&now_on)?;
+    with_db(&db, save)
 }
 
 /// Where usage.rs keeps each account's limits.
 fn usage_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.join("usage"))
-}
-
-/// Typed into an Orchestrator restarted because its account reached a usage limit.
-const SWITCHED_PROMPT: &str = "Harness restarted you on another Claude account because the previous one reached its usage limit. Carry on with what you were doing.";
-
-/// Starts the project's Orchestrator, running in tmux session `session`, again in the same pane on `account`, resuming
-/// its conversation (found by `record`, else by `orchestrator_record`, else the folder's latest), then sends `prompt`
-/// if given. Its rules file is reused as the last start wrote it. A session the user started is then remembered as the
-/// project's Orchestrator, as its restart can give it a new Remote Control link.
-fn restart_orchestrator(
-    app: &AppHandle,
-    project: &Project,
-    session: &str,
-    record: Option<&sessions::Session>,
-    account: &str,
-    token: Option<&str>,
-    prompt: Option<&str>,
-) -> Result<(), String> {
-    let found;
-    let record = match record {
-        Some(r) => Some(r),
-        None => {
-            found = sessions::list(&home(app)?.join(".claude"));
-            orchestrator_record(&found, project, session)
-        }
-    };
-    let rules_file = data_dir(app)?.join(rules_file(&project.id));
-    let agents_file = data_dir(app)?.join(AGENTS_FILE);
-    let model = with_db(&app.state::<Db>(), read_settings)?.model;
-    let folders = project.folders.iter().map(|f| f.path.clone());
-    // An Orchestrator Harness started restarts as it always has; only a session the user started needs its pane found.
-    let own = session.starts_with("harness-");
-    let (add_dirs, claude): (Vec<String>, _) = match record {
-        Some(r) if !own => (
-            folders.filter(|p| *p != r.cwd).collect(),
-            r.tmux_pane.as_deref().map(|pane| tmux::Claude { pane, pid: r.pid, cwd: &r.cwd }),
-        ),
-        _ => (folders.skip(1).collect(), None),
-    };
-    let pane = claude.as_ref().map(|c| c.pane.to_string());
-    let settings = usage::settings(&usage_dir(app)?)?;
-    tmux::restart(
-        session,
-        claude,
-        &tmux::Launch {
-            slug: &tmux::slug(&project.name),
-            add_dirs: &add_dirs,
-            model: Some(model.as_str()).filter(|m| !m.is_empty()),
-            rules_file: rules_file.exists().then_some(rules_file.as_path()),
-            agents_file: agents_file.exists().then_some(agents_file.as_path()),
-            cloud: None,
-            account,
-            token,
-            settings: Some(&settings),
-            resume: Some(record.and_then(|r| r.session_id.as_deref())),
-            prompt,
-        },
-    )?;
-    if let Some(pane) = pane.filter(|_| project.tmux_session.as_deref() != Some(session)) {
-        with_db(&app.state::<Db>(), |c| db::set_project_tmux(c, &project.id, Some(session)))?;
-        tmux::set_orchestrator_pane(session, &pane);
-    }
-    Ok(())
-}
-
-/// Every 20 seconds, and within 2 seconds of any session refusing a turn at a usage limit, for each project on
-/// Automatic whose Orchestrator runs: moves it to the first account in the order with usage left, at once when its own
-/// account is at a limit, else (moving back to an earlier one) only while it is neither working nor waiting on an
-/// answer. When every account is at a limit it is left alone.
-fn watch_accounts(app: AppHandle) {
-    std::thread::spawn(move || {
-        let usage = usage_dir(&app).ok();
-        let mut seen = None;
-        let mut checked = std::time::Instant::now() - std::time::Duration::from_secs(20);
-        loop {
-            let hit = usage.as_deref().and_then(last_hit);
-            if hit != seen || checked.elapsed().as_secs() >= 20 {
-                seen = hit;
-                checked = std::time::Instant::now();
-                let _ = check_accounts(&app);
-            }
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        }
-    });
 }
 
 /// Every minute, each project's share of its account's usage limits, for `list_projects`; see `usage::shares`.
@@ -799,14 +621,11 @@ fn measure_usage(app: &AppHandle, scans: &mut std::collections::HashMap<PathBuf,
     let list: Vec<_> = projects
         .iter()
         .map(|p| {
-            // The account its Orchestrator runs on; while it is not running, the one it is set to, Automatic as the main login.
-            let account = match running_orchestrator(&projects, p) {
-                Some(session) => tmux::account(&session),
-                None => p.choice().filter(|a| *a != accounts::AUTO).map(String::from),
-            };
+            // The account it is set to, Automatic as the main login.
+            let account = p.choice().filter(|a| *a != accounts::AUTO).map(String::from);
             let own = workspace::root(&home).join(&p.id).to_string_lossy().into_owned();
-            // The folders an Orchestrator runs in, as in `earlier_orchestrator`; its teammates' and sub-agents' transcripts are kept there too.
-            // shortcut: all of a folder's conversations count, those started outside Harness and other projects' in a shared first folder included; follow the Orchestrator's own conversations and team if the bars read high.
+            // The project's first folder and its own one.
+            // shortcut: all of a folder's conversations count, those started outside Harness and other projects' in a shared first folder included; add the workers' working trees if the bars read low.
             let folders = p.folders.first().map(|f| f.path.clone()).into_iter().chain([own]).map(|f| sessions::records_dir(&claude, &f)).collect();
             (p.id.clone(), account.unwrap_or_else(|| accounts::MAIN.into()), folders)
         })
@@ -814,52 +633,6 @@ fn measure_usage(app: &AppHandle, scans: &mut std::collections::HashMap<PathBuf,
     let shares = usage::shares(&usage_dir(app)?, scans, &list);
     *usage::SHARES.lock().map_err(|e| e.to_string())? = shares;
     Ok(())
-}
-
-fn check_accounts(app: &AppHandle) -> Result<(), String> {
-    let db = app.state::<Db>();
-    let projects = with_db(&db, |c| db::list_projects(c, false))?;
-    let order = with_db(&db, accounts::order)?;
-    let usage = usage_dir(app)?;
-    let now = usage::now();
-    let free = |a: &String| usage::limited_until(&usage, a, now).is_none();
-    let mut records = None;
-    for p in projects.iter().filter(|p| p.automatic) {
-        let Some(session) = running_orchestrator(&projects, p) else { continue };
-        let current = tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into());
-        let Some(want) = order.iter().find(|a| free(*a)) else { continue };
-        if *want == current {
-            continue;
-        }
-        // An account no longer in the order (removed) counts as one to move back from.
-        let limited = order.contains(&current) && !free(&current);
-        let records = records.get_or_insert_with(|| home(app).map(|h| sessions::list(&h.join(".claude"))).unwrap_or_default());
-        let record = orchestrator_record(&records[..], p, &session);
-        if !limited && record.map_or(true, |s| s.working || s.asking) {
-            continue;
-        }
-        let Ok(token) = accounts::token_for(want) else { continue };
-        // Its sub-agents run inside it and restart with it; its teammates share the used-up account, so they move too.
-        // Moving back to an earlier account leaves them on the one that still has usage.
-        let teammates: Vec<(String, String)> =
-            record.filter(|_| limited).map(|r| r.teammate_panes().map(|(p, t)| (p.into(), t.into())).collect()).unwrap_or_default();
-        if restart_orchestrator(app, p, &session, record, want, token.as_deref(), limited.then_some(SWITCHED_PROMPT)).is_ok() {
-            for (pane, transcript) in &teammates {
-                let _ = tmux::restart_teammate(&session, pane, transcript, SWITCHED_PROMPT);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// When any session's `harness limit-hit` hook last wrote (see usage.rs), as the newest `.hit` file's change time.
-fn last_hit(usage: &Path) -> Option<std::time::SystemTime> {
-    std::fs::read_dir(usage)
-        .ok()?
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "hit"))
-        .filter_map(|e| e.metadata().ok()?.modified().ok())
-        .max()
 }
 
 /// Names of the session panel's collapsed groups, shared by the Mac's window and the phone; None when never saved.
@@ -885,204 +658,23 @@ fn check_collapsed_groups(groups: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The tmux session of the project's Orchestrator if it runs: its own, or one an older version started in a folder,
-/// unless another project's Orchestrator has that name since; with neither running, that of the first session linked
-/// to the project that runs in tmux on this computer (see `linked_record`), as the page's Orchestrator row shows it.
-fn running_orchestrator(projects: &[Project], project: &Project) -> Option<String> {
-    let live = tmux::sessions();
-    let others = |t: &String| projects.iter().any(|q| q.id != project.id && q.tmux_session.as_ref() == Some(t));
-    let mut running = project.tmux_session.iter().chain(project.folders.iter().filter_map(|f| f.tmux_session.as_ref()));
-    running.find(|t| live.contains(t) && !others(t)).cloned().or_else(|| {
-        if project.session_ids.is_empty() {
-            return None;
-        }
-        let records = sessions::list(&PathBuf::from(std::env::var_os("HOME")?).join(".claude"));
-        linked_record(&records, project, |t| live.iter().any(|l| l == t) && !others(&t.to_string()))?.tmux_session.clone()
-    })
-}
-
-/// The first session linked to the project, in the order linked, that runs in tmux on this computer, in a tmux session
-/// Harness did not start for which `keep` holds; `harness-` ones are other Orchestrators' and cloud sessions'.
-fn linked_record<'a>(records: &'a [sessions::Session], project: &Project, keep: impl Fn(&str) -> bool) -> Option<&'a sessions::Session> {
-    project.session_ids.iter().find_map(|id| {
-        records.iter().find(|s| {
-            let in_tmux = s.tmux_session.as_deref().is_some_and(|t| !t.starts_with("harness-") && keep(t));
-            s.bridge_session_id.as_ref() == Some(id) && s.tmux_pane.is_some() && in_tmux
-        })
-    })
-}
-
-/// The record of the project's Orchestrator in its tmux session `session`: the one named `-orchestrator`, else a
-/// session linked to the project that `running_orchestrator` took as its Orchestrator.
-fn orchestrator_record<'a>(records: &'a [sessions::Session], project: &Project, session: &str) -> Option<&'a sessions::Session> {
-    records
-        .iter()
-        .find(|s| s.tmux_session.as_deref() == Some(session) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator")))
-        .or_else(|| linked_record(records, project, |t| t == session))
-}
-
-/// The newest earlier conversation of the project's Orchestrator, in its first folder or its own one, whose folder
-/// still exists: its id and that folder.
-fn earlier_orchestrator(home: &Path, project: &Project) -> Option<(String, String)> {
-    let claude = home.join(".claude");
-    let name = format!("{}-orchestrator", tmux::slug(&project.name));
-    let own = workspace::root(home).join(&project.id).to_string_lossy().into_owned();
-    project
-        .folders
-        .first()
-        .map(|f| f.path.clone())
-        .into_iter()
-        .chain([own])
-        .filter(|dir| Path::new(dir).is_dir())
-        .filter_map(|dir| sessions::named_conversation(&claude, &dir, &name).map(|(time, id)| (time, id, dir)))
-        .max_by_key(|(time, ..)| *time)
-        .map(|(_, id, dir)| (id, dir))
-}
-
-/// Writes the project's rules file as an Orchestrator starts with it (see `project_rules`). None when there are no rules.
-fn write_project_rules(app: &AppHandle, project: &Project, started_in: Option<&str>) -> Result<Option<PathBuf>, String> {
-    let rules = project_rules(app, project, started_in)?;
-    tmux::write_rules(&data_dir(app)?, &rules_file(&project.id), &rules)
-}
-
-/// Each project gets its own file, so two projects starting at once never share one. It holds the rules the running
-/// Orchestrator has: every start writes it, and `update_rules` when it tells a running one of new rules.
-fn rules_file(id: &str) -> String {
-    format!("rules-{id}.md")
-}
-
-/// The project's rules as an Orchestrator gets them: the rules from Settings, the project's instructions, the
-/// Production rules when it is set to production quality, then its folders and `started_in`, the folder it runs in when
-/// that is not the first, then the secrets and personas rules.
-fn project_rules(app: &AppHandle, project: &Project, started_in: Option<&str>) -> Result<String, String> {
-    let db = app.state::<Db>();
-    let settings = with_db(&db, read_settings)?;
-    let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&project.id)))?.unwrap_or_default();
-    let mut rules = settings.rules.trim_end().to_string();
+/// The project's rules for a queue worker: the project's instructions, and the Production rules when it is set to
+/// production quality. A worker gets the rules from Settings first, then these, then the secrets rules and
+/// queue::WORKER_RULES.
+fn worker_rules(app: &AppHandle, project: &Project) -> Result<String, String> {
+    let instructions = with_db(&app.state::<Db>(), |c| db::get_setting(c, &instructions_key(&project.id)))?.unwrap_or_default();
+    let mut rules = String::new();
     if !instructions.is_empty() {
-        rules = format!("{rules}\n\n## Instructions for this project\n\n{instructions}");
+        rules = format!("## Instructions for this project\n\n{instructions}");
     }
     if project.production {
         rules = format!("{rules}\n\n{}", tmux::PRODUCTION_RULES.trim_end());
     }
-    let paths: Vec<String> = project.folders.iter().map(|f| f.path.clone()).collect();
-    // Listed per start, which is why every project has its own rules file.
-    rules = format!("{rules}\n\n{}", tmux::folders_rules(&paths, started_in));
-    rules = format!("{rules}\n\n{}", tmux::secrets_rules());
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let start = format!("{} teammate {}", tmux::shell_quote(&exe.to_string_lossy()), tmux::shell_quote(&data_dir(app)?.to_string_lossy()));
-    let team = personas::rules(&settings.personas.personas, &settings.personas.guide, &start);
-    if !team.is_empty() {
-        rules = format!("{rules}\n\n{team}");
-    }
-    Ok(format!("{}\n", rules.trim_start()))
+    Ok(rules.trim_start().to_string())
 }
 
-/// Restarts each running Orchestrator (of project `only`, else of every project) whose rules changed since it started
-/// (see `tmux::rules_update`), resuming its conversation with the new rules. True while one waits to be idle. One that
-/// is not running or not named as an Orchestrator is skipped.
-fn update_rules(app: &AppHandle, only: Option<&str>) -> bool {
-    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-    let (Ok(projects), Ok(home), Ok(data)) = (with_db(&app.state::<Db>(), |c| db::list_projects(c, true)), home(app), data_dir(app)) else { return false };
-    let records = sessions::list(&home.join(".claude"));
-    let mut waiting = false;
-    for project in projects.iter().filter(|p| only.is_none_or(|id| p.id == id)) {
-        let Some(session) = running_orchestrator(&projects, project) else { continue };
-        // Only a session started or made the Orchestrator was given the rules; a linked one shown as it was not.
-        let named = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(session.as_str()) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator"));
-        let Some(record) = records.iter().find(named) else { continue };
-        let Some(pane) = record.tmux_pane.as_deref() else { continue };
-        // As the start passed it: none for one in the project's own folder when it has no folders.
-        let own = project.folders.is_empty() && Path::new(&record.cwd) == workspace::root(&home).join(&project.id);
-        let Ok(now) = project_rules(app, project, Some(record.cwd.as_str()).filter(|_| !own)) else { continue };
-        let file = rules_file(&project.id);
-        let had = std::fs::read_to_string(data.join(&file)).unwrap_or_default();
-        let busy = record.working || record.asking || tmux::prompting(pane) != Ok(false);
-        match tmux::rules_update(&had, &now, busy) {
-            tmux::RulesUpdate::Same => {}
-            tmux::RulesUpdate::Wait => waiting = true,
-            tmux::RulesUpdate::Restart => {
-                let account = tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into());
-                let Ok(token) = accounts::token_for(&account) else { continue };
-                // restart_orchestrator starts it with the rules file as written, so the new rules go in first.
-                if tmux::write_rules(&data, &file, &now).is_ok() && restart_orchestrator(app, project, &session, Some(record), &account, token.as_deref(), None).is_err() {
-                    // Still on the old rules: the next check tries again.
-                    let _ = tmux::write_rules(&data, &file, &had);
-                }
-            }
-        }
-    }
-    waiting
-}
-
-/// Runs `update_rules` now and every 10 seconds after while an Orchestrator with changed rules is busy.
-fn update_rules_when_idle(app: AppHandle, only: Option<String>) {
-    std::thread::spawn(move || {
-        while update_rules(&app, only.as_deref()) {
-            std::thread::sleep(std::time::Duration::from_secs(10));
-        }
-    });
-}
-
-/// Held while an Orchestrator starts, so two calls cannot both find none running and start two.
+/// Held while the assistant starts, so two calls cannot both find none running and start two.
 static STARTING: Mutex<()> = Mutex::new(());
-
-/// Starts the project's Orchestrator in a new tmux session, remembers it, and returns its name. It
-/// runs in the project's first folder with the others as extra working directories, or in the
-/// project's own folder when it has none; with an earlier conversation (see `earlier_orchestrator`) it
-/// resumes that one, in the folder it started in.
-#[tauri::command]
-fn start_orchestrator(app: AppHandle, id: String) -> Result<String, String> {
-    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-    launch_orchestrator(&app, &id, None)
-}
-
-/// The body of `start_orchestrator`, with `prompt` as Claude's first prompt; the caller holds `STARTING`.
-fn launch_orchestrator(app: &AppHandle, id: &str, prompt: Option<&str>) -> Result<String, String> {
-    let db = app.state::<Db>();
-    // The id names the rules file and the project's folder, so only a real id may.
-    uuid::Uuid::parse_str(id).map_err(|_| format!("No project with id {id}."))?;
-    let projects = with_db(&db, |c| db::list_projects(c, true))?;
-    let project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
-    // The sidebar shows a running one, its own or one an older version started in a folder (unless another
-    // project's Orchestrator has its name since), as the Orchestrator, so a call now would start a second.
-    if let Some(t) = running_orchestrator(&projects, &project) {
-        return Err(format!("This project's Orchestrator is already running, in tmux session {t}."));
-    }
-    // Before anything is written, so a missing token leaves the Orchestrator stopped with the error shown.
-    let usage = usage_dir(app)?;
-    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &usage))?;
-    let token = accounts::token_for(&account)?;
-    let settings = with_db(&db, read_settings)?;
-    let earlier = earlier_orchestrator(&home(app)?, &project);
-    let paths: Vec<String> = project.folders.iter().map(|f| f.path.clone()).collect();
-    let model = Some(settings.model.as_str()).filter(|m| !m.is_empty());
-    let (dir, add_dirs) = match (&earlier, paths.split_first()) {
-        // `--resume` finds a conversation only from the folder it started in.
-        (Some((_, d)), Some((first, _))) if d != first => (d.clone(), paths.clone()),
-        (_, Some((first, rest))) => (first.clone(), rest.to_vec()),
-        (_, None) => (workspace::ensure(&home(app)?, id)?.to_string_lossy().into_owned(), Vec::new()),
-    };
-    let rules_file = write_project_rules(app, &project, Some(dir.as_str()).filter(|_| !paths.is_empty()))?;
-    let settings = usage::settings(&usage)?;
-    let agents_file = data_dir(app)?.join(AGENTS_FILE);
-    let launch = tmux::Launch {
-        slug: &tmux::slug(&project.name),
-        add_dirs: &add_dirs,
-        model,
-        rules_file: rules_file.as_deref(),
-        agents_file: agents_file.exists().then_some(agents_file.as_path()),
-        cloud: None,
-        account: &account,
-        token: token.as_deref(),
-        settings: Some(&settings),
-        resume: earlier.as_ref().map(|(conversation, _)| Some(conversation.as_str())),
-        prompt,
-    };
-    let name = tmux::start(&dir, &launch)?;
-    with_db(&db, |c| db::set_project_tmux(c, id, Some(name.as_str())))?;
-    Ok(name)
-}
 
 /// Starts the assistant (see tools.rs), or finds it running, and returns its tmux session's name: Claude Code in a
 /// folder of its own, on the main login, with the tool server as its only tools and no Remote Control.
@@ -1113,8 +705,8 @@ async fn start_assistant(app: AppHandle) -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Turns the project's production quality switch on or off; its Orchestrator starts with the Production rules
-/// when on. Running sessions are not told: a caller changing it on a running project must tell them.
+/// Turns the project's production quality switch on or off; queue workers start with the Production rules when on.
+/// shortcut: running workers are not told; tell them if a switch mid-task matters.
 #[tauri::command]
 fn set_project_production(db: State<Db>, id: String, production: bool) -> Result<Project, String> {
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
@@ -1122,92 +714,6 @@ fn set_project_production(db: State<Db>, id: String, production: bool) -> Result
     with_db(&db, |c| db::set_setting(c, &db::production_key(&id), if production { "1" } else { "0" }))?;
     project.production = production;
     Ok(project)
-}
-
-/// The most text `send_task` takes, in bytes; on a fresh start it is typed into a shell as part of the command line.
-const MAX_TASK_BYTES: usize = 100_000;
-
-/// Hands the project's Orchestrator a task as the page's Bug, Feature and Research buttons do (`Bug: <text>`):
-/// types it into its terminal when it runs, or starts it with the task as its first prompt when it does not.
-/// An error, and nothing sent, while its terminal shows a question or permission prompt.
-#[tauri::command]
-fn send_task(app: AppHandle, id: String, kind: String, text: String) -> Result<(), String> {
-    let prefix = match kind.as_str() {
-        "bug" => "Bug",
-        "feature" => "Feature",
-        "research" => "Research",
-        _ => return Err("The kind of task must be bug, feature or research.".into()),
-    };
-    let text = text.trim();
-    if text.is_empty() {
-        return Err("The task has no text.".into());
-    }
-    if text.len() > MAX_TASK_BYTES {
-        return Err(format!("The task is longer than {MAX_TASK_BYTES} bytes."));
-    }
-    let message = format!("{prefix}: {text}");
-    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
-    let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, true))?;
-    let project = projects.iter().find(|p| p.id == id).ok_or_else(|| format!("No project with id {id}."))?;
-    let Some(session) = running_orchestrator(&projects, project) else {
-        return launch_orchestrator(&app, &id, Some(message.as_str())).map(drop);
-    };
-    // As the page finds it: the session's `-orchestrator` or the linked session taken as it, else any Claude in that tmux session.
-    let records = sessions::list(&home(&app)?.join(".claude"));
-    let record = orchestrator_record(&records, project, &session)
-        .or_else(|| records.iter().find(|s| s.tmux_session.as_deref() == Some(session.as_str())));
-    let Some(pane) = record.and_then(|r| r.tmux_pane.as_deref()) else {
-        return Err("Claude Code is not running in this project's Orchestrator's terminal yet. Try again in a moment.".into());
-    };
-    if tmux::prompting(pane)? {
-        return Err("Not sent: the Orchestrator is asking a question or for permission in its terminal. Answer it there, then send again.".into());
-    }
-    send_message(&app, pane, &message)
-}
-
-/// Makes the running Claude session `session_id`, started by the user in tmux on this computer, the project's
-/// Orchestrator: writes the project's rules file as `start_orchestrator` does, remembers its tmux session as the
-/// project's, and starts Claude again in its pane on the same conversation, with the rules, name and account an
-/// Orchestrator gets.
-#[tauri::command]
-fn make_orchestrator(app: AppHandle, db: State<Db>, id: String, session_id: String) -> Result<(), String> {
-    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-    // The id names the rules file, so only a real id may.
-    uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
-    let projects = with_db(&db, |c| db::list_projects(c, true))?;
-    let project = projects.iter().find(|p| p.id == id).cloned().ok_or_else(|| format!("No project with id {id}."))?;
-    let running = running_orchestrator(&projects, &project);
-    let records = sessions::list(&home(&app)?.join(".claude"));
-    let record = records.iter().find(|s| s.session_id.as_deref() == Some(session_id.as_str())).ok_or("This session is no longer running.")?;
-    let (Some(session), Some(_)) = (record.tmux_session.clone(), record.tmux_pane.as_ref()) else {
-        return Err("This session is not running in tmux on this computer.".into());
-    };
-    // A linked session already shown as the Orchestrator may still become it, to get its name and rules.
-    if running.is_some_and(|t| t != session) {
-        return Err("This project's Orchestrator is already running, so another session cannot become it.".into());
-    }
-    // Its tmux session would then be two things at once: running_orchestrator skips a name another project holds.
-    let taken = projects.iter().any(|q| {
-        let folders = q.folders.iter().chain(&q.cloud_sessions).filter_map(|f| f.tmux_session.as_ref());
-        q.tmux_session.iter().chain(folders).any(|t| *t == session)
-    });
-    // `harness-` names are Harness's own, which restart_orchestrator restarts by their lowest pane.
-    if taken || session.starts_with("harness-") {
-        return Err("This session's tmux session already belongs to an Orchestrator or a cloud session.".into());
-    }
-    if record.working {
-        return Err("This session is working. Try again when it is idle.".into());
-    }
-    if record.asking {
-        return Err("This session is waiting for an answer to a question. Try again once it is answered.".into());
-    }
-    // Before anything is written, so a missing token leaves everything as it was.
-    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &usage_dir(&app)?))?;
-    let token = accounts::token_for(&account)?;
-    write_project_rules(&app, &project, Some(record.cwd.as_str()))?;
-    // restart_orchestrator remembers it as the project's Orchestrator once restarted.
-    restart_orchestrator(&app, &project, &session, Some(record), &account, token.as_deref(), None)
 }
 
 #[derive(serde::Serialize)]
@@ -1218,29 +724,16 @@ struct CloudStarted {
 }
 
 /// Runs `claude --teleport <session ID>` when `text` is an existing cloud session's ID or link, else
-/// `claude --cloud <text>` (see `tmux::start`), in the folder (the home folder when `path` is empty)
+/// `claude --cloud <text>` (see `tmux::start_cloud`), in the folder (the home folder when `path` is empty)
 /// in a new tmux session, remembers it as one of the project's cloud sessions with `path` as given
-/// (the project's Orchestrator is left as it is), and returns its name.
+/// and returns its name.
 #[tauri::command]
 fn start_cloud(app: AppHandle, db: State<Db>, id: String, path: String, text: String) -> Result<CloudStarted, String> {
     let dir = if path.is_empty() { home(&app)?.to_string_lossy().into_owned() } else { path.clone() };
     let project = with_db(&db, |c| db::list_projects(c, true))?.into_iter().find(|p| p.id == id).ok_or_else(|| format!("No project with id {id}."))?;
     let account = with_db(&db, |c| accounts::pick(c, project.choice(), &usage_dir(&app)?))?;
     let token = accounts::token_for(&account)?;
-    let launch = tmux::Launch {
-        slug: "",
-        add_dirs: &[],
-        model: None,
-        rules_file: None,
-        agents_file: None,
-        cloud: Some(&text),
-        account: &account,
-        token: token.as_deref(),
-        settings: None,
-        resume: None,
-        prompt: None,
-    };
-    let name = tmux::start(&dir, &launch)?;
+    let name = tmux::start_cloud(&dir, &text, &account, token.as_deref())?;
     with_db(&db, |c| db::add_cloud_session(c, &id, &path, &name))?;
     Ok(CloudStarted { name, teleport: tmux::cloud_session_id(text.trim()).is_some() })
 }
@@ -1321,7 +814,7 @@ async fn session_artifacts(app: AppHandle, cwd: String) -> Result<Vec<sessions::
 
 /// The tokens spent on the pull request whose branch is `path` (usePoll's name for it) in the repository at `cwd`, as
 /// `usage::pull_request_tokens` counts them, in the transcript folders of that repository, its working tree for the branch,
-/// and the folders its project's Orchestrator runs in, where teammates' transcripts are kept.
+/// and its project's first folder and own folder.
 #[tauri::command]
 async fn pull_request_tokens(app: AppHandle, cwd: String, path: String) -> Result<[u64; 4], String> {
     let home = home(&app)?;
@@ -1353,6 +846,12 @@ async fn commented_pull_requests(cwd: String) -> Result<Vec<u64>, String> {
 #[tauri::command]
 async fn pull_requests(cwd: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || git::pull_requests(Path::new(&cwd))).await.map_err(|e| e.to_string())?
+}
+
+/// The judge's verdicts on open pull requests (queue.rs `judge_prs`), for the 🤖 on those it may merge.
+#[tauri::command]
+fn pr_verdicts(db: State<'_, Db>) -> Result<Vec<db::Verdict>, String> {
+    with_db(&db, db::verdicts)
 }
 
 // For the sidebar's sweep of every project: one answer per repository shared for 5 minutes by the Mac and the phone.
@@ -1437,9 +936,16 @@ async fn disable_auto_merge(cwd: String, number: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn clean_up_merged(db: State<'_, Db>, cwd: String, number: u32) -> Result<Option<String>, String> {
+async fn clean_up_merged(db: State<'_, Db>, cwd: String, number: u32) -> Result<Option<serde_json::Value>, String> {
     let folders = all_folders(&db);
-    tauri::async_runtime::spawn_blocking(move || git::clean_up_merged(Path::new(&cwd), number).map(|n| n.map(|n| swept(&n, &folders))))
+    tauri::async_runtime::spawn_blocking(move || {
+        git::clean_up_merged(Path::new(&cwd), number).map(|r| {
+            r.map(|mut r| {
+                r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
+                r
+            })
+        })
+    })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1621,12 +1127,27 @@ fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
     tmux::send(pane, &images, &text)
 }
 
-/// Ends the teammate in tmux pane `pane` by closing the pane: no message is sent, so it spends no tokens. Only a
-/// pane a team lists for a teammate is closed, never an Orchestrator's.
+/// Ends the queue worker, conversation or teammate in tmux pane `pane` by closing the pane: no message is sent, so it
+/// spends no tokens. Any other pane is refused.
 #[tauri::command]
 async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
     let claude = home(&app)?.join(".claude");
     tauri::async_runtime::spawn_blocking(move || {
+        // A queue worker's item goes to Stopped, so it does not start again until the user says; a worker kept while
+        // its checks run just closes, and the item waits on the checks.
+        let db = app.state::<Db>();
+        if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| matches!(i.state.as_str(), "working" | "checks") && i.worker_pane.as_deref() == Some(pane.as_str())) {
+            with_db(&db, |c| db::stop_work(c, item.id))?;
+            queue::remove_worker_files(&app, item.id);
+            queue::nudge();
+            return tmux::kill_pane(&pane);
+        }
+        // A conversation ends with its pane.
+        if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| i.state == "talking" && i.worker_pane.as_deref() == Some(pane.as_str())) {
+            with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+            queue::remove_worker_files(&app, item.id);
+            return tmux::kill_pane(&pane);
+        }
         if !sessions::is_teammate_pane(&claude, &pane) {
             return Err("That pane is not a sub-agent's.".into());
         }
@@ -1646,6 +1167,12 @@ async fn answer_question(pane: String, answers: Vec<tmux::Answer>) -> Result<(),
 #[tauri::command]
 async fn pane_prompting(pane: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || tmux::prompting(&pane)).await.map_err(|e| e.to_string())?
+}
+
+/// The Claude Code dialog showing in a queue worker's or conversation's tmux pane (`%<number>`), if any; see `sessions::on_screen`.
+#[tauri::command]
+async fn pane_dialog(pane: String) -> Result<Option<sessions::Asked>, String> {
+    tauri::async_runtime::spawn_blocking(move || sessions::on_screen(Some(&pane))).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1752,8 +1279,270 @@ fn cancel_secret(id: String) {
     secrets::cancel(&id)
 }
 
+/// The project's queue in order (see queue.rs).
+#[tauri::command]
+async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
+}
+
+/// The items being worked on now, and the conversations, in every project.
+#[tauri::command]
+fn list_workers(db: State<Db>) -> Result<Vec<db::QueueItem>, String> {
+    Ok(with_db(&db, db::all_queue_items)?.into_iter().filter(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")).collect())
+}
+
+/// Starts a conversation in the project, outside the queue, whose first message is `text` with `images` (paths
+/// `save_attachment` returned); returns its row, which list_workers lists.
+#[tauri::command]
+async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>) -> Result<db::QueueItem, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if text.trim().is_empty() && images.is_empty() {
+            return Err("Write what you want to talk about, or add an image.".to_string());
+        }
+        if !images.iter().all(|i| attachments::is_saved(&app, i)) {
+            return Err("An image is no longer on the Mac. Remove it and add it again.".into());
+        }
+        queue::start_conversation(&app, &project, text.trim(), &images)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The project whose queue must empty before this one's starts, and its count of waiting items (see queue::ahead).
+#[tauri::command]
+async fn queue_ahead(app: AppHandle, project: String) -> Result<Option<(String, usize)>, String> {
+    tauri::async_runtime::spawn_blocking(move || queue::ahead(&app, &project)).await.map_err(|e| e.to_string())?
+}
+
+/// Whether the queue is paused: no new worker starts until it is resumed.
+#[tauri::command]
+fn queue_paused(db: State<Db>) -> Result<bool, String> {
+    with_db(&db, queue::paused)
+}
+
+/// Pauses or resumes the queue; workers already running carry on either way.
+#[tauri::command]
+fn set_queue_paused(db: State<Db>, on: bool) -> Result<(), String> {
+    with_db(&db, |c| db::set_setting(c, queue::QUEUE_PAUSED, if on { "1" } else { "0" }))?;
+    queue::nudge();
+    Ok(())
+}
+
+/// Starts a triager on an item already marked Triaging under `session`; a triager that cannot start marks it failed.
+fn start_triager(app: &AppHandle, id: i64, session: &str) -> Result<(), String> {
+    if let Err(e) = queue::start(app, id, session) {
+        with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, session, &e))?;
+    }
+    // A Triaging item holds back the projects below its own.
+    queue::nudge();
+    Ok(())
+}
+
+/// Adds an item at the bottom of the project's queue and starts its triager. `images` are paths `save_attachment`
+/// returned.
+#[tauri::command]
+async fn add_queue_item(app: AppHandle, project: String, text: String, images: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if text.trim().is_empty() && images.is_empty() {
+            return Err("Write what the work is, or add an image.".to_string());
+        }
+        if !images.iter().all(|i| attachments::is_saved(&app, i)) {
+            return Err("An image of this item is no longer on the Mac. Remove it and add it again.".into());
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        let item = with_db(&app.state::<Db>(), |c| db::add_queue_item(c, &project, text.trim(), &images, &session))?;
+        start_triager(&app, item.id, &session)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Adds an item a conversation proposed: Triaging, with its triager started. Refused unless it is still proposed.
+#[tauri::command]
+async fn confirm_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let session = uuid::Uuid::new_v4().to_string();
+        with_db(&app.state::<Db>(), |c| db::confirm_proposed(c, id, &session))?;
+        start_triager(&app, id, &session)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// `harness queue add <file>`, run by a conversation: proposes the file's text as an item of the conversation's
+/// project, found from `$TMUX_PANE`, and prints its number. Writes to the database without the app.
+fn queue_add(args: &[String]) -> Result<i64, String> {
+    let (conn, text) = queue_cli(args, "add")?;
+    let (project, ..) = conversation(&conn)?;
+    db::add_proposed_queue_item(&conn, &project, &text)
+}
+
+/// `harness queue cleanup <file>`, run by a conversation on Fable: adds the file's text to the conversation's project
+/// as a chore, without the user, marked as added by that conversation. The app's queue loop starts its triager.
+fn queue_cleanup(args: &[String]) -> Result<i64, String> {
+    let (conn, text) = queue_cli(args, "cleanup")?;
+    let (project, model, first_line) = conversation(&conn)?;
+    cleanup_allowed(model.as_deref())?;
+    db::add_cleanup_item(&conn, &project, &text, &first_line)
+}
+
+/// Only a conversation Harness started on Fable may queue without the user; the model is the one Harness recorded at
+/// its start, never one the caller names.
+fn cleanup_allowed(model: Option<&str>) -> Result<(), String> {
+    if model == Some("fable") {
+        return Ok(());
+    }
+    Err("Only a conversation running on Fable may add a cleanup item without the user. Propose it instead with \
+`harness queue add <file>`: it waits in the queue until the user adds or discards it."
+        .into())
+}
+
+/// The database and the trimmed text of `<file>`, for `harness queue <verb> <file>`.
+fn queue_cli(args: &[String], verb: &str) -> Result<(Connection, String), String> {
+    let [file] = args else { return Err(format!("Usage: harness queue {verb} <file>")) };
+    let text = std::fs::read_to_string(file).map_err(|e| format!("Could not read {file}: {e}"))?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("{file} is empty: write the item's text in it."));
+    }
+    if text.chars().count() > tools::MAX_TEXT {
+        return Err(format!("{file} is longer than {} characters.", tools::MAX_TEXT));
+    }
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
+    // Tauri's app_data_dir on macOS, from the identifier in tauri.conf.json.
+    let path = Path::new(&home).join("Library/Application Support/dev.harness.desktop/harness.db");
+    let conn = db::open_existing(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    Ok((conn, text.to_string()))
+}
+
+/// The conversation in this tmux pane (`$TMUX_PANE`): its project, model and first line.
+fn conversation(conn: &Connection) -> Result<(String, Option<String>, String), String> {
+    let pane = std::env::var("TMUX_PANE").map_err(|_| "Not in a tmux pane: only a Harness conversation can add a queue item.".to_string())?;
+    db::talking_conversation(conn, &pane)?.ok_or_else(|| "This pane is not a Harness conversation: only a conversation can add a queue item.".into())
+}
+
+/// Runs the triager again on an item whose triager failed.
+#[tauri::command]
+async fn retry_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let session = uuid::Uuid::new_v4().to_string();
+        with_db(&app.state::<Db>(), |c| db::start_triage(c, id, &session, None))?;
+        start_triager(&app, id, &session)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Starts the worker again on an item whose worker failed or was ended, without a new brief.
+#[tauri::command]
+fn retry_work(db: State<Db>, id: i64) -> Result<(), String> {
+    with_db(&db, |c| db::retry_work(c, id))?;
+    queue::nudge();
+    Ok(())
+}
+
+/// Gives the triager the user's note and the current brief; the new brief puts the item at the bottom of the queue.
+#[tauri::command]
+async fn revise_queue_item(app: AppHandle, id: i64, note: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if note.trim().is_empty() {
+            return Err("Write what to change.".to_string());
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        with_db(&app.state::<Db>(), |c| db::start_triage(c, id, &session, Some(note.trim())))?;
+        start_triager(&app, id, &session)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Puts a queued item on hold while the user writes what to change.
+#[tauri::command]
+fn hold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
+    with_db(&db, |c| db::set_queue_state(c, id, "hold"))
+}
+
+/// Returns an item on hold to the queue, in the same place.
+#[tauri::command]
+fn unhold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
+    with_db(&db, |c| db::set_queue_state(c, id, "queued"))?;
+    queue::nudge();
+    Ok(())
+}
+
+/// Adds an item at the front of a project's queue for pull request `number` in folder `cwd`: `kind` `merged` cleans
+/// up after its merge, `checks` fixes its failed checks, `change` makes the change `note` asks for (queue.rs `add_finishing`).
+#[tauri::command]
+async fn add_finishing_item(app: AppHandle, cwd: String, kind: String, number: i64, title: String, branch: String, note: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || queue::add_finishing(&app, &cwd, &kind, number, &title, &branch, &note)).await.map_err(|e| e.to_string())?
+}
+
+/// Deletes an item, closing its worker if it has one.
+#[tauri::command]
+fn delete_queue_item(app: AppHandle, db: State<Db>, id: i64) -> Result<(), String> {
+    let pane = with_db(&db, |c| db::queue_item(c, id))?.worker_pane;
+    with_db(&db, |c| db::delete_queue_item(c, id))?;
+    if let Some(p) = pane {
+        let _ = tmux::kill_pane(&p);
+    }
+    queue::remove_worker_files(&app, id);
+    queue::remove_brief(&app, id);
+    Ok(())
+}
+
+/// The brief's files and approach, in markdown.
+#[tauri::command]
+fn queue_brief(app: AppHandle, id: i64) -> String {
+    queue::brief(&app, id)
+}
+
+/// One of an item's images, as a `data:` URL.
+#[tauri::command]
+fn queue_image(app: AppHandle, path: String) -> Result<String, String> {
+    if !attachments::is_saved(&app, &path) {
+        return Err("This image is no longer on the Mac.".into());
+    }
+    git::data_url(&std::fs::read(&path).map_err(|e| e.to_string())?)
+}
+
+/// Moves an item before `before`, or to the bottom when None.
+#[tauri::command]
+fn move_queue_item(db: State<Db>, id: i64, before: Option<i64>) -> Result<(), String> {
+    with_db(&db, |c| db::move_queue_item(c, id, before))?;
+    queue::nudge();
+    Ok(())
+}
+
+/// Keeps a queue item from starting while the user has it selected (`on`), or lets it go (see queue::hold).
+#[tauri::command]
+fn select_queue_item(id: i64, on: bool) {
+    queue::hold(id, on);
+}
+
+/// Ends a queue item's hold and its wait after its brief, so it starts as soon as a place is free (queue::start_now).
+#[tauri::command]
+fn start_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
+    queue::start_now(&app, id)
+}
+
+/// Changes an item's `model` (one of tmux::MODELS), `size` (one of queue::SIZES) or `persona` (a persona's name, or empty for none).
+#[tauri::command]
+fn set_queue_item(db: State<Db>, id: i64, field: String, value: String) -> Result<(), String> {
+    with_db(&db, |c| {
+        let known = match field.as_str() {
+            "model" => tmux::MODELS.contains(&value.as_str()),
+            "size" => queue::SIZES.contains(&value.as_str()),
+            _ => value.is_empty() || personas::load(c)?.personas.iter().any(|p| p.name == value),
+        };
+        if !known {
+            return Err(format!("There is no {field} named {value}."));
+        }
+        db::set_queue_choice(c, id, &field, &value)
+    })
+}
+
 fn main() {
-    // Claude Code runs this binary as an Orchestrator's status line and hook (see usage.rs): no window then.
+    // Claude Code runs this binary as a session's status line and hook (see usage.rs): no window then.
     let args: Vec<String> = std::env::args().collect();
     if let [_, what, dir] = args.as_slice() {
         if what == "statusline" || what == "limit-hit" {
@@ -1764,9 +1553,16 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "secret") {
         std::process::exit(secrets::run(&args[2..]));
     }
-    // An Orchestrator starting a persona as a teammate (see teammate.rs): no window then.
-    if args.get(1).is_some_and(|a| a == "teammate") {
-        std::process::exit(teammate::run(&args[2..]));
+    // A conversation proposing a queue item (queue.rs `conversation_rules`): no window then.
+    if args.get(1).is_some_and(|a| a == "queue") && args.get(2).is_some_and(|a| a == "add" || a == "cleanup") {
+        match if args[2] == "add" { queue_add(&args[3..]) } else { queue_cleanup(&args[3..]) } {
+            Ok(id) => println!("{id}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
     // First, while this is the only thread: it sets PATH, which other threads may be reading.
     shell_path::fix();
@@ -1780,6 +1576,7 @@ fn main() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let conn = db::open(dir.join("harness.db"))?;
+            db::forget_orchestrator_rules(&conn)?;
             // Best effort: a folder that cannot be made must not stop the app from starting.
             if let (Ok(home), Ok(projects)) = (home(app.handle()), db::list_projects(&conn, true)) {
                 for p in projects {
@@ -1791,11 +1588,15 @@ fn main() {
             if let Err(e) = home(app.handle()).and_then(|h| tmux::trust_worktrees(&h)) {
                 eprintln!("Could not mark the working trees folder as trusted: {e}");
             }
-            // Best effort, like the skill: the Orchestrator then starts with the personas last written.
+            // Best effort, like the skill: workers then start with the personas last written.
             if let (Ok(dir), Ok(s)) = (data_dir(app.handle()), personas::sync(&conn)) {
                 let _ = std::fs::write(dir.join(AGENTS_FILE), personas::agents_json(&s.personas));
             }
+            // A triager does not outlive the app (see queue.rs).
+            let _ = db::fail_all_triage(&conn);
             app.manage::<Db>(Mutex::new(conn));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || queue::retry_failed(&handle));
             // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
             // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.
             let folders = all_folders(&app.state::<Db>());
@@ -1813,18 +1614,15 @@ fn main() {
             }
             app.manage(update::Updates::default());
             update::start(app.handle().clone());
-            watch_accounts(app.handle().clone());
+            queue::watch(app.handle().clone());
+            queue::judge_prs(app.handle().clone());
             watch_usage(app.handle().clone());
             notify::watch(app.handle().clone());
             secrets::start(app.handle().clone());
-            // Orchestrators that ran on while the app was closed or updated get the rules it has now.
-            update_rules_when_idle(app.handle().clone(), None);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_projects,
-            orchestrator_on_screen,
-            research_seen,
             create_project,
             rename_project,
             reorder_projects,
@@ -1838,9 +1636,7 @@ fn main() {
             repo_suggestions,
             folder_options,
             clone_repo,
-            start_orchestrator,
             start_assistant,
-            make_orchestrator,
             start_cloud,
             end_cloud,
             teleport_repo,
@@ -1857,7 +1653,6 @@ fn main() {
             set_project_automatic,
             set_automatic,
             set_project_production,
-            send_task,
             get_collapsed_groups,
             save_collapsed_groups,
             remote_access,
@@ -1882,6 +1677,7 @@ fn main() {
             session_artifacts,
             git_repo,
             pull_requests,
+            pr_verdicts,
             swept_pull_requests,
             commented_pull_requests,
             pull_request_diff,
@@ -1911,6 +1707,7 @@ fn main() {
             save_attachment,
             read_attachment,
             pane_prompting,
+            pane_dialog,
             answer_question,
             end_teammate,
             open_terminal,
@@ -1923,7 +1720,28 @@ fn main() {
             end_setup,
             secret_requests,
             save_secret,
-            cancel_secret
+            cancel_secret,
+            list_queue,
+            list_workers,
+            start_conversation,
+            queue_ahead,
+            queue_paused,
+            set_queue_paused,
+            add_queue_item,
+            confirm_queue_item,
+            retry_queue_item,
+            retry_work,
+            revise_queue_item,
+            hold_queue_item,
+            unhold_queue_item,
+            delete_queue_item,
+            add_finishing_item,
+            queue_brief,
+            queue_image,
+            move_queue_item,
+            select_queue_item,
+            start_queue_item,
+            set_queue_item
         ])
         .build(tauri::generate_context!())
         .expect("error while running Harness")
@@ -1944,7 +1762,7 @@ mod tests {
     #[test]
     fn collapsed_groups_have_no_count_limit() {
         // The panel stores `<project id>/` plus `<project id>/<group>` for each of its 8 groups, and "/".
-        let groups = ["", "Orchestrator", "Pull requests", "Sub-agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
+        let groups = ["", "Workers", "Pull requests", "Sub-agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
         let mut all = vec!["/".to_string()];
         for p in 0..200 {
             let id = format!("{p:08}-0000-0000-0000-000000000000");
@@ -1957,68 +1775,10 @@ mod tests {
     }
 
     #[test]
-    fn unread_counts_places_not_replies() {
-        let c = db::open(":memory:").unwrap();
-        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        db::set_setting(&c, "seen:p:orchestrator", "2026-01-01T00:00:00.000Z").unwrap();
-        db::set_setting(&c, "seen:p:research-a", "2026-01-01T00:00:00.000Z").unwrap();
-        let s = sessions::Session::with_replies(
-            t(&["2026-01-04T00:00:00.000Z", "2026-01-03T00:00:00.000Z", "2026-01-02T00:00:00.000Z"]),
-            vec![
-                ("research-a", t(&["2026-01-03T00:00:00.000Z", "2026-01-02T00:00:00.000Z"])),
-                ("research-b", t(&["2026-01-02T00:00:00.000Z", "2026-01-01T12:00:00.000Z"])),
-                ("research-c", vec![]),
-            ],
-        );
-        // Orchestrator 3 unseen, research-a 2, research-b 2 with no seen time, research-c none: three places.
-        assert_eq!(unread(&c, "p", &s, None), ["orchestrator", "research-a", "research-b"]);
-    }
-
-    #[test]
-    fn unread_skips_the_place_on_screen_and_marks_it_seen() {
-        let c = db::open(":memory:").unwrap();
-        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        db::set_setting(&c, "seen:p:orchestrator", "2026-01-01T00:00:00.000Z").unwrap();
-        db::set_setting(&c, "seen:p:research-a", "2026-01-01T00:00:00.000Z").unwrap();
-        let s = sessions::Session::with_replies(
-            t(&["2026-01-02T00:00:00.000Z"]),
-            vec![("research-a", t(&["2026-01-02T00:00:00.000Z"]))],
-        );
-        assert_eq!(unread(&c, "p", &s, Some("orchestrator")), ["research-a"]);
-        // Seen while shown, so it stays seen once the user looks away.
-        assert!(unread(&c, "p", &s, Some("research-a")).is_empty());
-        assert!(unread(&c, "p", &s, None).is_empty());
-    }
-
-    #[test]
-    fn unread_skips_places_still_working() {
-        let c = db::open(":memory:").unwrap();
-        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        db::set_setting(&c, "seen:p:orchestrator", "2026-01-01T00:00:00.000Z").unwrap();
-        db::set_setting(&c, "seen:p:research-a", "2026-01-01T00:00:00.000Z").unwrap();
-        let s = sessions::Session::with_replies(
-            t(&["2026-01-02T00:00:00.000Z"]),
-            vec![("research-a", t(&["2026-01-02T00:00:00.000Z"]))],
-        );
-        // A turn that ended before a background job woke it again: the reply is not waiting on the user yet.
-        assert!(unread(&c, "p", &s.working("orchestrator").working("research-a"), None).is_empty());
-    }
-
-    #[test]
-    fn unread_counts_an_unanswered_question_while_working() {
-        let c = db::open(":memory:").unwrap();
-        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        db::set_setting(&c, "seen:p:orchestrator", "2026-01-02T00:00:00.000Z").unwrap();
-        db::set_setting(&c, "seen:p:research-a", "2026-01-02T00:00:00.000Z").unwrap();
-        let s = sessions::Session::with_replies(t(&["2026-01-02T00:00:00.000Z"]), vec![("research-a", t(&["2026-01-02T00:00:00.000Z"]))])
-            .working("orchestrator")
-            .working("research-a")
-            .asked("orchestrator", "2026-01-03T00:00:00.000Z")
-            .asked("research-a", "2026-01-03T00:00:00.000Z");
-        // A turn ending in AskUserQuestion stops on tool_use, so it reads as working, yet it waits on the user.
-        assert_eq!(unread(&c, "p", &s, None), ["orchestrator", "research-a"]);
-        // Once shown, the question is seen.
-        assert_eq!(unread(&c, "p", &s, Some("research-a")), ["orchestrator"]);
-        assert_eq!(unread(&c, "p", &s, None), ["orchestrator"]);
+    fn only_a_fable_conversation_adds_cleanup_items() {
+        assert!(cleanup_allowed(Some("fable")).is_ok());
+        for model in [Some("opus"), Some("sonnet"), Some("haiku"), None] {
+            assert!(cleanup_allowed(model).unwrap_err().contains("harness queue add"));
+        }
     }
 }

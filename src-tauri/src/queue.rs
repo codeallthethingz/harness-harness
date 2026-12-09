@@ -1,0 +1,1351 @@
+//! A project's queue of work. Each item is the user's text and images plus a brief, which a triager writes: a short
+//! `claude -p` run in the project's main folder that reads a little of the code and returns the brief as structured
+//! output. Its opening (system prompt, tools, schema) is the same on every run so the prompt cache holds; all that
+//! varies goes in the message, on stdin.
+//!
+//! Queued items then start as workers (`watch`): one `claude` per item in a tmux session of its own, up to the
+//! "Agents at once" setting, taking projects in the order of the left-hand list (`to_start`). A worker reports by
+//! writing a file whose first line is `done`, `failed` or `brief wrong`; Harness reads it, closes the worker, and
+//! either removes the item (its pull request is open) or sends it back to the triager with the report.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tauri::{AppHandle, Manager};
+
+use crate::db::{self, QueueItem};
+use crate::{accounts, data_dir, home, personas, sessions, tmux, with_db, workspace, Db};
+
+pub const SIZES: &[&str] = &["paper cut", "small", "large", "x-large"];
+pub const CATEGORIES: &[&str] = &["bug", "feature", "chore"];
+/// How much of the triager's newest step a row shows.
+const STEP_CHARS: usize = 60;
+
+const RULES: &str = "You triage one item of work for a software project's queue. You do not do the work and you change \
+no file: you read the item, look at the code just enough to plan it, and return a brief for whoever does it.
+
+Keep the look short: at most five searches or file reads in all (Grep, Glob or Read), then answer. Read every image \
+the item lists first; those reads do not count.
+
+The brief:
+- description: one line, under 80 characters, naming what the work does, like a title.
+- files: the files the work will change, as paths from the project's folder. Empty if you could not tell.
+- approach: how to do it, in short markdown: what to change in each file, and how to check it works.
+- persona: the persona that should do the work, from the list below, or an empty string for none.
+- model: the model to run it on, strongest first: fable, opus, sonnet, haiku. Start from the persona's own model, \
+then move it:
+  - Opus is the ceiling for ordinary coding work, including work whose cause is unknown, that crosses the back end \
+and the user interface (Rust and the UI, say), or that touches tmux.
+  - Up to fable only for a rare, very hard problem: an earlier attempt on opus failed, or the cause is still unknown \
+after investigation and involves timing or concurrency. Most queues should have no fable items.
+  - Down toward sonnet or haiku when the exact file and change are known and nothing needs diagnosing.
+- model_reason: one line saying why that model.
+- size: paper cut (a line or two), small (one file or a short change), large (several files), x-large (big enough \
+to split).
+- category: bug (something that worked, or should work, does not) or feature (something new, or a change in how \
+something works) or chore (upkeep that is neither: clean up after a merge, resolve conflicts, bump dependencies, \
+roll a release).
+- overlaps: the numbers of the other items in the message that will change any of the same files.
+
+When the message asks for changes to a brief, start from the current brief, change what the note asks and keep the \
+rest.";
+
+/// Every worker's instructions after the project's own; the same on every start, so the prompt cache holds.
+const WORKER_RULES: &str = "## Your job
+You are a worker: you do one item of a project's work queue, alone, with nobody watching. Your message gives the \
+brief, the branch and working tree to use, and the file to write your report to.
+
+- Create the branch and working tree first, from the up-to-date default branch of the main checkout you were \
+started in: `git fetch origin`, then `git worktree add -b <branch> <working tree> origin/<default branch>`. The \
+working tree's folder may already exist, empty; that is fine. If your message says an earlier worker on this item \
+left the working tree, continue there instead: read what it did with `git status` and `git log`, and keep what \
+fits the brief. If the branch exists but the working tree does not, add it without `-b`. Work only in the working \
+tree; never change the main checkout.
+- Install the dependencies there (for example `npm ci`) before running checks.
+- Do what the brief says, check it works, commit, push the branch and open a pull request with `gh`. Title it as a \
+Conventional Commit (`feat: …`, `fix: …`). Do not merge it.
+- If your message says the item has no branch, skip the branch, working tree and pull request: do the brief in \
+the main checkout, as it says, and report `done` with no number.
+- Do not start sub-agents, teammates or Remote Control. Do not ask questions: there is nobody to answer. Decide, \
+and say what you decided in the pull request.
+- Last of all, write your report to the report file, then stop. Its first line is one of these words alone:
+  - `done`: the pull request is open. The second line is its number alone, as `#123`; the rest says what was \
+checked. Harness keeps you open while the pull request's checks run and sends you any that fail: fix them on the \
+same branch and push. Do not write the report again.
+  - `brief wrong`: the brief cannot be done as written (wrong files, wrong cause, a missing step). The rest says \
+what is wrong and what you found, for whoever rewrites it.
+  - `failed`: you could not finish for another reason. The rest says why and how far you got.
+- Write the report file once, as your last step: Harness reads it as soon as it appears.";
+
+/// Where an item Harness adds for a merged pull request or failed checks goes in its project's queue (in position
+/// order, each item's position and whether it is such an item): below the run of them at the top, above everything
+/// else.
+fn front_position(items: &[(i64, bool)]) -> i64 {
+    items.iter().find(|(_, front)| !front).or(items.last()).map_or(1, |&(p, front)| if front { p + 1 } else { p })
+}
+
+/// What the item's worker does after pull request `number` (`title`, branch `branch`, in `folder`) merged: the
+/// clean-up and release steps. `note` is what Harness's own clean-up left undone.
+fn merged_brief(folder: &str, number: i64, title: &str, branch: &str, note: &str) -> String {
+    let done = if note.is_empty() {
+        "Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.".to_string()
+    } else {
+        format!("Harness's own clean-up reported: {note}")
+    };
+    format!(
+        "## Files\n\n## Approach\nPull request #{number} ({title}, branch `{branch}`) in `{folder}` was merged. {done}\n\n\
+1. Confirm the merge: `gh pr view {number} --json state,headRefOid` must say MERGED. If it does not, change nothing and report `failed`.\n\
+2. Remove its working tree if `git worktree list` still shows one for `{branch}`: `git worktree remove <path>`, only if it has no uncommitted \
+changes and no commits that are not in the pull request. Never use `--force` on a working tree with changes; leave it and say so.\n\
+3. Delete the branch locally (`git branch -D {branch}`) and on the remote (`git push origin --delete {branch}`) if they still exist. First \
+compare the branch tip with the pull request's `headRefOid`; if the branch has commits that are not in the pull request, leave it and say so.\n\
+4. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\
+5. Read the project's instructions (CLAUDE.md and AGENTS.md in the main checkout). If they say to release after a merge, do it as they say \
+(choose the version, tag the default branch, push the tag), then watch the release run to its end with `gh run watch` and give its result \
+in your report. If they say nothing about releases, skip this step.\n\n\
+Report `done` with no number, listing what each step did.\n"
+    )
+}
+
+/// How a worker on an open pull request's branch gets a working tree of its own: detached, because git checks a branch out
+/// in only one tree and another tree (the user's, running the app) may have it.
+fn detached(branch: &str) -> String {
+    format!(
+        "The branch `{branch}` is on GitHub already: instead of creating it, `git fetch origin {branch}`, then \
+`git worktree add --detach <working tree> origin/{branch}`. Work only in that working tree, never in another one that has the branch \
+checked out. Once the push succeeds, remove it with `git worktree remove <working tree>`."
+    )
+}
+
+/// What the item's worker does to fix the failed checks `failing` on pull request `number`.
+fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String {
+    format!(
+        "## Files\n\n## Approach\nThe checks of pull request #{number} ({title}) failed: {failing}. {}\n\n\
+Read the failed runs with `gh pr checks {number}`, then `gh run view <run id> --log-failed`, find the cause, fix it, run the \
+check locally, commit, and push with `git push origin HEAD:{branch}`. If the pull request did not cause the failure (a flaky run, an outage, or a failure also on the default branch), \
+change no code: re-run it once with `gh run rerun <run id> --failed` and say so in the report. Never weaken or skip a check. Open no new \
+pull request; report `done` with #{number}.\n",
+        detached(branch)
+    )
+}
+
+/// What the item's worker does to resolve the conflicts of pull request `number` with its base branch `base`.
+fn conflict_brief(number: i64, title: &str, branch: &str, base: &str) -> String {
+    format!(
+        "## Files\n\n## Approach\nPull request #{number} ({title}) conflicts with its base branch `{base}`. {}\n\n\
+`git fetch origin`, then `git merge origin/{base}`. Resolve each conflict keeping the behaviour of both sides, run the \
+project's checks, commit the merge and push with `git push origin HEAD:{branch}`. Merge only: never rebase, never force push. Open no new pull request; report `done` with \
+#{number}.\n",
+        detached(branch)
+    )
+}
+
+/// What the item's worker does to make the change `instruction` on pull request `number`.
+fn change_brief(number: i64, title: &str, branch: &str, instruction: &str) -> String {
+    format!(
+        "## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\n{} To resolve conflicts, merge the default branch in; never rebase or force push. Run the project's \
+checks, commit, and push with `git push origin HEAD:{branch}`. Open no new pull request; report `done` with #{number}.\n",
+        detached(branch)
+    )
+}
+
+/// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there (a
+/// `change` goes through triage there first, which holds back the items below it: see `to_start`):
+/// `kind` is `merged` (clean up and release), `checks` (fix its failed checks, `note` naming them), `conflict` (merge
+/// its base branch `note` in and resolve the conflicts), `change` (make the
+/// change `note` asks for); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
+/// project's, when an item for the same pull request and event exists, or, for checks and conflicts, when any item has the pull
+/// request or its branch (a worker kept for it gets a checks failure from `check_pr`). Every `change` is added.
+pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
+    // Named for the pull request, not the branch: `worktrees/<repo>/<branch>` may be the user's own tree with the branch checked out.
+    let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(format!("pr-{number}-{kind}")).to_string_lossy().into_owned();
+    let (text, md, model, worktree) = match kind {
+        "merged" => (format!("Clean up after merged pull request #{number}: {title}"), merged_brief(folder, number, title, branch, note), "sonnet", None),
+        // Opus, not sonnet: the cause of a failed check is not known yet.
+        "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree)),
+        // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
+        "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus", Some(worktree)),
+        "change" => (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus", Some(worktree)),
+        _ => return Err(format!("No item is added for {kind}.")),
+    };
+    // A change is follow-up work in the user's words, so a triager briefs it, starting from `change_brief`; merged and
+    // checks items follow Harness's own fixed steps and are queued as written.
+    let triager = (kind == "change").then(|| uuid::Uuid::new_v4().to_string());
+    let id = with_db(&db, |c| {
+        let items = db::queue_items(c, &project.id)?;
+        let same_pr = |i: &&QueueItem| i.pr_number == Some(number) && i.pr_folder.as_deref() == Some(folder);
+        let taken = kind != "change"
+            && (items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || matches!(kind, "checks" | "conflict"))
+                || (matches!(kind, "checks" | "conflict") && items.iter().any(|i| i.branch.as_deref() == Some(branch))));
+        if taken {
+            return Ok(None);
+        }
+        let at = front_position(&items.iter().map(|i| (i.position, i.kind.is_some())).collect::<Vec<_>>());
+        let item = db::NewFinishing {
+            project: &project.id,
+            position: at,
+            kind,
+            text: &text,
+            model,
+            branch: (kind != "merged").then_some(branch),
+            worktree: worktree.as_deref(),
+            number,
+            folder,
+            triager: triager.as_deref(),
+        };
+        db::add_finishing_item(c, &item).map(Some)
+    })?;
+    if let Some(id) = id {
+        let dir = brief_dir(app)?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save the brief: {e}"))?;
+        std::fs::write(brief_path(app, id)?, md).map_err(|e| format!("Could not save the brief: {e}"))?;
+        match &triager {
+            Some(session) => crate::start_triager(app, id, session)?,
+            None => nudge(),
+        }
+    }
+    Ok(())
+}
+
+/// The project's main folder, where its triagers start: its first folder, else its own folder under the home folder.
+fn main_folder(app: &AppHandle, project: &db::Project) -> Result<String, String> {
+    match project.folders.first() {
+        Some(f) => Ok(f.path.clone()),
+        None => Ok(workspace::ensure(&home(app)?, &project.id)?.to_string_lossy().into_owned()),
+    }
+}
+
+fn brief_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("queue-briefs"))
+}
+
+fn brief_path(app: &AppHandle, id: i64) -> Result<PathBuf, String> {
+    Ok(brief_dir(app)?.join(format!("{id}.md")))
+}
+
+/// The brief's long text: its files and approach, in markdown. Empty before the triager has written one.
+pub fn brief(app: &AppHandle, id: i64) -> String {
+    brief_path(app, id).and_then(|p| std::fs::read_to_string(p).map_err(|e| e.to_string())).unwrap_or_default()
+}
+
+pub fn remove_brief(app: &AppHandle, id: i64) {
+    if let Ok(p) = brief_path(app, id) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// The files listed under a brief's `## Files`.
+fn brief_files(brief: &str) -> Vec<&str> {
+    brief
+        .split("## ")
+        .find_map(|s| s.strip_prefix("Files\n"))
+        .map(|s| s.lines().filter_map(|l| l.strip_prefix("- ")).collect())
+        .unwrap_or_default()
+}
+
+/// The project's queue, each triaging item with its triager's newest step.
+pub fn list(app: &AppHandle, project: &str) -> Result<Vec<QueueItem>, String> {
+    let db = app.state::<Db>();
+    let mut items = with_db(&db, |c| db::queue_items(c, project))?;
+    let (waits, now) = (WAITS.lock().unwrap_or_else(|e| e.into_inner()), Instant::now());
+    for item in items.iter_mut().filter(|i| i.state == "queued") {
+        item.wait = waits.get(&item.id).filter(|&&t| t > now).map(|&t| (t - now).as_millis().div_ceil(1000) as u64);
+    }
+    drop(waits);
+    if items.iter().any(|i| i.state == "triaging") {
+        let project = with_db(&db, |c| db::list_projects(c, true))?.into_iter().find(|p| p.id == project);
+        let dir = match project {
+            Some(p) => sessions::records_dir(&home(app)?.join(".claude"), &main_folder(app, &p)?),
+            None => return Ok(items),
+        };
+        for item in items.iter_mut().filter(|i| i.state == "triaging") {
+            if let Some(s) = &item.triager_session_id {
+                item.step = sessions::last_tool(&dir.join(format!("{s}.jsonl")), STEP_CHARS);
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// Starts a triager for the item, which must already be Triaging under `triager_session_id`, on its own thread.
+pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let item = with_db(&db, |c| db::queue_item(c, id))?;
+    let project = with_db(&db, |c| db::list_projects(c, true))?
+        .into_iter()
+        .find(|p| p.id == item.project_id)
+        .ok_or("This item's project no longer exists.")?;
+    let personas = with_db(&db, personas::load)?.personas;
+    let others = with_db(&db, |c| db::queue_items(c, &item.project_id))?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+    let token = accounts::token_for(&account)?;
+    let folder = main_folder(app, &project)?;
+    let attachments = data_dir(app)?.join("attachments");
+
+    let mut rules = format!("{RULES}\n\nPersonas (name, own model, what it is for):\n");
+    for p in &personas {
+        let model = if p.model.is_empty() { "the session's" } else { p.model.as_str() };
+        rules.push_str(&format!("- {} ({model}): {}\n", p.name, p.description.replace('\n', " ")));
+    }
+    let names: Vec<&str> = personas.iter().map(|p| p.name.as_str()).chain([""]).collect();
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "description": { "type": "string" },
+            "files": { "type": "array", "items": { "type": "string" } },
+            "approach": { "type": "string" },
+            "persona": { "enum": names },
+            "model": { "enum": tmux::MODELS },
+            "model_reason": { "type": "string" },
+            "size": { "enum": SIZES },
+            "category": { "enum": CATEGORIES },
+            "overlaps": { "type": "array", "items": { "type": "integer" } },
+        },
+        "required": ["description", "files", "approach", "persona", "model", "model_reason", "size", "category", "overlaps"],
+        "additionalProperties": false,
+    });
+
+    let message = message(app, &item, &others);
+    let transcript = sessions::records_dir(&home(app)?.join(".claude"), &folder).join(format!("{triager_session_id}.jsonl"));
+    let schema = schema.to_string();
+    let session = triager_session_id.to_string();
+    // Starts the triager on tmux::MODELS[m]; --fallback-model covers a busy model, and the models below it in order.
+    let spawn = move |m: usize| {
+        let mut cmd = Command::new("claude");
+        cmd.current_dir(&folder)
+            .args(["-p", "--session-id", &session, "--model", tmux::MODELS[m]])
+            .args(["--output-format", "json", "--json-schema", &schema])
+            .args(["--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk"])
+            .args(["--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"])
+            .args(["--append-system-prompt", &rules])
+            .arg("--add-dir")
+            .arg(&attachments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if m + 1 < tmux::MODELS.len() {
+            cmd.args(["--fallback-model", &tmux::MODELS[m + 1..].join(",")]);
+        }
+        if let Some(t) = &token {
+            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+        }
+        cmd.spawn().map_err(|e| format!("Could not start Claude Code: {e}"))
+    };
+    let mut child = spawn(0)?;
+    let app = app.clone();
+    let triager_session_id = triager_session_id.to_string();
+    let ids: Vec<i64> = others.iter().map(|o| o.id).filter(|&o| o != id).collect();
+    // shortcut: a triager runs to its end even if its item is deleted meanwhile; its result is then dropped.
+    std::thread::spawn(move || {
+        let mut m = 0;
+        let result = loop {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(message.as_bytes());
+            }
+            let out = child.wait_with_output();
+            let result = out.map_err(|e| e.to_string()).and_then(|o| finish(&app, id, &triager_session_id, &o.stdout, &o.stderr, &ids));
+            match result {
+                Err(e) if m + 1 < tmux::MODELS.len() && model_unavailable(&e) => {
+                    m += 1;
+                    // The failed run's transcript holds the session id, which Claude Code refuses to reuse while it exists.
+                    let _ = std::fs::remove_file(&transcript);
+                    match spawn(m) {
+                        Ok(c) => child = c,
+                        Err(e) => break Err(e),
+                    }
+                }
+                r => break r,
+            }
+        };
+        if let Err(e) = result {
+            let _ = with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, &triager_session_id, &e));
+        }
+        nudge();
+    });
+    Ok(())
+}
+
+/// At app start: runs the triager again on each item whose triager failed, once and one at a time, so a
+/// triage that always fails stays failed with its Retry button.
+pub fn retry_failed(app: &AppHandle) {
+    let db = app.state::<Db>();
+    let Ok(ids) = with_db(&db, db::failed_triages) else { return };
+    for id in ids {
+        // The user may have deleted or retried it since the list was read.
+        if !with_db(&db, |c| db::queue_item(c, id)).is_ok_and(|i| i.state == "failed") {
+            continue;
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        if with_db(&db, |c| db::start_triage(c, id, &session, None)).is_err() || crate::start_triager(app, id, &session).is_err() {
+            continue;
+        }
+        // The next starts once this triager has written its brief or failed, or the item was deleted or taken by a Retry.
+        while with_db(&db, |c| db::queue_item(c, id)).is_ok_and(|i| i.state == "triaging" && i.triager_session_id.as_deref() == Some(session.as_str())) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+}
+
+/// Whether a triager failed because its model cannot be used on this account (no access, or out of usage credits),
+/// so the next model down should try.
+fn model_unavailable(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["out of usage credits", "switch to another model", "unrecognized_model", "not available", "do not have access", "don't have access", "may not have access"]
+        .iter()
+        .any(|p| e.contains(p))
+}
+
+/// What varies from run to run, after the fixed opening: the item, its images, the rest of the queue, and on a
+/// revision the note and the current brief.
+fn message(app: &AppHandle, item: &QueueItem, others: &[QueueItem]) -> String {
+    let mut m = format!("The item to triage:\n\n{}\n", item.text.trim());
+    if !item.images.is_empty() {
+        m.push_str("\nImages that come with it; Read each one:\n");
+        item.images.iter().for_each(|i| m.push_str(&format!("- {i}\n")));
+    }
+    m.push_str("\nThe other items in this queue:\n");
+    let mut any = false;
+    for o in others.iter().filter(|o| o.id != item.id && o.description.is_some()) {
+        let brief = brief(app, o.id);
+        let files = brief_files(&brief);
+        let files = if files.is_empty() { "not known".to_string() } else { files.join(", ") };
+        m.push_str(&format!("- {}: {}. Files: {files}\n", o.id, o.description.as_deref().unwrap_or_default()));
+        any = true;
+    }
+    if !any {
+        m.push_str("None.\n");
+    }
+    let current = || {
+        format!(
+            "The current brief:\n\nDescription: {}\nPersona: {}\nModel: {} ({})\nSize: {}\nCategory: {}\n\n{}\n",
+            item.description.as_deref().unwrap_or_default(),
+            item.persona.as_deref().filter(|p| !p.is_empty()).unwrap_or("none"),
+            item.model.as_deref().unwrap_or_default(),
+            item.model_reason.as_deref().unwrap_or_default(),
+            item.size.as_deref().unwrap_or_default(),
+            item.category.as_deref().unwrap_or_default(),
+            brief(app, item.id).trim(),
+        )
+    };
+    if let Some(report) = &item.worker_report {
+        m.push_str(&format!(
+            "\nA worker tried the current brief and stopped without finishing. Its report starts with `brief wrong` (the \
+brief cannot be done as written) or `failed` (it could not finish for another reason). Rewrite the brief using the \
+report:\n\n{}\n\n{}",
+            report.trim(),
+            current()
+        ));
+    } else if let Some(note) = &item.note {
+        m.push_str(&format!("\nThe user asked for changes to the brief:\n\n{}\n\n{}", note.trim(), current()));
+    } else if item.kind.is_some() {
+        m.push_str(&format!(
+            "\nThis is follow-up work on a pull request that is already open. Harness wrote a first brief for it; keep its \
+steps on the branch and the pull request, and fill in the rest:\n\n{}",
+            current()
+        ));
+    }
+    m
+}
+
+/// Saves the brief from the triager's output, or returns why there is none.
+fn finish(app: &AppHandle, id: i64, triager_session_id: &str, stdout: &[u8], stderr: &[u8], ids: &[i64]) -> Result<(), String> {
+    let out: Value = serde_json::from_slice(stdout).map_err(|_| {
+        let err = String::from_utf8_lossy(stderr);
+        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it gave no answer");
+        format!("The triager stopped: {last}")
+    })?;
+    let b = &out["structured_output"];
+    if out["is_error"] == true || !b.is_object() {
+        let why = out["result"].as_str().filter(|r| !r.is_empty()).unwrap_or("it returned no brief");
+        return Err(format!("The triager failed: {why}"));
+    }
+    let text = |k: &str| b[k].as_str().unwrap_or_default().trim().to_string();
+    let files: Vec<String> = b["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(|f| format!("- {f}\n")).collect();
+    let md = format!("## Files\n{}\n## Approach\n{}\n", files.concat(), text("approach"));
+    let overlaps: Vec<i64> = b["overlaps"].as_array().into_iter().flatten().filter_map(|o| o.as_i64()).filter(|o| ids.contains(o)).collect();
+    let dir = brief_dir(app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save the brief: {e}"))?;
+    // Under a new name and renamed only once the row takes it, so a dropped run never replaces a kept brief.
+    let tmp = dir.join(format!("{id}-{triager_session_id}.md"));
+    std::fs::write(&tmp, md).map_err(|e| format!("Could not save the brief: {e}"))?;
+    let brief = db::Brief {
+        description: &text("description"),
+        persona: &text("persona"),
+        model: &text("model"),
+        model_reason: &text("model_reason"),
+        size: &text("size"),
+        category: &text("category"),
+        overlaps: &overlaps,
+    };
+    let db = app.state::<Db>();
+    let kept = with_db(&db, |c| {
+        let kept = db::finish_triage(c, id, triager_session_id, &brief)?;
+        // Inside the lock, so the list never shows the new brief's row with the old file.
+        if kept {
+            std::fs::rename(&tmp, brief_path(app, id)?).map_err(|e| format!("Could not save the brief: {e}"))?;
+        }
+        Ok(kept)
+    });
+    if !matches!(kept, Ok(true)) {
+        let _ = std::fs::remove_file(&tmp);
+    } else {
+        WAITS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Instant::now() + WAIT);
+        std::thread::spawn(|| {
+            std::thread::sleep(WAIT);
+            nudge();
+        });
+    }
+    kept.map(|_| ())
+}
+
+/// How long a newly briefed item stays out of workers' reach, so the user sees it and can decide on it first.
+pub const WAIT: Duration = Duration::from_secs(30);
+/// When each newly briefed item may start. In memory: after a restart, every item has been on screen long enough.
+static WAITS: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Default::default);
+/// The items the user has selected in the queue, which no worker takes until let go. In memory, so a quit or a
+/// closed window never leaves an item held for good.
+static HELD: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Default::default);
+
+/// Whether a worker may take item `id` now: it is not held and its wait (`WAIT`) has ended.
+fn ready(id: i64, held: &HashSet<i64>, waits: &HashMap<i64, Instant>, now: Instant) -> bool {
+    !held.contains(&id) && waits.get(&id).map_or(true, |&t| t <= now)
+}
+
+/// Holds item `id` out of workers' reach while the user has it selected, or lets it go; the rest of its wait still runs.
+pub fn hold(id: i64, on: bool) {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        held.insert(id);
+    } else {
+        held.remove(&id);
+    }
+    drop(held);
+    nudge();
+}
+
+/// The user dragged item `id` to Working: it ends its hold and wait, goes to the top of its project's queue to run
+/// now, and starts as soon as a place is free.
+pub fn start_now(app: &AppHandle, id: i64) -> Result<(), String> {
+    let db = app.state::<Db>();
+    with_db(&db, |c| {
+        let item = db::queue_item(c, id)?;
+        let first = db::queue_items(c, &item.project_id)?.first().map(|i| i.id).filter(|&f| f != id);
+        db::move_queue_item(c, id, first)
+    })?;
+    WAITS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    hold(id, false);
+    Ok(())
+}
+
+/// The "Agents at once" setting: how many workers run at the same time, across all projects.
+pub const AGENTS_AT_ONCE: &str = "agents_at_once";
+
+/// The setting's value; until the user sets it, one worker per 4 GB of installed memory, at least one.
+pub fn agents_at_once(c: &rusqlite::Connection) -> Result<usize, String> {
+    if let Some(n) = db::get_setting(c, AGENTS_AT_ONCE)?.and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0) {
+        return Ok(n);
+    }
+    let out = Command::new("sysctl").args(["-n", "hw.memsize"]).output().map_err(|e| e.to_string())?;
+    let bytes: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0);
+    Ok(((bytes >> 30) / 4).max(1) as usize)
+}
+
+/// The setting that pauses the queue: while it is "1", no new worker starts; running ones carry on.
+pub const QUEUE_PAUSED: &str = "queue_paused";
+
+pub fn paused(c: &rusqlite::Connection) -> Result<bool, String> {
+    Ok(db::get_setting(c, QUEUE_PAUSED)?.as_deref() == Some("1"))
+}
+
+/// Items that count as waiting: Triaging or Queued. On hold and failed items do not.
+fn waiting(i: &QueueItem) -> bool {
+    matches!(i.state.as_str(), "triaging" | "queued")
+}
+
+/// Which queued items start now, given every item (each project's in queue order), the projects in the order of the
+/// left-hand list, and the limit on workers. Only the first project with waiting items starts any: spare places do
+/// not pass to a lower project. Within it, items go strictly in the user's order: only its top item may start, once it
+/// runs now, is `ready` (not held, nor newly briefed) and touches no file a running item does. Any item, whatever its
+/// state, stops every item below it until it leaves the queue. Also returns that first project and its count of
+/// waiting items.
+/// shortcut: workers kept while their checks run (`checks`) take no place, so more panes than the limit may be open;
+/// count them if memory runs short.
+pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize, ready: &dyn Fn(i64) -> bool) -> (Vec<i64>, Option<(String, usize)>) {
+    let busy: Vec<&QueueItem> = items.iter().filter(|i| i.state == "working").collect();
+    let Some(first) = projects.iter().find(|p| items.iter().any(|i| &i.project_id == *p && waiting(i))) else {
+        return (Vec::new(), None);
+    };
+    let count = items.iter().filter(|i| &i.project_id == first && waiting(i)).count();
+    // A conversation, and an item it proposed that the user has not added yet, take no place in the order.
+    let top = items.iter().find(|i| &i.project_id == first && !matches!(i.state.as_str(), "talking" | "proposed"));
+    let start = top.filter(|i| i.state == "queued" && busy.len() < limit && ready(i.id) && !busy.iter().any(|b| b.overlaps.contains(&i.id) || i.overlaps.contains(&b.id)));
+    (start.map(|i| i.id).into_iter().collect(), Some((first.clone(), count)))
+}
+
+/// For project `project`'s column: the project ahead of it whose queue must empty first, with its count of waiting
+/// items, when nothing of this project runs and it has items waiting to start.
+pub fn ahead(app: &AppHandle, project: &str) -> Result<Option<(String, usize)>, String> {
+    let db = app.state::<Db>();
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let items = with_db(&db, db::all_queue_items)?;
+    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let mine = |i: &&QueueItem| i.project_id == project;
+    if items.iter().filter(mine).any(|i| i.state == "working") || !items.iter().filter(mine).any(|i| i.state == "queued") {
+        return Ok(None);
+    }
+    Ok(match to_start(&ids, &items, usize::MAX, &|_| true).1 {
+        Some((id, n)) if id != project => projects.into_iter().find(|p| p.id == id).map(|p| (p.name, n)),
+        _ => None,
+    })
+}
+
+/// Wakes `watch` at once rather than at its next tick.
+static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Asks `watch` to look at the queues now: an item was queued, a worker ended, the setting changed.
+pub fn nudge() {
+    *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    WAKE.1.notify_one();
+}
+
+/// Looks at every queue when Harness starts, when nudged, and every few seconds, which also catches a reordered
+/// project list and a worker's pane closing: reads workers' reports, then starts what `to_start` says.
+pub fn watch(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        if let Err(e) = step(&app) {
+            eprintln!("queue: {e}");
+        }
+        let woken = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut woken = WAKE.1.wait_timeout_while(woken, Duration::from_secs(5), |w| !*w).map(|(w, _)| w).unwrap_or_else(|e| e.into_inner().0);
+        *woken = false;
+    });
+}
+
+fn step(app: &AppHandle) -> Result<(), String> {
+    // Without tmux's list, every worker would look gone.
+    let Some(live) = sessions::live_panes() else { return Ok(()) };
+    let db = app.state::<Db>();
+    // Cleanup items a conversation added from outside the app (main.rs `queue_cleanup`) wait here for a triager.
+    for id in with_db(&db, db::untriaged)? {
+        let session = uuid::Uuid::new_v4().to_string();
+        with_db(&db, |c| db::start_triage(c, id, &session, None))?;
+        crate::start_triager(app, id, &session)?;
+    }
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    for item in with_db(&db, db::all_queue_items)? {
+        match item.state.as_str() {
+            "working" => check_worker(app, &projects, &item, &live)?,
+            // A conversation whose pane closed has ended.
+            "talking" if !item.worker_pane.as_ref().is_some_and(|p| live.contains(p)) && !STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id) => {
+                remove_worker_files(app, item.id);
+                with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+            }
+            "checks" => {
+                if let Err(e) = check_pr(app, &item, &live) {
+                    eprintln!("queue: item {}: {e}", item.id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let items = with_db(&db, db::all_queue_items)?;
+    let limit = with_db(&db, agents_at_once)?;
+    let now = Instant::now();
+    let waits = {
+        let mut w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        w.retain(|_, t| *t > now);
+        w.clone()
+    };
+    if with_db(&db, paused)? {
+        return Ok(());
+    }
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for id in to_start(&ids, &items, limit, &|id| ready(id, &held, &waits, now)).0 {
+        if let Err(e) = start_worker(app, &projects, id) {
+            remove_worker_files(app, id);
+            with_db(&db, |c| db::fail_work(c, id, "queued", &format!("The worker could not start: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn report_path(app: &AppHandle, id: i64) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("queue-reports").join(format!("{id}.md")))
+}
+
+/// Removes the files a worker's start wrote for item `id`: its message, if `claude` never read it, and its rules.
+pub fn remove_worker_files(app: &AppHandle, id: i64) {
+    if let Ok(data) = data_dir(app) {
+        let _ = std::fs::remove_file(data.join("queue-prompts").join(format!("{id}.md")));
+        let _ = std::fs::remove_file(data.join(format!("worker-rules-{id}.md")));
+    }
+}
+
+/// The pull request number a `done` report gives, as `#123`.
+fn report_pr(report: &str) -> Option<i64> {
+    report.split(|c: char| c.is_whitespace()).find_map(|w| w.trim_end_matches(['.', ',', ':', ')']).strip_prefix('#')?.parse().ok())
+}
+
+/// Acts on a working item's report: `done` with a pull request number keeps the worker while the checks run
+/// (`check_pr`), `done` without one removes the item, anything else closes the worker and sends the item back to the
+/// triager with the report. With no report, an item whose pane is gone starts again, up to db::WORK_ATTEMPTS times.
+fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let pane = item.worker_pane.clone().unwrap_or_default();
+    let path = report_path(app, item.id)?;
+    let Ok(report) = std::fs::read_to_string(&path) else {
+        if !live.contains(&pane) {
+            remove_worker_files(app, item.id);
+            let error = "The worker stopped without writing its report, twice. Its page shows how far it got.";
+            with_db(&db, |c| db::fail_work(c, item.id, "working", error))?;
+        }
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(&path);
+    remove_worker_files(app, item.id);
+    let done = report.lines().next().is_some_and(|l| l.trim() == "done");
+    let folder = item.pr_folder.clone().or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
+    if let (true, Some(number), Some(folder)) = (done, report_pr(&report), folder) {
+        with_db(&db, |c| db::await_checks(c, item.id, number, &folder))?;
+        return Ok(());
+    }
+    let _ = tmux::kill_pane(&pane);
+    if done {
+        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        remove_brief(app, item.id);
+        return Ok(());
+    }
+    let session = uuid::Uuid::new_v4().to_string();
+    with_db(&db, |c| db::report_work(c, item.id, &session, report.trim()))?;
+    crate::start_triager(app, item.id, &session)
+}
+
+/// How often a kept worker's pull request is read with `gh`.
+const CHECKS_EVERY: Duration = Duration::from_secs(30);
+static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::default);
+
+/// Reads a kept worker's pull request: merged, closed, or its checks passed (or there are none) closes the worker and
+/// removes the item. Failed checks on a head not yet seen go to the worker as a message, or, if its pane is gone, back
+/// to the queue for a new worker. Still running: wait.
+fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
+    {
+        let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        if checked.get(&item.id).is_some_and(|t| t.elapsed() < CHECKS_EVERY) {
+            return Ok(());
+        }
+        checked.insert(item.id, Instant::now());
+    }
+    let (Some(number), Some(folder)) = (item.pr_number, item.pr_folder.as_deref()) else { return Ok(()) };
+    let n = number.to_string();
+    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefOid,statusCheckRollup"])?;
+    let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    let head = pr["headRefOid"].as_str().unwrap_or_default();
+    let url = pr["url"].as_str().unwrap_or_default();
+    let checks = crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"]);
+    let db = app.state::<Db>();
+    let pane = item.worker_pane.clone().unwrap_or_default();
+    if pr["state"] != "OPEN" || matches!(checks["state"].as_str(), Some("passed" | "none")) {
+        if !pane.is_empty() {
+            let _ = tmux::kill_pane(&pane);
+        }
+        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        remove_brief(app, item.id);
+        CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
+        return Ok(());
+    }
+    if checks["state"] != "failed" || item.checks_head.as_deref() == Some(head) {
+        if item.pr_url.as_deref() != Some(url) {
+            with_db(&db, |c| db::saw_checks(c, item.id, url, item.checks_head.as_deref().unwrap_or_default()))?;
+        }
+        return Ok(());
+    }
+    let failing: Vec<&str> = checks["failing"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
+    let failure = format!(
+        "Pull request #{number} has failed checks: {}. Read them with `gh pr checks {number}`, then `gh run view <run id> --log-failed`. \
+         Fix the cause on this branch and push; if the pull request did not cause it, re-run the failed jobs once with \
+         `gh run rerun <run id> --failed`. Never weaken or skip a check.",
+        failing.join(", ")
+    );
+    if live.contains(&pane) {
+        tmux::send(&pane, &[], &format!("{failure} Do not write the report again."))?;
+        with_db(&db, |c| db::saw_checks(c, item.id, url, head))?;
+    } else {
+        with_db(&db, |c| db::requeue_checks(c, item.id, head, &failure))?;
+        nudge();
+    }
+    Ok(())
+}
+
+/// Starts a worker for a queued item: `claude` with the item's persona and model, in the project's main folder, in a
+/// tmux session of its own on the project's account. Its fixed instructions go in a file passed as the system prompt;
+/// what varies (the working tree, the item and its brief) is its first message.
+fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let item = with_db(&db, |c| db::queue_item(c, id))?;
+    let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This item's project no longer exists.")?;
+    let folder = main_folder(app, project)?;
+    let data = data_dir(app)?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+    let token = accounts::token_for(&account)?;
+
+    // A started item keeps its branch and working tree, so a worker that starts again continues the last one's work.
+    // A merged pull request's clean-up has neither: it works in the main checkout.
+    let merged = item.kind.as_deref() == Some("merged");
+    let (branch, worktree) = match (item.branch.clone(), item.worktree.clone()) {
+        _ if merged => (String::new(), String::new()),
+        (Some(b), Some(w)) => (b, w),
+        _ => {
+            let title = item.description.as_deref().unwrap_or(&item.text);
+            let mut branch = format!("q{id}-{}", tmux::slug(title));
+            branch.truncate(branch.char_indices().nth(48).map_or(branch.len(), |(i, _)| i));
+            let branch = branch.trim_end_matches('-').to_string();
+            let repo = std::path::Path::new(&folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let worktree = home(app)?.join("harness-harness/worktrees").join(&repo).join(&branch).to_string_lossy().into_owned();
+            (branch, worktree)
+        }
+    };
+    let resumed = !merged && std::path::Path::new(&worktree).join(".git").exists();
+    // Made now, empty, so `--add-dir` names a folder that exists; `git worktree add` accepts an empty folder.
+    if !merged {
+        std::fs::create_dir_all(&worktree).map_err(|e| format!("Could not make the working tree's folder: {e}"))?;
+    }
+    let report = report_path(app, id)?;
+    std::fs::create_dir_all(report.parent().unwrap_or(&data)).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&report);
+
+    // The rules from Settings, then the project's, then the secrets rules and the worker's own.
+    let global = with_db(&db, crate::read_settings)?.rules;
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), WORKER_RULES].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
+    let mut prompt = if merged {
+        format!("Main checkout: {folder}\nThis item has no branch: work in the main checkout.\nReport file: {}\n", report.display())
+    } else {
+        format!("Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display())
+    };
+    if resumed {
+        prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
+    }
+    if let Some(failure) = &item.pr_failure {
+        prompt.push_str(&format!("\nThis item's pull request is open, and its checks failed after the last worker stopped. {failure}\nOnce pushed, report `done` with the number again.\n"));
+    }
+    prompt.push_str(&format!(
+        "\nThe brief:\n\nDescription: {}\nSize: {}\n\n{}\n\nThe item as the user wrote it:\n\n{}\n",
+        item.description.as_deref().unwrap_or_default(),
+        item.size.as_deref().unwrap_or_default(),
+        brief(app, id).trim(),
+        item.text.trim()
+    ));
+    if !item.images.is_empty() {
+        prompt.push_str("\nImages that come with it; Read each one:\n");
+        item.images.iter().for_each(|i| prompt.push_str(&format!("- {i}\n")));
+    }
+    let prompts = data.join("queue-prompts");
+    std::fs::create_dir_all(&prompts).map_err(|e| e.to_string())?;
+    let prompt_file = prompts.join(format!("{id}.md"));
+    std::fs::write(&prompt_file, prompt).map_err(|e| e.to_string())?;
+
+    let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
+    let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), model)?;
+    // The prompt file is removed once read; `--add-dir` takes every word after it, so it comes last.
+    command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
+    if !merged {
+        command += &format!(" --add-dir {}", tmux::shell_quote(&worktree));
+    }
+
+    let pane = tmux::start_worker(&format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command)?;
+    if !with_db(&db, |c| db::start_work(c, id, &pane, &session_id, &branch, &worktree))? {
+        // The item left the queue (deleted, put on hold) while its worker started.
+        let _ = tmux::kill_pane(&pane);
+        remove_worker_files(app, id);
+    }
+    Ok(())
+}
+
+/// The `claude` command a worker or a conversation starts with, before its first message: its session, the agents
+/// file, the usage settings, its rules, its persona (if it still exists), its model and the permission mode from Settings.
+fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Option<&str>, model: Option<&str>) -> Result<String, String> {
+    let db = app.state::<Db>();
+    let data = data_dir(app)?;
+    let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
+    // Read access to attached images through a rule, not `--add-dir`, which asks to trust the folder in every new session.
+    // An absolute path in a rule starts with `//`.
+    let mut settings: serde_json::Value = serde_json::from_str(&crate::usage::settings(&data.join("usage"))?).map_err(|e| e.to_string())?;
+    settings["permissions"] = serde_json::json!({ "allow": [format!("Read(/{}/**)", data.join("attachments").to_string_lossy())] });
+    let mut command = format!(
+        "exec claude --session-id {session_id} --agents \"$(cat {})\" --settings {} --append-system-prompt-file {}",
+        q(&data.join(crate::AGENTS_FILE)),
+        tmux::shell_quote(&settings.to_string()),
+        q(rules),
+    );
+    if let Some(p) = persona.filter(|p| !p.is_empty() && with_db(&db, personas::load).is_ok_and(|s| s.personas.iter().any(|x| x.name == *p))) {
+        command += &format!(" --agent {}", tmux::shell_quote(p));
+    }
+    if let Some(m) = model {
+        command += &format!(" --model {m}");
+    }
+    let mode = with_db(&db, crate::read_settings)?.permission_mode;
+    if !mode.is_empty() {
+        command += &format!(" --permission-mode {}", tmux::shell_quote(&mode));
+    }
+    Ok(command)
+}
+
+/// The rules a conversation gets after the Settings rules, the project's and the secrets rules: how to talk, and how
+/// to propose a queue item (`harness queue add`, main.rs `queue_add`), and on Fable how to add a cleanup item without
+/// the user (`harness queue cleanup`, main.rs `queue_cleanup`).
+fn conversation_rules(fable: bool) -> String {
+    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
+    let rules = format!(
+        "You are in a conversation with the user, started from Harness outside the work queue. \
+Talk the question through with them; change files only when they ask you to.
+
+## Proposing a queue item
+- Only when the user asks for something to go in the queue: write the item's text, as the user would write it, to a \
+file in your scratchpad, then run `{exe} queue add <file>`. It prints the item's number.
+- Then tell the user the item is proposed and waits for them in the project's queue, where they add or discard it.
+- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
+    );
+    let cleanup = format!(
+        "
+
+## Adding a cleanup item
+- When you notice small cleanup work (dead code, a stale comment, a misleading name, a small inconsistency), you may \
+add it to the queue without asking: write what to clean up and where to a file in your scratchpad, then run \
+`{exe} queue cleanup <file>`. It goes in as a chore, through triage like any other item. Tell the user you added it.
+- Anything larger than small cleanup, or anything the user should decide, goes through `queue add` instead.
+- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
+    );
+    if fable { rules + &cleanup } else { rules }
+}
+
+/// The persona a conversation runs as.
+const CONVERSATION_PERSONA: &str = "researcher";
+
+/// Conversations still in their first seconds, which `step` leaves alone while `watch_start` may move them to another model.
+static STARTING_TALKS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLock::new(Mutex::default);
+
+/// Starts a conversation in project `project` whose first message is `text` with `images`: a row in state `talking`
+/// and a `claude` in its own tmux session, outside the queue and its limit. Returns the row.
+pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String]) -> Result<QueueItem, String> {
+    let db = app.state::<Db>();
+    let item = with_db(&db, |c| db::add_conversation(c, project, text, images, CONVERSATION_PERSONA))?;
+    STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).insert(item.id);
+    if let Err(e) = talk(app, item.id, 0) {
+        STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
+        remove_worker_files(app, item.id);
+        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        return Err(e);
+    }
+    with_db(&db, |c| db::queue_item(c, item.id))
+}
+
+/// Starts conversation `id`'s `claude` on tmux::MODELS[m], records its pane, then watches its first seconds.
+fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let item = with_db(&db, |c| db::queue_item(c, id))?;
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This project no longer exists.")?;
+    let folder = main_folder(app, project)?;
+    let data = data_dir(app)?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+    let token = accounts::token_for(&account)?;
+
+    let global = with_db(&db, crate::read_settings)?.rules;
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), conversation_rules(tmux::MODELS[m] == "fable").trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The conversation has no rules.")?;
+    let mut prompt = item.text.trim().to_string();
+    if !item.images.is_empty() {
+        prompt.push_str("\n\nImages that come with it; Read each one:\n");
+        item.images.iter().for_each(|i| prompt.push_str(&format!("- {i}\n")));
+    }
+    let prompts = data.join("queue-prompts");
+    std::fs::create_dir_all(&prompts).map_err(|e| e.to_string())?;
+    let prompt_file = prompts.join(format!("{id}.md"));
+    std::fs::write(&prompt_file, prompt).map_err(|e| e.to_string())?;
+
+    let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), Some(tmux::MODELS[m]))?;
+    if m + 1 < tmux::MODELS.len() {
+        command += &format!(" --fallback-model {}", tmux::MODELS[m + 1..].join(","));
+    }
+    command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
+
+    let pane = tmux::start_worker(&format!("queue-talk-{id}-{}", tmux::MODELS[m]), &folder, &account, token.as_deref(), &command)?;
+    let old = item.worker_pane;
+    if !with_db(&db, |c| db::set_talking(c, id, &pane, &session_id, tmux::MODELS[m]))? {
+        // The user ended the conversation while it started.
+        let _ = tmux::kill_pane(&pane);
+        remove_worker_files(app, id);
+        STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        return Ok(());
+    }
+    if let Some(old) = old {
+        let _ = tmux::kill_pane(&old);
+    }
+    let app = app.clone();
+    std::thread::spawn(move || watch_start(&app, id, &pane, m));
+    Ok(())
+}
+
+/// How long a conversation's start is watched for a model it cannot use.
+const TALK_START: Duration = Duration::from_secs(30);
+
+/// Watches a conversation's first seconds: if its pane closes or shows that the model cannot be used, it starts again
+/// on the next model of tmux::MODELS, as the triager does.
+/// shortcut: reads the screen for the triager's phrases for 30 s only, so a reply that quotes one of them moves the
+/// conversation too, and a model that runs out later stays; read the transcript's API errors if either happens.
+fn watch_start(app: &AppHandle, id: i64, pane: &str, m: usize) {
+    let until = Instant::now() + TALK_START;
+    let failed = loop {
+        std::thread::sleep(Duration::from_secs(3));
+        match tmux::screen_lines(pane) {
+            Err(_) => break true,
+            Ok(lines) if model_unavailable(&lines.join("\n")) => break true,
+            Ok(_) if Instant::now() >= until => break false,
+            Ok(_) => {}
+        }
+    };
+    if failed && m + 1 < tmux::MODELS.len() {
+        if let Err(e) = talk(app, id, m + 1) {
+            eprintln!("queue: conversation {id}: {e}");
+        } else {
+            return;
+        }
+    }
+    STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+}
+
+/// The judge's instructions. The criteria are a first set, for the owner to tune.
+const JUDGE_RULES: &str = "You judge whether Harness may merge a pull request without the user once all its checks \
+pass. Change nothing: no file, no branch, no comment, no review, no merge. The message gives the pull request's title, \
+description and diff. You may read the project's instructions (CLAUDE.md, AGENTS.md) for what a merge sets off.
+
+Say yes only if every one of these holds:
+- The diff is small: about 200 changed lines or fewer, outside lock files and generated files.
+- It does what its description says and nothing more.
+- A check (a test, a type check, a build) would fail if the change were wrong, or the change is wording or styling only.
+- It changes no saved data or its format (database schema, migrations, files the app reads back), no phone or device \
+pairing, and no sign-in, tokens, secrets, permissions or other security code.
+- It changes no release, build, signing or workflow file (`.github/`, release scripts, version numbers).
+- It deletes no user data and removes no feature.
+When in doubt, say no.
+
+Answer with `yes` (true or false) and `reason`: one line under 120 characters.";
+
+/// The judge's model.
+const JUDGE_MODEL: &str = "claude-fable-5-2";
+/// How long a pull request's head commit is open before it is judged, and how long a yes waits before the merge.
+const JUDGE_AFTER: Duration = Duration::from_secs(60);
+const MERGE_AFTER: i64 = 120;
+/// A diff longer than this is a no without asking the judge.
+const JUDGE_MAX_DIFF: usize = 200_000;
+
+/// When this loop first saw each folder's pull request at each head commit.
+static FIRST_SEEN: LazyLock<Mutex<HashMap<(String, i64, String), Instant>>> = LazyLock::new(Mutex::default);
+
+/// One background loop, every 30 s: judges each open pull request the user wrote, in every folder of every project,
+/// once its head commit has been open a minute, and merges it 2 minutes after a yes. A push moves the head, which drops
+/// the verdict, so the new head is judged again. Judges run one at a time.
+pub fn judge_prs(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        if let Err(e) = judge_step(&app) {
+            eprintln!("judge: {e}");
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    });
+}
+
+fn judge_step(app: &AppHandle) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let verdicts = with_db(&db, db::verdicts)?;
+    // A repository in two folders is judged once.
+    let mut heads = HashSet::new();
+    let mut seen = HashSet::new();
+    for project in &projects {
+        for folder in project.folders.iter().map(|f| f.path.as_str()) {
+            // Not a GitHub repository, or GitHub did not answer: its verdicts stay until it does.
+            let Ok(prs) = crate::git::pull_requests(Path::new(folder)) else { continue };
+            let prs = prs.as_array().map_or(&[][..], |v| v);
+            let open = |n: i64, head: &str| prs.iter().any(|p| p["number"] == n && p["headRefOid"] == head);
+            for v in verdicts.iter().filter(|v| v.folder == folder && !open(v.number, &v.head)) {
+                with_db(&db, |c| db::delete_verdict(c, folder, v.number))?;
+            }
+            for pr in prs {
+                let (Some(number), Some(head)) = (pr["number"].as_i64(), pr["headRefOid"].as_str()) else { continue };
+                let key = (folder.to_string(), number, head.to_string());
+                seen.insert(key.clone());
+                let first = *FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(Instant::now);
+                // Only the user's own, ready pull requests: someone else's is theirs to merge.
+                if pr["mine"] != true || pr["isDraft"] == true || !heads.insert(head.to_string()) {
+                    continue;
+                }
+                let title = pr["title"].as_str().unwrap_or_default();
+                match verdicts.iter().find(|v| v.folder == folder && v.number == number && v.head == head) {
+                    Some(v) if v.yes && v.age >= MERGE_AFTER => merge_judged(app, folder, number, head)?,
+                    Some(_) => {}
+                    None if first.elapsed() >= JUDGE_AFTER => {
+                        let (yes, reason) = judge(app, project, folder, number).unwrap_or_else(|e| (false, format!("The judge failed: {e}")));
+                        with_db(&db, |c| db::save_verdict(c, folder, number, head, yes, &reason))?;
+                        eprintln!("judge: #{number} {title} in {folder}: {}: {reason}", if yes { "yes" } else { "no" });
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| seen.contains(k));
+    Ok(())
+}
+
+/// Asks the judge (`JUDGE_RULES`) about pull request `number` in `folder`: whether it may merge by itself, and why.
+fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> Result<(bool, String), String> {
+    let cwd = Path::new(folder);
+    let n = number.to_string();
+    let pr: Value = serde_json::from_str(&crate::git::run("gh", cwd, &["pr", "view", &n, "--json", "title,body"])?).map_err(|e| e.to_string())?;
+    let diff = crate::git::run("gh", cwd, &["pr", "diff", &n])?;
+    if diff.len() > JUDGE_MAX_DIFF {
+        return Ok((false, "The diff is too long to merge without the user.".into()));
+    }
+    let message = format!(
+        "Pull request #{number}: {}\n\n## Description\n{}\n\n## Diff\n```diff\n{diff}\n```\n",
+        pr["title"].as_str().unwrap_or_default(),
+        pr["body"].as_str().unwrap_or_default()
+    );
+    let token = {
+        let db = app.state::<Db>();
+        let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+        accounts::token_for(&account)?
+    };
+    let schema = json!({
+        "type": "object",
+        "properties": { "yes": { "type": "boolean" }, "reason": { "type": "string" } },
+        "required": ["yes", "reason"],
+        "additionalProperties": false,
+    })
+    .to_string();
+    let mut cmd = Command::new("claude");
+    cmd.current_dir(cwd)
+        .args(["-p", "--no-session-persistence", "--model", JUDGE_MODEL])
+        .args(["--output-format", "json", "--json-schema", &schema])
+        .args(["--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk"])
+        .args(["--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"])
+        .args(["--append-system-prompt", JUDGE_RULES])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(t) = &token {
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start Claude Code: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(message.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it gave no answer").to_string()
+    })?;
+    let b = &v["structured_output"];
+    match (v["is_error"] == true, b["yes"].as_bool(), b["reason"].as_str()) {
+        (false, Some(yes), Some(reason)) => Ok((yes, reason.trim().to_string())),
+        _ => Err(v["result"].as_str().filter(|r| !r.is_empty()).unwrap_or("it returned no verdict").to_string()),
+    }
+}
+
+/// A pull request judged yes 2 minutes ago: merges it if it is still open at the head the judge read and its checks
+/// pass, or, where the repository requires it, turns on GitHub's auto-merge. Failed checks or a refused merge turn the
+/// verdict to no, so it stays for the user; checks still running wait for the next round.
+fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Result<(), String> {
+    let cwd = Path::new(folder);
+    let out = crate::git::run("gh", cwd, &["pr", "view", &number.to_string(), "--json", "state,title,headRefName,headRefOid,statusCheckRollup,autoMergeRequest"])?;
+    let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    // Gone or pushed to: the next round drops the verdict.
+    if pr["state"] != "OPEN" || pr["headRefOid"] != head || !pr["autoMergeRequest"].is_null() {
+        return Ok(());
+    }
+    let db = app.state::<Db>();
+    let refuse = |why: &str| with_db(&db, |c| db::refuse_verdict(c, folder, number, why));
+    match crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"])["state"].as_str() {
+        Some("passed" | "none") => {}
+        Some("failed") => return refuse("Its checks failed."),
+        _ => return Ok(()),
+    }
+    let Ok(n) = u32::try_from(number) else { return refuse("Its number is out of range.") };
+    match crate::git::merge_pull_request(cwd, n, head) {
+        Ok(v) => {
+            let (title, branch) = (pr["title"].as_str().unwrap_or_default(), pr["headRefName"].as_str().unwrap_or_default());
+            eprintln!("judge: merged #{number} {title} in {folder}");
+            add_finishing(app, folder, "merged", number, title, branch, v["note"].as_str().unwrap_or_default())?;
+            for c in v["conflicts"].as_array().map_or(&[][..], |v| v) {
+                let s = |k: &str| c[k].as_str().unwrap_or_default();
+                add_finishing(app, folder, "conflict", c["number"].as_i64().unwrap_or_default(), s("title"), s("headRefName"), s("baseRefName"))?;
+            }
+            Ok(())
+        }
+        // A branch rule that wants more than passing checks: GitHub merges it once they are met.
+        Err(e) => crate::git::enable_auto_merge(cwd, n, head).or_else(|e2| refuse(&format!("{e} {e2}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{front_position, model_unavailable, ready, report_pr, to_start, WAIT};
+    use std::collections::{HashMap, HashSet};
+    use std::time::Instant;
+    use crate::db::QueueItem;
+
+    fn item(id: i64, project: &str, state: &str, overlaps: &[i64]) -> QueueItem {
+        QueueItem {
+            id,
+            project_id: project.into(),
+            position: id,
+            state: state.into(),
+            text: String::new(),
+            images: vec![],
+            description: None,
+            persona: None,
+            model: None,
+            model_reason: None,
+            size: None,
+            overlaps: overlaps.to_vec(),
+            note: None,
+            triager_session_id: None,
+            error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            worker_pane: None,
+            worker_session_id: None,
+            branch: None,
+            worktree: None,
+            attempts: 0,
+            worker_report: None,
+            kind: None,
+            pr_number: None,
+            pr_url: None,
+            category: None,
+            pr_folder: None,
+            checks_head: None,
+            pr_failure: None,
+            added_by: None,
+            step: None,
+            wait: None,
+        }
+    }
+
+
+    #[test]
+    fn starts_only_the_first_waiting_project_top_to_bottom() {
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let items = vec![item(1, "a", "queued", &[]), item(2, "a", "queued", &[]), item(3, "b", "queued", &[])];
+        // One item at a time, and spare places do not pass down to b.
+        assert_eq!(to_start(&projects, &items, 5, &|_| true), (vec![1], Some(("a".into(), 2))));
+        assert_eq!(to_start(&projects, &items, 1, &|_| true), (vec![1], Some(("a".into(), 2))));
+    }
+
+    #[test]
+    fn running_workers_take_places_and_an_item_waits_for_the_ones_above_it() {
+        let projects = vec!["a".to_string()];
+        let items = vec![item(1, "b", "working", &[]), item(2, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &items, 2, &|_| true).0, vec![2]);
+        assert_eq!(to_start(&projects, &items, 1, &|_| true).0, Vec::<i64>::new());
+        let below = vec![item(1, "a", "working", &[]), item(2, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &below, 4, &|_| true).0, Vec::<i64>::new());
+    }
+
+    #[test]
+    fn a_triaging_item_holds_lower_projects_but_hold_and_failed_do_not() {
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let triaging = vec![item(1, "a", "triaging", &[]), item(2, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &triaging, 4, &|_| true), (vec![], Some(("a".into(), 1))));
+        let idle = vec![item(1, "a", "hold", &[]), item(4, "a", "failed", &[]), item(2, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &idle, 4, &|_| true), (vec![2], Some(("b".into(), 1))));
+    }
+
+    #[test]
+    fn a_new_item_waits_and_a_held_one_waits_at_any_age() {
+        let now = Instant::now();
+        let waits = HashMap::from([(1, now + WAIT), (2, now - WAIT)]);
+        let none = HashSet::new();
+        assert!(!ready(1, &none, &waits, now), "briefed under 30 seconds ago");
+        assert!(ready(2, &none, &waits, now), "briefed over 30 seconds ago");
+        assert!(ready(3, &none, &waits, now), "briefed before Harness started");
+        let held = HashSet::from([2, 3]);
+        assert!(!ready(2, &held, &waits, now) && !ready(3, &held, &waits, now));
+        // A waiting item still counts as waiting, so lower projects do not start in its place.
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let items = vec![item(1, "a", "queued", &[]), item(2, "a", "queued", &[]), item(4, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &items, 4, &|id| ready(id, &none, &waits, now)), (vec![], Some(("a".into(), 2))));
+    }
+
+    #[test]
+    fn an_untriaged_item_stops_the_items_below_it_and_lower_projects() {
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let untriaged = vec![item(1, "a", "triaging", &[]), item(2, "a", "queued", &[]), item(3, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &untriaged, 4, &|_| true), (vec![], Some(("a".into(), 2))));
+        let triaged = vec![item(1, "a", "queued", &[]), item(2, "a", "queued", &[]), item(3, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &triaged, 1, &|_| true).0, vec![1]);
+        // Items above it still start.
+        let below = vec![item(1, "a", "queued", &[]), item(2, "a", "triaging", &[]), item(3, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &below, 4, &|_| true).0, vec![1]);
+    }
+
+    #[test]
+    fn a_blocked_top_item_stops_every_item_below_it() {
+        let projects = vec!["a".to_string()];
+        let overlap = vec![item(9, "b", "working", &[]), item(1, "a", "queued", &[9]), item(2, "a", "queued", &[]), item(3, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &overlap, 4, &|_| true).0, Vec::<i64>::new());
+        let held = vec![item(1, "a", "hold", &[]), item(2, "a", "queued", &[]), item(3, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &held, 4, &|_| true).0, Vec::<i64>::new());
+        // Once the top item is done it leaves the queue, and the next one starts.
+        assert_eq!(to_start(&projects, &held[1..], 4, &|_| true).0, vec![2]);
+    }
+
+    #[test]
+    fn a_proposed_item_neither_starts_nor_counts_nor_holds_lower_items() {
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let only = vec![item(1, "a", "proposed", &[]), item(2, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &only, 4, &|_| true), (vec![2], Some(("b".into(), 1))));
+        let above = vec![item(1, "a", "proposed", &[]), item(2, "a", "queued", &[]), item(3, "a", "queued", &[])];
+        assert_eq!(to_start(&projects, &above, 2, &|_| true), (vec![2], Some(("a".into(), 2))));
+    }
+
+    #[test]
+    fn finishing_items_go_below_the_front_run_and_above_the_rest() {
+        assert_eq!(front_position(&[]), 1);
+        assert_eq!(front_position(&[(1, false), (2, false)]), 1);
+        assert_eq!(front_position(&[(1, true), (2, true), (3, false)]), 3);
+        assert_eq!(front_position(&[(1, true), (2, true)]), 3);
+        // One dragged down the queue is not part of the front run.
+        assert_eq!(front_position(&[(1, true), (2, false), (3, true)]), 2);
+    }
+
+    #[test]
+    fn reads_the_pull_request_number_from_a_done_report() {
+        assert_eq!(report_pr("done\n#273\nChecked with cargo test."), Some(273));
+        assert_eq!(report_pr("done\nOpened #41."), Some(41));
+        assert_eq!(report_pr("done\nNo number here, # 5"), None);
+    }
+
+    #[test]
+    fn moves_on_only_when_the_model_cannot_be_used() {
+        assert!(model_unavailable("The triager failed: You're out of usage credits. Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue."));
+        assert!(model_unavailable("The triager stopped: [claude-code:unrecognized_model] {\"model\":\"fable\"}"));
+        assert!(!model_unavailable("The triager failed: it returned no brief"));
+        assert!(!model_unavailable("The triager stopped: it gave no answer"));
+    }
+}

@@ -13,8 +13,6 @@ pub struct Project {
     pub archived: bool,
     pub created_at: String,
     pub updated_at: String,
-    /// The tmux session the app last started the project's Orchestrator in; it may have ended since.
-    pub tmux_session: Option<String>,
     /// Remote Control sessions this project is linked to.
     pub session_ids: Vec<String>,
     /// Folders added to this project, in the order they were added.
@@ -27,23 +25,19 @@ pub struct Project {
     pub account: Option<String>,
     /// On Automatic (see `accounts::pick`): its own switch in the project menu if flipped, else the app-wide one in Settings.
     pub automatic: bool,
-    /// Its Orchestrator starts with the Production rules (tmux::PRODUCTION_RULES).
+    /// Its queue workers and conversations start with the Production rules (tmux::PRODUCTION_RULES).
     pub production: bool,
-    /// Its Orchestrator is not running and an earlier conversation of it can be resumed; set by the `list_projects` command only.
-    pub reconnect: bool,
     /// Its estimated percent of its account's five-hour and weekly limits (see `usage::shares`); set by `list_projects` only.
     pub usage: Option<[f64; 2]>,
-    /// How many of its Orchestrator and live research agents hold a reply not yet seen on a screen; set by `list_projects` only.
-    pub unread: usize,
-    /// Those places: `orchestrator` or a research agent's name; set by `list_projects` only.
-    pub unread_places: Vec<String>,
+    /// Its queue items in every section (working and Next): the rows `queue_items` returns.
+    pub queue: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Folder {
     pub path: String,
     /// The tmux session the app last started in this folder; it may have ended since. Only an older
-    /// version of the app, which started one Orchestrator per folder, set it for a project's folders.
+    /// version of the app, which started one lead session per folder, set it for a project's folders.
     pub tmux_session: Option<String>,
 }
 
@@ -86,7 +80,7 @@ const MIGRATIONS: &[&str] = &[
         tmux_session TEXT NOT NULL,
         PRIMARY KEY (project_id, tmux_session)
     );",
-    // One Orchestrator per project; project_folders.tmux_session is kept for the ones started per folder before.
+    // One lead session per project, from older versions; project_folders.tmux_session is kept for the ones started per folder before.
     "ALTER TABLE projects ADD COLUMN tmux_session TEXT;",
     // Phones that turned on notifications (push.rs). `label` names the phone in the Pair phone dialog.
     "CREATE TABLE push_subscriptions (
@@ -115,9 +109,67 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE projects ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
     UPDATE projects SET position = (SELECT COUNT(*) FROM projects p
         WHERE p.updated_at > projects.updated_at OR (p.updated_at = projects.updated_at AND p.rowid > projects.rowid));",
+    // The project's queue of work (see queue.rs). The brief's files and approach are a markdown file per item.
+    "CREATE TABLE queue_items (
+        id INTEGER PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        position INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        text TEXT NOT NULL,
+        images TEXT NOT NULL,
+        description TEXT,
+        persona TEXT,
+        model TEXT,
+        model_reason TEXT,
+        size TEXT,
+        run_when TEXT NOT NULL DEFAULT 'now',
+        overlaps TEXT NOT NULL DEFAULT '[]',
+        note TEXT,
+        triager_session_id TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );",
+    // The worker a queue item runs in (queue.rs): its tmux pane and session, and its branch and working tree.
+    "ALTER TABLE queue_items ADD COLUMN worker_pane TEXT;
+    ALTER TABLE queue_items ADD COLUMN worker_session_id TEXT;
+    ALTER TABLE queue_items ADD COLUMN branch TEXT;
+    ALTER TABLE queue_items ADD COLUMN worktree TEXT;",
+    // Worker starts that failed or died without a report since the last brief, and the report of a worker that
+    // stopped without finishing, while the triager rewrites the brief from it.
+    "ALTER TABLE queue_items ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE queue_items ADD COLUMN worker_report TEXT;",
+    // A finished item's pull request while its checks run, and the items Harness adds for merged pull requests and
+    // failed checks (queue.rs).
+    "ALTER TABLE queue_items ADD COLUMN kind TEXT;
+    ALTER TABLE queue_items ADD COLUMN pr_number INTEGER;
+    ALTER TABLE queue_items ADD COLUMN pr_url TEXT;
+    ALTER TABLE queue_items ADD COLUMN pr_folder TEXT;
+    ALTER TABLE queue_items ADD COLUMN checks_head TEXT;
+    ALTER TABLE queue_items ADD COLUMN pr_failure TEXT;",
+    // Whether the triager judged an item a bug or a feature; NULL for items triaged before this.
+    "ALTER TABLE queue_items ADD COLUMN category TEXT;",
+    // A judge item's answer, `yes` or `no`, to whether its pull request may merge without the user, and why (queue.rs).
+    "ALTER TABLE queue_items ADD COLUMN verdict TEXT;
+    ALTER TABLE queue_items ADD COLUMN verdict_reason TEXT;",
+    // The conversation that added an item without the user (`harness queue cleanup`, main.rs), by its first line.
+    "ALTER TABLE queue_items ADD COLUMN added_by TEXT;",
+    // Judge items are no longer made; drop those already in the queue (their brief files stay on disk).
+    "DELETE FROM queue_items WHERE kind = 'judge';",
+    // The judge's verdict on each open pull request at the head commit it read (queue.rs `judge_prs`); one row per
+    // pull request, replaced when its head moves. `judged_at` is in Unix seconds.
+    "CREATE TABLE pr_verdicts (
+        folder TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        yes INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        judged_at INTEGER NOT NULL,
+        PRIMARY KEY (folder, number)
+    );",
 ];
 
-const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
+const COLUMNS: &str = "id, name, archived, created_at, updated_at";
 
 // ISO 8601 UTC with milliseconds, e.g. 2026-12-05T14:03:07.412Z.
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -126,6 +178,15 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 /// Pass ":memory:" for an in-memory database.
 pub fn open(path: impl AsRef<Path>) -> Result<Connection, String> {
     let mut conn = Connection::open(path).map_err(err)?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+/// Opens the app's existing database from outside the app (`harness queue add`), waiting up to 5 seconds for the
+/// app's writes rather than failing with "database is locked".
+pub fn open_existing(path: impl AsRef<Path>) -> Result<Connection, String> {
+    let mut conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(err)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(err)?;
     migrate(&mut conn)?;
     Ok(conn)
 }
@@ -233,7 +294,7 @@ pub fn production_key(id: &str) -> String {
 pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
     // Unchecked because the shared connection is only ever borrowed immutably.
     let tx = conn.unchecked_transaction().map_err(err)?;
-    for table in ["project_sessions", "project_folders", "project_cloud_sessions", "project_files"] {
+    for table in ["project_sessions", "project_folders", "project_cloud_sessions", "project_files", "queue_items"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id]).map_err(err)?;
     }
     for key in [instructions_key(id), account_key(id), automatic_key(id), production_key(id)] {
@@ -311,16 +372,6 @@ pub fn added_files(conn: &Connection) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-/// Remembers the project's Orchestrator. Leaves `updated_at` alone.
-pub fn set_project_tmux(conn: &Connection, id: &str, tmux_session: Option<&str>) -> Result<(), String> {
-    conn.execute(
-        "UPDATE projects SET tmux_session = ?2 WHERE id = ?1",
-        params![id, tmux_session],
-    )
-    .map(drop)
-    .map_err(err)
-}
-
 // shortcut: a row stays after its tmux session ends (the sidebar skips it); prune if the table grows.
 pub fn add_cloud_session(conn: &Connection, id: &str, path: &str, tmux_session: &str) -> Result<(), String> {
     conn.execute(
@@ -354,6 +405,54 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Stri
     )
     .map(drop)
     .map_err(err)
+}
+
+/// Deletes saved rules written for the Orchestrator older versions started, so `tmux::DEFAULT_RULES` applies.
+pub fn forget_orchestrator_rules(conn: &Connection) -> Result<(), String> {
+    conn.execute("DELETE FROM settings WHERE key = 'rules' AND instr(value, 'You are the Orchestrator') > 0", [])
+        .map(drop)
+        .map_err(err)
+}
+
+/// Whether pull request `number`, read in `folder`, may merge without the user at head commit `head`, and why.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Verdict {
+    pub folder: String,
+    pub number: i64,
+    pub head: String,
+    pub yes: bool,
+    pub reason: String,
+    /// Seconds since the verdict.
+    pub age: i64,
+}
+
+pub fn verdicts(conn: &Connection) -> Result<Vec<Verdict>, String> {
+    let mut stmt = conn
+        .prepare("SELECT folder, number, head, yes, reason, CAST(strftime('%s', 'now') AS INTEGER) - judged_at FROM pr_verdicts")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |r| Ok(Verdict { folder: r.get(0)?, number: r.get(1)?, head: r.get(2)?, yes: r.get(3)?, reason: r.get(4)?, age: r.get(5)? }))
+        .map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
+}
+
+/// Saves a verdict, replacing the pull request's last one.
+pub fn save_verdict(conn: &Connection, folder: &str, number: i64, head: &str, yes: bool, reason: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO pr_verdicts (folder, number, head, yes, reason, judged_at) VALUES (?1, ?2, ?3, ?4, ?5, CAST(strftime('%s', 'now') AS INTEGER))",
+        params![folder, number, head, yes, reason],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
+/// A verdict that said yes is now no, for `why`, keeping its time.
+pub fn refuse_verdict(conn: &Connection, folder: &str, number: i64, why: &str) -> Result<(), String> {
+    conn.execute("UPDATE pr_verdicts SET yes = 0, reason = ?3 WHERE folder = ?1 AND number = ?2", params![folder, number, why]).map(drop).map_err(err)
+}
+
+pub fn delete_verdict(conn: &Connection, folder: &str, number: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM pr_verdicts WHERE folder = ?1 AND number = ?2", params![folder, number]).map(drop).map_err(err)
 }
 
 /// A phone that turned on notifications, as the Pair phone dialog lists it: no endpoint or keys.
@@ -411,6 +510,467 @@ pub fn clear_push_subscriptions(conn: &Connection) -> Result<(), String> {
     conn.execute("DELETE FROM push_subscriptions", []).map(drop).map_err(err)
 }
 
+/// One piece of work in a project's queue: the user's text and images, and the brief the triager wrote (queue.rs).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QueueItem {
+    pub id: i64,
+    pub project_id: String,
+    pub position: i64,
+    /// `triaging`, `queued`, `hold` (changes being written), `failed` (the triager failed; `error` says why),
+    /// `working` (a worker has it), `checks` (its pull request is open and its worker kept while the checks run),
+    /// `work_failed` (its worker failed to start or died twice; `error` says why) or
+    /// `stopped` (the user ended its worker), or `proposed` (a conversation proposed it; nothing happens until the user
+    /// adds or discards it).
+    pub state: String,
+    pub text: String,
+    pub images: Vec<String>,
+    pub description: Option<String>,
+    /// A persona's name, or empty for none.
+    pub persona: Option<String>,
+    pub model: Option<String>,
+    pub model_reason: Option<String>,
+    /// `paper cut`, `small`, `large` or `x-large`.
+    pub size: Option<String>,
+    /// Other items of the queue that touch the same files.
+    pub overlaps: Vec<i64>,
+    /// The change the user asked for, while the triager rewrites the brief.
+    pub note: Option<String>,
+    pub triager_session_id: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    /// While working: the worker's tmux pane, its Claude Code session, and the branch and working tree it was given.
+    pub worker_pane: Option<String>,
+    pub worker_session_id: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+    pub attempts: i64,
+    /// The report of a worker that stopped without finishing, while the triager rewrites the brief from it.
+    pub worker_report: Option<String>,
+    /// `merged`, `checks`, `conflict` or `change` for an item Harness added for a pull request; None for the user's.
+    pub kind: Option<String>,
+    /// The item's pull request, from its worker's `done` report or the event that added it, and the folder `gh` reads
+    /// it in.
+    pub pr_number: Option<i64>,
+    pub pr_url: Option<String>,
+    pub pr_folder: Option<String>,
+    /// The head commit whose failed checks were last sent to the worker, so each failure is sent once.
+    pub checks_head: Option<String>,
+    /// The failed checks a new worker is to fix, when the kept worker's pane had gone.
+    pub pr_failure: Option<String>,
+    /// `bug`, `feature` or `chore`, from the triager (always `chore` for an item a conversation added); None for items triaged before it said.
+    pub category: Option<String>,
+    /// The first line of the conversation that added the item without the user; None for every other item.
+    pub added_by: Option<String>,
+    /// While triaging, the triager's newest step; set by the `list_queue` command only.
+    pub step: Option<String>,
+    /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
+    pub wait: Option<u64>,
+}
+
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by";
+
+fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
+    let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
+    Ok(QueueItem {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        position: r.get(2)?,
+        state: r.get(3)?,
+        text: r.get(4)?,
+        images: serde_json::from_str(&json(5)?).unwrap_or_default(),
+        description: r.get(6)?,
+        persona: r.get(7)?,
+        model: r.get(8)?,
+        model_reason: r.get(9)?,
+        size: r.get(10)?,
+        overlaps: serde_json::from_str(&json(11)?).unwrap_or_default(),
+        note: r.get(12)?,
+        triager_session_id: r.get(13)?,
+        error: r.get(14)?,
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
+        worker_pane: r.get(17)?,
+        worker_session_id: r.get(18)?,
+        branch: r.get(19)?,
+        worktree: r.get(20)?,
+        attempts: r.get(21)?,
+        worker_report: r.get(22)?,
+        kind: r.get(23)?,
+        pr_number: r.get(24)?,
+        pr_url: r.get(25)?,
+        pr_folder: r.get(26)?,
+        checks_head: r.get(27)?,
+        pr_failure: r.get(28)?,
+        category: r.get(29)?,
+        added_by: r.get(30)?,
+        step: None,
+        wait: None,
+    })
+}
+
+/// A project's queue in order, without its conversations (`talking`), which are not queue work.
+pub fn queue_items(conn: &Connection, project: &str) -> Result<Vec<QueueItem>, String> {
+    let sql = format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE project_id = ?1 AND state <> 'talking' ORDER BY position");
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let items = stmt.query_map([project], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    items
+}
+
+pub fn queue_item(conn: &Connection, id: i64) -> Result<QueueItem, String> {
+    conn.query_row(&format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE id = ?1"), [id], to_queue_item)
+        .optional()
+        .map_err(err)?
+        .ok_or_else(|| "This item is no longer in the queue.".to_string())
+}
+
+/// Adds an item at the bottom of the project's queue, triaging under `triager_session_id`.
+pub fn add_queue_item(conn: &Connection, project: &str, text: &str, images: &[String], triager_session_id: &str) -> Result<QueueItem, String> {
+    let images = serde_json::to_string(images).map_err(|e| e.to_string())?;
+    let sql = format!(
+        "INSERT INTO queue_items (project_id, position, state, text, images, triager_session_id, created_at, updated_at)
+         VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'triaging', ?2, ?3, ?4, {NOW}, {NOW})
+         RETURNING {QUEUE_COLUMNS}"
+    );
+    conn.query_row(&sql, params![project, text, images, triager_session_id], to_queue_item).map_err(err)
+}
+
+/// Adds an item a conversation proposed, at the bottom of the project's queue: state `proposed`, which nothing starts
+/// until the user confirms it (`confirm_queue_item`). Returns its number.
+pub fn add_proposed_queue_item(conn: &Connection, project: &str, text: &str) -> Result<i64, String> {
+    conn.query_row(
+        &format!(
+            "INSERT INTO queue_items (project_id, position, state, text, images, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'proposed', ?2, '[]', {NOW}, {NOW})
+             RETURNING id"
+        ),
+        params![project, text],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
+/// The conversation running in tmux pane `pane`, if one does: its project, the model Harness started it on, and its
+/// first line.
+pub fn talking_conversation(conn: &Connection, pane: &str) -> Result<Option<(String, Option<String>, String)>, String> {
+    conn.query_row("SELECT project_id, model, text FROM queue_items WHERE state = 'talking' AND worker_pane = ?1", [pane], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?.lines().next().unwrap_or("").chars().take(120).collect()))
+    })
+    .optional()
+    .map_err(err)
+}
+
+/// Adds a cleanup item a conversation queued without the user, at the bottom of the project's queue: a chore, Triaging
+/// with no triager yet, which the app's queue loop starts (queue.rs `step`). Returns its number.
+pub fn add_cleanup_item(conn: &Connection, project: &str, text: &str, added_by: &str) -> Result<i64, String> {
+    conn.query_row(
+        &format!(
+            "INSERT INTO queue_items (project_id, position, state, text, images, category, added_by, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'triaging', ?2, '[]', 'chore', ?3, {NOW}, {NOW})
+             RETURNING id"
+        ),
+        params![project, text, added_by],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
+/// Items in Triaging with no triager: cleanup items a conversation added while the app could not start one.
+pub fn untriaged(conn: &Connection) -> Result<Vec<i64>, String> {
+    let mut stmt = conn.prepare("SELECT id FROM queue_items WHERE state = 'triaging' AND triager_session_id IS NULL ORDER BY id").map_err(err)?;
+    let ids = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    ids
+}
+
+/// Moves a proposed item to Triaging under `triager_session_id`; refused for an item in any other state.
+pub fn confirm_proposed(conn: &Connection, id: i64, triager_session_id: &str) -> Result<(), String> {
+    let n = conn
+        .execute(
+            &format!("UPDATE queue_items SET state = 'triaging', triager_session_id = ?2, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'proposed'"),
+            params![id, triager_session_id],
+        )
+        .map_err(err)?;
+    if n == 0 {
+        return Err("This item is no longer waiting to be added.".into());
+    }
+    Ok(())
+}
+
+/// Adds a conversation: a row of kind `conversation`, in state `talking`, outside the queue and its limit.
+pub fn add_conversation(conn: &Connection, project: &str, text: &str, images: &[String], persona: &str) -> Result<QueueItem, String> {
+    let images = serde_json::to_string(images).map_err(|e| e.to_string())?;
+    let sql = format!(
+        "INSERT INTO queue_items (project_id, position, state, kind, text, images, persona, created_at, updated_at)
+         VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'talking', 'conversation', ?2, ?3, ?4, {NOW}, {NOW})
+         RETURNING {QUEUE_COLUMNS}"
+    );
+    conn.query_row(&sql, params![project, text, images, persona], to_queue_item).map_err(err)
+}
+
+/// Records the pane and session a conversation runs in; false when the conversation has ended meanwhile.
+pub fn set_talking(conn: &Connection, id: i64, pane: &str, session_id: &str, model: &str) -> Result<bool, String> {
+    let n = conn
+        .execute(
+            &format!("UPDATE queue_items SET worker_pane = ?2, worker_session_id = ?3, model = ?4, updated_at = {NOW} WHERE id = ?1 AND state = 'talking'"),
+            params![id, pane, session_id, model],
+        )
+        .map_err(err)?;
+    Ok(n > 0)
+}
+
+pub fn delete_queue_item(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM queue_items WHERE id = ?1", [id]).map(|_| ()).map_err(err)
+}
+
+/// Sets the state and clears the error; `queued` from `hold` only, so a Cancel never undoes a triager's run.
+pub fn set_queue_state(conn: &Connection, id: i64, state: &str) -> Result<(), String> {
+    let from = if state == "queued" { "hold" } else { "queued" };
+    conn.execute(&format!("UPDATE queue_items SET state = ?2, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = ?3"), params![id, state, from])
+        .map(|_| ())
+        .map_err(err)
+}
+
+/// Starts a triager run on the item: Triaging under `triager_session_id`, with the change asked for (None for a first brief,
+/// or to keep the note of a run being retried).
+pub fn start_triage(conn: &Connection, id: i64, triager_session_id: &str, note: Option<&str>) -> Result<(), String> {
+    conn.execute(
+        &format!("UPDATE queue_items SET state = 'triaging', triager_session_id = ?2, note = COALESCE(?3, note), error = NULL, updated_at = {NOW} WHERE id = ?1"),
+        params![id, triager_session_id, note],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// The brief a triager wrote, saved unless a later run (Retry or Request changes) has taken the item since.
+/// A brief rewritten at the user's request goes to the bottom of the queue; one rewritten from a worker's report
+/// keeps its place. Either way the worker's attempts start again from 0.
+pub struct Brief<'a> {
+    pub description: &'a str,
+    pub persona: &'a str,
+    pub model: &'a str,
+    pub model_reason: &'a str,
+    pub size: &'a str,
+    pub category: &'a str,
+    pub overlaps: &'a [i64],
+}
+
+pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &Brief) -> Result<bool, String> {
+    let overlaps = serde_json::to_string(b.overlaps).map_err(|e| e.to_string())?;
+    let sql = format!(
+        "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
+            overlaps = ?8, category = CASE WHEN added_by IS NULL THEN NULLIF(?9, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
+            position = CASE WHEN note IS NULL THEN position
+                ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
+            note = NULL, worker_report = NULL, attempts = 0
+         WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"
+    );
+    let n = conn
+        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, overlaps, b.category])
+        .map_err(err)?;
+    Ok(n > 0)
+}
+
+pub fn fail_triage(conn: &Connection, id: i64, triager_session_id: &str, error: &str) -> Result<(), String> {
+    conn.execute(
+        &format!("UPDATE queue_items SET state = 'failed', error = ?3, updated_at = {NOW} WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"),
+        params![id, triager_session_id, error],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// The items whose triager failed, oldest first.
+pub fn failed_triages(conn: &Connection) -> Result<Vec<i64>, String> {
+    let mut stmt = conn.prepare("SELECT id FROM queue_items WHERE state = 'failed' ORDER BY id").map_err(err)?;
+    let ids = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    ids
+}
+
+/// At app start: a triager does not outlive the app, so a row still triaging has lost it.
+pub fn fail_all_triage(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        &format!("UPDATE queue_items SET state = 'failed', error = 'Harness quit before the brief was written.', updated_at = {NOW} WHERE state = 'triaging'"),
+        [],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// Every queue item of every project, in queue order; the scheduler (queue.rs) groups them by project.
+pub fn all_queue_items(conn: &Connection) -> Result<Vec<QueueItem>, String> {
+    let mut stmt = conn.prepare(&format!("SELECT {QUEUE_COLUMNS} FROM queue_items ORDER BY position")).map_err(err)?;
+    let items = stmt.query_map([], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    items
+}
+
+/// Hands a queued item to the worker just started in `pane`; false when the item is no longer queued.
+pub fn start_work(conn: &Connection, id: i64, pane: &str, session_id: &str, branch: &str, worktree: &str) -> Result<bool, String> {
+    let n = conn
+        .execute(
+            &format!(
+                "UPDATE queue_items SET state = 'working', worker_pane = ?2, worker_session_id = ?3, branch = ?4, worktree = ?5,
+                    error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'queued'"
+            ),
+            params![id, pane, session_id, branch, worktree],
+        )
+        .map_err(err)?;
+    Ok(n > 0)
+}
+
+/// How many worker starts that fail or die without a report an item gets before it goes to `work_failed`.
+pub const WORK_ATTEMPTS: i64 = 2;
+
+/// The user ended a working item's worker: `stopped`, in the same place. The worker's session id stays, so its page
+/// still opens.
+pub fn stop_work(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(&format!("UPDATE queue_items SET state = 'stopped', worker_pane = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'working'"), [id])
+        .map(|_| ())
+        .map_err(err)
+}
+
+/// A worker failed: its start (`from` is `queued`) or it died without a report (`from` is `working`). The item
+/// stays queued, to start again in the same place, until its last attempt, when it goes to `work_failed` with `error`.
+pub fn fail_work(conn: &Connection, id: i64, from: &str, error: &str) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE queue_items SET attempts = attempts + 1, worker_pane = NULL, updated_at = {NOW},
+                state = CASE WHEN attempts + 1 >= {WORK_ATTEMPTS} THEN 'work_failed' ELSE 'queued' END,
+                error = CASE WHEN attempts + 1 >= {WORK_ATTEMPTS} THEN ?3 ELSE NULL END
+             WHERE id = ?1 AND state = ?2"
+        ),
+        params![id, from, error],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// Retry or Start again on an item whose worker failed or was ended: queued again, in the same place, with its
+/// attempts from 0.
+pub fn retry_work(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(
+        &format!("UPDATE queue_items SET state = 'queued', attempts = 0, error = NULL, updated_at = {NOW} WHERE id = ?1 AND state IN ('work_failed', 'stopped')"),
+        [id],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// A worker reported that it stopped without finishing: the item goes to the triager under `triager_session_id`
+/// with the report.
+pub fn report_work(conn: &Connection, id: i64, triager_session_id: &str, report: &str) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE queue_items SET state = 'triaging', worker_pane = NULL, triager_session_id = ?2, worker_report = ?3, error = NULL,
+                updated_at = {NOW} WHERE id = ?1 AND state = 'working'"
+        ),
+        params![id, triager_session_id, report],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// A worker reported `done` with pull request `number`, read in `folder`: the item waits on its checks with the worker
+/// kept.
+pub fn await_checks(conn: &Connection, id: i64, number: i64, folder: &str) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE queue_items SET state = 'checks', pr_number = ?2, pr_folder = ?3, pr_failure = NULL, error = NULL,
+                updated_at = {NOW} WHERE id = ?1 AND state = 'working'"
+        ),
+        params![id, number, folder],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// Records the pull request's link and the head whose failed checks went to the worker.
+pub fn saw_checks(conn: &Connection, id: i64, url: &str, head: &str) -> Result<(), String> {
+    conn.execute("UPDATE queue_items SET pr_url = ?2, checks_head = ?3 WHERE id = ?1", params![id, url, head]).map(|_| ()).map_err(err)
+}
+
+/// The checks failed and the kept worker's pane is gone: queued again in the same place, for a new worker to fix
+/// `failure`.
+pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE queue_items SET state = 'queued', worker_pane = NULL, checks_head = ?2, pr_failure = ?3, attempts = 0,
+                updated_at = {NOW} WHERE id = ?1 AND state = 'checks'"
+        ),
+        params![id, head, failure],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// An item Harness adds for a pull request: merged, failed checks or a change asked for (queue.rs `add_finishing`).
+pub struct NewFinishing<'a> {
+    pub project: &'a str,
+    pub position: i64,
+    pub kind: &'a str,
+    pub text: &'a str,
+    pub model: &'a str,
+    pub branch: Option<&'a str>,
+    pub worktree: Option<&'a str>,
+    pub number: i64,
+    pub folder: &'a str,
+    /// Set for an item that goes through triage first, as its triager's session; None queues it as written.
+    pub triager: Option<&'a str>,
+}
+
+/// Inserts the item at `position`, moving the items there and below down one; returns its id.
+pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, String> {
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    tx.execute("UPDATE queue_items SET position = position + 1 WHERE project_id = ?1 AND position >= ?2", params![n.project, n.position]).map_err(err)?;
+    let id = tx
+        .query_row(
+            &format!(
+                "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, overlaps,
+                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, created_at, updated_at)
+                 VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, 'coder', ?4, 'small', '[]',
+                    ?5, ?6, ?7, ?8, ?9, ?10, {NOW}, {NOW}) RETURNING id"
+            ),
+            params![n.project, n.position, n.text, n.model, n.branch, n.worktree, n.kind, n.number, n.folder, n.triager],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(id)
+}
+
+/// Moves an item before `before` (an item of the same project), or to the bottom when None.
+pub fn move_queue_item(conn: &Connection, id: i64, before: Option<i64>) -> Result<(), String> {
+    let item = queue_item(conn, id)?;
+    let mut ids: Vec<i64> = queue_items(conn, &item.project_id)?.into_iter().map(|i| i.id).filter(|&i| i != id).collect();
+    let at = before.and_then(|b| ids.iter().position(|&i| i == b)).unwrap_or(ids.len());
+    ids.insert(at, id);
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    for (n, i) in ids.iter().enumerate() {
+        tx.execute("UPDATE queue_items SET position = ?2 WHERE id = ?1", params![i, n as i64 + 1]).map_err(err)?;
+    }
+    tx.execute(&format!("UPDATE queue_items SET updated_at = {NOW} WHERE id = ?1"), params![id]).map_err(err)?;
+    tx.commit().map_err(err)
+}
+
+/// Sets the item's `model`, `persona` or `size`; its place stays.
+pub fn set_queue_choice(conn: &Connection, id: i64, field: &str, value: &str) -> Result<(), String> {
+    let column = match field {
+        "model" => "model",
+        "persona" => "persona",
+        "size" => "size",
+        _ => return Err(format!("An item has no {field} to change.")),
+    };
+    conn.execute(&format!("UPDATE queue_items SET {column} = ?2, updated_at = {NOW} WHERE id = ?1"), params![id, value])
+        .map(|_| ())
+        .map_err(err)
+}
+
+/// Every image a queue item holds, which attachments::clean must keep.
+pub fn queue_images(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare("SELECT images FROM queue_items").map_err(err)?;
+    let rows: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    Ok(rows.iter().flat_map(|j| serde_json::from_str::<Vec<String>>(j).unwrap_or_default()).collect())
+}
+
 fn update(
     conn: &Connection,
     id: &str,
@@ -464,6 +1024,9 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
         None => get_setting(conn, AUTOMATIC)?.as_deref() != Some("false"),
     };
     project.production = get_setting(conn, &production_key(&project.id))?.as_deref() == Some("1");
+    project.queue = conn
+        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state <> 'talking'", [&project.id], |r| r.get::<_, i64>(0))
+        .map_err(err)? as usize;
     Ok(project)
 }
 
@@ -474,7 +1037,6 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         archived: row.get(2)?,
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
-        tmux_session: row.get(5)?,
         session_ids: Vec::new(),
         folders: Vec::new(),
         files: Vec::new(),
@@ -482,13 +1044,87 @@ fn to_project(row: &Row) -> rusqlite::Result<Project> {
         account: None,
         automatic: false,
         production: false,
-        reconnect: false,
         usage: None,
-        unread: 0,
-        unread_places: Vec::new(),
+        queue: 0,
     })
 }
 
 fn err(e: rusqlite::Error) -> String {
     format!("Database error: {e}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_rules_for_an_orchestrator_are_deleted_and_others_kept() {
+        let conn = open(":memory:").unwrap();
+        set_setting(&conn, "rules", "# Rules\nYou are the Orchestrator: the session the user talks to.").unwrap();
+        forget_orchestrator_rules(&conn).unwrap();
+        assert_eq!(get_setting(&conn, "rules").unwrap(), None);
+        set_setting(&conn, "rules", "# Rules\nNever push to main.").unwrap();
+        forget_orchestrator_rules(&conn).unwrap();
+        assert_eq!(get_setting(&conn, "rules").unwrap().as_deref(), Some("# Rules\nNever push to main."));
+    }
+
+    #[test]
+    fn a_new_head_replaces_the_verdict_and_a_refusal_keeps_its_head() {
+        let conn = open(":memory:").unwrap();
+        save_verdict(&conn, "/r", 7, "aaa", true, "Small.").unwrap();
+        save_verdict(&conn, "/r", 7, "bbb", false, "Schema.").unwrap();
+        save_verdict(&conn, "/r", 8, "ccc", true, "Small.").unwrap();
+        refuse_verdict(&conn, "/r", 8, "Its checks failed.").unwrap();
+        let mut v = verdicts(&conn).unwrap();
+        v.sort_by_key(|v| v.number);
+        let got: Vec<_> = v.iter().map(|v| (v.number, v.head.as_str(), v.yes, v.reason.as_str(), v.age < 5)).collect();
+        assert_eq!(got, [(7, "bbb", false, "Schema.", true), (8, "ccc", false, "Its checks failed.", true)]);
+        delete_verdict(&conn, "/r", 7).unwrap();
+        assert_eq!(verdicts(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_proposed_item_is_added_only_from_proposed() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let id = add_proposed_queue_item(&conn, &p.id, "Do a thing").unwrap();
+        let item = queue_item(&conn, id).unwrap();
+        assert_eq!((item.state.as_str(), item.triager_session_id), ("proposed", None));
+        confirm_proposed(&conn, id, "s1").unwrap();
+        let item = queue_item(&conn, id).unwrap();
+        assert_eq!((item.state.as_str(), item.triager_session_id.as_deref()), ("triaging", Some("s1")));
+        // Already triaging: refused, and the triager's session is kept.
+        assert!(confirm_proposed(&conn, id, "s2").is_err());
+        assert_eq!(queue_item(&conn, id).unwrap().triager_session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn only_a_conversation_pane_names_a_project() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let talk = add_conversation(&conn, &p.id, "hi", &[], "").unwrap();
+        set_talking(&conn, talk.id, "%7", "sess", "fable").unwrap();
+        assert_eq!(talking_conversation(&conn, "%7").unwrap(), Some((p.id, Some("fable".into()), "hi".into())));
+        assert_eq!(talking_conversation(&conn, "%8").unwrap(), None);
+    }
+
+    #[test]
+    fn a_cleanup_item_waits_for_a_triager_and_stays_a_chore() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let mine = add_proposed_queue_item(&conn, &p.id, "Mine").unwrap();
+        confirm_proposed(&conn, mine, "s0").unwrap();
+        let id = add_cleanup_item(&conn, &p.id, "Remove dead code", "Talk about the queue").unwrap();
+        let item = queue_item(&conn, id).unwrap();
+        assert_eq!((item.state.as_str(), item.category.as_deref(), item.added_by.as_deref()), ("triaging", Some("chore"), Some("Talk about the queue")));
+        assert_eq!(untriaged(&conn).unwrap(), vec![id]);
+        start_triage(&conn, id, "s1", None).unwrap();
+        assert!(untriaged(&conn).unwrap().is_empty());
+        // The triager cannot make it anything but a chore; the user's items keep the triager's category.
+        let brief = Brief { description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature", overlaps: &[] };
+        assert!(finish_triage(&conn, id, "s1", &brief).unwrap());
+        assert!(finish_triage(&conn, mine, "s0", &brief).unwrap());
+        assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));
+        assert_eq!(queue_item(&conn, mine).unwrap().category.as_deref(), Some("feature"));
+    }
 }

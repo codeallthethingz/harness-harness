@@ -34,8 +34,6 @@ impl Terminals {
         cols: u16,
         on_output: impl FnMut(Vec<u8>) + Send + 'static,
     ) -> Result<(), String> {
-        // Here as well as at start, so sessions an older version started get it too.
-        crate::tmux::watch_width(session);
         let mut cmd = CommandBuilder::new("tmux");
         // `=` makes tmux match the name exactly rather than as a prefix or pattern. `-T hyperlinks` has tmux pass
         // OSC 8 links on to xterm.js, which its terminal-features do not grant xterm-256color by default.

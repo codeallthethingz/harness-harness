@@ -1,4 +1,5 @@
-//! Tells the user, on this Mac and on subscribed phones (push.rs), when a project's Orchestrator asks a question, and
+//! Tells the user, on this Mac and on subscribed phones (push.rs), when a queue worker or conversation stops at a
+//! question or permission prompt, and
 //! when a pull request they wrote or review becomes ready to merge (`ready_to_merge`, the rule the page's "(1)" count
 //! uses): the project's name as the title, the question or the pull request's number and title as the body. State is
 //! kept in memory only: the first pass after the app starts, a session seen for the first time and a repository's
@@ -19,7 +20,7 @@ pub const MAC: &str = "notify_mac";
 
 /// Hands one notification to every sender: `title` the project's name, `body` from `one_line`. Phones get every
 /// one, even while this Mac's window is focused or its own notifications are off. `open` is what a tap on a phone
-/// opens (public/sw.js, then App.tsx): `{ project }` for its Orchestrator, plus `pr` and `repo` (`owner/name`) for a
+/// opens (public/sw.js, then App.tsx): `{ project }` for its project page, plus `pr` and `repo` (`owner/name`) for a
 /// pull request. Identifiers only: the page checks them against what it has loaded.
 pub fn send(app: &AppHandle, title: &str, body: &str, open: serde_json::Value) {
     crate::push::send(app, title, body, &open);
@@ -55,7 +56,7 @@ pub fn watch(app: AppHandle) {
     });
 }
 
-/// Whether an Orchestrator whose `asking` went from `old` (None: not seen before) to `asking` has just asked.
+/// Whether a pane whose `asking` went from `old` (None: not seen before) to `asking` has just asked.
 fn starts_asking(old: Option<bool>, asking: bool) -> bool {
     old == Some(false) && asking
 }
@@ -84,23 +85,22 @@ fn ready_to_merge(pr: &serde_json::Value, trees: &[git::Worktree], busy: &[Strin
         })
 }
 
-/// Compares each project's Orchestrator with `seen` (by project id and process id) and returns what it saw now.
-fn check_sessions(app: &AppHandle, seen: &HashMap<(String, u32), bool>) -> HashMap<(String, u32), bool> {
+/// Compares each running queue worker and conversation (working, checks or talking, with a pane) with `seen` (by item
+/// id and pane: whether its screen showed a question or permission prompt) and returns what it saw now.
+fn check_sessions(app: &AppHandle, seen: &HashMap<(i64, String), bool>) -> HashMap<(i64, String), bool> {
     let mut now = HashMap::new();
-    let (Ok(projects), Ok(home)) = (with_db(&app.state::<Db>(), |c| db::list_projects(c, true)), crate::home(app)) else {
+    let (Ok(projects), Ok(items)) = (with_db(&app.state::<Db>(), |c| db::list_projects(c, false)), with_db(&app.state::<Db>(), db::all_queue_items)) else {
         return seen.clone();
     };
-    let records = sessions::list(&home.join(".claude"));
-    for p in projects.iter().filter(|p| !p.archived) {
-        let Some(tmux) = crate::running_orchestrator(&projects, p) else { continue };
-        let Some(s) = crate::orchestrator_record(&records, p, &tmux) else { continue };
-        let key = (p.id.clone(), s.pid);
-        if starts_asking(seen.get(&key).copied(), s.asking) {
-            let question = one_line(s.question.as_deref().unwrap_or(""));
-            let body = if question.is_empty() { "Needs an answer" } else { question.as_str() };
-            send(app, &p.name, body, serde_json::json!({ "project": p.id }));
+    for item in items.iter().filter(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")) {
+        let (Some(pane), Some(p)) = (&item.worker_pane, projects.iter().find(|p| p.id == item.project_id)) else { continue };
+        let Ok(asking) = crate::tmux::prompting(pane) else { continue };
+        let key = (item.id, pane.clone());
+        if starts_asking(seen.get(&key).copied(), asking) {
+            let what = one_line(item.description.as_deref().unwrap_or(&item.text));
+            send(app, &p.name, &format!("Waiting for an answer: {what}"), serde_json::json!({ "project": p.id }));
         }
-        now.insert(key, s.asking);
+        now.insert(key, asking);
     }
     now
 }

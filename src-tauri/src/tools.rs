@@ -36,7 +36,7 @@ const SERVER: &str = "harness";
 /// Where `request_feature` files issues; never taken from the model.
 const FEATURE_REPO: &str = "codeallthethingz/harness-harness";
 /// The most bytes of free text a tool takes.
-const MAX_TEXT: usize = 20_000;
+pub const MAX_TEXT: usize = 20_000;
 const MAX_TITLE: usize = 200;
 
 struct Tool {
@@ -51,15 +51,15 @@ struct Tool {
 const ID: (&str, &str, &str) = ("id", "string", "The project's id, from list_projects.");
 
 const TOOLS: &[Tool] = &[
-    Tool { name: "list_projects", ask: false, description: "Lists every project: id, name, whether archived, whether set to production quality, its folders, and whether its Orchestrator runs.", args: &[] },
+    Tool { name: "list_projects", ask: false, description: "Lists every project: id, name, whether archived, whether set to production quality, and its folders.", args: &[] },
     Tool { name: "create_project", ask: false, description: "Creates a project and returns its id.", args: &[("name", "string", "The project's name.")] },
     Tool { name: "rename_project", ask: false, description: "Renames a project.", args: &[ID, ("name", "string", "The new name.")] },
-    Tool { name: "set_project_production", ask: false, description: "Sets a project to production quality (true) or prototype (false). Refused while its Orchestrator runs.", args: &[ID, ("production", "boolean", "True for production quality.")] },
+    Tool { name: "set_project_production", ask: false, description: "Sets a project to production quality (true) or prototype (false). Queue workers already running keep the rules they started with.", args: &[ID, ("production", "boolean", "True for production quality.")] },
     Tool { name: "add_repository", ask: false, description: "Adds a folder to a project: a GitHub repository as owner/name is cloned into the project's folder first; an absolute path to an existing folder on this Mac is added as it is. A folder that does not exist yet, as an absolute path or a plain name (no slashes, meaning a folder of that name directly in the folders location), is created first, but only inside the folders location set in Harness's Settings and only one level deep: its parent folder must exist.", args: &[ID, ("repository", "string", "owner/name; an absolute folder path; or a plain folder name for a new folder in the folders location.")] },
-    Tool { name: "start_orchestrator", ask: false, description: "Starts a project's Orchestrator. Add the project's folders first.", args: &[ID] },
-    Tool { name: "send_task", ask: false, description: "Gives a project's Orchestrator a task, starting it if it is not running.", args: &[ID, ("kind", "string", "bug, feature or research."), ("text", "string", "The task, in the user's words.")] },
+    Tool { name: "add_task", ask: false, description: "Adds a task to a project's queue, where a worker picks it up. Add the project's folders first.", args: &[ID, ("text", "string", "The task, in the user's words.")] },
+    Tool { name: "start_conversation", ask: false, description: "Starts a conversation in a project: a Claude session the user talks to on the project's page, for research or questions.", args: &[ID, ("text", "string", "The first message, in the user's words.")] },
     Tool { name: "unarchive_project", ask: false, description: "Brings an archived project back to the project list.", args: &[ID] },
-    Tool { name: "archive_project", ask: true, description: "Archives a project: it leaves the project list and its Orchestrator, sub-agents and cloud sessions are stopped; nothing on disk changes.", args: &[ID] },
+    Tool { name: "archive_project", ask: true, description: "Archives a project: it leaves the project list and its queue workers, conversations and cloud sessions are stopped; nothing on disk changes.", args: &[ID] },
     Tool { name: "create_repository", ask: true, description: "Creates a new private GitHub repository, clones it into the project's folder and adds it to the project.", args: &[ID, ("repository", "string", "owner/name of the new repository.")] },
     Tool { name: "request_feature", ask: true, description: "Files a feature request for the Harness app itself as a GitHub issue.", args: &[("title", "string", "A short title."), ("body", "string", "What the user wants, in plain words.")] },
 ];
@@ -73,7 +73,7 @@ pub fn allowed() -> String {
 pub const RULES: &str = "# Operating Harness
 You operate the Harness app for the user through the harness tools. You have no other tools.
 - Do the steps of an instruction in order. Stop at the first step that fails and say what happened, with the tool's message.
-- A project's folders should be added before its Orchestrator is started.
+- A project's folders should be added before a task is added to its queue.
 - When done, say what you did in one or two lines.
 - Never put project names, folder paths or anything else from this Mac into request_feature unless the user wrote it in the request.
 ";
@@ -242,7 +242,6 @@ async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<String, String
                             "archived": p.archived,
                             "production": p.production,
                             "folders": p.folders.iter().map(|f| &f.path).collect::<Vec<_>>(),
-                            "orchestrator_running": crate::running_orchestrator(&projects, p).is_some(),
                         })
                     })
                     .collect();
@@ -264,18 +263,8 @@ async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<String, String
         "set_project_production" => {
             let p = project(app, args)?;
             let production = args["production"].as_bool().ok_or("production must be true or false.")?;
-            let app = app.clone();
-            blocking(move || {
-                // Held so an Orchestrator cannot start between the check and the change.
-                let _starting = crate::STARTING.lock().unwrap_or_else(|e| e.into_inner());
-                let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, true))?;
-                if crate::running_orchestrator(&projects, &p).is_some() {
-                    return Err("This project's Orchestrator is running and would not be told. Change the quality switch in the Harness app instead.".into());
-                }
-                crate::set_project_production(app.state::<Db>(), p.id, production)?;
-                Ok(String::from(if production { "Set to production quality." } else { "Set to prototype." }))
-            })
-            .await
+            crate::set_project_production(app.state::<Db>(), p.id, production)?;
+            Ok(String::from(if production { "Set to production quality." } else { "Set to prototype." }))
         }
         "add_repository" => {
             let p = project(app, args)?;
@@ -294,17 +283,12 @@ async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<String, String
             };
             add_folder(app, &p, &path).await
         }
-        "start_orchestrator" => {
+        "add_task" | "start_conversation" => {
             let p = project(app, args)?;
-            command(app, "start_orchestrator", json!({ "id": p.id })).await?;
-            Ok("Started the Orchestrator.".into())
-        }
-        "send_task" => {
-            let p = project(app, args)?;
-            let kind = text(args, "kind", 20)?;
             let task = text(args, "text", MAX_TEXT)?;
-            command(app, "send_task", json!({ "id": p.id, "kind": kind, "text": task })).await?;
-            Ok("Sent.".into())
+            let cmd = if name == "add_task" { "add_queue_item" } else { "start_conversation" };
+            command(app, cmd, json!({ "project": p.id, "text": task, "images": [] })).await?;
+            Ok(String::from(if name == "add_task" { "Added to the queue." } else { "Started the conversation." }))
         }
         "unarchive_project" | "archive_project" => {
             let p = project(app, args)?;
@@ -342,18 +326,7 @@ async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<String, String
 
 async fn add_folder(app: &AppHandle, p: &db::Project, path: &str) -> Result<String, String> {
     let added = command(app, "add_folder", json!({ "id": p.id, "path": path })).await?;
-    let app2 = app.clone();
-    let p2 = p.clone();
-    let running = blocking(move || {
-        let projects = with_db(&app2.state::<Db>(), |c| db::list_projects(c, true))?;
-        Ok(crate::running_orchestrator(&projects, &p2).is_some())
-    })
-    .await?;
-    Ok(match (added.as_bool() == Some(true), running) {
-        (false, _) => format!("{path} was already in the project."),
-        (true, true) => format!("Added {path}. The Orchestrator is running and gets it as a working folder the next time it starts."),
-        (true, false) => format!("Added {path}."),
-    })
+    Ok(if added.as_bool() == Some(true) { format!("Added {path}.") } else { format!("{path} was already in the project.") })
 }
 
 /// Runs `gh` in `cwd` with the arguments as given, never through a shell and never waiting for input.

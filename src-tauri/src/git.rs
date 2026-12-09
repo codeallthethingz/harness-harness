@@ -1,6 +1,6 @@
 //! Working trees, branches and open pull requests of the git repository at a folder. No Tauri.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -64,7 +64,7 @@ fn default_branch(cwd: &Path) -> Option<String> {
         .and_then(|r| r.trim().strip_prefix("origin/").map(String::from))
 }
 
-/// Open pull requests as `gh` returns them (number, title, headRefName, headRefOid, url, isDraft, mergeable), with `checks` in
+/// Open pull requests as `gh` returns them (number, title, headRefName, headRefOid, baseRefName, url, isDraft, mergeable), with `checks` in
 /// place of gh's statusCheckRollup, `reviewer`: whether the `gh` user is asked to review it or has reviewed it,
 /// `mine`: whether they wrote it, and `involved`: either (all false if the login can't be read).
 /// At most 30 s old, for the page; see `pull_requests_within`.
@@ -80,7 +80,7 @@ pub fn pull_requests_within(cwd: &Path, max_age: Duration) -> Result<Value, Stri
 }
 
 fn fetch_pull_requests(cwd: &Path) -> Result<Value, String> {
-    let fields = "number,title,headRefName,headRefOid,url,isDraft,mergeable,statusCheckRollup,author,reviewRequests,latestReviews";
+    let fields = "number,title,headRefName,headRefOid,baseRefName,url,isDraft,mergeable,statusCheckRollup,author,reviewRequests,latestReviews";
     // shortcut: at most 200 open pull requests (35 take about 3 s and 120 KB); page if a repository has more.
     let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", fields])?;
     let mut prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
@@ -114,7 +114,7 @@ const NOT_YET_REPORTED: Duration = Duration::from_secs(120);
 /// state is pending, passed, failed or none (no checks, and the commit was first read over `NOT_YET_REPORTED` ago),
 /// failing the names of up to three failed checks, running the names of all checks still running. A failure wins over checks still running in
 /// `state`: the build is already broken, so it is worth looking at now.
-fn checks(rollup: &[Value], head: &Value) -> Value {
+pub(crate) fn checks(rollup: &[Value], head: &Value) -> Value {
     let name = |c: &Value| c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string();
     let (mut running, mut failing) = (Vec::new(), Vec::new());
     for c in rollup {
@@ -258,7 +258,7 @@ fn limit_reset(cwd: &Path) -> Option<u64> {
     (header("x-ratelimit-remaining:")? == 0).then(|| header("x-ratelimit-reset:")).flatten()
 }
 
-fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
     run_bytes(program, cwd, args).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -373,15 +373,19 @@ pub fn pull_request_image(cwd: &Path, url: &str) -> Result<String, String> {
     if bytes.len() > IMAGE_MAX {
         return Err(format!("The image is larger than {} MB.", IMAGE_MAX >> 20));
     }
-    // The type comes from the bytes, not the name.
-    let mime = match bytes.as_slice() {
+    data_url(&bytes)
+}
+
+/// An image's bytes as a `data:` URL, its type read from the bytes, not the name.
+pub fn data_url(bytes: &[u8]) -> Result<String, String> {
+    let mime = match bytes {
         [0x89, b'P', b'N', b'G', ..] => "image/png",
         [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
         [b'G', b'I', b'F', b'8', ..] => "image/gif",
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
         _ => return Err("The file is not a PNG, JPEG, GIF or WebP image.".into()),
     };
-    Ok(format!("data:{mime};base64,{}", base64(&bytes)))
+    Ok(format!("data:{mime};base64,{}", base64(bytes)))
 }
 
 pub(crate) fn base64(bytes: &[u8]) -> String {
@@ -429,7 +433,7 @@ pub fn update_pull_request_branch(cwd: &Path, number: u32) -> Result<(), String>
 /// `update_pull_request_branch`, then asks GitHub to squash-merge it with auto-merge, which merges at once if nothing is pending
 /// and otherwise when the requirements are met, so the merge happens even if the app is closed.
 /// `head` is the head commit the view showed. Returns "merged" with the clean-up note (see
-/// `merge_pull_request`), "scheduled" if GitHub will merge it later, or "wait" if the repository
+/// `merge_pull_request`) and conflicts, "scheduled" if GitHub will merge it later, or "wait" if the repository
 /// does not allow auto-merge, so the view waits and merges itself.
 pub fn update_and_merge(cwd: &Path, number: u32, head: &str) -> Result<Value, String> {
     let n = number.to_string();
@@ -457,7 +461,10 @@ pub fn update_and_merge(cwd: &Path, number: u32, head: &str) -> Result<Value, St
         .ok()
         .and_then(|out| serde_json::from_str::<Value>(&out).ok());
     Ok(match pr {
-        Some(pr) if pr["state"] == "MERGED" => serde_json::json!({ "state": "merged", "note": clean_up_pull_request(cwd, &pr, &new_head) }),
+        Some(pr) if pr["state"] == "MERGED" => {
+            let (note, conflicts) = clean_up_pull_request(cwd, number, &pr, &new_head);
+            serde_json::json!({ "state": "merged", "note": note, "conflicts": conflicts })
+        }
         // Not merged yet (or unknown): the pull request list tidies up once GitHub has merged it.
         _ => serde_json::json!({ "state": "scheduled" }),
     })
@@ -579,8 +586,9 @@ fn add_me_as_reviewer(cwd: &Path, n: &str) -> String {
 }
 
 /// Adds the `gh` user as a reviewer (see `add_me_as_reviewer`), squash-merges the pull request on
-/// GitHub, then tidies the local repository (see `clean_up`). Returns `reviewer`, why the user was not
-/// added, and `note`, whatever clean-up was left undone; each empty if none. `head` is the commit whose
+/// GitHub, then tidies the local repository (see `clean_up`) and updates the other open pull requests (see
+/// `update_open`). Returns `reviewer`, why the user was not added, `note`, whatever clean-up was left undone, each
+/// empty if none, and `conflicts`, the open pull requests that conflict with the base branch. `head` is the commit whose
 /// diff was shown; GitHub refuses the merge if the branch has moved past it.
 ///
 /// Not `gh pr merge --delete-branch`: it deletes the local branch with `git branch -D` even when that
@@ -596,38 +604,124 @@ pub fn merge_pull_request(cwd: &Path, number: u32, head: &str) -> Result<Value, 
     let pr = run("gh", cwd, &["pr", "view", &n, "--json", "headRefName,baseRefName,isCrossRepository"])
         .ok()
         .and_then(|out| serde_json::from_str::<Value>(&out).ok());
-    let note = match pr {
-        Some(pr) => clean_up_pull_request(cwd, &pr, head),
-        None => "The branch was not cleaned up: GitHub did not say which branch it was.".into(),
+    let (note, conflicts) = match pr {
+        Some(pr) => clean_up_pull_request(cwd, number, &pr, head),
+        None => ("The branch was not cleaned up: GitHub did not say which branch it was.".into(), Vec::new()),
     };
-    Ok(serde_json::json!({ "reviewer": reviewer, "note": note }))
+    Ok(serde_json::json!({ "reviewer": reviewer, "note": note, "conflicts": conflicts }))
 }
 
 /// For a pull request merged anywhere (GitHub's website, `gh`, someone else): if `gh` says it is merged,
 /// tidies the local repository as `merge_pull_request` does, with its last head commit as the merged
-/// one. Returns the note on what was left undone (empty if nothing was), or None if it is not merged
+/// one. Returns `{note, conflicts}` as `merge_pull_request` does, or None if it is not merged
 /// (a closed pull request keeps its branch).
-pub fn clean_up_merged(cwd: &Path, number: u32) -> Result<Option<String>, String> {
+pub fn clean_up_merged(cwd: &Path, number: u32) -> Result<Option<Value>, String> {
     let fields = "state,headRefOid,headRefName,baseRefName,isCrossRepository";
     let out = run("gh", cwd, &["pr", "view", &number.to_string(), "--json", fields])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     if pr["state"] != "MERGED" {
         return Ok(None);
     }
-    Ok(Some(clean_up_pull_request(cwd, &pr, pr["headRefOid"].as_str().unwrap_or(""))))
+    let (note, conflicts) = clean_up_pull_request(cwd, number, &pr, pr["headRefOid"].as_str().unwrap_or(""));
+    Ok(Some(serde_json::json!({ "note": note, "conflicts": conflicts })))
 }
 
 /// Clean-ups run one at a time: the Merge button and the pull request list both start one for the same
 /// merge, and two at once both see the branch, so the slower one reports git's "not found".
 static CLEAN_UP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `clean_up` for a pull request as `gh pr view` gives headRefName, baseRefName and isCrossRepository.
-fn clean_up_pull_request(cwd: &Path, pr: &Value, head: &str) -> String {
+/// The merged pull requests whose `update_open` has run (repository and number), so the Merge button and the pull
+/// request list, which both clean up after the same merge, update the others once.
+static UPDATED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+/// `clean_up` for pull request `number` as `gh pr view` gives headRefName, baseRefName and isCrossRepository, then
+/// `update_open` for its base branch, once per merge. Returns the note and the conflicting pull requests.
+fn clean_up_pull_request(cwd: &Path, number: u32, pr: &Value, head: &str) -> (String, Vec<Value>) {
     let _one_at_a_time = CLEAN_UP.lock().unwrap_or_else(|e| e.into_inner());
     let s = |k: &str| pr[k].as_str().unwrap_or("").to_string();
     // Without origin/HEAD, the branch the pull request went into stands in for the default branch.
     let default = default_branch(cwd).unwrap_or_else(|| s("baseRefName"));
-    clean_up(cwd, &s("headRefName"), &default, head, pr["isCrossRepository"] == true).join(" ")
+    let mut notes = clean_up(cwd, &s("headRefName"), &default, head, pr["isCrossRepository"] == true);
+    let mut conflicts = Vec::new();
+    let first = UPDATED.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{}\n{number}", repo_key(cwd)));
+    if first && !s("baseRefName").is_empty() {
+        conflicts = update_open(cwd, &s("baseRefName"), &mut notes);
+    }
+    (notes.join(" "), conflicts)
+}
+
+/// The open pull requests `prs` (as `pull_requests` gives them) that the `gh` user wrote on branch `base`, sorted by
+/// GitHub's `mergeable`: (to update, conflicting, not worked out yet). Others are left out.
+fn sort_open<'a>(prs: &'a [Value], base: &str) -> (Vec<&'a Value>, Vec<&'a Value>, Vec<&'a Value>) {
+    let mut sorted = (Vec::new(), Vec::new(), Vec::new());
+    for pr in prs.iter().filter(|p| p["mine"] == true && p["baseRefName"] == base) {
+        match pr["mergeable"].as_str() {
+            Some("MERGEABLE") => sorted.0.push(pr),
+            Some("CONFLICTING") => sorted.1.push(pr),
+            _ => sorted.2.push(pr),
+        }
+    }
+    sorted
+}
+
+/// After a merge into `base`: merges `base` into each other open pull request on it that the `gh` user wrote, on GitHub
+/// (`update_pull_request_branch`), then fast-forwards a clean local working tree that has its branch checked out. One
+/// GitHub has not worked out yet is read again once after a few seconds, then left for the next merge. Returns the
+/// conflicting ones (`{number, title, headRefName, baseRefName}`), untouched; a failure on one adds to `notes`.
+fn update_open(cwd: &Path, base: &str, notes: &mut Vec<String>) -> Vec<Value> {
+    let read = || pull_requests_within(cwd, Duration::ZERO).map(|v| v.as_array().cloned().unwrap_or_default());
+    let mut prs = match read() {
+        Ok(prs) => prs,
+        Err(e) => {
+            notes.push(format!("The other open pull requests were not updated: {e}"));
+            return Vec::new();
+        }
+    };
+    let mut conflicts = Vec::new();
+    for again in [false, true] {
+        let (update, conflicting, unknown) = sort_open(&prs, base);
+        for pr in update {
+            let Some(n) = pr["number"].as_u64().and_then(|n| u32::try_from(n).ok()) else { continue };
+            if let Err(e) = update_pull_request_branch(cwd, n) {
+                notes.push(format!("Pull request #{n} was not updated: {e}"));
+                continue;
+            }
+            if let Some(note) = fast_forward_worktree(cwd, pr["headRefName"].as_str().unwrap_or("")) {
+                notes.push(note);
+            }
+        }
+        conflicts.extend(conflicting.into_iter().map(|p| {
+            serde_json::json!({ "number": p["number"], "title": p["title"], "headRefName": p["headRefName"], "baseRefName": p["baseRefName"] })
+        }));
+        let waiting: Vec<Value> = unknown.into_iter().cloned().collect();
+        if again || waiting.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        match read() {
+            Ok(fresh) => prs = fresh.into_iter().filter(|p| waiting.iter().any(|w| w["number"] == p["number"])).collect(),
+            Err(_) => break,
+        }
+    }
+    conflicts
+}
+
+/// Fast-forwards the clean local working tree that has `branch` checked out to GitHub's tip of it. None if there is
+/// no such tree or it moved; else a note on why it did not (uncommitted changes, or the branch diverged).
+fn fast_forward_worktree(cwd: &Path, branch: &str) -> Option<String> {
+    let list = run("git", cwd, &["worktree", "list", "--porcelain"]).ok()?;
+    let target = format!("branch refs/heads/{branch}");
+    let entry = list.split("\n\n").find(|e| e.lines().any(|l| l == target))?;
+    let dir = Path::new(entry.lines().find_map(|l| l.strip_prefix("worktree "))?);
+    if !run("git", dir, &["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|s| s.is_empty()) {
+        return Some(format!("The working tree at {} was not updated: it has uncommitted changes.", dir.display()));
+    }
+    fast_forward(dir, branch).err().map(|e| format!("The working tree at {} was not updated: {e}", dir.display()))
+}
+
+/// `git fetch origin <branch>`, then `git merge --ff-only origin/<branch>` in `dir`: never a merge commit.
+fn fast_forward(dir: &Path, branch: &str) -> Result<String, String> {
+    run("git", dir, &["fetch", "origin", branch]).and_then(|_| run("git", dir, &["merge", "--ff-only", &format!("origin/{branch}")]))
 }
 
 /// After the merge of `branch` at `head`: fast-forwards the local default branch, deletes `branch` on
@@ -662,7 +756,7 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
 
     // 1. The local default branch: fast-forward only, never a merge commit.
     let updated = if current == default {
-        git(&["fetch", "origin", default]).and_then(|_| git(&["merge", "--ff-only", &format!("origin/{default}")]))
+        fast_forward(cwd, default)
     } else if current == branch && clean && tip_merged {
         git(&["fetch", "origin", default])
             .and_then(|_| git(&["checkout", default]))
@@ -956,7 +1050,8 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_nothing, adds_only_base, remove_worktree, repo_name, sweep_repo};
+    use super::{adds_nothing, adds_only_base, remove_worktree, repo_name, sort_open, sweep_repo};
+    use serde_json::Value;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{Duration, SystemTime};
@@ -1154,6 +1249,23 @@ mod tests {
         assert!(!adds_only_base(d, &ready, &work_merged, "main"), "a new commit, then main merged in");
         assert!(!adds_only_base(d, "0000000000000000000000000000000000000000", &merged, "main"), "unknown ready commit");
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn sorts_open_pull_requests_after_a_merge() {
+        let pr = |n: u32, base: &str, mergeable: &str, mine: bool| serde_json::json!({ "number": n, "baseRefName": base, "mergeable": mergeable, "mine": mine });
+        let prs = [
+            pr(1, "main", "MERGEABLE", true),
+            pr(2, "main", "CONFLICTING", true),
+            pr(3, "other", "MERGEABLE", true),
+            pr(4, "main", "UNKNOWN", true),
+            pr(5, "main", "MERGEABLE", false),
+        ];
+        let (update, conflicting, unknown) = sort_open(&prs, "main");
+        let numbers = |v: Vec<&Value>| v.iter().map(|p| p["number"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(numbers(update), [1]);
+        assert_eq!(numbers(conflicting), [2]);
+        assert_eq!(numbers(unknown), [4]);
     }
 
     #[test]

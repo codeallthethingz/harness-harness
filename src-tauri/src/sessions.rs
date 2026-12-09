@@ -50,9 +50,6 @@ pub struct Session {
     agents: Vec<Agent>,
     #[serde(skip_deserializing)]
     cold: Option<Cold>,
-    /// See `Replies`. Not sent to the page.
-    #[serde(skip)]
-    pub replies: Replies,
 }
 
 /// An unanswered AskUserQuestion: its record's `timestamp` and its questions, for the page to show and answer.
@@ -83,15 +80,6 @@ pub struct Choice {
     pub label: String,
     #[serde(default)]
     pub description: String,
-}
-
-/// The finished replies in the tail of a transcript, for the count of replies not yet seen.
-#[derive(Debug, Default)]
-pub struct Replies {
-    /// Each reply's record `timestamp`, newest first.
-    pub times: Vec<String>,
-    /// The newest reply's last two non-empty lines, to find it on screen; see `shows`.
-    pub last_lines: Option<String>,
 }
 
 /// Set when a conversation has been idle past its prompt cache's life with a context above `COLD_TOKENS`: the next
@@ -128,12 +116,10 @@ pub struct Agent {
     pane: Option<String>,
     /// For a live teammate; see `Cold`.
     cold: Option<Cold>,
-    /// What the Orchestrator last gave it to do; see `intents`.
+    /// What its lead session last gave it to do; see `intents`.
     intent: Option<String>,
     /// Its persona, from `agentType`; None when that is missing or generic (see `persona`).
     persona: Option<String>,
-    #[serde(skip)]
-    replies: Replies,
 }
 
 impl Session {
@@ -142,65 +128,6 @@ impl Session {
         self.agents.iter().filter(|a| a.working && !a.closed).filter_map(|a| a.worktree.as_deref())
     }
 
-    /// Its live teammates in their own tmux panes: (pane, transcript id).
-    pub fn teammate_panes(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.agents.iter().filter(|a| !a.closed).filter_map(|a| Some((a.pane.as_deref()?, a.transcript.as_deref()?)))
-    }
-
-    /// Its live `research-` agents' names, reply times (see `Replies`), whether each is working, and the time of its unanswered question.
-    pub fn research_replies(&self) -> impl Iterator<Item = (&str, &[String], bool, Option<&str>)> {
-        self.agents
-            .iter()
-            .filter(|a| !a.closed && a.name.starts_with("research-"))
-            .map(|a| (a.name.as_str(), &a.replies.times[..], a.working, a.asked.as_ref().map(|q| q.time.as_str())))
-    }
-
-    /// A session with only reply times: the Orchestrator's, then each named agent's.
-    #[cfg(test)]
-    pub fn with_replies(times: Vec<String>, agents: Vec<(&str, Vec<String>)>) -> Session {
-        let mut s: Session = serde_json::from_str(r#"{"pid":1,"cwd":"/"}"#).unwrap();
-        s.replies.times = times;
-        s.agents = agents
-            .into_iter()
-            .map(|(name, times)| Agent {
-                name: name.to_string(),
-                working: false,
-                closed: false,
-                asking: false,
-                asked: None,
-                fable: false,
-                transcript: None,
-                worktree: None,
-                pane: None,
-                cold: None,
-                intent: None,
-                persona: None,
-                replies: Replies { times, last_lines: None },
-            })
-            .collect();
-        s
-    }
-
-    /// Gives the Orchestrator (`orchestrator`) or the named agent an unanswered question asked at `time`.
-    #[cfg(test)]
-    pub fn asked(mut self, place: &str, time: &str) -> Session {
-        let asked = Some(Asked { time: time.to_string(), questions: Vec::new(), screen: false });
-        match self.agents.iter_mut().find(|a| a.name == place) {
-            Some(a) => a.asked = asked,
-            None => self.asked = asked,
-        }
-        self
-    }
-
-    /// Marks the Orchestrator (`orchestrator`) or the named agent as working.
-    #[cfg(test)]
-    pub fn working(mut self, place: &str) -> Session {
-        match self.agents.iter_mut().find(|a| a.name == place) {
-            Some(a) => a.working = true,
-            None => self.working = true,
-        }
-        self
-    }
 }
 
 /// How long a closed agent is still listed.
@@ -217,7 +144,7 @@ const STALE: Duration = Duration::from_secs(15 * 60);
 static INTENTS: Mutex<BTreeMap<String, HashMap<String, String>>> = Mutex::new(BTreeMap::new());
 
 /// Running sessions with Remote Control on, and the app's cloud sessions (`claude --teleport` runs
-/// without Remote Control) and Orchestrators on a saved account, read from `claude` (the `~/.claude` directory).
+/// without Remote Control), read from `claude` (the `~/.claude` directory).
 /// A missing or unreadable directory gives none.
 pub fn list(claude: &Path) -> Vec<Session> {
     let Ok(entries) = std::fs::read_dir(claude.join("sessions")) else {
@@ -229,24 +156,20 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
-        // `harness-cloud-` is the prefix `tmux::start` gives a cloud session's tmux session.
-        // An Orchestrator on a saved account runs without Remote Control; `tmux::start` names it `<slug>-orchestrator`.
-        // Any tmux session, as one the user started can be made a project's Orchestrator.
+        // `harness-cloud-` is the prefix `tmux::start_cloud` gives a cloud session's tmux session.
         .filter(|s| {
             let harness = |prefix: &str| s.tmux.as_deref().is_some_and(|t| t.starts_with(prefix));
-            let orchestrator = s.tmux.is_some() && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator"));
             // The assistant is never a project's session, even with Remote Control on.
             let assistant = s.tmux.as_deref().is_some_and(|t| t.split(':').next() == Some(crate::tmux::ASSISTANT));
-            (s.bridge_session_id.is_some() || harness("harness-cloud-") || orchestrator) && !assistant && is_running(s.pid)
+            (s.bridge_session_id.is_some() || harness("harness-cloud-")) && !assistant && is_running(s.pid)
         })
         .map(|mut s| {
             s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
             s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
             if let Some(id) = &s.session_id {
                 let dir = project_dir(claude, id);
-                let (model, working, asking, question, asked, cold, intents_in, replies) =
+                let (model, working, asking, question, asked, cold, intents_in) =
                     dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
-                s.replies = replies;
                 s.cold = cold;
                 s.working = working;
                 s.asking = asking;
@@ -361,25 +284,25 @@ fn read_head(path: &Path) -> Option<impl Iterator<Item = Value>> {
     Some(lines.filter_map(|l| serde_json::from_slice(&l).ok()))
 }
 
+/// The newest tool call in a transcript, as its name and argument cut to `max` characters; the queue's triager step.
+pub fn last_tool(path: &Path, max: usize) -> Option<String> {
+    let lines = read_tail(path)?;
+    let call = lines.iter().rev().find_map(|v| {
+        log_lines(v, &HashMap::new()).into_iter().rev().find_map(|e| match e.kind {
+            Kind::Tool { name, arg, .. } => Some(format!("{name} {arg}").trim().to_string()),
+            _ => None,
+        })
+    })?;
+    Some(match call.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &call[..i]),
+        None => call,
+    })
+}
+
 /// Where Claude Code keeps the transcripts of conversations run in `folder`: a folder named by its path with each
 /// character other than a letter or digit as `-`.
 pub fn records_dir(claude: &Path, folder: &str) -> PathBuf {
     claude.join("projects").join(folder.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>())
-}
-
-/// The id of the newest conversation started in `folder` with `claude --name <name>`, and when it was last written.
-pub fn named_conversation(claude: &Path, folder: &str, name: &str) -> Option<(SystemTime, String)> {
-    let mut paths: Vec<_> = std::fs::read_dir(records_dir(claude, folder))
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        .filter_map(|p| Some((std::fs::metadata(&p).and_then(|m| m.modified()).ok()?, p)))
-        .collect();
-    paths.sort_by(|a, b| b.0.cmp(&a.0));
-    // `--name` is written as the `customTitle` on the second line; teammates get an `agentName`, never a `customTitle`.
-    let (time, path) = paths.into_iter().find(|(_, p)| read_head(p).is_some_and(|l| l.take(10).any(|v| v["customTitle"] == name)))?;
-    Some((time, path.file_stem()?.to_str()?.to_string()))
 }
 
 /// One piece of an agent's log, keyed by its transcript record so a refresh keeps it stable.
@@ -749,13 +672,13 @@ fn unwrap_pastes(text: &str) -> String {
 }
 
 /// Model of the last assistant turn, whether the session is mid-task, whether it is asking, the question's text
-/// (see `Session::question`), its unanswered AskUserQuestion (`Asked`), whether it is `Cold`, its sub-agents' `intents` and its `Replies`, from the transcript. The session record's own
+/// (see `Session::question`), its unanswered AskUserQuestion (`Asked`), whether it is `Cold` and its sub-agents' `intents`, from the transcript. The session record's own
 /// `status` goes stale, so it is not used.
 #[allow(clippy::type_complexity)]
 fn read_transcript(
     dir: &Path,
     id: &str,
-) -> Option<(Option<String>, bool, bool, Option<String>, Option<Asked>, Option<Cold>, HashMap<String, String>, Replies)> {
+) -> Option<(Option<String>, bool, bool, Option<String>, Option<Asked>, Option<Cold>, HashMap<String, String>)> {
     let path = dir.join(format!("{id}.jsonl"));
     let recent = is_recent(&path, STALE);
     let idle = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -826,14 +749,14 @@ fn read_transcript(
         .filter(|age| *age >= CACHE_LIFE)
         .zip(context.filter(|t| *t > COLD_TOKENS))
         .map(|(age, tokens)| Cold { minutes: age.as_secs() / 60, tokens });
-    Some((model, working, asking, question, asked, cold, intents(&lines), replies(&lines)))
+    Some((model, working, asking, question, asked, cold, intents(&lines)))
 }
 
 /// A dialog Claude Code draws in `pane` and never writes to the transcript, such as a choice of model, as an `Asked`
 /// with one question for the page to show and answer.
 // shortcut: reads the pane's screen on every poll for each session and live teammate with no AskUserQuestion; read
 // only idle ones if the tmux calls ever show up in the poll's time.
-fn on_screen(pane: Option<&str>) -> Option<Asked> {
+pub fn on_screen(pane: Option<&str>) -> Option<Asked> {
     let (text, choices, _) = crate::tmux::screen_dialog(pane?).ok()??;
     let options = choices.into_iter().map(|label| Choice { label, description: String::new() }).collect();
     let ask = Ask { question: text, header: "Claude Code".into(), options, multi_select: false };
@@ -846,68 +769,6 @@ fn asked_in(v: &Value) -> Option<Asked> {
     let call = blocks.iter().find(|b| b["type"] == "tool_use" && b["name"] == "AskUserQuestion")?;
     let questions: Vec<Ask> = serde_json::from_value(call["input"]["questions"].clone()).ok()?;
     Some(Asked { time: v["timestamp"].as_str()?.to_string(), questions, screen: false }).filter(|a| !a.questions.is_empty())
-}
-
-/// The finished replies in `lines` (newest first): main-thread assistant records that ended the turn with text,
-/// less Claude Code's `<synthetic>` notices. Records of one message that share its id count once.
-fn replies(lines: &[Value]) -> Replies {
-    let mut out = Replies::default();
-    let mut last_id = None;
-    for v in lines {
-        let m = &v["message"];
-        if v["type"] != "assistant" || v["isSidechain"] == true || m["stop_reason"] != "end_turn" || m["model"] == "<synthetic>" {
-            continue;
-        }
-        let text = m["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).last();
-        let (Some(text), Some(time)) = (text, v["timestamp"].as_str()) else { continue };
-        if m["id"].is_string() && last_id == Some(&m["id"]) {
-            continue;
-        }
-        last_id = Some(&m["id"]);
-        if out.last_lines.is_none() {
-            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-            out.last_lines = Some(lines[lines.len().saturating_sub(2)..].join(" "));
-        }
-        out.times.push(time.to_string());
-    }
-    out
-}
-
-/// Whether `screen` (a terminal's text) shows `reply` (`Replies::last_lines`): up to its last 150 characters, with
-/// markdown marks dropped and every run of whitespace as one space.
-// shortcut: a reply ending in a table or box drawing never matches, and a closing line repeated from an older
-// reply matches early; compare more of the rendered reply if that shows.
-pub fn shows(screen: &str, reply: &str) -> bool {
-    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let reply: Vec<char> = flat(&plain(reply)).chars().collect();
-    let tail: String = reply[reply.len().saturating_sub(150)..].iter().collect();
-    let tail = tail.trim();
-    !tail.is_empty() && flat(screen).contains(tail)
-}
-
-/// `text` as Claude Code draws it: `[label](url)` as `label`, and no `**`, `__` or backticks.
-fn plain(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(i) = rest.find('[') {
-        let link = rest[i + 1..]
-            .split_once("](")
-            .filter(|(label, _)| !label.contains(['[', ']', '\n']))
-            .and_then(|(label, after)| Some((label, &after[after.find(')')? + 1..])));
-        match link {
-            Some((label, after)) => {
-                out.push_str(&rest[..i]);
-                out.push_str(label);
-                rest = after;
-            }
-            None => {
-                out.push_str(&rest[..=i]);
-                rest = &rest[i + 1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out.replace("**", "").replace("__", "").replace('`', "")
 }
 
 /// What the session last gave each sub-agent to do, by its name: the `summary` of the newest
@@ -1028,7 +889,6 @@ fn teammates(
             cold: None,
             intent: None,
             persona: None,
-            replies: Replies::default(),
         })
         .collect();
     Some(
@@ -1050,12 +910,11 @@ fn teammates(
                     .filter(|id| m["backendType"] == "tmux" && panes.is_some_and(|p| p.contains(*id)))
                     .map(String::from);
                 let read = transcript.as_deref().zip(dir).and_then(|(t, d)| read_transcript(d, t));
-                let (fable, asking, asked, cold, replies) =
-                    read.map_or((false, false, None, None, Replies::default()), |(model, _, asking, _, asked, cold, _, replies)| {
-                        (is_fable(model.as_deref()), asking, asked, cold, replies)
-                    });
+                let (fable, asking, asked, cold) = read.map_or((false, false, None, None), |(model, _, asking, _, asked, cold, _)| {
+                    (is_fable(model.as_deref()), asking, asked, cold)
+                });
                 let (asking, asked, cold) = (asking && !closed, asked.filter(|_| !closed), cold.filter(|_| !closed));
-                Some(Agent { name: name.to_string(), working, closed, asking, asked, fable, transcript, worktree, pane, cold, intent: None, persona: persona(m), replies })
+                Some(Agent { name: name.to_string(), working, closed, asking, asked, fable, transcript, worktree, pane, cold, intent: None, persona: persona(m) })
             })
             .chain(gone)
             .collect(),
@@ -1133,7 +992,6 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                     cold: None,
                     intent,
                     persona: persona(&m),
-                    replies: Replies::default(),
                 })
             })
             .collect(),
@@ -1268,25 +1126,6 @@ mod tests {
         // A sub-agent of a session that cannot be found is still an error.
         assert!(transcript_log(&claude, id, "other").is_err());
         std::fs::remove_dir_all(&claude).unwrap();
-    }
-
-    #[test]
-    fn finds_replies_and_matches_the_screen() {
-        let jsonl = [
-            r#"{"type":"assistant","timestamp":"2026-12-08T10:00:00.000Z","message":{"id":"a","stop_reason":"end_turn","content":[{"type":"text","text":"Older reply."}]}}"#,
-            r#"{"type":"assistant","timestamp":"2026-12-08T10:01:00.000Z","message":{"id":"b","stop_reason":"tool_use","content":[{"type":"text","text":"Mid-turn text."}]}}"#,
-            r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-12-08T10:02:00.000Z","message":{"id":"c","stop_reason":"end_turn","content":[{"type":"text","text":"Sub-agent."}]}}"#,
-            r#"{"type":"assistant","timestamp":"2026-12-08T10:03:00.000Z","message":{"id":"d","model":"<synthetic>","stop_reason":"end_turn","content":[{"type":"text","text":"Limit reached."}]}}"#,
-            r#"{"type":"assistant","timestamp":"2026-12-08T10:04:00.000Z","message":{"id":"e","stop_reason":"end_turn","content":[{"type":"text","text":"First block."}]}}"#,
-            r#"{"type":"assistant","timestamp":"2026-12-08T10:04:01.000Z","message":{"id":"e","stop_reason":"end_turn","content":[{"type":"text","text":"Done.\n\nOpened **[PR #9](https://x/9)**,\n\n`main` is   clean.\n"}]}}"#,
-        ];
-        let mut lines: Vec<Value> = jsonl.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
-        lines.reverse();
-        let r = replies(&lines);
-        assert_eq!(r.times, ["2026-12-08T10:04:01.000Z", "2026-12-08T10:00:00.000Z"]);
-        let last = r.last_lines.unwrap();
-        assert!(shows("⏺ Done.\n\n  Opened PR #9,\n\n  main is clean.\n\n> ", &last));
-        assert!(!shows("⏺ Done.\n  Opened PR #9,\n", &last));
     }
 
     #[test]
