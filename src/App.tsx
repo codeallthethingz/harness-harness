@@ -5656,7 +5656,6 @@ function QueueColumn({
   open,
   ahead,
   call,
-  onNew,
   onOpen,
   onDelete,
 }: {
@@ -5668,7 +5667,6 @@ function QueueColumn({
   open: number | null;
   ahead: [string, number] | null;
   call: QueueCall;
-  onNew: () => void;
   onOpen: (id: number) => void;
   onDelete: (item: QueueItem) => void;
 }) {
@@ -5794,7 +5792,6 @@ function QueueColumn({
     <aside id="queue" className="queue" aria-label={`Queue of ${name}`} tabIndex={-1}>
       <div className="queue-head">
         <h2>Queue</h2>
-        <button onClick={onNew}>New item</button>
       </div>
       {ahead && (
         <p className="muted queue-ahead">
@@ -7528,7 +7525,6 @@ export default function App() {
             open={briefId}
             ahead={queueAhead}
             call={queueCall}
-            onNew={openNewItem}
             onOpen={(id) => {
               setBriefId(id);
               closeQueue();
