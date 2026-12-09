@@ -1307,10 +1307,11 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
   const mergeAt = (head: string) => {
     setMerge("merging");
     setMergeError(null);
-    invoke<{ reviewer: string; note: string }>("merge_pull_request", { cwd, number, head }).then(
-      ({ reviewer, note }) => {
+    invoke<{ reviewer: string; note: string; conflicts: Conflict[] }>("merge_pull_request", { cwd, number, head }).then(
+      ({ reviewer, note, conflicts }) => {
         // The session is told only about the clean-up; the reviewer step is the user's.
         if (pr !== null && typeof pr === "object" && (pr.mine || pr.reviewRequested)) queueMergeNotice(cwd, number, pr.title, pr.headRefName, note);
+        queueConflicts(cwd, conflicts);
         setMergeNote([reviewer, note].filter(Boolean).join(" "));
         setMerge("merged");
       },
@@ -1386,10 +1387,11 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
     setMerge("updating");
     setMergeError(null);
     setUpdatedFrom(pr.headRefOid);
-    invoke<{ state: "merged" | "scheduled" | "wait"; note?: string }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
+    invoke<{ state: "merged" | "scheduled" | "wait"; note?: string; conflicts?: Conflict[] }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
       (r) => {
         if (r.state === "merged") {
           if (pr.mine || pr.reviewRequested) queueMergeNotice(cwd, number, pr.title, pr.headRefName, r.note ?? "");
+          queueConflicts(cwd, r.conflicts);
           setMergeNote(r.note ?? "");
           setMerge("merged");
         } else if (r.state === "wait") {
@@ -2144,6 +2146,16 @@ const checksTold: Record<string, string> = (() => {
 const queueMergeNotice = (cwd: string, number: number, title: string, branch: string, note: string) =>
   void invoke("add_finishing_item", { cwd, kind: "merged", number, title, branch, note }).catch(() => {});
 
+// The open pull requests a merge's clean-up found in conflict with their base branch (git.rs `update_open`); the others
+// it updated itself.
+type Conflict = { number: number; title: string; headRefName: string; baseRefName: string };
+
+// An item at the front of the queue for each conflicting pull request, to merge the base branch in and resolve it.
+const queueConflicts = (cwd: string, conflicts: Conflict[] | undefined) => {
+  for (const c of conflicts ?? [])
+    void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: c.baseRefName }).catch(() => {});
+};
+
 // The idle sessions and teammates of the last sessions poll, by pane, so every send button can warn without new props.
 let coldPanes = new Map<string, Cold>();
 function noteCold(sessions: Session[]) {
@@ -2488,9 +2500,11 @@ function SessionPanel({
               for (const old of prCache.get(cwd) ?? []) {
                 if (r.some((p) => p.number === old.number) || !relevantRef.current({ ...old, cwd })) continue;
                 // null: not merged (closed), so no notice.
-                invoke<string | null>("clean_up_merged", { cwd, number: old.number }).then(
-                  (note) => {
-                    if (note !== null) queueMergeNotice(cwd, old.number, old.title, old.headRefName, note);
+                invoke<{ note: string; conflicts: Conflict[] } | null>("clean_up_merged", { cwd, number: old.number }).then(
+                  (r) => {
+                    if (r === null) return;
+                    queueMergeNotice(cwd, old.number, old.title, old.headRefName, r.note);
+                    queueConflicts(cwd, r.conflicts);
                   },
                   (e) => !stopped && setError(cwd, String(e)),
                 );
