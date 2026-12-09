@@ -2450,11 +2450,6 @@ li.muted,
   border-left-color: var(--ok);
 }
 
-.queue-pr {
-  display: block;
-  font-size: 12px;
-}
-
 .queue-ahead {
   margin: 0;
   padding: 6px 12px;

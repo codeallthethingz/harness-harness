@@ -6411,6 +6411,10 @@ function QueueColumn({
     const movable = !phone && canMove;
     const into = !hasWorker(item);
     const blocked = item.state === "queued" ? blockers(item) : "";
+    const openPr = () => {
+      if (item.pr_folder && !isRemote) onPr(item.pr_number!, item.pr_folder);
+      else if (item.pr_url) invoke("open_url", { url: item.pr_url }).catch(() => {});
+    };
     const state = (
       <div className="queue-state">
         {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
@@ -6456,6 +6460,11 @@ function QueueColumn({
               <button className="queue-brief" onClick={() => onOpen(item.id)}>
                 Agent
               </button>
+              {item.pr_number && (
+                <button className="queue-brief" onClick={openPr}>
+                  PR #{item.pr_number}
+                </button>
+              )}
             </span>
           </div>
         ) : item.state === "queued" || item.state === "hold" ? (
@@ -6477,7 +6486,11 @@ function QueueColumn({
         ) : (
           state
         )}
-        <button className="queue-title" onClick={() => onOpen(item.id)} title="Show the brief">
+        <button
+          className="queue-title"
+          onClick={() => (item.pr_number ? openPr() : onOpen(item.id))}
+          title={item.pr_number ? "Show the pull request" : "Show the brief"}
+        >
           {/* Only Fable conversations get `harness queue cleanup`, the one way an item gets added_by. */}
           {(() => {
             const verdict = verdicts.find((v) => v.yes && v.number === item.pr_number && v.folder === item.pr_folder);
@@ -6509,19 +6522,6 @@ function QueueColumn({
               <button onClick={() => onDelete(item)}>Delete</button>
             </div>
           </>
-        )}
-        {item.state === "checks" && item.pr_number && (
-          <a
-            className="queue-pr"
-            href={item.pr_url ?? undefined}
-            onClick={(e) => {
-              e.preventDefault();
-              if (item.pr_folder && !isRemote) onPr(item.pr_number!, item.pr_folder);
-              else if (item.pr_url) invoke("open_url", { url: item.pr_url }).catch(() => {});
-            }}
-          >
-            Pull request #{item.pr_number}
-          </a>
         )}
         {phone && canMove && (
           <div className="queue-actions">
