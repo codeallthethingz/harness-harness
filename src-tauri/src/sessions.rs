@@ -181,8 +181,7 @@ pub fn list(claude: &Path) -> Vec<Session> {
                 s.agents.extend(subagents.unwrap_or_default());
                 let intents = known.entry(id.clone()).or_default();
                 intents.extend(intents_in);
-                // An in-process sub-agent starts with its meta's description, kept when the transcript tail no longer has its start.
-                s.agents.iter_mut().for_each(|a| a.intent = intents.get(&a.name).cloned().or(a.intent.take()));
+                merge_intents(&mut s.agents, intents);
                 s.agents.sort_by_key(|a| a.closed);
             }
             if s.asked.is_none() {
@@ -802,6 +801,16 @@ fn intents(lines: &[Value]) -> HashMap<String, String> {
     out
 }
 
+/// Sets each agent's intent from `intents`, by its name, or for a sub-agent started without a name by
+/// its agent id, which SendMessage then uses. An in-process sub-agent starts with its meta's
+/// description, kept when the transcript tail no longer has its start.
+fn merge_intents(agents: &mut [Agent], intents: &HashMap<String, String>) {
+    for a in agents {
+        let id = a.transcript.as_deref().and_then(|t| t.rsplit_once("/agent-")).map(|(_, id)| id);
+        a.intent = intents.get(&a.name).or_else(|| intents.get(id?)).cloned().or(a.intent.take());
+    }
+}
+
 /// The team folder name and `config.json` of the session `id` (process `pid`) as lead.
 pub fn team(claude: &Path, id: &str, pid: u32) -> Option<(String, Value)> {
     let teams = claude.join("teams");
@@ -964,13 +973,14 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                 if closed && !is_recent(p, RECENT) && !is_recent(&log, RECENT) {
                     return None;
                 }
-                // Named like the Agent call's `name`, which SendMessage and the intents map use; the description is then its intent.
-                let named = m["name"].as_str().filter(|n| !n.is_empty());
-                let name = named.or(m["description"].as_str()).or(m["agentType"].as_str())?;
-                let intent = named.and(m["description"].as_str()).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+                // Named like the Agent call's `name`, which SendMessage and the intents map use. An agent started
+                // without one (a background Agent call) gets its type and short id: unique, as the page picks agents by name.
+                let named = m["name"].as_str().filter(|n| !n.is_empty()).map(String::from);
+                let name = named.unwrap_or_else(|| format!("{} {}", m["agentType"].as_str().unwrap_or("agent"), stem.trim_start_matches("agent-").chars().take(7).collect::<String>()));
+                let intent = m["description"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
                 let transcript = format!("{id}/subagents/{stem}");
                 Some(Agent {
-                    name: name.to_string(),
+                    name,
                     working: !closed,
                     closed,
                     asking: false,
@@ -1116,5 +1126,26 @@ mod tests {
         // A sub-agent of a session that cannot be found is still an error.
         assert!(transcript_log(&claude, id, "other").is_err());
         std::fs::remove_dir_all(&claude).unwrap();
+    }
+
+    #[test]
+    fn an_unnamed_background_sub_agent_has_an_intent() {
+        let dir = std::env::temp_dir().join(format!("harness-subagents-{}", std::process::id()));
+        let subs = dir.join("s").join("subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        let meta = r#"{"agentType":"general-purpose","description":"Build queue and sorter","toolUseId":"toolu_1","requestShape":"background"}"#;
+        std::fs::write(subs.join("agent-a9b41bd058b4211dc.meta.json"), meta).unwrap();
+        std::fs::write(subs.join("agent-a9b41bd058b4211dc.jsonl"), "").unwrap();
+        let mut agents = subagents(&dir, "s").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(agents[0].name, "general-purpose a9b41bd");
+        assert_eq!(agents[0].intent.as_deref(), Some("Build queue and sorter"));
+        // A later SendMessage to an unnamed agent names it by its agent id.
+        let send = serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "SendMessage", "input": {"to": "a9b41bd058b4211dc", "summary": "Fix the sort order", "message": "…"}},
+            {"type": "tool_use", "name": "Agent", "input": {"description": "Build queue and sorter", "prompt": "…"}}
+        ]}});
+        merge_intents(&mut agents, &intents(&[send]));
+        assert_eq!(agents[0].intent.as_deref(), Some("Fix the sort order"));
     }
 }
