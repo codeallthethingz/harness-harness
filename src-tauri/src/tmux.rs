@@ -86,6 +86,9 @@ pub struct Answer {
     text: Option<String>,
     #[serde(default)]
     multi: bool,
+    /// For a dialog read from the screen (`sessions::Asked::screen`): the pick is reached with Down or Up and pressed with Enter.
+    #[serde(default)]
+    screen: bool,
 }
 
 /// Answers the AskUserQuestion prompt showing in `pane` with `answers`, one per question in order, by pressing keys as
@@ -107,6 +110,18 @@ pub fn answer(pane: &str, answers: &[Answer]) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(250));
         Ok(())
     };
+    if answers[0].screen {
+        let gone = || "The question is no longer showing in its terminal.".to_string();
+        let (_, choices, at) = dialog(&screen_lines(pane)?).ok_or_else(gone)?;
+        let to = usize::from(answers[0].picks[0]) - 1;
+        if answers.len() > 1 || to >= choices.len() {
+            return Err(gone());
+        }
+        for _ in 0..to.abs_diff(at) {
+            key(if to > at { "Down" } else { "Up" }, false)?;
+        }
+        return key("Enter", false);
+    }
     for a in answers {
         for n in &a.picks {
             key(&n.to_string(), true)?;
@@ -141,20 +156,55 @@ fn check_pane(pane: &str) -> Result<(), String> {
 
 /// Whether the tmux pane `pane` (`%<number>`) shows one of Claude Code's choice prompts, a question or a
 /// permission prompt, where typed text and Enter would answer it. An error when the pane is gone.
-/// shortcut: read from the screen: a selected numbered choice (`❯ 1.`) with "Esc to cancel" in the last
-/// 4 lines or a "Do you want to" line, or Claude Code's folder dialog; a prompt Claude Code rewords is missed and the message is sent at once.
+/// shortcut: read from the screen: a selected choice (`❯ `, numbered or not) with "Esc to cancel" or "Esc to exit" in
+/// the last 4 lines, or a selected numbered choice and a "Do you want to" line; a prompt Claude Code rewords is missed and the message is sent at once.
 pub fn prompting(pane: &str) -> Result<bool, String> {
     screen_lines(pane).map(|l| prompting_lines(&l))
 }
 
 /// `prompting` for the screen's non-empty lines, trimmed.
 fn prompting_lines(lines: &[String]) -> bool {
-    // Claude Code ends the folder dialog with "Esc to cancel" or "Esc to exit", depending on its version.
-    let footer = lines[lines.len().saturating_sub(4)..].iter().any(|l| l.contains("Esc to cancel") || l.contains("Esc to exit"));
-    // The folder dialog (`--add-dir`, `/cd`) shows its choices without numbers.
-    let folder = ["Adding a new directory:", "Moving to a new directory:", "Now in a new directory:"];
-    (footer && lines.iter().any(|l| folder.iter().any(|t| l.starts_with(t))))
-        || choice(lines) && (footer || lines.iter().any(|l| l.starts_with("Do you want to")))
+    footer(lines).is_some() && lines.iter().any(|l| l.starts_with("❯ "))
+        || choice(lines) && lines.iter().any(|l| l.starts_with("Do you want to"))
+}
+
+/// The index of a dialog's footer in the last 4 lines: Claude Code ends a dialog with "Esc to cancel" or "Esc to exit",
+/// depending on the dialog and its version.
+fn footer(lines: &[String]) -> Option<usize> {
+    let from = lines.len().saturating_sub(4);
+    lines[from..].iter().position(|l| l.contains("Esc to cancel") || l.contains("Esc to exit")).map(|i| from + i)
+}
+
+/// The dialog showing in `pane` (see `prompting`), as `dialog` reads it; None when there is none.
+pub fn screen_dialog(pane: &str) -> Result<Option<(String, Vec<String>, usize)>, String> {
+    screen_lines(pane).map(|l| dialog(&l))
+}
+
+/// The dialog `prompting_lines` finds in `lines`: its text (the lines above its choices, below the last rule line),
+/// its choices' labels, without their numbers, and the selected choice's index.
+/// shortcut: unnumbered choices are taken to start at the selected one, as they do until someone presses Down or Up in
+/// the terminal; a choice above it is read as text then.
+fn dialog(lines: &[String]) -> Option<(String, Vec<String>, usize)> {
+    if !prompting_lines(lines) {
+        return None;
+    }
+    let end = footer(lines).unwrap_or(lines.len());
+    let at = lines[..end].iter().rposition(|l| l.starts_with('❯'))?;
+    let label = |l: &str| l.trim_start_matches('❯').trim_start().to_string();
+    let number = |l: &str| {
+        let (n, rest) = label(l).split_once(". ").map(|(n, r)| (n.to_string(), r.to_string()))?;
+        n.parse::<u8>().ok().map(|n| (n, rest))
+    };
+    let (first, choices, selected) = match number(&lines[at]) {
+        Some((n, _)) => {
+            let first = lines[..=at].iter().rposition(|l| number(l).is_some_and(|(n, _)| n == 1))?;
+            let choices: Vec<String> = lines[first..end].iter().filter_map(|l| number(l)).map(|(_, r)| r).collect();
+            (first, choices, usize::from(n).checked_sub(1)?)
+        }
+        None => (at, lines[at..end].iter().map(|l| label(l)).collect(), 0),
+    };
+    let start = lines[..first].iter().rposition(|l| l.chars().all(|c| "─━╭╮╰╯│ ".contains(c))).map_or(0, |i| i + 1);
+    Some((lines[start..first].join("\n"), choices, selected))
 }
 
 /// Marks `~/harness-harness/worktrees`, where the rules put every working tree, as trusted in Claude Code's config
@@ -846,6 +896,28 @@ mod tests {
             Yes, add it\n\
             Esc to exit";
         assert!(prompting_lines(&screen.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn a_dialog_with_unnumbered_choices_counts_as_a_prompt() {
+        let screen = "Judge whether pull request #312 may merge by itself: Show an automerge icon\n\
+            on queue items Fable rates as safe to merge automatically\n\
+            ────────────────────────────────────────────────────────────────────────────────\n\
+            Fable now runs on usage credits\n\
+            Fable was included in Pro as a promotion until November 16, and now runs on\n\
+            your usage credits. If you continue, Fable will use credits without asking\n\
+            again.\n\
+            Learn more: https://support.claude.com/en/articles/12429409-extra-usage-for-\n\
+            paid-claude-plans\n\
+            ❯ Switch to Sonnet 5.5 and continue\n\
+            Continue with usage credits\n\
+            Enter to confirm · Esc to cancel";
+        let lines: Vec<String> = screen.lines().map(|l| l.trim().to_string()).collect();
+        assert!(prompting_lines(&lines));
+        let (text, choices, selected) = dialog(&lines).unwrap();
+        assert!(text.starts_with("Fable now runs on usage credits\n"), "{text}");
+        assert_eq!(choices, ["Switch to Sonnet 5.5 and continue", "Continue with usage credits"]);
+        assert_eq!(selected, 0);
     }
 
     #[test]

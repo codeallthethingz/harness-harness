@@ -106,9 +106,11 @@ type Agent = {
 };
 
 // An unanswered AskUserQuestion (sessions.rs `Asked`): when it was asked, and its questions with their choices.
+// `screen`: a dialog Claude Code shows in its terminal instead, with one question and no time.
 type Asked = {
   time: string;
   questions: { question: string; header: string; options: { label: string; description: string }[]; multiSelect: boolean }[];
+  screen?: boolean;
 };
 
 // A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
@@ -760,7 +762,7 @@ function AskCard({ asked, pane }: { asked: Asked; pane: string | null | undefine
     setSending(true);
     setError(null);
     // An answer typed in the field is the choice after the listed ones, Claude Code's "Type something." line.
-    const answers = qs.map((q, i) => (!q.multiSelect && o[i].trim() ? { picks: [q.options.length + 1], text: o[i] } : { picks: p[i], multi: q.multiSelect }));
+    const answers = qs.map((q, i) => (!q.multiSelect && o[i].trim() ? { picks: [q.options.length + 1], text: o[i] } : { picks: p[i], multi: q.multiSelect, screen: asked.screen }));
     // Stays disabled once answered, until the card goes with the next poll: a second answer could land on a later prompt.
     invoke("answer_question", { pane, answers }).catch((e) => {
       setError(String(e));
@@ -791,7 +793,7 @@ function AskCard({ asked, pane }: { asked: Asked; pane: string | null | undefine
               </button>
             ))}
           </div>
-          {!q.multiSelect && (
+          {!q.multiSelect && !asked.screen && (
             <input
               aria-label={`Other answer to: ${q.question}`}
               placeholder="Other"
@@ -1136,7 +1138,7 @@ function LogView({
           : (assistant?.intro ?? "No messages yet.")}
         {agent.asked && (
           <div className="log-row">
-            <AskCard key={agent.asked.time} asked={agent.asked} pane={agent.pane} />
+            <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
           </div>
         )}
         {research && agent.working && !agent.asked && (
