@@ -109,7 +109,7 @@ self.addEventListener("fetch", (e) => {
 });
 
 // A notification from Harness on the Mac (src-tauri/src/push.rs): one line as body, shown alone as the notification's
-// title, and what a tap opens: { project } for its Orchestrator, plus { pr, repo } for a pull request.
+// title, and what a tap opens: { project } for that project's page, plus { pr, repo } for a pull request in it.
 self.addEventListener("push", (e) => {
   let m = {};
   try {

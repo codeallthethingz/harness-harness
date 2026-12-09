@@ -1573,6 +1573,7 @@ fn main() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let conn = db::open(dir.join("harness.db"))?;
+            db::forget_orchestrator_rules(&conn)?;
             // Best effort: a folder that cannot be made must not stop the app from starting.
             if let (Ok(home), Ok(projects)) = (home(app.handle()), db::list_projects(&conn, true)) {
                 for p in projects {
