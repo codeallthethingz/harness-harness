@@ -2141,53 +2141,6 @@ const checksTold: Record<string, string> = (() => {
 // request. `note` is what Harness's clean-up left undone, empty if nothing.
 const queueMergeNotice = (cwd: string, number: number, title: string, branch: string, note: string) =>
   void invoke("add_finishing_item", { cwd, kind: "merged", number, title, branch, note }).catch(() => {});
-// First messages of conversations from the Conversation button. Their drafts are saved on every keystroke on this
-// device, as a reload or a lost connection must lose nothing, and cleared only once the Mac has them. An Ask is the
-// kind of message: "research"; a draft saved while projects had other request buttons keeps its kind.
-type Ask = string;
-const ASKS: Record<string, { title: string; button: string; menu: string; noun: string; prefix: string; placeholder: string; hint?: string }> = {
-  research: { title: "New conversation", button: "Conversation", menu: "New conversation…", noun: "conversation", prefix: "Research", placeholder: "What do you want to talk through?", hint: "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it." },
-};
-const askInfo = (kind: Ask) => {
-  const label = kind.charAt(0).toUpperCase() + kind.slice(1);
-  return ASKS[kind] ?? { title: label, button: label, menu: `${label}…`, noun: `${label} request`, prefix: label, placeholder: "", hint: undefined };
-};
-const isAsk = (k: unknown): k is Ask => typeof k === "string";
-const draftKey = (project: string, kind: Ask) => `draft:${project}:${kind}`;
-const readDraft = (project: string, kind: Ask) => {
-  try {
-    return localStorage.getItem(draftKey(project, kind)) ?? "";
-  } catch {
-    return "";
-  }
-};
-const saveDraft = (project: string, kind: Ask, text: string) => {
-  try {
-    if (text) localStorage.setItem(draftKey(project, kind), text);
-    else localStorage.removeItem(draftKey(project, kind));
-  } catch {}
-};
-
-// The open Conversation dialog, with its caret, scroll and focus, so a reload opens it again as it was.
-type AskOpen = { project: string; kind: Ask; start?: number; end?: number; scroll?: number; focused?: boolean };
-const ASK_OPEN_KEY = "askOpen";
-const readAskOpen = (): AskOpen | null => {
-  try {
-    const v = JSON.parse(localStorage.getItem(ASK_OPEN_KEY) ?? "null");
-    const n = (x: unknown) => (typeof x === "number" ? x : undefined);
-    return typeof v?.project === "string" && isAsk(v.kind)
-      ? { project: v.project, kind: v.kind, start: n(v.start), end: n(v.end), scroll: n(v.scroll), focused: v.focused === true }
-      : null;
-  } catch {
-    return null;
-  }
-};
-const saveAskOpen = (a: AskOpen | null) => {
-  try {
-    if (a) localStorage.setItem(ASK_OPEN_KEY, JSON.stringify(a));
-    else localStorage.removeItem(ASK_OPEN_KEY);
-  } catch {}
-};
 
 // The idle sessions and teammates of the last sessions poll, by pane, so every send button can warn without new props.
 let coldPanes = new Map<string, Cold>();
@@ -5308,21 +5261,19 @@ function QualityLabel({ production }: { production: boolean }) {
 }
 
 // onNewItem: opens the New item dialog of the project's queue.
-type AskProps = { project: string; onOpen: (kind: Ask) => void; onNewItem: () => void; production: boolean; onToggleProduction: () => void };
+type AskProps = { onTalk: () => void; onNewItem: () => void; production: boolean; onToggleProduction: () => void };
 
 // The selected project's name, its New item and Conversation buttons and the Production switch, over every view of the
 // project (the phone layout hides all three for AskMenu).
-function AskControls({ project, name, onOpen, onNewItem, production, onToggleProduction }: AskProps & { name: string }) {
-  const draft = !!readDraft(project, "research");
+function AskControls({ name, onTalk, onNewItem, production, onToggleProduction }: AskProps & { name: string }) {
   return (
     <div className="ask-bar" role="group" aria-label="New item or conversation">
       <strong className="ask-project">{name}</strong>
       <button className="ask-open" title="Add an item to the project's queue." onClick={onNewItem}>
         New item
       </button>
-      <button className="ask-open" title={ASKS.research.hint} aria-label={`${ASKS.research.title}${draft ? ", draft saved" : ""}`} onClick={() => onOpen("research")}>
-        {ASKS.research.button}
-        {draft && <span className="muted" aria-hidden="true"> •</span>}
+      <button className="ask-open" title={TALK_HINT} onClick={onTalk}>
+        Conversation
       </button>
       <div className="quality-row">
         <button role="switch" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-bar" onClick={onToggleProduction}>
@@ -5339,13 +5290,11 @@ function AskControls({ project, name, onOpen, onNewItem, production, onTogglePro
   );
 }
 
-// The phone layout's New item and Conversation entries and Production switch: a "⋯" button at the right of the top bar, its
-// dot for a saved draft. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
-function AskMenu({ project, onOpen, onNewItem, production, onToggleProduction }: AskProps) {
+// The phone layout's New item and Conversation entries and Production switch: a "⋯" button at the right of the top bar. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
+function AskMenu({ onTalk, onNewItem, production, onToggleProduction }: AskProps) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  const draft = !!readDraft(project, "research");
   useLayoutEffect(() => {
     if (!open) return;
     const r = trigger.current!.getBoundingClientRect();
@@ -5362,12 +5311,12 @@ function AskMenu({ project, onOpen, onNewItem, production, onToggleProduction }:
       <button
         ref={trigger}
         className="ask-menu-button"
-        aria-label={`New item or conversation${draft ? ", draft saved" : ""}`}
+        aria-label="New item or conversation"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(true)}
       >
-        ⋯{draft && <span className="ask-dot" aria-hidden="true" />}
+        ⋯
       </button>
       {open &&
         createPortal(
@@ -5387,11 +5336,10 @@ function AskMenu({ project, onOpen, onNewItem, production, onToggleProduction }:
                 role="menuitem"
                 onClick={() => {
                   setOpen(false);
-                  onOpen("research");
+                  onTalk();
                 }}
               >
-                {ASKS.research.menu}
-                {draft && <span className="muted"> (draft)</span>}
+                New conversation…
               </button>
               <hr />
               {/* Stays open on a flip, so the new state shows. */}
@@ -5409,140 +5357,6 @@ function AskMenu({ project, onOpen, onNewItem, production, onToggleProduction }:
   );
 }
 
-// Writes a message for a project's Orchestrator. Every change is saved as the
-// draft; Cancel keeps it, and only a send the Mac accepted (or handed to the waiting queue) clears it.
-function AskDialog({
-  project,
-  name,
-  kind,
-  onSend,
-  onClose,
-}: {
-  project: string;
-  name: string;
-  kind: Ask;
-  onSend: (text: string, images: string[]) => Promise<void>;
-  onClose: () => void;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const box = useRef<HTMLTextAreaElement>(null);
-  const [text, setText] = useState(() => readDraft(project, kind));
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // Set at once, so a second click before the first re-render does not send again.
-  const busy = useRef(false);
-  const a = askInfo(kind);
-  const message = text.trim();
-  const pictures = useImages(box);
-  const canSend = (!!message || pictures.ready) && !pictures.uploading;
-
-  // While the phone's "Can't connect" screen covers the app it takes the focus; the box had it before.
-  const remember = (focused = document.activeElement === box.current || !connection.reachable() && !!readAskOpen()?.focused) => {
-    const t = box.current;
-    if (t) saveAskOpen({ project, kind, start: t.selectionStart, end: t.selectionEnd, scroll: t.scrollTop, focused });
-  };
-
-  useEffect(() => {
-    const d = dialog.current!;
-    const t = box.current!;
-    const was = readAskOpen();
-    const restore = was?.project === project && was.kind === kind && was.start !== undefined ? was : null;
-    // After a reload the box gets the focus back only if it had it, so a phone's keyboard does not pop up uninvited.
-    d.autofocus = !!restore && !restore.focused;
-    d.showModal();
-    t.setSelectionRange(restore?.start ?? t.value.length, restore?.end ?? t.value.length);
-    t.scrollTop = restore?.scroll ?? t.scrollHeight;
-    remember(restore ? restore.focused : true);
-    document.addEventListener("selectionchange", onSelection);
-    return () => document.removeEventListener("selectionchange", onSelection);
-  }, []);
-  const onSelection = () => document.activeElement === box.current && remember();
-
-  async function send() {
-    if (!canSend || busy.current) return;
-    busy.current = true;
-    setSending(true);
-    setError(null);
-    try {
-      await onSend(message, pictures.images.flatMap((i) => (i.path ? [i.path] : [])));
-      dialog.current?.close();
-    } catch (e) {
-      setError(`Not sent: ${String(e)} Your text is kept.`);
-      busy.current = false;
-      setSending(false);
-    }
-  }
-
-  return (
-    <dialog
-      ref={dialog}
-      className="connect settings request ask"
-      tabIndex={-1}
-      aria-labelledby="ask-title"
-      aria-describedby="ask-note"
-      onClose={onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-          e.preventDefault();
-          send();
-        }
-      }}
-    >
-      <h2 id="ask-title">{a.title}</h2>
-      <p id="ask-note" className="muted">
-        Sent to the Orchestrator of {name}. What you type is saved on this device as you go; added images are kept only while this window is open.
-      </p>
-      <ImageField state={pictures} disabled={sending} />
-      <textarea
-        ref={box}
-        aria-labelledby="ask-title"
-        aria-describedby={error ? "ask-error" : undefined}
-        placeholder={a.placeholder}
-        value={text}
-        readOnly={sending}
-        spellCheck
-        autoCorrect="on"
-        autoCapitalize="sentences"
-        onChange={(e) => {
-          setText(e.target.value);
-          saveDraft(project, kind, e.target.value);
-          remember();
-        }}
-        onPaste={pictures.onPaste}
-        onScroll={() => remember()}
-        onFocus={() => remember()}
-        onBlur={() => remember()}
-      />
-      <AddImageButton state={pictures} disabled={sending} />
-      {error && (
-        <p id="ask-error" className="error" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="settings-row settings-actions">
-        {text && (
-          <button
-            className="close clear"
-            disabled={sending}
-            onClick={() => {
-              setText("");
-              saveDraft(project, kind, "");
-              box.current?.focus();
-            }}
-          >
-            Clear
-          </button>
-        )}
-        <button className="close" onClick={() => dialog.current?.close()}>
-          Cancel
-        </button>
-        <button className="close" disabled={!canSend || sending} onClick={send}>
-          {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
-        </button>
-      </div>
-    </dialog>
-  );
-}
 
 // Confirms deleting a project. Cancel comes first, so it has the focus and Enter on opening does not delete.
 function DeleteDialog({ project, onDelete, onClose }: { project: Project; onDelete: () => Promise<string | null>; onClose: () => void }) {
@@ -5712,8 +5526,10 @@ const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "I
 
 type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean>;
 
-// Adds an item at the bottom of a project's queue; a triager then writes its brief.
-function NewItemDialog({ name, error, onAdd, onClose }: { name: string; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
+const TALK_HINT = "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it.";
+
+// Adds an item at the bottom of a project's queue, where a triager then writes its brief; with talk, starts a conversation instead.
+function NewItemDialog({ name, talk, error, onAdd, onClose }: { name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState("");
@@ -5742,13 +5558,13 @@ function NewItemDialog({ name, error, onAdd, onClose }: { name: string; error: s
         }
       }}
     >
-      <h2 id="new-item-title">New item</h2>
-      <p className="muted">Added to the bottom of the queue of {name}. Harness then reads a little of the code and writes a brief for it.</p>
+      <h2 id="new-item-title">{talk ? "New conversation" : "New item"}</h2>
+      <p className="muted">{talk ? `${TALK_HINT} It works in ${name}.` : `Added to the bottom of the queue of ${name}. Harness then reads a little of the code and writes a brief for it.`}</p>
       <ImageField state={pictures} disabled={sending} />
       <textarea
         ref={box}
         aria-labelledby="new-item-title"
-        placeholder="What should be done?"
+        placeholder={talk ? "What do you want to talk through?" : "What should be done?"}
         value={text}
         readOnly={sending}
         autoFocus
@@ -5767,7 +5583,7 @@ function NewItemDialog({ name, error, onAdd, onClose }: { name: string; error: s
           Cancel
         </button>
         <button className="close" disabled={!canAdd} onClick={add}>
-          {sending ? "Adding…" : pictures.uploading ? "Uploading…" : "Add"}
+          {sending ? (talk ? "Starting…" : "Adding…") : pictures.uploading ? "Uploading…" : talk ? "Start" : "Add"}
         </button>
       </div>
     </dialog>
@@ -6686,15 +6502,6 @@ export default function App() {
       clearTimeout(timer);
     };
   }, []);
-  // The project whose Conversation dialog is open, saved so a reload opens it again.
-  const [ask, setAsk] = useState(() => {
-    const a = readAskOpen();
-    return a && { project: a.project, kind: a.kind };
-  });
-  const openAsk = (project: string, kind: Ask) => {
-    saveAskOpen({ project, kind });
-    setAsk({ project, kind });
-  };
   const [pairOpen, setPairOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
@@ -6823,8 +6630,9 @@ export default function App() {
   const pendingWorker = useRef<number | null>(null);
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
   const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
-  const [newItemOpen, setNewItemOpen] = useState(false);
-  const openNewItem = () => (setQueueError(null), setNewItemOpen(true));
+  const [newItemOpen, setNewItemOpen] = useState<"item" | "talk" | null>(null);
+  const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
+  const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
   useEffect(() => {
     setBriefId(pendingWorker.current);
@@ -7253,7 +7061,6 @@ export default function App() {
     }
     invoke("open_url", { url }).catch(() => {});
   }
-  const askProject = active.find((p) => p.id === ask?.project);
   // Ignores a second click until the first is saved, so both cannot send the same value.
   const qualitySaving = useRef(new Set<string>());
   async function toggleQuality(p: Project) {
@@ -7266,16 +7073,16 @@ export default function App() {
     if (err) return setLoadError(err);
   }
   // Starts a conversation agent in its own tmux session, outside the queue, and opens its page.
-  async function sendAsk(p: Project, kind: Ask, text: string, images: string[]) {
-    const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
-    saveDraft(p.id, kind, "");
-    setWorkers((w) => [...w, item]);
-    if (selectedId === p.id) setBriefId(item.id);
-    else {
-      // Selecting the project resets the open item, so the conversation opens after it.
-      pendingWorker.current = item.id;
-      setSelectedId(p.id);
-      setView(null);
+  async function startConversation(p: Project, text: string, images: string[]) {
+    try {
+      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
+      setQueueError(null);
+      setWorkers((w) => [...w, item]);
+      setBriefId(item.id);
+      return true;
+    } catch (e) {
+      setQueueError(String(e));
+      return false;
     }
   }
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
@@ -7589,8 +7396,7 @@ export default function App() {
           </h1>
           {selected && !setupLocked && (
             <AskMenu
-              project={selected.id}
-              onOpen={(k) => openAsk(selected.id, k)}
+              onTalk={openTalk}
               production={selected.production}
               onToggleProduction={() => toggleQuality(selected)}
               onNewItem={openNewItem}
@@ -7616,19 +7422,6 @@ export default function App() {
         <ColdDialog />
         <SecretDialog />
         {isRemote && <PhoneWelcome />}
-        {ask && askProject && !setupLocked && (
-          <AskDialog
-            key={`${ask.project}:${ask.kind}`}
-            project={ask.project}
-            name={askProject.name}
-            kind={ask.kind}
-            onSend={(text, images) => sendAsk(askProject, ask.kind, text, images)}
-            onClose={() => {
-              saveAskOpen(null);
-              setAsk(null);
-            }}
-          />
-        )}
         {dialog?.kind === "repo" && dialogProject && (
           <RepoDialog onAdd={(repo) => addRepo(dialogProject, repo)} onClose={closeDialog} />
         )}
@@ -7694,9 +7487,8 @@ export default function App() {
         )}
         {selected && !setupLocked && (
           <AskControls
-            project={selected.id}
             name={selected.name}
-            onOpen={(k) => openAsk(selected.id, k)}
+            onTalk={openTalk}
             production={selected.production}
             onToggleProduction={() => toggleQuality(selected)}
             onNewItem={openNewItem}
@@ -7750,10 +7542,12 @@ export default function App() {
       )}
       {selected && newItemOpen && (
         <NewItemDialog
+          key={newItemOpen}
           name={selected.name}
+          talk={newItemOpen === "talk"}
           error={queueError}
-          onAdd={(text, images) => queueCall("add_queue_item", { project: selected.id, text, images })}
-          onClose={() => setNewItemOpen(false)}
+          onAdd={(text, images) => (newItemOpen === "talk" ? startConversation(selected, text, images) : queueCall("add_queue_item", { project: selected.id, text, images }))}
+          onClose={() => setNewItemOpen(null)}
         />
       )}
       {deleteItem && (
