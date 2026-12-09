@@ -1315,6 +1315,11 @@ async fn update_and_merge(db: State<'_, Db>, cwd: String, number: u32, head: Str
 }
 
 #[tauri::command]
+async fn only_default_merged(cwd: String, number: u32, ready: String, head: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || git::only_default_merged(Path::new(&cwd), number, &ready, &head)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn update_pull_request_branch(cwd: String, number: u32) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || git::update_pull_request_branch(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
 }
@@ -1736,6 +1741,7 @@ fn main() {
             ready_pull_request,
             update_and_merge,
             update_pull_request_branch,
+            only_default_merged,
             enable_auto_merge,
             disable_auto_merge,
             clean_up_merged,
