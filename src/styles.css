@@ -2332,7 +2332,7 @@ li.muted,
 }
 
 /* Newly briefed: no worker takes it for its first 30 seconds. */
-.queue-item.waiting {
+.queue-item.delayed {
   border-left-color: var(--muted);
 }
 

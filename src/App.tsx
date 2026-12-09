@@ -5895,7 +5895,7 @@ function QueueColumn({
     return (
       <li
         key={item.id}
-        className={`queue-item ${item.state}${held === item.id ? " held" : item.state === "queued" && item.wait ? " waiting" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
+        className={`queue-item ${item.state}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`}
         data-id={item.id}
         data-when={into ? item.when : undefined}
         data-movable={movable || undefined}
