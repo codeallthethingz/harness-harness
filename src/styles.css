@@ -3176,6 +3176,12 @@ li.muted,
   margin: 6px 0;
 }
 
+/* An answered question in the log (LogEntry): the answer chosen, under the question. */
+.ask-answer {
+  margin: 6px 0 0;
+  font-weight: 600;
+}
+
 .ask-choices button[aria-pressed="true"] {
   border-color: var(--accent);
   background: var(--hover);
