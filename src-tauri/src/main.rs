@@ -382,7 +382,9 @@ fn save_settings(
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
         db::set_setting(c, "folders_location", &folders_location)?;
         db::set_setting(c, notify::MAC, &notify_mac.to_string())
-    })
+    })?;
+    update_rules_when_idle(app, None);
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -593,10 +595,12 @@ async fn restart_to_update(app: AppHandle) -> Result<(), String> {
 
 /// Empty instructions are saved as "", which means none.
 #[tauri::command]
-fn save_project_settings(db: State<Db>, id: String, instructions: String) -> Result<(), String> {
+fn save_project_settings(app: AppHandle, db: State<Db>, id: String, instructions: String) -> Result<(), String> {
     // The id names the project's rules file, so only a real id may be saved.
     uuid::Uuid::parse_str(&id).map_err(|_| format!("No project with id {id}."))?;
-    with_db(&db, |c| db::set_setting(c, &instructions_key(&id), instructions.trim()))
+    with_db(&db, |c| db::set_setting(c, &instructions_key(&id), instructions.trim()))?;
+    update_rules_when_idle(app, Some(id));
+    Ok(())
 }
 
 /// Names of the saved Claude accounts, oldest first; never their tokens.
@@ -708,7 +712,7 @@ fn restart_orchestrator(
             orchestrator_record(&found, project, session)
         }
     };
-    let rules_file = data_dir(app)?.join(format!("rules-{}.md", project.id));
+    let rules_file = data_dir(app)?.join(rules_file(&project.id));
     let agents_file = data_dir(app)?.join(AGENTS_FILE);
     let model = with_db(&app.state::<Db>(), read_settings)?.model;
     let folders = project.folders.iter().map(|f| f.path.clone());
@@ -926,10 +930,22 @@ fn earlier_orchestrator(home: &Path, project: &Project) -> Option<(String, Strin
         .map(|(_, id, dir)| (id, dir))
 }
 
-/// Writes the project's rules file as an Orchestrator starts with it: the rules from Settings, the project's
-/// instructions, the Production rules when it is set to production quality, then its folders and `started_in`, the folder it runs in when
-/// that is not the first. None when there are no rules.
+/// Writes the project's rules file as an Orchestrator starts with it (see `project_rules`). None when there are no rules.
 fn write_project_rules(app: &AppHandle, project: &Project, started_in: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let rules = project_rules(app, project, started_in)?;
+    tmux::write_rules(&data_dir(app)?, &rules_file(&project.id), &rules)
+}
+
+/// Each project gets its own file, so two projects starting at once never share one. It holds the rules the running
+/// Orchestrator has: every start writes it, and `update_rules` when it tells a running one of new rules.
+fn rules_file(id: &str) -> String {
+    format!("rules-{id}.md")
+}
+
+/// The project's rules as an Orchestrator gets them: the rules from Settings, the project's instructions, the
+/// Production rules when it is set to production quality, then its folders and `started_in`, the folder it runs in when
+/// that is not the first, then the secrets and personas rules.
+fn project_rules(app: &AppHandle, project: &Project, started_in: Option<&str>) -> Result<String, String> {
     let db = app.state::<Db>();
     let settings = with_db(&db, read_settings)?;
     let instructions = with_db(&db, |c| db::get_setting(c, &instructions_key(&project.id)))?.unwrap_or_default();
@@ -950,10 +966,53 @@ fn write_project_rules(app: &AppHandle, project: &Project, started_in: Option<&s
     if !team.is_empty() {
         rules = format!("{rules}\n\n{team}");
     }
-    // Each project gets its own file, so two projects starting at once never share one.
-    let file = format!("rules-{}.md", project.id);
-    let rules = format!("{}\n", rules.trim_start());
-    tmux::write_rules(&data_dir(app)?, &file, &rules)
+    Ok(format!("{}\n", rules.trim_start()))
+}
+
+/// Restarts each running Orchestrator (of project `only`, else of every project) whose rules changed since it started
+/// (see `tmux::rules_update`), resuming its conversation with the new rules. True while one waits to be idle. One that
+/// is not running or not named as an Orchestrator is skipped.
+fn update_rules(app: &AppHandle, only: Option<&str>) -> bool {
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    let (Ok(projects), Ok(home), Ok(data)) = (with_db(&app.state::<Db>(), |c| db::list_projects(c, true)), home(app), data_dir(app)) else { return false };
+    let records = sessions::list(&home.join(".claude"));
+    let mut waiting = false;
+    for project in projects.iter().filter(|p| only.is_none_or(|id| p.id == id)) {
+        let Some(session) = running_orchestrator(&projects, project) else { continue };
+        // Only a session started or made the Orchestrator was given the rules; a linked one shown as it was not.
+        let named = |s: &&sessions::Session| s.tmux_session.as_deref() == Some(session.as_str()) && s.name.as_deref().is_some_and(|n| n.ends_with("-orchestrator"));
+        let Some(record) = records.iter().find(named) else { continue };
+        let Some(pane) = record.tmux_pane.as_deref() else { continue };
+        // As the start passed it: none for one in the project's own folder when it has no folders.
+        let own = project.folders.is_empty() && Path::new(&record.cwd) == workspace::root(&home).join(&project.id);
+        let Ok(now) = project_rules(app, project, Some(record.cwd.as_str()).filter(|_| !own)) else { continue };
+        let file = rules_file(&project.id);
+        let had = std::fs::read_to_string(data.join(&file)).unwrap_or_default();
+        let busy = record.working || record.asking || tmux::prompting(pane) != Ok(false);
+        match tmux::rules_update(&had, &now, busy) {
+            tmux::RulesUpdate::Same => {}
+            tmux::RulesUpdate::Wait => waiting = true,
+            tmux::RulesUpdate::Restart => {
+                let account = tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into());
+                let Ok(token) = accounts::token_for(&account) else { continue };
+                // restart_orchestrator starts it with the rules file as written, so the new rules go in first.
+                if tmux::write_rules(&data, &file, &now).is_ok() && restart_orchestrator(app, project, &session, Some(record), &account, token.as_deref(), None).is_err() {
+                    // Still on the old rules: the next check tries again.
+                    let _ = tmux::write_rules(&data, &file, &had);
+                }
+            }
+        }
+    }
+    waiting
+}
+
+/// Runs `update_rules` now and every 10 seconds after while an Orchestrator with changed rules is busy.
+fn update_rules_when_idle(app: AppHandle, only: Option<String>) {
+    std::thread::spawn(move || {
+        while update_rules(&app, only.as_deref()) {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+    });
 }
 
 /// Held while an Orchestrator starts, so two calls cannot both find none running and start two.
@@ -1734,6 +1793,8 @@ fn main() {
             watch_usage(app.handle().clone());
             notify::watch(app.handle().clone());
             secrets::start(app.handle().clone());
+            // Orchestrators that ran on while the app was closed or updated get the rules it has now.
+            update_rules_when_idle(app.handle().clone(), None);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
