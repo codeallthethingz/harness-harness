@@ -7450,11 +7450,7 @@ export default function App() {
   // The phone layout's drawer. Opening it pushes a history entry, so the phone's Back pops it and closing pops it too.
   // It starts open when there is no session to show, so the phone does not open on an empty screen.
   const [navOpen, setNavOpen] = useState(() => phoneLayout.matches && !saved.view);
-  // The project last clicked in the sidebar, without selecting anything: the queue and the project buttons act on it,
-  // while the middle pane keeps the selected project's page. Selecting a project hands the context back to it.
-  const [navProject, setNavProject] = useState<string | null>(null);
-  useEffect(() => setNavProject(null), [selectedId]);
-  const contextId = navProject ?? selectedId;
+  const contextId = selectedId;
   const sidebarRef = useRef<HTMLElement>(null);
   const navButtonRef = useRef<HTMLButtonElement>(null);
   const navWasOpen = useRef(false);
@@ -7565,12 +7561,7 @@ export default function App() {
   const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
-  // Set when an item opened from another project's queue selects that project, so its brief stays open.
-  const keepBrief = useRef(false);
-  useEffect(() => {
-    if (keepBrief.current) keepBrief.current = false;
-    else setBriefId(null);
-  }, [selectedId, view]);
+  useEffect(() => setBriefId(null), [selectedId, view]);
   useEffect(() => setQueueError(null), [contextId]);
   useEffect(() => {
     if (!contextId) return;
@@ -7960,19 +7951,8 @@ export default function App() {
     endDrag();
   }
   const selected = active.find((p) => p.id === selectedId);
-  // The project the queue and the project buttons act on; see navProject.
-  const context = active.find((p) => p.id === contextId) ?? selected;
-  useEffect(() => {
-    if (navProject && !active.some((p) => p.id === navProject)) setNavProject(null);
-  }, [projects]);
-  // Opening something of the context project in the middle pane selects it.
-  const selectContext = () => {
-    if (!context || context.id === selectedId) return;
-    keepBrief.current = true;
-    setSelectedId(context.id);
-    setView(null);
-    restoreView(context.id);
-  };
+  // The project the queue and the project buttons act on.
+  const context = selected;
   // The setup-finished message stays until a project is picked or created.
   useEffect(() => setSetup((s) => (s?.done ? null : s)), [selectedId]);
   const dialogProject = active.find((p) => p.id === dialog?.id);
@@ -8183,7 +8163,6 @@ export default function App() {
   async function startConversation(p: Project, text: string, images: string[]) {
     try {
       const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
-      selectContext();
       setQueueError(null);
       setAllQueue((w) => [...w, item]);
       setBriefId(item.id);
@@ -8438,9 +8417,8 @@ export default function App() {
               waiting={waiting(p)}
               unread={unread(p)}
               onSelect={() => {
-                // A click opens the project in the sidebar and points the queue at it; choosing one of its rows selects it.
-                // With nothing selected yet it selects the project, as the middle pane has nothing to keep.
-                if (selected) return setNavProject(p.id);
+                // Selecting another project replaces the old one's page, brief and terminal with its own last view.
+                if (p.id === selectedId) return;
                 setSelectedId(p.id);
                 setView(null);
                 restoreView(p.id);
@@ -8451,7 +8429,6 @@ export default function App() {
               workers={p.id === context?.id ? workerRows : undefined}
               openWorker={briefId}
               onWorker={(id) => {
-                selectContext();
                 setBriefId(id);
                 setShowBrief(false);
                 closeNav();
@@ -8720,7 +8697,6 @@ export default function App() {
             call={queueCall}
             added={queueAdded}
             onOpen={(id, brief = false) => {
-              selectContext();
               setBriefId(id);
               setShowBrief(brief);
               closeQueue();
