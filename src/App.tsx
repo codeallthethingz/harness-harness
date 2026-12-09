@@ -1037,6 +1037,8 @@ function LogView({
         await invoke("send_to_pane", { pane, text: withImages(text, pictures.images) });
         setText("");
         pictures.clear();
+        atBottom.current = true;
+        if (el.current) el.current.scrollTop = el.current.scrollHeight;
       }
     } catch (e) {
       setSendError(`Not sent: ${String(e)} Your text is kept.`);
