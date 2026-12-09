@@ -1818,6 +1818,15 @@ fn queue_brief(app: AppHandle, id: i64) -> String {
     queue::brief(&app, id)
 }
 
+/// One of an item's images, as a `data:` URL.
+#[tauri::command]
+fn queue_image(app: AppHandle, path: String) -> Result<String, String> {
+    if !attachments::is_saved(&app, &path) {
+        return Err("This image is no longer on the Mac.".into());
+    }
+    git::data_url(&std::fs::read(&path).map_err(|e| e.to_string())?)
+}
+
 /// Moves an item before `before`, or to the bottom when None, and sets when it runs: `now` or `tonight`.
 #[tauri::command]
 fn move_queue_item(db: State<Db>, id: i64, before: Option<i64>, when: String) -> Result<(), String> {
@@ -2017,6 +2026,7 @@ fn main() {
             unhold_queue_item,
             delete_queue_item,
             queue_brief,
+            queue_image,
             move_queue_item,
             set_queue_item
         ])

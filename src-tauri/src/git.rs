@@ -373,15 +373,19 @@ pub fn pull_request_image(cwd: &Path, url: &str) -> Result<String, String> {
     if bytes.len() > IMAGE_MAX {
         return Err(format!("The image is larger than {} MB.", IMAGE_MAX >> 20));
     }
-    // The type comes from the bytes, not the name.
-    let mime = match bytes.as_slice() {
+    data_url(&bytes)
+}
+
+/// An image's bytes as a `data:` URL, its type read from the bytes, not the name.
+pub fn data_url(bytes: &[u8]) -> Result<String, String> {
+    let mime = match bytes {
         [0x89, b'P', b'N', b'G', ..] => "image/png",
         [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
         [b'G', b'I', b'F', b'8', ..] => "image/gif",
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
         _ => return Err("The file is not a PNG, JPEG, GIF or WebP image.".into()),
     };
-    Ok(format!("data:{mime};base64,{}", base64(&bytes)))
+    Ok(format!("data:{mime};base64,{}", base64(bytes)))
 }
 
 fn base64(bytes: &[u8]) -> String {
