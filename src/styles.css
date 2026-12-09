@@ -2664,3 +2664,43 @@ li.muted,
   border-color: var(--accent);
   background: var(--hover);
 }
+
+/* Copy buttons at an entry's top and bottom right: on hover, on a tapped row, or when focused. */
+.log-row {
+  position: relative;
+}
+
+.log-copy {
+  position: absolute;
+  right: 4px;
+  opacity: 0;
+  pointer-events: none;
+  font-size: 11px;
+  padding: 1px 6px;
+}
+
+.log-copy.top {
+  top: 2px;
+}
+
+.log-copy.bottom {
+  bottom: 2px;
+}
+
+/* shortcut: a one-line entry (no line break in its text) hides the bottom button, which would sit on the top one; a long wrapped line still hides it. */
+.log-row:not(.tall) .log-copy.bottom {
+  display: none;
+}
+
+.log-row.tapped .log-copy,
+.log-row:focus-within .log-copy {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: hover) {
+  .log-row:hover .log-copy {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}

@@ -681,6 +681,24 @@ const Question = memo(function Question({ text }: { text: string }) {
   );
 });
 
+// Copies one transcript entry; the button says "Copied" for a second.
+function CopyButton({ text, pos }: { text: string; pos: "top" | "bottom" }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      className={`log-copy ${pos}`}
+      aria-label="Copy"
+      onClick={async (ev) => {
+        if (!(await copyText(text, ev.currentTarget.closest(".log-row") as HTMLElement))) return;
+        setDone(true);
+        setTimeout(() => setDone(false), 1000);
+      }}
+    >
+      {done ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
 function Time({ iso }: { iso: string }) {
   const d = new Date(iso);
   return (
@@ -934,6 +952,7 @@ function LogView({
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // shortcut: same localStorage store as showClosed.
+  const [tapped, setTapped] = useState<string | null>(null);
   const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
 
   useEffect(() => {
@@ -1058,12 +1077,21 @@ function LogView({
         }}
       >
         {rows?.length
-          ? rows.map((e, i) => (
-              <div key={e.key} className="log-row">
+          ? rows.map((e, i) => {
+            const copy = e.kind === "gap" ? null : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}` : e.text;
+            return (
+              <div
+                key={e.key}
+                className={`log-row${tapped === e.key ? " tapped" : ""}${copy && /\n/.test(copy) ? " tall" : ""}`}
+                onClick={(ev) => !(ev.target as HTMLElement).closest("a, button") && setTapped(e.key)}
+              >
+                {copy != null && <CopyButton text={copy} pos="top" />}
+                {copy != null && <CopyButton text={copy} pos="bottom" />}
                 {times && e.time && <Time iso={e.time} />}
                 {research && !assistant && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
               </div>
-            ))
+            );
+          })
           : (assistant?.intro ?? "No messages yet.")}
         {agent.asked && (
           <div className="log-row">
