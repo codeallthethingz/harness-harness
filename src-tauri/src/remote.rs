@@ -87,6 +87,8 @@ const REMOTE: &[&str] = &[
     "restart_to_update",
     "get_project_settings",
     "save_project_settings",
+    "get_project_state",
+    "save_project_state",
     // Not add_claude_account, remove_claude_account or set_claude_account_paused: accounts are managed at the Mac only.
     "list_claude_accounts",
     "list_paused_claude_accounts",
