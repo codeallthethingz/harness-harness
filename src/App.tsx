@@ -1889,11 +1889,6 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
   );
 }
 
-const ORB_LABELS = { connected: "Connected", dependabot: "Dependabot pull request open" };
-const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
-  <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
-);
-
 // A small dot on the row that needs the user: red where something waits on them, blue where something changed that they have not opened.
 const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge", unread: "Unread" };
 const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
@@ -2574,7 +2569,6 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
   );
 }
 
-const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
 // Pull requests (`cwd#number`) that have been ready to merge, with the head commit they had then. After a merge the
 // queue's clean-up item merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
@@ -6407,7 +6401,6 @@ function ProjectRow({
   project,
   selected,
   rows,
-  dependabot,
   waiting,
   unread,
   onSelect,
@@ -6452,8 +6445,6 @@ function ProjectRow({
   project: Project;
   selected: boolean;
   rows: Row[];
-  // A folder of the project has an open Dependabot pull request.
-  dependabot: boolean;
   // Open questions and pull requests ready to merge.
   waiting: { questions: number; prs: number };
   // Keys (`unreadKey`) of the project's things the user has not opened, for the blue dots and count.
@@ -6604,11 +6595,6 @@ function ProjectRow({
               }
             }}
           >
-            {dependabot ? (
-              <Orb state="dependabot" />
-            ) : (
-              rows.some((r) => r.session) && <Orb state="connected" />
-            )}
             {project.name}
             {waiting.questions + waiting.prs > 0 ? (
               <span className="waiting" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)}>
@@ -7967,7 +7953,6 @@ export default function App() {
               project={p}
               selected={p.id === context?.id}
               rows={projectRows(p)}
-              dependabot={projectRows(p).some((r) => r.cwds.some((c) => !!swept[c]?.prs.some(isDependabot) || !!prCache.get(c)?.some(isDependabot)))}
               waiting={waiting(p)}
               unread={unread(p)}
               onSelect={() => {
