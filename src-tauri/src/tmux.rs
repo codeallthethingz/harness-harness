@@ -150,7 +150,7 @@ fn check_pane(pane: &str) -> Result<(), String> {
 
 /// Whether the tmux pane `pane` (`%<number>`) shows one of Claude Code's choice prompts, a question or a
 /// permission prompt, where typed text and Enter would answer it. An error when the pane is gone.
-/// shortcut: read from the screen: a selected choice (`❯ `, numbered or not) with "Esc to cancel" or "Esc to exit" in
+/// shortcut: read from the screen: a selected choice (`❯ `, numbered or not, with no rule line below it, as the input box has) with "Esc to cancel" or "Esc to exit" in
 /// the last 4 lines, or a selected numbered choice and a "Do you want to" line; a prompt Claude Code rewords is missed and the message is sent at once.
 pub fn prompting(pane: &str) -> Result<bool, String> {
     screen_lines(pane).map(|l| prompting_lines(&l))
@@ -158,7 +158,11 @@ pub fn prompting(pane: &str) -> Result<bool, String> {
 
 /// `prompting` for the screen's non-empty lines, trimmed.
 fn prompting_lines(lines: &[String]) -> bool {
-    footer(lines).is_some() && lines.iter().any(|l| l.starts_with("❯ "))
+    footer(lines).is_some_and(|end| {
+        // The input box's `❯` line sits above a rule line; a dialog's selected choice has none below it.
+        lines[..end].iter().rposition(|l| l.starts_with('❯'))
+            .is_some_and(|at| lines[at].starts_with("❯ ") && !lines[at..end].iter().any(|l| l.chars().all(|c| c == '─' || c == '━')))
+    })
         || choice(lines) && lines.iter().any(|l| l.starts_with("Do you want to"))
 }
 
@@ -620,6 +624,24 @@ mod tests {
         assert!(text.starts_with("Fable now runs on usage credits\n"), "{text}");
         assert_eq!(choices, ["Switch to Sonnet 5.5 and continue", "Continue with usage credits"]);
         assert_eq!(selected, 0);
+    }
+
+    #[test]
+    fn the_input_box_at_the_usage_limit_is_not_a_prompt() {
+        // Rebuilt from a screenshot of a session at its usage limit: an echoed message, then the empty input box.
+        let screen = "⎿  You've hit your 5-hour limit · resets 12:20pm (America/Vancouver)\n\
+            :: Usage limit reached · set to continue automatically at 12:20pm\n\
+            ❯ what about now?\n\
+            :: Usage limit reached again · set to continue automatically at 12:20pm\n\
+            ⎿  You've hit your 5-hour limit · resets 12:20pm (America/Vancouver)\n\
+            ──────────────────────────────────────────────── coder ─\n\
+            ❯ \n\
+            ────────────────────────────────────────────────────────\n\
+            ⚠ Usage limit reached · limit resets 12:20pm\n\
+            Esc to cancel";
+        let lines: Vec<String> = screen.lines().map(|l| l.trim().to_string()).collect();
+        assert!(!prompting_lines(&lines));
+        assert!(dialog(&lines).is_none());
     }
 
     #[test]
