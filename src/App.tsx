@@ -5479,8 +5479,9 @@ type QueueItem = {
   // "stopped": the user ended its worker; "checks": its pull request is open and its worker is kept while the checks run;
   // "talking": a conversation from the Conversation button, never in the queue;
   // "merging": a judge said its pull request may merge without the user, so Harness merges it once the checks pass;
-  // "judged": a judge said no, or that merge did not happen (`error` says why).
-  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "merging" | "judged";
+  // "judged": a judge said no, or that merge did not happen (`error` says why);
+  // "proposed": a conversation proposed it, and nothing happens until the user adds or discards it.
+  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "merging" | "judged" | "proposed";
   text: string;
   images: string[];
   description: string | null;
@@ -5531,6 +5532,7 @@ const QUEUE_LABEL: Record<QueueItem["state"], string> = {
   talking: "Conversation",
   merging: "Merges when its checks pass",
   judged: "Left for you to merge",
+  proposed: "Proposed",
 };
 
 // A judge item's answer and, if the merge it allowed did not happen, why.
@@ -5837,6 +5839,12 @@ function QueueColumn({
             </div>
           </>
         )}
+        {item.state === "proposed" && (
+          <div className="queue-actions">
+            <button onClick={() => call("confirm_queue_item", { id: item.id })}>Add</button>
+            <button onClick={() => call("delete_queue_item", { id: item.id })}>Discard</button>
+          </div>
+        )}
         <Verdict item={item} />
         {item.state === "judged" && (
           <div className="queue-actions">
@@ -5995,6 +6003,11 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
             </button>
           </>
         )}
+        {item.state === "proposed" && (
+          <button className="primary" onClick={() => call("confirm_queue_item", { id: item.id })}>
+            Add
+          </button>
+        )}
         {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
         {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
         <button className="close" onClick={onDelete}>Delete</button>
@@ -6021,7 +6034,7 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         </>
       )}
       <h3>Brief</h3>
-      {item.state === "triaging" && !item.description ? (
+      {(item.state === "triaging" || item.state === "proposed") && !item.description ? (
         <p className="muted">Not written yet.</p>
       ) : (
         <>

@@ -2325,6 +2325,12 @@ li.muted,
   border-left-color: var(--warn);
 }
 
+/* Proposed by a conversation: waits for Add or Discard. */
+.queue-item.proposed {
+  border-left-style: dashed;
+  border-left-color: var(--muted);
+}
+
 /* Newly briefed: no worker takes it for its first 30 seconds. */
 .queue-item.waiting {
   border-left-color: var(--muted);
