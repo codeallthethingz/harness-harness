@@ -1477,6 +1477,8 @@ fn main() {
             // A triager does not outlive the app (see queue.rs).
             let _ = db::fail_all_triage(&conn);
             app.manage::<Db>(Mutex::new(conn));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || queue::retry_failed(&handle));
             // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
             // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.
             let folders = all_folders(&app.state::<Db>());

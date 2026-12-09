@@ -642,6 +642,13 @@ pub fn fail_triage(conn: &Connection, id: i64, triager_session_id: &str, error: 
     .map_err(err)
 }
 
+/// The items whose triager failed, oldest first.
+pub fn failed_triages(conn: &Connection) -> Result<Vec<i64>, String> {
+    let mut stmt = conn.prepare("SELECT id FROM queue_items WHERE state = 'failed' ORDER BY id").map_err(err)?;
+    let ids = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    ids
+}
+
 /// At app start: a triager does not outlive the app, so a row still triaging has lost it.
 pub fn fail_all_triage(conn: &Connection) -> Result<(), String> {
     conn.execute(
