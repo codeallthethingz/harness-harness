@@ -1889,11 +1889,6 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
   );
 }
 
-const ORB_LABELS = { connected: "Connected", dependabot: "Dependabot pull request open" };
-const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
-  <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
-);
-
 // A small dot on the row that needs the user: red where something waits on them, blue where something changed that they have not opened.
 const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge", unread: "Unread" };
 const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
@@ -2574,7 +2569,6 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
   );
 }
 
-const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
 // Pull requests (`cwd#number`) that have been ready to merge, with the head commit they had then. After a merge the
 // queue's clean-up item merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
@@ -3822,6 +3816,97 @@ const SIZES = ["paper cut", "small", "large", "x-large"];
 const PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
 const isMac = navigator.platform.startsWith("Mac");
 const SETTINGS_SHORTCUT = isMac ? "⌘," : "Ctrl+,";
+
+// Ranges for every case-insensitive match of `query` in the page's visible text, skipping the find bar itself.
+// shortcut: text inside xterm terminals is drawn on a canvas and is not found; covering it needs @xterm/addon-search,
+// a new dependency, once terminal text needs finding.
+function findRanges(query: string, bar: HTMLElement): Range[] {
+  const q = query.toLowerCase();
+  const ranges: Range[] = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => {
+      const el = n.parentElement;
+      if (!el || bar.contains(el) || el.closest("script, style, .xterm-helpers, .xterm-accessibility")) return NodeFilter.FILTER_REJECT;
+      return el.checkVisibility() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const text = n.textContent!.toLowerCase();
+    for (let i = text.indexOf(q); i >= 0; i = text.indexOf(q, i + q.length)) {
+      const r = new Range();
+      r.setStart(n, i);
+      r.setEnd(n, i + q.length);
+      ranges.push(r);
+    }
+  }
+  return ranges;
+}
+
+// Cmd/Ctrl+F: highlights matching on-screen text in yellow with the CSS Custom Highlight API, which leaves the DOM alone.
+// `focus` changes each time the shortcut is pressed, to focus the input again.
+function FindBar({ focus, onClose }: { focus: number; onClose: () => void }) {
+  const barRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  const [ranges, setRanges] = useState<Range[]>([]);
+  const [current, setCurrent] = useState(-1);
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [focus]);
+  useEffect(() => {
+    if (!query) {
+      CSS.highlights.delete("find");
+      setRanges([]);
+      return;
+    }
+    const run = () => {
+      const found = findRanges(query, barRef.current!);
+      CSS.highlights.set("find", new Highlight(...found));
+      setRanges(found);
+    };
+    run();
+    // New transcript text arrives while the bar is open; find again once it settles.
+    let timer = 0;
+    const observer = new MutationObserver((records) => {
+      // The bar's own count changing is not new text.
+      if (records.every((r) => barRef.current?.contains(r.target))) return;
+      clearTimeout(timer);
+      timer = window.setTimeout(run, 150);
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    return () => {
+      observer.disconnect();
+      clearTimeout(timer);
+    };
+  }, [query]);
+  useEffect(() => () => void CSS.highlights.delete("find"), []);
+  const step = (by: number) => {
+    if (!ranges.length) return;
+    const i = (current + by + ranges.length) % ranges.length;
+    setCurrent(i);
+    ranges[i].startContainer.parentElement?.scrollIntoView({ block: "center" });
+  };
+  return (
+    <div ref={barRef} className="find-bar" role="search">
+      <input
+        ref={inputRef}
+        aria-label="Find on screen"
+        placeholder="Find on screen"
+        value={query}
+        onChange={(e) => (setQuery(e.target.value), setCurrent(-1))}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") onClose();
+          else if (e.key === "Enter") step(e.shiftKey ? -1 : 1);
+        }}
+      />
+      <span className="muted" aria-live="polite">
+        {query && (current >= 0 ? `${current + 1} of ${ranges.length}` : `${ranges.length} ${ranges.length === 1 ? "match" : "matches"}`)}
+      </span>
+      <button aria-label="Close find" onClick={onClose}>✕</button>
+    </div>
+  );
+}
 
 // A settings screen: loads its values, lets `children` edit them, and saves them on Save or
 // Cmd/Ctrl+Enter. `children` gets null while loading.
@@ -6442,7 +6527,6 @@ function ProjectRow({
   project,
   selected,
   rows,
-  dependabot,
   waiting,
   unread,
   onSelect,
@@ -6487,8 +6571,6 @@ function ProjectRow({
   project: Project;
   selected: boolean;
   rows: Row[];
-  // A folder of the project has an open Dependabot pull request.
-  dependabot: boolean;
   // Open questions and pull requests ready to merge.
   waiting: { questions: number; prs: number };
   // Keys (`unreadKey`) of the project's things the user has not opened, for the blue dots and count.
@@ -6639,11 +6721,6 @@ function ProjectRow({
               }
             }}
           >
-            {dependabot ? (
-              <Orb state="dependabot" />
-            ) : (
-              rows.some((r) => r.session) && <Orb state="connected" />
-            )}
             {project.name}
             {waiting.questions + waiting.prs > 0 ? (
               <span className="waiting" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)}>
@@ -7003,6 +7080,8 @@ export default function App() {
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "file" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 0 while the find bar is closed; otherwise counts Cmd/Ctrl+F presses.
+  const [findFocus, setFindFocus] = useState(0);
   // First-start setup, Mac window only: the last check while something Harness needs is missing, and `done` once all
   // of it is found. Null when nothing was missing at start. Until it is done, the rest of the window is disabled.
   const [setup, setSetup] = useState<{ check: SetupCheck; done: boolean } | null>(null);
@@ -7244,6 +7323,11 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
         if (!setupLockedRef.current) setSettingsOpen(true);
+      }
+      if (e.key.toLowerCase() === "f" && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setFindFocus((n) => n + 1);
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -8002,7 +8086,6 @@ export default function App() {
               project={p}
               selected={p.id === context?.id}
               rows={projectRows(p)}
-              dependabot={projectRows(p).some((r) => r.cwds.some((c) => !!swept[c]?.prs.some(isDependabot) || !!prCache.get(c)?.some(isDependabot)))}
               waiting={waiting(p)}
               unread={unread(p)}
               onSelect={() => {
@@ -8316,6 +8399,7 @@ export default function App() {
           onClose={() => setDeleteItem(null)}
         />
       )}
+      {findFocus > 0 && <FindBar focus={findFocus} onClose={() => setFindFocus(0)} />}
     </div>
   );
 }

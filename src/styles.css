@@ -1591,11 +1591,6 @@ li.muted,
   background: var(--ok);
 }
 
-/* A Dependabot pull request is open: steady red. */
-.orb.dependabot {
-  background: var(--error);
-}
-
 /* The status orb beside the version flashes red while the Mac reports warnings. */
 .orb.warning {
   --pulse: var(--error-light);
@@ -3195,4 +3190,34 @@ dialog.zoom img {
   right: 12px;
   font-size: 24px;
   line-height: 1;
+}
+
+::highlight(find) {
+  background: yellow;
+  color: black;
+}
+
+.find-bar {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(420px, calc(100vw - 16px));
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.4);
+}
+
+.find-bar input {
+  flex: 1;
+}
+
+.find-bar span {
+  white-space: nowrap;
 }
