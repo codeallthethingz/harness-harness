@@ -581,6 +581,11 @@ fn step(app: &AppHandle) -> Result<(), String> {
     for item in with_db(&db, db::all_queue_items)? {
         match item.state.as_str() {
             "working" => check_worker(app, &projects, &item, &live)?,
+            // A conversation whose pane closed has ended.
+            "talking" if !item.worker_pane.as_ref().is_some_and(|p| live.contains(p)) && !STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id) => {
+                remove_worker_files(app, item.id);
+                with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+            }
             "checks" => {
                 if let Err(e) = check_pr(app, &item, &live) {
                     eprintln!("queue: item {}: {e}", item.id);
@@ -783,26 +788,8 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
 
     let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
     let session_id = uuid::Uuid::new_v4().to_string();
-    let agents = data.join(crate::AGENTS_FILE);
-    let mut command = format!(
-        "exec claude --session-id {session_id} --agents \"$(cat {})\" --settings {} --append-system-prompt-file {}",
-        q(&agents),
-        tmux::shell_quote(&crate::usage::settings(&data.join("usage"))?),
-        q(&rules),
-    );
-    let persona = item.persona.as_deref().filter(|p| !p.is_empty());
-    if let Some(p) = persona.filter(|p| with_db(&db, personas::load).is_ok_and(|s| s.personas.iter().any(|x| x.name == *p))) {
-        command += &format!(" --agent {}", tmux::shell_quote(p));
-    }
-    if let Some(m) = item.model.as_deref().filter(|m| tmux::MODELS.contains(m)) {
-        command += &format!(" --model {m}");
-    }
-    // The permission mode the project's Orchestrator runs in, as teammate.rs gives a teammate the lead's.
-    let orchestrator = crate::running_orchestrator(projects, project)
-        .and_then(|t| sessions::list(&home(app).ok()?.join(".claude")).into_iter().find(|s| s.tmux_session.as_deref() == Some(t.as_str())));
-    if let Some(mode) = orchestrator.and_then(|s| crate::teammate::permission_mode(s.pid)) {
-        command += &format!(" --permission-mode {}", tmux::shell_quote(&mode));
-    }
+    let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
+    let mut command = claude_command(app, projects, project, &session_id, &rules, item.persona.as_deref(), model)?;
     // The prompt file is removed once read; `--add-dir` takes every word after it, so it comes last.
     let dirs = if merged { String::new() } else { format!("{} ", tmux::shell_quote(&worktree)) };
     command += &format!(" \"$(cat {f} && rm {f})\" --add-dir {dirs}{}", q(&data.join("attachments")), f = q(&prompt_file));
@@ -814,6 +801,140 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         remove_worker_files(app, id);
     }
     Ok(())
+}
+
+/// The `claude` command a worker or a conversation starts with, before its first message: its session, the agents
+/// file, the usage settings, its rules, its persona (if it still exists), its model and the permission mode.
+fn claude_command(app: &AppHandle, projects: &[db::Project], project: &db::Project, session_id: &str, rules: &Path, persona: Option<&str>, model: Option<&str>) -> Result<String, String> {
+    let db = app.state::<Db>();
+    let data = data_dir(app)?;
+    let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
+    let mut command = format!(
+        "exec claude --session-id {session_id} --agents \"$(cat {})\" --settings {} --append-system-prompt-file {}",
+        q(&data.join(crate::AGENTS_FILE)),
+        tmux::shell_quote(&crate::usage::settings(&data.join("usage"))?),
+        q(rules),
+    );
+    if let Some(p) = persona.filter(|p| !p.is_empty() && with_db(&db, personas::load).is_ok_and(|s| s.personas.iter().any(|x| x.name == *p))) {
+        command += &format!(" --agent {}", tmux::shell_quote(p));
+    }
+    if let Some(m) = model {
+        command += &format!(" --model {m}");
+    }
+    // The permission mode the project's Orchestrator runs in, as teammate.rs gives a teammate the lead's.
+    let orchestrator = crate::running_orchestrator(projects, project)
+        .and_then(|t| sessions::list(&home(app).ok()?.join(".claude")).into_iter().find(|s| s.tmux_session.as_deref() == Some(t.as_str())));
+    if let Some(mode) = orchestrator.and_then(|s| crate::teammate::permission_mode(s.pid)) {
+        command += &format!(" --permission-mode {}", tmux::shell_quote(&mode));
+    }
+    Ok(command)
+}
+
+/// The rules a conversation gets after the Settings rules, the project's and the secrets rules.
+const CONVERSATION_RULES: &str = "You are in a conversation with the user, started from Harness outside the work queue. \
+Talk the question through with them; change files only when they ask you to.";
+
+/// The persona a conversation runs as.
+const CONVERSATION_PERSONA: &str = "researcher";
+
+/// Conversations still in their first seconds, which `step` leaves alone while `watch_start` may move them to another model.
+static STARTING_TALKS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLock::new(Mutex::default);
+
+/// Starts a conversation in project `project` whose first message is `text` with `images`: a row in state `talking`
+/// and a `claude` in its own tmux session, outside the queue and its limit. Returns the row.
+pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String]) -> Result<QueueItem, String> {
+    let db = app.state::<Db>();
+    let item = with_db(&db, |c| db::add_conversation(c, project, text, images, CONVERSATION_PERSONA))?;
+    STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).insert(item.id);
+    if let Err(e) = talk(app, item.id, first_model()) {
+        STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
+        remove_worker_files(app, item.id);
+        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        return Err(e);
+    }
+    with_db(&db, |c| db::queue_item(c, item.id))
+}
+
+/// The first model a conversation tries: the top of tmux::MODELS, skipping Fable, which conversations never run on.
+fn first_model() -> usize {
+    tmux::MODELS.iter().position(|m| *m != "fable").unwrap_or(0)
+}
+
+/// Starts conversation `id`'s `claude` on tmux::MODELS[m], records its pane, then watches its first seconds.
+fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let item = with_db(&db, |c| db::queue_item(c, id))?;
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This project no longer exists.")?;
+    let folder = main_folder(app, project)?;
+    let data = data_dir(app)?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+    let token = accounts::token_for(&account)?;
+
+    let global = with_db(&db, crate::read_settings)?.rules;
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), CONVERSATION_RULES].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The conversation has no rules.")?;
+    let mut prompt = item.text.trim().to_string();
+    if !item.images.is_empty() {
+        prompt.push_str("\n\nImages that come with it; Read each one:\n");
+        item.images.iter().for_each(|i| prompt.push_str(&format!("- {i}\n")));
+    }
+    let prompts = data.join("queue-prompts");
+    std::fs::create_dir_all(&prompts).map_err(|e| e.to_string())?;
+    let prompt_file = prompts.join(format!("{id}.md"));
+    std::fs::write(&prompt_file, prompt).map_err(|e| e.to_string())?;
+
+    let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut command = claude_command(app, &projects, project, &session_id, &rules, item.persona.as_deref(), Some(tmux::MODELS[m]))?;
+    if m + 1 < tmux::MODELS.len() {
+        command += &format!(" --fallback-model {}", tmux::MODELS[m + 1..].join(","));
+    }
+    command += &format!(" \"$(cat {f} && rm {f})\" --add-dir {}", q(&data.join("attachments")), f = q(&prompt_file));
+
+    let pane = tmux::start_worker(&format!("queue-talk-{id}-{}", tmux::MODELS[m]), &folder, &account, token.as_deref(), &command)?;
+    let old = item.worker_pane;
+    if !with_db(&db, |c| db::set_talking(c, id, &pane, &session_id))? {
+        // The user ended the conversation while it started.
+        let _ = tmux::kill_pane(&pane);
+        remove_worker_files(app, id);
+        STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        return Ok(());
+    }
+    if let Some(old) = old {
+        let _ = tmux::kill_pane(&old);
+    }
+    let app = app.clone();
+    std::thread::spawn(move || watch_start(&app, id, &pane, m));
+    Ok(())
+}
+
+/// How long a conversation's start is watched for a model it cannot use.
+const TALK_START: Duration = Duration::from_secs(30);
+
+/// Watches a conversation's first seconds: if its pane closes or shows that the model cannot be used, it starts again
+/// on the next model of tmux::MODELS, as the triager does.
+/// shortcut: reads the screen for the triager's phrases for 30 s only, so a reply that quotes one of them moves the
+/// conversation too, and a model that runs out later stays; read the transcript's API errors if either happens.
+fn watch_start(app: &AppHandle, id: i64, pane: &str, m: usize) {
+    let until = Instant::now() + TALK_START;
+    let failed = loop {
+        std::thread::sleep(Duration::from_secs(3));
+        match tmux::screen_lines(pane) {
+            Err(_) => break true,
+            Ok(lines) if model_unavailable(&lines.join("\n")) => break true,
+            Ok(_) if Instant::now() >= until => break false,
+            Ok(_) => {}
+        }
+    };
+    if failed && m + 1 < tmux::MODELS.len() {
+        if let Err(e) = talk(app, id, m + 1) {
+            eprintln!("queue: conversation {id}: {e}");
+        } else {
+            return;
+        }
+    }
+    STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
 #[cfg(test)]

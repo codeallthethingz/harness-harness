@@ -529,9 +529,9 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     })
 }
 
-/// A project's queue in order.
+/// A project's queue in order, without its conversations (`talking`), which are not queue work.
 pub fn queue_items(conn: &Connection, project: &str) -> Result<Vec<QueueItem>, String> {
-    let sql = format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE project_id = ?1 ORDER BY position");
+    let sql = format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE project_id = ?1 AND state <> 'talking' ORDER BY position");
     let mut stmt = conn.prepare(&sql).map_err(err)?;
     let items = stmt.query_map([project], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
     items
@@ -553,6 +553,28 @@ pub fn add_queue_item(conn: &Connection, project: &str, text: &str, images: &[St
          RETURNING {QUEUE_COLUMNS}"
     );
     conn.query_row(&sql, params![project, text, images, triager_session_id], to_queue_item).map_err(err)
+}
+
+/// Adds a conversation: a row of kind `conversation`, in state `talking`, outside the queue and its limit.
+pub fn add_conversation(conn: &Connection, project: &str, text: &str, images: &[String], persona: &str) -> Result<QueueItem, String> {
+    let images = serde_json::to_string(images).map_err(|e| e.to_string())?;
+    let sql = format!(
+        "INSERT INTO queue_items (project_id, position, state, kind, text, images, persona, created_at, updated_at)
+         VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'talking', 'conversation', ?2, ?3, ?4, {NOW}, {NOW})
+         RETURNING {QUEUE_COLUMNS}"
+    );
+    conn.query_row(&sql, params![project, text, images, persona], to_queue_item).map_err(err)
+}
+
+/// Records the pane and session a conversation runs in; false when the conversation has ended meanwhile.
+pub fn set_talking(conn: &Connection, id: i64, pane: &str, session_id: &str) -> Result<bool, String> {
+    let n = conn
+        .execute(
+            &format!("UPDATE queue_items SET worker_pane = ?2, worker_session_id = ?3, updated_at = {NOW} WHERE id = ?1 AND state = 'talking'"),
+            params![id, pane, session_id],
+        )
+        .map_err(err)?;
+    Ok(n > 0)
 }
 
 pub fn delete_queue_item(conn: &Connection, id: i64) -> Result<(), String> {

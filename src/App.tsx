@@ -2253,14 +2253,12 @@ const mergeNoticeText = (ns: MergeNotice[]) => {
 // kind of message: "research"; a draft or held message saved while projects had other request buttons keeps its kind.
 type Ask = string;
 const ASKS: Record<string, { title: string; button: string; menu: string; noun: string; prefix: string; placeholder: string; hint?: string }> = {
-  research: { title: "New conversation", button: "Conversation", menu: "New conversation…", noun: "conversation", prefix: "Research", placeholder: "What do you want to talk through?", hint: "A focused conversation in its own tab that stays open, without the noise of the Orchestrator." },
+  research: { title: "New conversation", button: "Conversation", menu: "New conversation…", noun: "conversation", prefix: "Research", placeholder: "What do you want to talk through?", hint: "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it." },
 };
 const askInfo = (kind: Ask) => {
   const label = kind.charAt(0).toUpperCase() + kind.slice(1);
   return ASKS[kind] ?? { title: label, button: label, menu: `${label}…`, noun: `${label} request`, prefix: label, placeholder: "", hint: undefined };
 };
-// How long after a Research request is sent the app waits for its sub-agent before it stops looking.
-const RESEARCH_WAIT = 5 * 60 * 1000;
 const isAsk = (k: unknown): k is Ask => typeof k === "string";
 const draftKey = (project: string, kind: Ask) => `draft:${project}:${kind}`;
 const readDraft = (project: string, kind: Ask) => {
@@ -2997,8 +2995,8 @@ function SessionPanel({
                 {w.worker_pane && (
                   <button
                     className="remove"
-                    aria-label={`End the worker on ${w.label}`}
-                    title="End this worker; its item goes to Stopped"
+                    aria-label={w.state === "talking" ? `End the conversation ${w.label}` : `End the worker on ${w.label}`}
+                    title={w.state === "talking" ? "End this conversation" : "End this worker; its item goes to Stopped"}
                     onClick={() => invoke("end_teammate", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
                   >
                     <TrashIcon />
@@ -5951,8 +5949,9 @@ type QueueItem = {
   // "hold": the user is writing what to change; "failed": the triager stopped, `error` says why;
   // "working": a worker (its own Claude Code in tmux pane `worker_pane`) is doing the brief;
   // "work_failed": its worker failed to start or stopped without a report too often, `error` says why;
-  // "stopped": the user ended its worker; "checks": its pull request is open and its worker is kept while the checks run.
-  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped";
+  // "stopped": the user ended its worker; "checks": its pull request is open and its worker is kept while the checks run;
+  // "talking": a conversation from the Conversation button, never in the queue.
+  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking";
   text: string;
   images: string[];
   description: string | null;
@@ -5991,6 +5990,7 @@ const QUEUE_LABEL: Record<QueueItem["state"], string> = {
   checks: "Checks running",
   work_failed: "Work failed",
   stopped: "Stopped",
+  talking: "Conversation",
 };
 
 // What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
@@ -6978,8 +6978,6 @@ navigator.serviceWorker?.addEventListener("message", (e) => typeof e.data?.open 
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
-  // The project whose Research request is waiting for its sub-agent, and the names listed when it was sent; see sendAsk.
-  const researchWatch = useRef<{ project: string; known: Set<string>; until: number } | null>(null);
   // Each folder's open pull requests and working trees, as the sweep below last found them.
   const [swept, setSwept] = useState<Record<string, { prs: PullRequest[]; worktrees: Repo["worktrees"] }>>({});
   // The open project's 5 s poll replaces the sweep's older list, so the sidebar counts what the project shows.
@@ -7687,9 +7685,6 @@ export default function App() {
     invoke("open_url", { url }).catch(() => {});
   }
   const askProject = active.find((p) => p.id === ask?.project);
-  const orchestratorPane = (p: Project) => orchestrator(p).session?.tmuxPane ?? null;
-  // The phone's AskMenu shows on the selected project's running Orchestrator only; the desktop's AskControls on every view.
-  const askHere = !!selected && !!viewRow?.orchestrator && !!viewRow.tmux && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !!orchestratorPane(selected);
   // Ignores a second click until the first is saved, so both cannot send the same value and cancel each other's notices.
   const qualitySaving = useRef(new Set<string>());
   async function toggleQuality(p: Project) {
@@ -7704,35 +7699,20 @@ export default function App() {
       production,
     );
   }
-  // Typed at once while the Orchestrator is idle or working (Claude Code queues it); held while it shows a prompt.
+  // Starts a conversation agent in its own tmux session, outside the queue, and opens its page.
   async function sendAsk(p: Project, kind: Ask, text: string, images: string[]) {
-    const pane = orchestratorPane(p);
-    if (!pane) throw "The Orchestrator of this project is not running in tmux.";
-    if (!(await confirmCold(pane))) throw "you chose Cancel.";
-    // Behind a message already waiting for the same Orchestrator, so the two arrive in order.
-    if (heldMessages.some((h) => h.pane === pane && !h.gone) || (await invoke<boolean>("pane_prompting", { pane })))
-      saveHeld([...heldMessages, { project: p.id, kind, pane, text, images, at: Date.now() }]);
-    else await invoke("send_to_pane", { pane, text: askText(kind, text, images) });
+    const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
     saveDraft(p.id, kind, "");
-    if (kind === "research") researchWatch.current = { project: p.id, known: new Set(orchestrator(p).session?.agents.map((a) => a.name)), until: Date.now() + RESEARCH_WAIT };
+    setWorkers((w) => [...w, item]);
+    if (selectedId === p.id) setBriefId(item.id);
+    else {
+      // Selecting the project resets the open item, so the conversation opens after it.
+      pendingWorker.current = item.id;
+      const first = shownRows(p)[0];
+      setSelectedId(p.id);
+      setView(first ? { session: first.key } : null);
+    }
   }
-  // After a Research request, open the first `research-…` sub-agent of that project's Orchestrator that was not
-  // listed at submit, once. Waits while a dialog or menu is open or a field outside a terminal has the focus;
-  // stops if another project is selected. A held request keeps the watch going until it is sent.
-  // shortcut: the watch lives in memory, so a reload drops it; the agent's row is still there to click.
-  useEffect(() => {
-    const w = researchWatch.current;
-    if (!w) return;
-    if (heldMessages.some((h) => h.project === w.project && h.kind === "research" && !h.gone)) w.until = Date.now() + RESEARCH_WAIT;
-    const p = projects.find((p) => p.id === w.project);
-    if (!p || selectedId !== w.project || Date.now() > w.until) return void (researchWatch.current = null);
-    const agent = orchestrator(p).session?.agents.find((a) => a.name.startsWith("research-") && !w.known.has(a.name));
-    const focus = document.activeElement;
-    const busy = document.querySelector('dialog[open], [role="menu"]') || (focus?.matches("input, textarea, select, [contenteditable]") && !focus.closest(".term"));
-    if (!agent || busy) return;
-    researchWatch.current = null;
-    setView({ session: orchestrator(p).key, agent: agent.name });
-  }, [sessions]);
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
   // While the selected project's Orchestrator terminal is shown, the Mac checks every 3 s whether its newest reply is on
   // the screen. Never for a project not shown: Claude Code draws its newest reply in its pane whether or not anyone looks.
@@ -8064,7 +8044,7 @@ export default function App() {
               </span>
             )}
           </h1>
-          {selected && askHere && !setupLocked && (
+          {selected && !setupLocked && (
             <AskMenu
               project={selected.id}
               onOpen={(k) => openAsk(selected.id, k)}

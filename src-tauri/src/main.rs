@@ -1640,6 +1640,12 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
             queue::nudge();
             return tmux::kill_pane(&pane);
         }
+        // A conversation ends with its pane.
+        if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| i.state == "talking" && i.worker_pane.as_deref() == Some(pane.as_str())) {
+            with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+            queue::remove_worker_files(&app, item.id);
+            return tmux::kill_pane(&pane);
+        }
         if !sessions::is_teammate_pane(&claude, &pane) {
             return Err("That pane is not a sub-agent's.".into());
         }
@@ -1765,10 +1771,27 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
     tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
 }
 
-/// The items being worked on now, in every project.
+/// The items being worked on now, and the conversations, in every project.
 #[tauri::command]
 fn list_workers(db: State<Db>) -> Result<Vec<db::QueueItem>, String> {
-    Ok(with_db(&db, db::all_queue_items)?.into_iter().filter(|i| matches!(i.state.as_str(), "working" | "checks")).collect())
+    Ok(with_db(&db, db::all_queue_items)?.into_iter().filter(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")).collect())
+}
+
+/// Starts a conversation in the project, outside the queue, whose first message is `text` with `images` (paths
+/// `save_attachment` returned); returns its row, which list_workers lists.
+#[tauri::command]
+async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>) -> Result<db::QueueItem, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if text.trim().is_empty() && images.is_empty() {
+            return Err("Write what you want to talk about, or add an image.".to_string());
+        }
+        if !images.iter().all(|i| attachments::is_saved(&app, i)) {
+            return Err("An image is no longer on the Mac. Remove it and add it again.".into());
+        }
+        queue::start_conversation(&app, &project, text.trim(), &images)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The project whose queue must empty before this one's starts, and its count of waiting items (see queue::ahead).
@@ -2086,6 +2109,7 @@ fn main() {
             cancel_secret,
             list_queue,
             list_workers,
+            start_conversation,
             queue_ahead,
             add_queue_item,
             retry_queue_item,
