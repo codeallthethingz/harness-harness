@@ -8,7 +8,7 @@
 //! writing a file whose first line is `done`, `failed` or `brief wrong`; Harness reads it, closes the worker, and
 //! either removes the item (its pull request is open) or sends it back to the triager with the report.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Condvar, LazyLock, Mutex};
@@ -244,6 +244,11 @@ fn brief_files(brief: &str) -> Vec<&str> {
 pub fn list(app: &AppHandle, project: &str) -> Result<Vec<QueueItem>, String> {
     let db = app.state::<Db>();
     let mut items = with_db(&db, |c| db::queue_items(c, project))?;
+    let (waits, now) = (WAITS.lock().unwrap_or_else(|e| e.into_inner()), Instant::now());
+    for item in items.iter_mut().filter(|i| i.state == "queued") {
+        item.wait = waits.get(&item.id).filter(|&&t| t > now).map(|&t| (t - now).as_millis().div_ceil(1000) as u64);
+    }
+    drop(waits);
     if items.iter().any(|i| i.state == "triaging") {
         let project = with_db(&db, |c| db::list_projects(c, true))?.into_iter().find(|p| p.id == project);
         let dir = match project {
@@ -463,8 +468,53 @@ fn finish(app: &AppHandle, id: i64, triager_session_id: &str, stdout: &[u8], std
     });
     if !matches!(kept, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        WAITS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Instant::now() + WAIT);
+        std::thread::spawn(|| {
+            std::thread::sleep(WAIT);
+            nudge();
+        });
     }
     kept.map(|_| ())
+}
+
+/// How long a newly briefed item stays out of workers' reach, so the user sees it and can decide on it first.
+pub const WAIT: Duration = Duration::from_secs(30);
+/// When each newly briefed item may start. In memory: after a restart, every item has been on screen long enough.
+static WAITS: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Default::default);
+/// The items the user has selected in the queue, which no worker takes until let go. In memory, so a quit or a
+/// closed window never leaves an item held for good.
+static HELD: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Default::default);
+
+/// Whether a worker may take item `id` now: it is not held and its wait (`WAIT`) has ended.
+fn ready(id: i64, held: &HashSet<i64>, waits: &HashMap<i64, Instant>, now: Instant) -> bool {
+    !held.contains(&id) && waits.get(&id).map_or(true, |&t| t <= now)
+}
+
+/// Holds item `id` out of workers' reach while the user has it selected, or lets it go; the rest of its wait still runs.
+pub fn hold(id: i64, on: bool) {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        held.insert(id);
+    } else {
+        held.remove(&id);
+    }
+    drop(held);
+    nudge();
+}
+
+/// The user dragged item `id` to Working: it ends its hold and wait, goes to the top of its project's queue to run
+/// now, and starts as soon as a place is free.
+pub fn start_now(app: &AppHandle, id: i64) -> Result<(), String> {
+    let db = app.state::<Db>();
+    with_db(&db, |c| {
+        let item = db::queue_item(c, id)?;
+        let first = db::queue_items(c, &item.project_id)?.first().map(|i| i.id).filter(|&f| f != id);
+        db::move_queue_item(c, id, first, "now")
+    })?;
+    WAITS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    hold(id, false);
+    Ok(())
 }
 
 /// The "Agents at once" setting: how many workers run at the same time, across all projects.
@@ -558,12 +608,12 @@ fn night_runs(app: &AppHandle, projects: &[db::Project], items: &[QueueItem]) ->
 /// Which queued items start now, given every item (each project's in queue order), the projects in the order of the
 /// left-hand list, and the limit on workers. Only the first project with waiting items starts any: spare places do
 /// not pass to a lower project. Within it, items start top to bottom, skipping one that touches the same files as a
-/// running or starting item, and stopping at an item still in triage. Also returns that first project and its count
-/// of waiting items.
+/// running or starting item, and one that is not `ready` (held, or newly briefed), and stopping at an item still in
+/// triage. Also returns that first project and its count of waiting items.
 /// `tonight` lists the projects whose night run is on, where tonight items count as queued for now.
 /// shortcut: workers kept while their checks run (`checks`) take no place, so more panes than the limit may be open;
 /// count them if memory runs short.
-pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize, tonight: &[String]) -> (Vec<i64>, Option<(String, usize)>) {
+pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize, tonight: &[String], ready: &dyn Fn(i64) -> bool) -> (Vec<i64>, Option<(String, usize)>) {
     let mut busy: Vec<&QueueItem> = items.iter().filter(|i| i.state == "working").collect();
     let Some(first) = projects.iter().find(|p| items.iter().any(|i| &i.project_id == *p && waiting(i, tonight))) else {
         return (Vec::new(), None);
@@ -575,7 +625,7 @@ pub fn to_start(projects: &[String], items: &[QueueItem], limit: usize, tonight:
         if busy.len() >= limit {
             break;
         }
-        if !busy.iter().any(|b| b.overlaps.contains(&i.id) || i.overlaps.contains(&b.id)) {
+        if ready(i.id) && !busy.iter().any(|b| b.overlaps.contains(&i.id) || i.overlaps.contains(&b.id)) {
             start.push(i.id);
             busy.push(i);
         }
@@ -595,7 +645,7 @@ pub fn ahead(app: &AppHandle, project: &str) -> Result<Option<(String, usize)>, 
     if items.iter().filter(mine).any(|i| i.state == "working") || !items.iter().filter(mine).any(|i| runs_now(i, &tonight)) {
         return Ok(None);
     }
-    Ok(match to_start(&ids, &items, usize::MAX, &tonight).1 {
+    Ok(match to_start(&ids, &items, usize::MAX, &tonight, &|_| true).1 {
         Some((id, n)) if id != project => projects.into_iter().find(|p| p.id == id).map(|p| (p.name, n)),
         _ => None,
     })
@@ -649,7 +699,14 @@ fn step(app: &AppHandle) -> Result<(), String> {
     let limit = with_db(&db, agents_at_once)?;
     let tonight = night_runs(app, &projects, &items)?;
     *TONIGHT.lock().unwrap_or_else(|e| e.into_inner()) = tonight.clone();
-    for id in to_start(&ids, &items, limit, &tonight).0 {
+    let now = Instant::now();
+    let waits = {
+        let mut w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        w.retain(|_, t| *t > now);
+        w.clone()
+    };
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for id in to_start(&ids, &items, limit, &tonight, &|id| ready(id, &held, &waits, now)).0 {
         if let Err(e) = start_worker(app, &projects, id) {
             remove_worker_files(app, id);
             with_db(&db, |c| db::fail_work(c, id, "queued", &format!("The worker could not start: {e}")))?;
@@ -988,7 +1045,9 @@ fn watch_start(app: &AppHandle, id: i64, pane: &str, m: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{front_position, model_unavailable, night_run, report_pr, to_start};
+    use super::{front_position, model_unavailable, night_run, ready, report_pr, to_start, WAIT};
+    use std::collections::{HashMap, HashSet};
+    use std::time::Instant;
     use crate::db::QueueItem;
 
     fn item(id: i64, project: &str, state: &str, when: &str, overlaps: &[i64]) -> QueueItem {
@@ -1025,6 +1084,7 @@ mod tests {
             checks_head: None,
             pr_failure: None,
             step: None,
+            wait: None,
         }
     }
 
@@ -1033,44 +1093,60 @@ mod tests {
         let projects = vec!["a".to_string(), "b".to_string()];
         let items = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
         // Spare places do not pass down to b.
-        assert_eq!(to_start(&projects, &items, 5, &[]), (vec![1, 2], Some(("a".into(), 2))));
-        assert_eq!(to_start(&projects, &items, 1, &[]), (vec![1], Some(("a".into(), 2))));
+        assert_eq!(to_start(&projects, &items, 5, &[], &|_| true), (vec![1, 2], Some(("a".into(), 2))));
+        assert_eq!(to_start(&projects, &items, 1, &[], &|_| true), (vec![1], Some(("a".into(), 2))));
     }
 
     #[test]
     fn running_workers_take_places_and_block_overlapping_items() {
         let projects = vec!["a".to_string()];
         let items = vec![item(1, "a", "working", "now", &[]), item(2, "a", "queued", "now", &[1]), item(3, "a", "queued", "now", &[]), item(4, "a", "queued", "now", &[3])];
-        assert_eq!(to_start(&projects, &items, 3, &[]).0, vec![3]);
-        assert_eq!(to_start(&projects, &items, 1, &[]).0, Vec::<i64>::new());
+        assert_eq!(to_start(&projects, &items, 3, &[], &|_| true).0, vec![3]);
+        assert_eq!(to_start(&projects, &items, 1, &[], &|_| true).0, Vec::<i64>::new());
     }
 
     #[test]
     fn a_triaging_item_holds_lower_projects_but_hold_and_tonight_do_not() {
         let projects = vec!["a".to_string(), "b".to_string()];
         let triaging = vec![item(1, "a", "triaging", "now", &[]), item(2, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &triaging, 4, &[]), (vec![], Some(("a".into(), 1))));
+        assert_eq!(to_start(&projects, &triaging, 4, &[], &|_| true), (vec![], Some(("a".into(), 1))));
         let idle = vec![item(1, "a", "hold", "now", &[]), item(3, "a", "queued", "tonight", &[]), item(4, "a", "failed", "now", &[]), item(2, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &idle, 4, &[]), (vec![2], Some(("b".into(), 1))));
+        assert_eq!(to_start(&projects, &idle, 4, &[], &|_| true), (vec![2], Some(("b".into(), 1))));
+    }
+
+    #[test]
+    fn a_new_item_waits_and_a_held_one_waits_at_any_age() {
+        let now = Instant::now();
+        let waits = HashMap::from([(1, now + WAIT), (2, now - WAIT)]);
+        let none = HashSet::new();
+        assert!(!ready(1, &none, &waits, now), "briefed under 30 seconds ago");
+        assert!(ready(2, &none, &waits, now), "briefed over 30 seconds ago");
+        assert!(ready(3, &none, &waits, now), "briefed before Harness started");
+        let held = HashSet::from([2, 3]);
+        assert!(!ready(2, &held, &waits, now) && !ready(3, &held, &waits, now));
+        // A waiting item still counts as waiting, so lower projects do not start in its place.
+        let projects = vec!["a".to_string(), "b".to_string()];
+        let items = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(4, "b", "queued", "now", &[])];
+        assert_eq!(to_start(&projects, &items, 4, &[], &|id| ready(id, &none, &waits, now)), (vec![2], Some(("a".into(), 2))));
     }
 
     #[test]
     fn an_untriaged_item_stops_the_items_below_it_and_lower_projects() {
         let projects = vec!["a".to_string(), "b".to_string()];
         let untriaged = vec![item(1, "a", "triaging", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &untriaged, 4, &[]), (vec![], Some(("a".into(), 2))));
+        assert_eq!(to_start(&projects, &untriaged, 4, &[], &|_| true), (vec![], Some(("a".into(), 2))));
         let triaged = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "queued", "now", &[]), item(3, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &triaged, 1, &[]).0, vec![1]);
+        assert_eq!(to_start(&projects, &triaged, 1, &[], &|_| true).0, vec![1]);
         // Items above it still start.
         let below = vec![item(1, "a", "queued", "now", &[]), item(2, "a", "triaging", "now", &[]), item(3, "a", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &below, 4, &[]).0, vec![1]);
+        assert_eq!(to_start(&projects, &below, 4, &[], &|_| true).0, vec![1]);
     }
 
     #[test]
     fn tonight_items_start_in_a_project_whose_night_run_is_on() {
         let projects = vec!["a".to_string(), "b".to_string()];
         let items = vec![item(1, "a", "queued", "tonight", &[]), item(2, "b", "queued", "now", &[])];
-        assert_eq!(to_start(&projects, &items, 4, &["a".into()]), (vec![1], Some(("a".into(), 1))));
+        assert_eq!(to_start(&projects, &items, 4, &["a".into()], &|_| true), (vec![1], Some(("a".into(), 1))));
     }
 
     #[test]

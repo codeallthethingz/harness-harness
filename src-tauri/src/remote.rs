@@ -107,6 +107,8 @@ const REMOTE: &[&str] = &[
     "queue_brief",
     "queue_image",
     "move_queue_item",
+    "select_queue_item",
+    "start_queue_item",
     "set_queue_item",
     "set_project_account",
     "set_project_automatic",

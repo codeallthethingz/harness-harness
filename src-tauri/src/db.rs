@@ -487,6 +487,8 @@ pub struct QueueItem {
     pub category: Option<String>,
     /// While triaging, the triager's newest step; set by the `list_queue` command only.
     pub step: Option<String>,
+    /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
+    pub wait: Option<u64>,
 }
 
 const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category";
@@ -526,6 +528,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         pr_failure: r.get(29)?,
         category: r.get(30)?,
         step: None,
+        wait: None,
     })
 }
 
