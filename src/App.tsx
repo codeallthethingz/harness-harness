@@ -68,6 +68,7 @@ type Session = {
   working: boolean;
   // Waiting on the user: an unanswered AskUserQuestion, or an idle reply ending in a question.
   asking: boolean;
+  asked?: Asked | null;
   sessionId: string | null;
   // The tmux session Claude Code runs in, or null when it is not inside tmux.
   tmuxSession: string | null;
@@ -101,6 +102,13 @@ type Agent = {
   persona?: string | null;
   // Waiting on the user, as a session's `asking`.
   asking?: boolean;
+  asked?: Asked | null;
+};
+
+// An unanswered AskUserQuestion (sessions.rs `Asked`): when it was asked, and its questions with their choices.
+type Asked = {
+  time: string;
+  questions: { question: string; header: string; options: { label: string; description: string }[]; multiSelect: boolean }[];
 };
 
 // A line under a project: its Orchestrator (`orchestrator`), with the Claude session running it if
@@ -682,6 +690,82 @@ function Time({ iso }: { iso: string }) {
   );
 }
 
+// An agent's unanswered question at the end of its log: a button per choice and, for a single choice, a field for
+// another answer. Answering presses the keys in its terminal (`answer_question`); a lone single choice answers on click.
+function AskCard({ asked, pane }: { asked: Asked; pane: string | null | undefined }) {
+  const qs = asked.questions;
+  const [picks, setPicks] = useState<number[][]>(() => qs.map(() => []));
+  const [other, setOther] = useState<string[]>(() => qs.map(() => ""));
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const answer = (p: number[][], o: string[]) => {
+    if (!pane) return;
+    setSending(true);
+    setError(null);
+    // An answer typed in the field is the choice after the listed ones, Claude Code's "Type something." line.
+    const answers = qs.map((q, i) => (!q.multiSelect && o[i].trim() ? { picks: [q.options.length + 1], text: o[i] } : { picks: p[i], multi: q.multiSelect }));
+    // Stays disabled once answered, until the card goes with the next poll: a second answer could land on a later prompt.
+    invoke("answer_question", { pane, answers }).catch((e) => {
+      setError(String(e));
+      setSending(false);
+    });
+  };
+  const lone = qs.length === 1 && !qs[0].multiSelect;
+  const pick = (i: number, n: number) => {
+    const p = picks.map((x, j) => (j !== i ? x : qs[i].multiSelect ? (x.includes(n) ? x.filter((y) => y !== n) : [...x, n]) : [n]));
+    const o = other.map((x, j) => (j === i && !qs[i].multiSelect ? "" : x));
+    setPicks(p);
+    setOther(o);
+    if (lone) answer(p, o);
+  };
+  const ready = qs.every((q, i) => picks[i].length > 0 || (!q.multiSelect && other[i].trim()));
+  return (
+    <div className="log-message ask">
+      {qs.map((q, i) => (
+        <fieldset key={i} disabled={sending || !pane}>
+          <legend className="log-from">{q.header || "Question"}</legend>
+          <Markdown text={q.question} />
+          <div className="ask-choices">
+            {q.options.map((c, n) => (
+              <button key={n} className="close" aria-pressed={picks[i].includes(n + 1)} title={c.description || undefined} onClick={() => pick(i, n + 1)}>
+                {q.multiSelect && (picks[i].includes(n + 1) ? "☑ " : "☐ ")}
+                {c.label}
+                {c.description && <span className="muted"> — {c.description}</span>}
+              </button>
+            ))}
+          </div>
+          {!q.multiSelect && (
+            <input
+              aria-label={`Other answer to: ${q.question}`}
+              placeholder="Other"
+              value={other[i]}
+              onChange={(e) => {
+                setOther(other.map((x, j) => (j === i ? e.target.value : x)));
+                setPicks(picks.map((x, j) => (j === i ? [] : x)));
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && ready) answer(picks, other);
+              }}
+            />
+          )}
+        </fieldset>
+      ))}
+      {!lone && (
+        <button className="close" disabled={!ready || sending || !pane} onClick={() => answer(picks, other)}>
+          {sending ? "Answering…" : "Answer"}
+        </button>
+      )}
+      {lone && other[0].trim() && (
+        <button className="close" disabled={sending || !pane} onClick={() => answer(picks, other)}>
+          {sending ? "Answering…" : "Answer"}
+        </button>
+      )}
+      {!pane && <p className="muted">This agent has no terminal of its own, so the question cannot be answered here.</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+    </div>
+  );
+}
+
 // A sub-agent's or teammate's transcript as a log, newest at the bottom, refreshed every second.
 // On a touch screen Return adds a line, as in the Bug and Feature boxes, and the Send button sends.
 const touch = matchMedia("(pointer: coarse)").matches;
@@ -894,7 +978,8 @@ function LogView({
   // A research agent's page at the bottom has shown its last text: tell the Mac, which counts the replies not yet seen.
   const seen = useRef<string | null>(null);
   const markSeen = () => {
-    const time = log?.filter((e) => e.kind === "text").pop()?.time;
+    // The question card sits below the last text, so it is seen with it; ISO times sort as text.
+    const time = [log?.filter((e) => e.kind === "text").pop()?.time, agent.asked?.time].filter((t) => t).sort().pop();
     if (!research || assistant || !projectId || !atBottom.current || !time || time === seen.current) return;
     seen.current = time;
     invoke("research_seen", { id: projectId, name: agent.name, time }).catch(() => (seen.current = null));
@@ -926,7 +1011,8 @@ function LogView({
     setSendError(null);
     try {
       // Typed text and Enter would answer the prompt instead.
-      if (await invoke<boolean>("pane_prompting", { pane }))
+      if (agent.asked) setSendError(`Not sent: ${who} is waiting for an answer to the question above. Answer it, then send again. Your text is kept.`);
+      else if (await invoke<boolean>("pane_prompting", { pane }))
         setSendError(`Not sent: ${who} is asking a question or for permission in its terminal. Answer it there, then send again. Your text is kept.`);
       else if (await confirmCold(pane)) {
         await invoke("send_to_pane", { pane, text: withImages(text, pictures.images) });
@@ -979,7 +1065,12 @@ function LogView({
               </div>
             ))
           : (assistant?.intro ?? "No messages yet.")}
-        {research && agent.working && (
+        {agent.asked && (
+          <div className="log-row">
+            <AskCard key={agent.asked.time} asked={agent.asked} pane={agent.pane} />
+          </div>
+        )}
+        {research && agent.working && !agent.asked && (
           <div className="log-row" aria-live="off">
             <div className="log-live">
               <span className="spinner" role="img" aria-label="Working" />
