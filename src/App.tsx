@@ -887,6 +887,28 @@ async function sendableImage(file: File): Promise<Blob> {
 }
 
 // `box`: the message field, given the focus back once images are added, so the user goes on typing.
+// Text typed in a box, kept in localStorage under `draft:<key>` until sent, so a restart does not lose it.
+function useDraft(key: string): [string, (text: string) => void] {
+  const read = () => {
+    try {
+      return localStorage.getItem(`draft:${key}`) ?? "";
+    } catch {
+      return "";
+    }
+  };
+  const [draft, setDraft] = useState(() => ({ key, text: read() }));
+  // A component that stays mounted while its key changes shows the new key's draft.
+  const text = draft.key === key ? draft.text : read();
+  const setText = (t: string) => {
+    setDraft({ key, text: t });
+    try {
+      if (t) localStorage.setItem(`draft:${key}`, t);
+      else localStorage.removeItem(`draft:${key}`);
+    } catch {}
+  };
+  return [text, setText];
+}
+
 function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   const [images, setImages] = useState<Image[]>([]);
   const [note, setNote] = useState<string | null>(null);
@@ -1028,7 +1050,7 @@ function LogView({
 }) {
   const el = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
-  const [text, setText] = useState("");
+  const [text, setText] = useDraft(`log:${sessionId}`);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const pictures = useImages(box);
@@ -1875,6 +1897,7 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
       </div>
       {asking && (
         <RequestDialog
+          draft={`request:${cwd}#${number}`}
           label={`What should change in pull request ${ref}?`}
           note={holder ? "Sent to the agent working on this pull request." : "Added to the front of the project's queue."}
           onSend={request}
@@ -3687,17 +3710,19 @@ function FileDialog({ project, onAdd, onClose }: { project: Project; onAdd: (pat
 // Starts a cloud session in one of the project's folders, or the home folder if it has none: mainly to resume an existing cloud session
 // here with `claude --teleport` from its claude.ai/code link (a bare session ID also works), or `claude --cloud` for a new one from a task description.
 function CloudDialog({
+  project,
   folders,
   onStart,
   onClose,
 }: {
+  project: string;
   folders: Folder[];
   onStart: (path: string, text: string) => Promise<string | null>;
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
-  const [text, setText] = useState("");
+  const [text, setText] = useDraft(`cloud:${project}`);
   const [path, setPath] = useState(folders[0]?.path ?? "");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -3713,7 +3738,7 @@ function CloudDialog({
     if (!text.trim() || starting) return;
     setStarting(true);
     const err = await onStart(path, text.trim());
-    if (!err) return dialog.current?.close();
+    if (!err) return setText(""), dialog.current?.close();
     setError(err);
     setStarting(false);
   }
@@ -5458,6 +5483,7 @@ function FileView({ cwd, path, name, project, onSent }: { cwd: string; path: str
       </div>
       {asking && (
         <RequestDialog
+          draft={`request:${project}:${path}`}
           label={`What should change in ${name}?`}
           note="Added to the bottom of the project's queue."
           onSend={(text) => invoke("add_queue_item", { project, text: `${path}: ${text}`, images: [] })}
@@ -5474,12 +5500,15 @@ function FileView({ cwd, path, name, project, onSent }: { cwd: string; path: str
 
 // Asks what should change and hands it to `onSend`; `note` says where it goes.
 function RequestDialog({
+  draft,
   label,
   note,
   onSend,
   onSent,
   onClose,
 }: {
+  // Where the unsent text is kept: one per pull request or file.
+  draft: string;
   label: string;
   note: string;
   onSend: (instruction: string) => Promise<unknown>;
@@ -5487,7 +5516,7 @@ function RequestDialog({
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [text, setText] = useState("");
+  const [text, setText] = useDraft(draft);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const instruction = text.trim();
@@ -5500,6 +5529,7 @@ function RequestDialog({
     setSending(true);
     try {
       await onSend(instruction);
+      setText("");
       onSent();
       dialog.current?.close();
     } catch (e) {
@@ -5864,10 +5894,10 @@ type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean
 const TALK_HINT = "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it.";
 
 // Adds an item at the bottom of a project's queue, where a triager then writes its brief; with talk, starts a conversation instead.
-function NewItemDialog({ name, talk, error, onAdd, onClose }: { name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
+function NewItemDialog({ draft, name, talk, error, onAdd, onClose }: { draft: string; name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
-  const [text, setText] = useState("");
+  const [text, setText] = useDraft(draft);
   const [sending, setSending] = useState(false);
   const pictures = useImages(box);
   const canAdd = (!!text.trim() || pictures.ready) && !pictures.uploading && !sending;
@@ -5876,7 +5906,7 @@ function NewItemDialog({ name, talk, error, onAdd, onClose }: { name: string; ta
   async function add() {
     if (!canAdd) return;
     setSending(true);
-    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])))) dialog.current?.close();
+    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])))) (setText(""), dialog.current?.close());
     else setSending(false);
   }
 
@@ -6275,7 +6305,7 @@ function QueueImage({ path, n }: { path: string; n: number }) {
 // An item in the middle pane: Request changes and Delete, then what the user wrote, then the brief.
 function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; items: QueueItem[]; error: string | null; call: QueueCall; onDelete: () => void }) {
   const [brief, setBrief] = useState<string | null>(null);
-  const [note, setNote] = useState("");
+  const [note, setNote] = useDraft(`brief:${item.id}`);
   const [sending, setSending] = useState(false);
   useEffect(() => {
     let live = true;
@@ -6879,21 +6909,40 @@ function readIds(key: string): string[] {
 // looked up in the project and session lists on every render, so it simply matches nothing.
 const SELECTION_KEY = "selection";
 
+// A pull request or file saved by an older version, without its folder, is dropped.
+const readView = (v: any): View | null =>
+  typeof v?.session === "string" && ((v.pr === undefined && v.file === undefined) || typeof v.cwd === "string") ? v : null;
+
 function readSelection(): { project: string | null; view: View | null } {
   try {
     const s = JSON.parse(localStorage.getItem(SELECTION_KEY) ?? "null");
-    return {
-      project: typeof s?.project === "string" ? s.project : null,
-      // A pull request or file saved by an older version, without its folder, is dropped.
-      view:
-        typeof s?.view?.session === "string" && ((s.view.pr === undefined && s.view.file === undefined) || typeof s.view.cwd === "string")
-          ? s.view
-          : null,
-    };
+    return { project: typeof s?.project === "string" ? s.project : null, view: readView(s?.view) };
   } catch {
     return { project: null, view: null };
   }
 }
+
+// The view last open in each project, so choosing a project again returns to it.
+const VIEWS_KEY = "project-views";
+
+function readViews(): Record<string, View | null> {
+  try {
+    const s = JSON.parse(localStorage.getItem(VIEWS_KEY) ?? "{}");
+    return Object.fromEntries(Object.entries(s && typeof s === "object" ? s : {}).map(([id, v]) => [id, readView(v)]));
+  } catch {
+    return {};
+  }
+}
+
+function writeViews(change: (views: Record<string, View | null>) => void) {
+  const views = readViews();
+  change(views);
+  try {
+    localStorage.setItem(VIEWS_KEY, JSON.stringify(views));
+  } catch {}
+}
+
+const savedView = (id: string) => readViews()[id] ?? null;
 
 // The phone layout (see styles.css) shows the main area full-screen, with the sidebar as a drawer over it.
 const phoneLayout = matchMedia("(max-width: 700px)");
@@ -7210,6 +7259,7 @@ export default function App() {
     try {
       localStorage.setItem(SELECTION_KEY, JSON.stringify({ project: selectedId, view }));
     } catch {}
+    if (selectedId) writeViews((v) => void (v[selectedId] = view));
   }, [selectedId, view]);
 
   useEffect(() => {
@@ -7444,6 +7494,7 @@ export default function App() {
     }
     setDialog(null);
     setSelectedId((s) => (s === id ? null : s));
+    writeViews((v) => void delete v[id]);
     if (showClosed.includes(id)) toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, id);
     await load();
     return null;
@@ -7506,7 +7557,7 @@ export default function App() {
     if (!context || context.id === selectedId) return;
     keepBrief.current = true;
     setSelectedId(context.id);
-    setView(null);
+    setView(savedView(context.id));
   };
   // The setup-finished message stays until a project is picked or created.
   useEffect(() => setSetup((s) => (s?.done ? null : s)), [selectedId]);
@@ -7677,7 +7728,7 @@ export default function App() {
             ? await invoke<string | null>("checkout_folder", { paths: p.folders.map((f) => f.path), repo }).catch(() => null)
             : null;
         setSelectedId(p.id);
-        setView(cwd ? { session: "project", pr, cwd } : null);
+        setView(cwd ? { session: "project", pr, cwd } : savedView(p.id));
         setAssistantShown(false);
         if (navNow.current) history.back();
       }
@@ -7966,7 +8017,7 @@ export default function App() {
                 // With nothing selected yet it selects the project, as the middle pane has nothing to keep.
                 if (selected) return setNavProject(p.id);
                 setSelectedId(p.id);
-                setView(null);
+                setView(savedView(p.id));
               }}
               view={p.id === selectedId ? view : null}
               onPrs={onPrs}
@@ -8157,6 +8208,7 @@ export default function App() {
         )}
         {dialog?.kind === "cloud" && dialogProject && (
           <CloudDialog
+            project={dialogProject.id}
             folders={dialogProject.folders}
             onStart={(path, text) => startCloud(dialogProject, path, text)}
             onClose={closeDialog}
@@ -8172,6 +8224,7 @@ export default function App() {
               mutate("archive_project", { id: dialogProject.id }, () => {
                 setDialog(null);
                 setSelectedId((s) => (s === dialogProject.id ? null : s));
+                writeViews((v) => void delete v[dialogProject.id]);
               })
             }
             onClose={closeDialog}
@@ -8253,6 +8306,7 @@ export default function App() {
       {context && newItemOpen && (
         <NewItemDialog
           key={newItemOpen}
+          draft={`${newItemOpen}:${context.id}`}
           name={context.name}
           talk={newItemOpen === "talk"}
           error={queueError}
