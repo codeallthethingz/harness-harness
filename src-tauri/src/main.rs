@@ -1169,6 +1169,12 @@ async fn pane_prompting(pane: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || tmux::prompting(&pane)).await.map_err(|e| e.to_string())?
 }
 
+/// The Claude Code dialog showing in a queue worker's or conversation's tmux pane (`%<number>`), if any; see `sessions::on_screen`.
+#[tauri::command]
+async fn pane_dialog(pane: String) -> Result<Option<sessions::Asked>, String> {
+    tauri::async_runtime::spawn_blocking(move || sessions::on_screen(Some(&pane))).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn open_terminal(
     terms: State<Terminals>,
@@ -1703,6 +1709,7 @@ fn main() {
             save_attachment,
             read_attachment,
             pane_prompting,
+            pane_dialog,
             answer_question,
             end_teammate,
             open_terminal,

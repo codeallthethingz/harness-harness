@@ -7017,6 +7017,21 @@ export default function App() {
   const briefItem = queueHere.find((i) => i.id === briefId);
   // The open worker, also when its project's queue is not loaded yet.
   const openWorker = showBrief ? undefined : workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
+  // A Claude Code dialog in the open worker's pane, such as a choice of model, which its transcript never holds.
+  const workerPane = openWorker?.worker_pane;
+  const [workerAsked, setWorkerAsked] = useState<Asked | null>(null);
+  useEffect(() => {
+    setWorkerAsked(null);
+    if (!workerPane) return;
+    let stopped = false;
+    const load = () => invoke<Asked | null>("pane_dialog", { pane: workerPane }).then((a) => !stopped && setWorkerAsked(a), () => {});
+    load();
+    const timer = setInterval(load, 2000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [workerPane]);
   const projectWorkers = workers.filter((w) => w.project_id === selectedId);
   const workerRows: Worker[] = projectWorkers.map((w) => ({ ...w, label: itemTitle(w) }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
@@ -7507,7 +7522,7 @@ export default function App() {
           key={`worker-${openWorker.id}`}
           sessionId={openWorker.worker_session_id}
           transcript={openWorker.worker_session_id}
-          agent={{ name: itemTitle(openWorker), working: true, pane: openWorker.worker_pane, persona: openWorker.persona }}
+          agent={{ name: itemTitle(openWorker), working: true, pane: openWorker.worker_pane, persona: openWorker.persona, asked: workerAsked }}
           conversation={openWorker.state === "talking"}
         />
       );

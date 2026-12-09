@@ -757,7 +757,7 @@ fn read_transcript(
 /// with one question for the page to show and answer.
 // shortcut: reads the pane's screen on every poll for each session and live teammate with no AskUserQuestion; read
 // only idle ones if the tmux calls ever show up in the poll's time.
-fn on_screen(pane: Option<&str>) -> Option<Asked> {
+pub fn on_screen(pane: Option<&str>) -> Option<Asked> {
     let (text, choices, _) = crate::tmux::screen_dialog(pane?).ok()??;
     let options = choices.into_iter().map(|label| Choice { label, description: String::new() }).collect();
     let ask = Ask { question: text, header: "Claude Code".into(), options, multi_select: false };
