@@ -127,8 +127,7 @@ input[aria-invalid="true"] {
 }
 
 /* Rows run edge to edge, so square them off and draw focus inside the column's clip. */
-.sidebar .list button:not([role^="menuitem"]),
-.disclosure {
+.sidebar .list button:not([role^="menuitem"]) {
   border-radius: 0;
 }
 
@@ -776,12 +775,12 @@ button.item {
 }
 
 .archived-head {
+  margin: 0 8px;
   display: flex;
   justify-content: space-between;
 }
 
 .disclosure {
-  padding-left: 16px;
   color: var(--muted);
 }
 
@@ -789,7 +788,6 @@ button.item {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding-right: 16px;
   color: var(--muted);
 }
 
