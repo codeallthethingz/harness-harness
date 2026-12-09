@@ -1420,12 +1420,13 @@ fn start_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
     queue::start_now(&app, id)
 }
 
-/// Changes an item's `model` (one of tmux::MODELS) or `persona` (a persona's name, or empty for none).
+/// Changes an item's `model` (one of tmux::MODELS), `size` (one of queue::SIZES) or `persona` (a persona's name, or empty for none).
 #[tauri::command]
 fn set_queue_item(db: State<Db>, id: i64, field: String, value: String) -> Result<(), String> {
     with_db(&db, |c| {
         let known = match field.as_str() {
             "model" => tmux::MODELS.contains(&value.as_str()),
+            "size" => queue::SIZES.contains(&value.as_str()),
             _ => value.is_empty() || personas::load(c)?.personas.iter().any(|p| p.name == value),
         };
         if !known {

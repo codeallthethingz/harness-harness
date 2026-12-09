@@ -814,11 +814,12 @@ pub fn move_queue_item(conn: &Connection, id: i64, before: Option<i64>, when: &s
     tx.commit().map_err(err)
 }
 
-/// Sets the item's `model` or `persona`; its place stays.
+/// Sets the item's `model`, `persona` or `size`; its place stays.
 pub fn set_queue_choice(conn: &Connection, id: i64, field: &str, value: &str) -> Result<(), String> {
     let column = match field {
         "model" => "model",
         "persona" => "persona",
+        "size" => "size",
         _ => return Err(format!("An item has no {field} to change.")),
     };
     conn.execute(&format!("UPDATE queue_items SET {column} = ?2, updated_at = {NOW} WHERE id = ?1"), params![id, value])
