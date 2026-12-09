@@ -2430,6 +2430,11 @@ li.muted,
   background: #0f766e;
 }
 
+/* An item that waits for the night and empty queues. White text: 10:1 on this indigo. */
+.kind-overnight {
+  background: #3730a3;
+}
+
 .queue-title {
   display: block;
   width: 100%;
