@@ -323,6 +323,7 @@ struct Settings {
     production_rules: &'static str,
     personas: personas::Store,
     default_personas: Vec<personas::Persona>,
+    default_buttons: Vec<personas::Button>,
     default_persona_guide: &'static str,
 }
 
@@ -342,6 +343,7 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         production_rules: tmux::PRODUCTION_RULES,
         personas: personas::load(c)?,
         default_personas: personas::defaults(),
+        default_buttons: personas::default_buttons(),
         default_persona_guide: personas::DEFAULT_GUIDE,
     })
 }
@@ -362,6 +364,7 @@ fn save_settings(
     notify_mac: bool,
     personas: Vec<personas::Persona>,
     persona_guide: String,
+    buttons: Vec<personas::Button>,
     // The newer defaults the user has not yet chosen for, by persona name, and whether the guide's is one.
     newer_pending: Vec<String>,
     newer_guide_pending: bool,
@@ -369,11 +372,11 @@ fn save_settings(
     if !model.is_empty() && !tmux::MODELS.contains(&model.as_str()) {
         return Err(format!("Unknown model {model}."));
     }
-    personas::validate(&personas, tmux::MODELS)?;
+    personas::validate(&personas, &buttons, tmux::MODELS)?;
     std::fs::write(data_dir(&app)?.join(AGENTS_FILE), personas::agents_json(&personas)).map_err(|e| format!("Could not save the personas file: {e}"))?;
     tmux::write_rules(&data_dir(&app)?, "rules.md", &rules)?;
     with_db(&db, |c| {
-        personas::save(c, personas, persona_guide.trim(), &newer_pending, newer_guide_pending)?;
+        personas::save(c, personas, persona_guide.trim(), buttons, &newer_pending, newer_guide_pending)?;
         db::set_setting(c, "rules", &rules)?;
         db::set_setting(c, "model", &model)?;
         db::set_setting(c, "relevant_prs_only", &relevant_prs_only.to_string())?;
