@@ -5759,6 +5759,8 @@ type QueueItem = {
   category: "bug" | "feature" | "chore" | null;
   // The first line of the conversation that added the item without the user (a cleanup chore); null for the rest.
   added_by: string | null;
+  // Starts only from 3 am, once no other item waits or runs in any project (queue.rs `to_start`).
+  overnight: boolean;
   // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
   wait: number | null;
 };
@@ -6043,6 +6045,7 @@ function QueueColumn({
         {item.state === "queued" && held === item.id && ": held while selected"}
         {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
+        {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
       </div>
     );
     return (
@@ -6255,10 +6258,16 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {QUEUE_LABEL[item.state]}
         {item.state === "triaging" && item.step && `: ${item.step}`}
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
+        {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
       </p>
       {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
       <div className="brief-actions">
         {item.state === "queued" && <button className="primary" onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
+        {item.state === "queued" && (
+          <button aria-pressed={item.overnight} onClick={() => call("set_queue_item_overnight", { id: item.id, on: !item.overnight })}>
+            {item.overnight ? "Overnight: starts after 3 am when the queues are empty" : "Overnight"}
+          </button>
+        )}
         {item.state === "hold" && (
           <>
             <button disabled={sending} onClick={() => (setNote(""), call("unhold_queue_item", { id: item.id }))}>
