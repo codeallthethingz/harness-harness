@@ -6925,9 +6925,11 @@ export default function App() {
   // The phone layout's drawer. Opening it pushes a history entry, so the phone's Back pops it and closing pops it too.
   // It starts open when there is no session to show, so the phone does not open on an empty screen.
   const [navOpen, setNavOpen] = useState(() => phoneLayout.matches && !saved.view);
-  // The project a tap opened in the drawer, without selecting anything; the selected project's once it closes.
+  // The project last clicked in the sidebar, without selecting anything: the queue and the project buttons act on it,
+  // while the middle pane keeps the selected project's page. Selecting a project hands the context back to it.
   const [navProject, setNavProject] = useState<string | null>(null);
-  useEffect(() => setNavProject(null), [navOpen]);
+  useEffect(() => setNavProject(null), [selectedId]);
+  const contextId = navProject ?? selectedId;
   const sidebarRef = useRef<HTMLElement>(null);
   const navButtonRef = useRef<HTMLButtonElement>(null);
   const navWasOpen = useRef(false);
@@ -7036,20 +7038,23 @@ export default function App() {
   const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
+  // Set when an item opened from another project's queue selects that project, so its brief stays open.
+  const keepBrief = useRef(false);
   useEffect(() => {
-    setBriefId(null);
+    if (keepBrief.current) keepBrief.current = false;
+    else setBriefId(null);
   }, [selectedId, view]);
-  useEffect(() => setQueueError(null), [selectedId]);
+  useEffect(() => setQueueError(null), [contextId]);
   useEffect(() => {
-    if (!selectedId) return;
+    if (!contextId) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const load = () =>
       shown()
         .then(() =>
           Promise.all([
-            poll<QueueItem[]>("list_queue", { project: selectedId }),
-            poll<[string, number] | null>("queue_ahead", { project: selectedId }),
+            poll<QueueItem[]>("list_queue", { project: contextId }),
+            poll<[string, number] | null>("queue_ahead", { project: contextId }),
             poll<QueueItem[]>("list_workers"),
             poll<boolean>("queue_paused"),
           ]),
@@ -7064,8 +7069,8 @@ export default function App() {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [selectedId, queueReload]);
-  const queueHere = queue.filter((i) => i.project_id === selectedId);
+  }, [contextId, queueReload]);
+  const queueHere = queue.filter((i) => i.project_id === contextId);
   const briefItem = queueHere.find((i) => i.id === briefId);
   // The open worker, also when its project's queue is not loaded yet.
   const openWorker = showBrief ? undefined : workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
@@ -7085,7 +7090,7 @@ export default function App() {
     };
   }, [workerPane]);
   const projectWorkers = workers.filter((w) => w.project_id === selectedId);
-  const workerRows: Worker[] = projectWorkers.map((w) => ({ ...w, label: itemTitle(w) }));
+  const workerRows: Worker[] = workers.filter((w) => w.project_id === contextId).map((w) => ({ ...w, label: itemTitle(w) }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
   const queueCall: QueueCall = async (cmd, args) => {
     try {
@@ -7361,8 +7366,17 @@ export default function App() {
 
   // Dragging a project's name in the sidebar moves it; `to` is the index in `active` it goes in front of.
   const [drag, setDrag] = useState<{ id: string; to: number } | null>(null);
-  const dragStart = useRef<{ id: string; y: number } | null>(null);
+  // A touch starts the drag after a still press of 300 ms (`timer`, then `live`), so a finger can still scroll and tap.
+  const dragStart = useRef<{ id: string; y: number; timer?: ReturnType<typeof setTimeout>; live?: boolean } | null>(null);
   const dragged = useRef(false);
+  const projectList = useRef<HTMLUListElement>(null);
+  // A pointer listener cannot stop the page scrolling under a finger; a non-passive touchmove can.
+  useEffect(() => {
+    const list = projectList.current;
+    const hold = (e: TouchEvent) => void (dragStart.current?.live && e.preventDefault());
+    list?.addEventListener("touchmove", hold, { passive: false });
+    return () => list?.removeEventListener("touchmove", hold);
+  }, []);
   const dragFrom = drag ? active.findIndex((p) => p.id === drag.id) : -1;
   const dragMoves = drag && drag.to !== dragFrom && drag.to !== dragFrom + 1;
   const dragClass = (i: number) =>
@@ -7379,6 +7393,7 @@ export default function App() {
     return i < 0 ? list.children.length : i;
   }
   function endDrag() {
+    clearTimeout(dragStart.current?.timer);
     dragStart.current = null;
     setDrag(null);
   }
@@ -7393,6 +7408,18 @@ export default function App() {
     endDrag();
   }
   const selected = active.find((p) => p.id === selectedId);
+  // The project the queue and the project buttons act on; see navProject.
+  const context = active.find((p) => p.id === contextId) ?? selected;
+  useEffect(() => {
+    if (navProject && !active.some((p) => p.id === navProject)) setNavProject(null);
+  }, [projects]);
+  // Opening something of the context project in the middle pane selects it.
+  const selectContext = () => {
+    if (!context || context.id === selectedId) return;
+    keepBrief.current = true;
+    setSelectedId(context.id);
+    setView(null);
+  };
   // The setup-finished message stays until a project is picked or created.
   useEffect(() => setSetup((s) => (s?.done ? null : s)), [selectedId]);
   const dialogProject = active.find((p) => p.id === dialog?.id);
@@ -7528,6 +7555,7 @@ export default function App() {
   async function startConversation(p: Project, text: string, images: string[]) {
     try {
       const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
+      selectContext();
       setQueueError(null);
       setWorkers((w) => [...w, item]);
       setBriefId(item.id);
@@ -7718,19 +7746,30 @@ export default function App() {
         {loadError && <p className="error">{loadError}</p>}
         {collapsedFailed && <p className="error">{collapsedFailed}</p>}
         <ul
+          ref={projectList}
           className="list"
           aria-label="Projects"
           inert={setupLocked}
-          // Pointer events, not HTML drag and drop: Tauri's window takes drag events for dropped files. Mouse only,
-          // so a finger on the phone still scrolls the list.
+          // Pointer events, not HTML drag and drop: Tauri's window takes drag events for dropped files.
           onPointerDown={(e) => {
             const li = (e.target as Element).closest(".row-main .name")?.closest("li.row[data-id]");
-            if (e.button === 0 && e.pointerType === "mouse" && li) dragStart.current = { id: li.getAttribute("data-id")!, y: e.clientY };
+            if (e.button !== 0 || !li) return;
+            const start: NonNullable<typeof dragStart.current> = { id: li.getAttribute("data-id")!, y: e.clientY };
+            const list = e.currentTarget;
+            const pointer = e.pointerId;
+            if (e.pointerType !== "mouse")
+              start.timer = setTimeout(() => {
+                start.live = true;
+                list.setPointerCapture(pointer);
+                setDrag({ id: start.id, to: dropIndex(list, start.y) });
+              }, 300);
+            dragStart.current = start;
           }}
           onPointerMove={(e) => {
             const start = dragStart.current;
             if (start && !(e.buttons & 1)) return endDrag(); // released outside the list before the drag began
             if (!start || (!drag && Math.abs(e.clientY - start.y) < 5)) return;
+            if (!drag && start.timer) return endDrag(); // a finger moved before the long press: it scrolls
             if (!drag) e.currentTarget.setPointerCapture(e.pointerId);
             setDrag({ id: start.id, to: dropIndex(e.currentTarget, e.clientY) });
           }}
@@ -7744,30 +7783,34 @@ export default function App() {
           onClickCapture={(e) => {
             if (dragged.current) e.stopPropagation();
           }}
+          // Android's long press opens the project's menu; not while it drags the project.
+          onContextMenuCapture={(e) => {
+            if (dragStart.current?.live) (e.preventDefault(), e.stopPropagation());
+          }}
         >
           {active.map((p, i) => (
             <ProjectRow
               key={p.id}
               dragClass={dragClass(i)}
               project={p}
-              selected={p.id === (navProject ?? selectedId)}
+              selected={p.id === context?.id}
               rows={projectRows(p)}
               dependabot={projectRows(p).some((r) => r.cwds.some((c) => !!swept[c]?.prs.some(isDependabot) || !!prCache.get(c)?.some(isDependabot)))}
               waiting={waiting(p)}
               onSelect={() => {
-                // On the phone a tap only opens the project in the drawer; choosing one of its rows selects it.
-                if (navOpen) return setNavProject(p.id);
-                if (p.id === selectedId) return;
-                // A project opens on its queue.
+                // A click opens the project in the sidebar and points the queue at it; choosing one of its rows selects it.
+                // With nothing selected yet it selects the project, as the middle pane has nothing to keep.
+                if (selected) return setNavProject(p.id);
                 setSelectedId(p.id);
                 setView(null);
               }}
               view={p.id === selectedId ? view : null}
               onPrs={onPrs}
               note={cloudNote?.id === p.id ? cloudNote : null}
-              workers={p.id === selectedId ? workerRows : undefined}
+              workers={p.id === context?.id ? workerRows : undefined}
               openWorker={briefId}
               onWorker={(id) => {
+                selectContext();
                 setBriefId(id);
                 setShowBrief(false);
                 closeNav();
@@ -7889,18 +7932,18 @@ export default function App() {
               </span>
             )}
           </h1>
-          {selected && !setupLocked && (
+          {context && !setupLocked && (
             <AskMenu
               onTalk={openTalk}
-              production={selected.production}
-              onToggleProduction={() => toggleQuality(selected)}
+              production={context.production}
+              onToggleProduction={() => toggleQuality(context)}
               onNewItem={openNewItem}
             />
           )}
-          {selected && !setupLocked && (
-            <button className="queue-open-button" aria-label="Queue" aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
+          {context && !setupLocked && (
+            <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
               <QueueIcon />
-              {selected.queue > 0 && <span className="queue-count">{selected.queue}</span>}
+              {context.queue > 0 && <span className="queue-count">{context.queue}</span>}
             </button>
           )}
         </div>
@@ -7980,12 +8023,12 @@ export default function App() {
             onClose={closeDialog}
           />
         )}
-        {selected && !setupLocked && (
+        {context && !setupLocked && (
           <AskControls
-            name={selected.name}
+            name={context.name}
             onTalk={openTalk}
-            production={selected.production}
-            onToggleProduction={() => toggleQuality(selected)}
+            production={context.production}
+            onToggleProduction={() => toggleQuality(context)}
             onNewItem={openNewItem}
           />
         )}
@@ -8018,11 +8061,11 @@ export default function App() {
           )}
         </div>
       </main>
-      {selected && !setup && (
+      {context && !setup && (
         <>
           {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
           <QueueColumn
-            name={selected.name}
+            name={context.name}
             items={queueHere}
             error={queueError ?? queueListError}
             personas={personas}
@@ -8032,22 +8075,23 @@ export default function App() {
             paused={queuePaused}
             call={queueCall}
             onOpen={(id, brief = false) => {
+              selectContext();
               setBriefId(id);
               setShowBrief(brief);
               closeQueue();
             }}
             onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
-            onPr={(pr, cwd) => (setView({ session: "project", pr, cwd }), closeQueue())}
+            onPr={(pr, cwd) => (setSelectedId(context.id), setView({ session: "project", pr, cwd }), closeQueue())}
           />
         </>
       )}
-      {selected && newItemOpen && (
+      {context && newItemOpen && (
         <NewItemDialog
           key={newItemOpen}
-          name={selected.name}
+          name={context.name}
           talk={newItemOpen === "talk"}
           error={queueError}
-          onAdd={(text, images) => (newItemOpen === "talk" ? startConversation(selected, text, images) : queueCall("add_queue_item", { project: selected.id, text, images }))}
+          onAdd={(text, images) => (newItemOpen === "talk" ? startConversation(context, text, images) : queueCall("add_queue_item", { project: context.id, text, images }))}
           onClose={() => setNewItemOpen(null)}
         />
       )}
