@@ -1889,11 +1889,6 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
   );
 }
 
-const ORB_LABELS = { connected: "Connected", dependabot: "Dependabot pull request open" };
-const Orb = ({ state }: { state: keyof typeof ORB_LABELS }) => (
-  <span className={`orb ${state}`} role="img" aria-label={ORB_LABELS[state]} />
-);
-
 // A small dot on the row that needs the user: red where something waits on them, blue where something changed that they have not opened.
 const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge", unread: "Unread" };
 const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
@@ -2574,7 +2569,6 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
   );
 }
 
-const isDependabot = (p: PullRequest) => p.headRefName.startsWith("dependabot/");
 
 // Pull requests (`cwd#number`) that have been ready to merge, with the head commit they had then. After a merge the
 // queue's clean-up item merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
@@ -3824,6 +3818,97 @@ const PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", 
 const isMac = navigator.platform.startsWith("Mac");
 const SETTINGS_SHORTCUT = isMac ? "⌘," : "Ctrl+,";
 
+// Ranges for every case-insensitive match of `query` in the page's visible text, skipping the find bar itself.
+// shortcut: text inside xterm terminals is drawn on a canvas and is not found; covering it needs @xterm/addon-search,
+// a new dependency, once terminal text needs finding.
+function findRanges(query: string, bar: HTMLElement): Range[] {
+  const q = query.toLowerCase();
+  const ranges: Range[] = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => {
+      const el = n.parentElement;
+      if (!el || bar.contains(el) || el.closest("script, style, .xterm-helpers, .xterm-accessibility")) return NodeFilter.FILTER_REJECT;
+      return el.checkVisibility() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const text = n.textContent!.toLowerCase();
+    for (let i = text.indexOf(q); i >= 0; i = text.indexOf(q, i + q.length)) {
+      const r = new Range();
+      r.setStart(n, i);
+      r.setEnd(n, i + q.length);
+      ranges.push(r);
+    }
+  }
+  return ranges;
+}
+
+// Cmd/Ctrl+F: highlights matching on-screen text in yellow with the CSS Custom Highlight API, which leaves the DOM alone.
+// `focus` changes each time the shortcut is pressed, to focus the input again.
+function FindBar({ focus, onClose }: { focus: number; onClose: () => void }) {
+  const barRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  const [ranges, setRanges] = useState<Range[]>([]);
+  const [current, setCurrent] = useState(-1);
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [focus]);
+  useEffect(() => {
+    if (!query) {
+      CSS.highlights.delete("find");
+      setRanges([]);
+      return;
+    }
+    const run = () => {
+      const found = findRanges(query, barRef.current!);
+      CSS.highlights.set("find", new Highlight(...found));
+      setRanges(found);
+    };
+    run();
+    // New transcript text arrives while the bar is open; find again once it settles.
+    let timer = 0;
+    const observer = new MutationObserver((records) => {
+      // The bar's own count changing is not new text.
+      if (records.every((r) => barRef.current?.contains(r.target))) return;
+      clearTimeout(timer);
+      timer = window.setTimeout(run, 150);
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    return () => {
+      observer.disconnect();
+      clearTimeout(timer);
+    };
+  }, [query]);
+  useEffect(() => () => void CSS.highlights.delete("find"), []);
+  const step = (by: number) => {
+    if (!ranges.length) return;
+    const i = (current + by + ranges.length) % ranges.length;
+    setCurrent(i);
+    ranges[i].startContainer.parentElement?.scrollIntoView({ block: "center" });
+  };
+  return (
+    <div ref={barRef} className="find-bar" role="search">
+      <input
+        ref={inputRef}
+        aria-label="Find on screen"
+        placeholder="Find on screen"
+        value={query}
+        onChange={(e) => (setQuery(e.target.value), setCurrent(-1))}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") onClose();
+          else if (e.key === "Enter") step(e.shiftKey ? -1 : 1);
+        }}
+      />
+      <span className="muted" aria-live="polite">
+        {query && (current >= 0 ? `${current + 1} of ${ranges.length}` : `${ranges.length} ${ranges.length === 1 ? "match" : "matches"}`)}
+      </span>
+      <button aria-label="Close find" onClick={onClose}>✕</button>
+    </div>
+  );
+}
+
 // A settings screen: loads its values, lets `children` edit them, and saves them on Save or
 // Cmd/Ctrl+Enter. `children` gets null while loading.
 function SettingsForm<T>({
@@ -4405,11 +4490,82 @@ function PhoneNotifications() {
   );
 }
 
+// Minutes (since the epoch) in which the Mac window had any mouse or keyboard input, kept for 10 hours across restarts.
+// A run of such minutes with no pause longer than BREAK_GAP minutes is continuous use; BREAK_AFTER minutes of it opens
+// the Take a break dialog. Closing that dialog starts the run again from there.
+const HANDS_ON_KEY = "handsOnMinutes";
+const BREAK_KEY = "breakTaken";
+const BREAK_GAP = 5;
+const BREAK_AFTER = 120;
+const handsOn = (() => {
+  const minute = () => Math.floor(Date.now() / 60_000);
+  let minutes: number[] = JSON.parse(localStorage.getItem(HANDS_ON_KEY) || "[]");
+  let breakTaken = Number(localStorage.getItem(BREAK_KEY)) || 0;
+  const listeners = new Set<() => void>();
+  return {
+    subscribe: (l: () => void) => (listeners.add(l), () => void listeners.delete(l)),
+    get: () => minutes,
+    mark() {
+      const now = minute();
+      if (minutes[minutes.length - 1] === now) return;
+      minutes = [...minutes.filter((m) => m > now - 600), now];
+      localStorage.setItem(HANDS_ON_KEY, JSON.stringify(minutes));
+      listeners.forEach((l) => l());
+    },
+    // Minutes from the start of the current run of use to now; 0 once the last input is more than BREAK_GAP ago.
+    run() {
+      let start = minute();
+      if (!minutes.length || start - minutes[minutes.length - 1] > BREAK_GAP) return 0;
+      for (let i = minutes.length - 1; i >= 0 && minutes[i] > breakTaken && start - minutes[i] <= BREAK_GAP; i--) start = minutes[i];
+      return minute() - start + 1;
+    },
+    takeBreak() {
+      breakTaken = minute();
+      localStorage.setItem(BREAK_KEY, String(breakTaken));
+    },
+  };
+})();
+
+// Under the Claude usage rows on the Mac: how many minutes of the last 10 hours had input in this window.
+// shortcut: the figure updates only when a new minute of input arrives, so it can stay high while the Mac sits idle.
+function HandsOnTime() {
+  const minutes = useSyncExternalStore(handsOn.subscribe, handsOn.get);
+  const n = minutes.filter((m) => m > Date.now() / 60_000 - 600).length;
+  const text = n >= 60 ? `${Math.floor(n / 60)} h ${n % 60} min` : `${n} min`;
+  return (
+    <div className="muted account-usage" title="Minutes in the last 10 hours with any mouse or keyboard input in Harness">
+      Hands-on time, last 10 hours: {text}
+    </div>
+  );
+}
+
+// Opens once the current run of use reaches BREAK_AFTER minutes; closing it starts the run again.
+function BreakAlert() {
+  useSyncExternalStore(handsOn.subscribe, handsOn.get);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const due = handsOn.run() >= BREAK_AFTER;
+  useEffect(() => {
+    if (due && !dialog.current?.open) dialog.current?.showModal();
+  }, [due]);
+  return (
+    <dialog ref={dialog} className="connect" aria-labelledby="break-title" onClose={handsOn.takeBreak}>
+      <h2 id="break-title">Take a break</h2>
+      <p>You have been using Harness for {BREAK_AFTER / 60} hours without a pause of more than {BREAK_GAP} minutes.</p>
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
+          OK
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // Tells the Mac app the user is at this window, so it holds phone notifications back (push.rs). Capture phase, so a
 // terminal or input that stops an event still counts; at most once every 5 seconds. Never on the phone.
 if (!isRemote) {
   let last = 0;
   const using = () => {
+    handsOn.mark();
     if (Date.now() - last < 5000) return;
     last = Date.now();
     invoke("mac_in_use").catch(() => {});
@@ -6012,7 +6168,7 @@ function ItemBadges({ item, personas, call, children }: { item: QueueItem; perso
   );
 }
 
-// The project's queue, at the right of the window, or a panel from the right on the phone. Queued and triaging items move by
+// The project's queue, at the right of the window, or a panel from the right on the phone. Queued, triaging and failed items move by
 // dragging within Next, or on the phone by Move to top and Move to bottom. Dragging
 // one to Working starts it as soon as a place is free. A selected (clicked) queued item does not start until a click
 // elsewhere lets it go.
@@ -6051,6 +6207,9 @@ function QueueColumn({
   const dragStart = useRef<{ id: number; y: number } | null>(null);
   const verdicts = useVerdicts();
   const dragged = useRef(false);
+  // The pointer during a drag and the frame that scrolls the pane while it is near the top or bottom edge.
+  const edge = useRef<{ el: HTMLElement; x: number; y: number; frame: number }>({ el: null!, x: 0, y: 0, frame: 0 });
+  useEffect(() => () => cancelAnimationFrame(edge.current.frame), []);
   const move = (id: number, before: number | null) => call("move_queue_item", { id, before });
   const working = items.filter(hasWorker);
   const [held, setHeld] = useState<number | null>(null);
@@ -6090,14 +6249,30 @@ function QueueColumn({
     const sec = el?.closest<HTMLElement>(".queue-section[data-to]");
     return sec ? { id, before: null, to: sec.dataset.to! } : { id, before: null, to: "" };
   }
+  // Pointer capture stops the browser scrolling the pane, so scroll it here, faster the nearer the edge.
+  function scrollEdge() {
+    const e = edge.current;
+    const start = dragStart.current;
+    const r = e.el.getBoundingClientRect();
+    const close = (d: number) => Math.min(40, Math.max(0, 40 - d)); // 0 at 40 px from the edge, 40 at it or past it
+    const near = close(r.bottom - e.y) - close(e.y - r.top);
+    if (!start || !near) return (e.frame = 0);
+    const before = e.el.scrollTop;
+    e.el.scrollTop += (near / 40) * 15;
+    if (e.el.scrollTop === before) return (e.frame = 0);
+    setDrag(dropAt(e.x, Math.min(Math.max(e.y, r.top + 1), r.bottom - 1), start.id));
+    e.frame = requestAnimationFrame(scrollEdge);
+  }
   function endDrag() {
+    cancelAnimationFrame(edge.current.frame);
+    edge.current.frame = 0;
     dragStart.current = null;
     setDrag(null);
   }
 
   function row(item: QueueItem, section: QueueItem[], n: number) {
-    // A triaging item moves too: it still holds every item below it from agents wherever it lands.
-    const canMove = item.state === "queued" || item.state === "triaging";
+    // A triaging item moves too: it still holds every item below it from agents wherever it lands. So does a failed one.
+    const canMove = item.state === "queued" || item.state === "triaging" || item.state === "failed";
     const movable = !phone && canMove;
     const into = !hasWorker(item);
     const blocked = item.state === "queued" ? blockers(item) : "";
@@ -6242,11 +6417,16 @@ function QueueColumn({
         if (!start || (!drag && Math.abs(e.clientY - start.y) < 5)) return;
         if (!drag) e.currentTarget.setPointerCapture(e.pointerId);
         setDrag(dropAt(e.clientX, e.clientY, start.id));
+        Object.assign(edge.current, { el: e.currentTarget, x: e.clientX, y: e.clientY });
+        if (!edge.current.frame) edge.current.frame = requestAnimationFrame(scrollEdge);
       }}
       onPointerUp={() => {
         dragged.current = !!drag;
         setTimeout(() => (dragged.current = false));
-        if (drag?.to === "working") call("start_queue_item", { id: drag.id });
+        // A failed item has no brief to start: dropping it on Working does nothing.
+        if (drag?.to === "working") {
+          if (items.find((i) => i.id === drag.id)?.state !== "failed") call("start_queue_item", { id: drag.id });
+        }
         else if (drag?.to && drag.before !== drag.id) move(drag.id, drag.before);
         endDrag();
       }}
@@ -6422,7 +6602,6 @@ function ProjectRow({
   project,
   selected,
   rows,
-  dependabot,
   waiting,
   unread,
   onSelect,
@@ -6467,8 +6646,6 @@ function ProjectRow({
   project: Project;
   selected: boolean;
   rows: Row[];
-  // A folder of the project has an open Dependabot pull request.
-  dependabot: boolean;
   // Open questions and pull requests ready to merge.
   waiting: { questions: number; prs: number };
   // Keys (`unreadKey`) of the project's things the user has not opened, for the blue dots and count.
@@ -6619,11 +6796,6 @@ function ProjectRow({
               }
             }}
           >
-            {dependabot ? (
-              <Orb state="dependabot" />
-            ) : (
-              rows.some((r) => r.session) && <Orb state="connected" />
-            )}
             {project.name}
             {waiting.questions + waiting.prs > 0 ? (
               <span className="waiting" role="img" aria-label={waitingLabel(waiting)} title={waitingLabel(waiting)}>
@@ -6983,6 +7155,8 @@ export default function App() {
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
   const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "file" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 0 while the find bar is closed; otherwise counts Cmd/Ctrl+F presses.
+  const [findFocus, setFindFocus] = useState(0);
   // First-start setup, Mac window only: the last check while something Harness needs is missing, and `done` once all
   // of it is found. Null when nothing was missing at start. Until it is done, the rest of the window is disabled.
   const [setup, setSetup] = useState<{ check: SetupCheck; done: boolean } | null>(null);
@@ -7224,6 +7398,11 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
         if (!setupLockedRef.current) setSettingsOpen(true);
+      }
+      if (e.key.toLowerCase() === "f" && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setFindFocus((n) => n + 1);
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -7982,7 +8161,6 @@ export default function App() {
               project={p}
               selected={p.id === context?.id}
               rows={projectRows(p)}
-              dependabot={projectRows(p).some((r) => r.cwds.some((c) => !!swept[c]?.prs.some(isDependabot) || !!prCache.get(c)?.some(isDependabot)))}
               waiting={waiting(p)}
               unread={unread(p)}
               onSelect={() => {
@@ -8094,6 +8272,8 @@ export default function App() {
             }} />
         )}
         <AccountUsageRows />
+        {!isRemote && <HandsOnTime />}
+        {!isRemote && <BreakAlert />}
         <Updates />
       </aside>
       {navOpen && <div className="nav-backdrop" onClick={closeNav} />}
@@ -8296,6 +8476,7 @@ export default function App() {
           onClose={() => setDeleteItem(null)}
         />
       )}
+      {findFocus > 0 && <FindBar focus={findFocus} onClose={() => setFindFocus(0)} />}
     </div>
   );
 }
