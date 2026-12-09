@@ -139,7 +139,9 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
     let message = message(app, &item, &others);
     let mut cmd = Command::new("claude");
     cmd.current_dir(&folder)
+        // The highest model the account has: Claude Code moves down the list when a model is not available to it.
         .args(["-p", "--session-id", triager_session_id, "--model", tmux::MODELS[0]])
+        .args(["--fallback-model", &tmux::MODELS[1..].join(",")])
         .args(["--output-format", "json", "--json-schema", &schema.to_string()])
         .args(["--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk"])
         .args(["--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"])
