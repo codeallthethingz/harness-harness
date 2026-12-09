@@ -6624,8 +6624,6 @@ export default function App() {
   const [briefId, setBriefId] = useState<number | null>(null);
   // Working items of every project, for the Sub-agents panel.
   const [workers, setWorkers] = useState<QueueItem[]>([]);
-  // A worker opened from another project: its page opens once that project is selected.
-  const pendingWorker = useRef<number | null>(null);
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
   const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
   const [newItemOpen, setNewItemOpen] = useState<"item" | "talk" | null>(null);
@@ -6633,8 +6631,7 @@ export default function App() {
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
   useEffect(() => {
-    setBriefId(pendingWorker.current);
-    pendingWorker.current = null;
+    setBriefId(null);
   }, [selectedId, view]);
   useEffect(() => setQueueError(null), [selectedId]);
   useEffect(() => {
@@ -6665,7 +6662,8 @@ export default function App() {
   const briefItem = queueHere.find((i) => i.id === briefId);
   // The open worker, also when its project's queue is not loaded yet.
   const openWorker = workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
-  const workerRows: Worker[] = workers.map((w) => ({ ...w, label: `${projects.find((p) => p.id === w.project_id)?.name ?? "Project"}: ${itemTitle(w)}` }));
+  const projectWorkers = workers.filter((w) => w.project_id === selectedId);
+  const workerRows: Worker[] = projectWorkers.map((w) => ({ ...w, label: itemTitle(w) }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
   const queueCall: QueueCall = async (cmd, args) => {
     try {
@@ -7208,7 +7206,7 @@ export default function App() {
           key={`${view.cwd}#${view.pr}`}
           cwd={view.cwd}
           number={view.pr}
-          workers={workers}
+          workers={projectWorkers}
           agents={viewSession?.agents ?? []}
           multi={viewRow.cwds.length > 1}
           onMerged={showTerminal}
@@ -7328,13 +7326,7 @@ export default function App() {
               workers={p.id === selectedId ? workerRows : undefined}
               openWorker={briefId}
               onWorker={(id) => {
-                const owner = projects.find((o) => o.id === workers.find((w) => w.id === id)?.project_id);
-                if (owner && owner.id !== selectedId) {
-                  // Selecting the project resets the open item, so the worker opens after it.
-                  pendingWorker.current = id;
-                  setSelectedId(owner.id);
-                  setView(null);
-                } else setBriefId(id);
+                setBriefId(id);
                 closeNav();
               }}
               onView={(v) => {
