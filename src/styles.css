@@ -1683,6 +1683,13 @@ li.muted,
   width: 720px;
 }
 
+/* The tabbed dialog: the top edge stays put when a tab's height differs; only the bottom edge moves. */
+.settings:not(.request) {
+  margin-top: 10vh;
+  margin-bottom: auto;
+  max-height: 80vh;
+}
+
 .settings h3 {
   margin: 0;
   font-size: 14px;
