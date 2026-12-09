@@ -2300,8 +2300,14 @@ li.muted,
   border-left-color: var(--warn);
 }
 
-.queue-item.working {
+.queue-item.working,
+.queue-item.checks {
   border-left-color: var(--ok);
+}
+
+.queue-pr {
+  display: block;
+  font-size: 12px;
 }
 
 .queue-ahead {

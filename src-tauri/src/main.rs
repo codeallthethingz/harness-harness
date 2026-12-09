@@ -1631,9 +1631,10 @@ fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
 async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
     let claude = home(&app)?.join(".claude");
     tauri::async_runtime::spawn_blocking(move || {
-        // A queue worker's item goes to Stopped, so it does not start again until the user says.
+        // A queue worker's item goes to Stopped, so it does not start again until the user says; a worker kept while
+        // its checks run just closes, and the item waits on the checks.
         let db = app.state::<Db>();
-        if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| i.state == "working" && i.worker_pane.as_deref() == Some(pane.as_str())) {
+        if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| matches!(i.state.as_str(), "working" | "checks") && i.worker_pane.as_deref() == Some(pane.as_str())) {
             with_db(&db, |c| db::stop_work(c, item.id))?;
             queue::remove_worker_files(&app, item.id);
             queue::nudge();
@@ -1767,7 +1768,7 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
 /// The items being worked on now, in every project.
 #[tauri::command]
 fn list_workers(db: State<Db>) -> Result<Vec<db::QueueItem>, String> {
-    Ok(with_db(&db, db::all_queue_items)?.into_iter().filter(|i| i.state == "working").collect())
+    Ok(with_db(&db, db::all_queue_items)?.into_iter().filter(|i| matches!(i.state.as_str(), "working" | "checks")).collect())
 }
 
 /// The project whose queue must empty before this one's starts, and its count of waiting items (see queue::ahead).

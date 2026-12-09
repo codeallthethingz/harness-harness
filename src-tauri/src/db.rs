@@ -143,6 +143,14 @@ const MIGRATIONS: &[&str] = &[
     // stopped without finishing, while the triager rewrites the brief from it.
     "ALTER TABLE queue_items ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE queue_items ADD COLUMN worker_report TEXT;",
+    // A finished item's pull request while its checks run, and the items Harness adds for merged pull requests and
+    // failed checks (queue.rs).
+    "ALTER TABLE queue_items ADD COLUMN kind TEXT;
+    ALTER TABLE queue_items ADD COLUMN pr_number INTEGER;
+    ALTER TABLE queue_items ADD COLUMN pr_url TEXT;
+    ALTER TABLE queue_items ADD COLUMN pr_folder TEXT;
+    ALTER TABLE queue_items ADD COLUMN checks_head TEXT;
+    ALTER TABLE queue_items ADD COLUMN pr_failure TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at, tmux_session";
@@ -437,7 +445,7 @@ pub struct QueueItem {
     pub project_id: String,
     pub position: i64,
     /// `triaging`, `queued`, `hold` (changes being written), `failed` (the triager failed; `error` says why),
-    /// `working` (a worker has it), `work_failed` (its worker failed to start or died twice; `error` says why) or
+    /// `working` (a worker has it), `checks` (its pull request is open and its worker kept while the checks run), `work_failed` (its worker failed to start or died twice; `error` says why) or
     /// `stopped` (the user ended its worker).
     pub state: String,
     pub text: String,
@@ -467,11 +475,22 @@ pub struct QueueItem {
     pub attempts: i64,
     /// The report of a worker that stopped without finishing, while the triager rewrites the brief from it.
     pub worker_report: Option<String>,
+    /// `merged` or `checks` for an item Harness added for a merged pull request or failed checks; None for the user's.
+    pub kind: Option<String>,
+    /// The item's pull request, from its worker's `done` report or the event that added it, and the folder `gh` reads
+    /// it in.
+    pub pr_number: Option<i64>,
+    pub pr_url: Option<String>,
+    pub pr_folder: Option<String>,
+    /// The head commit whose failed checks were last sent to the worker, so each failure is sent once.
+    pub checks_head: Option<String>,
+    /// The failed checks a new worker is to fix, when the kept worker's pane had gone.
+    pub pr_failure: Option<String>,
     /// While triaging, the triager's newest step; set by the `list_queue` command only.
     pub step: Option<String>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -500,6 +519,12 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         worktree: r.get(21)?,
         attempts: r.get(22)?,
         worker_report: r.get(23)?,
+        kind: r.get(24)?,
+        pr_number: r.get(25)?,
+        pr_url: r.get(26)?,
+        pr_folder: r.get(27)?,
+        checks_head: r.get(28)?,
+        pr_failure: r.get(29)?,
         step: None,
     })
 }
@@ -669,6 +694,39 @@ pub fn report_work(conn: &Connection, id: i64, triager_session_id: &str, report:
                 updated_at = {NOW} WHERE id = ?1 AND state = 'working'"
         ),
         params![id, triager_session_id, report],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// A worker reported `done` with pull request `number`, read in `folder`: the item waits on its checks with the worker
+/// kept.
+pub fn await_checks(conn: &Connection, id: i64, number: i64, folder: &str) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE queue_items SET state = 'checks', pr_number = ?2, pr_folder = ?3, pr_failure = NULL, error = NULL,
+                updated_at = {NOW} WHERE id = ?1 AND state = 'working'"
+        ),
+        params![id, number, folder],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// Records the pull request's link and the head whose failed checks went to the worker.
+pub fn saw_checks(conn: &Connection, id: i64, url: &str, head: &str) -> Result<(), String> {
+    conn.execute("UPDATE queue_items SET pr_url = ?2, checks_head = ?3 WHERE id = ?1", params![id, url, head]).map(|_| ()).map_err(err)
+}
+
+/// The checks failed and the kept worker's pane is gone: queued again in the same place, for a new worker to fix
+/// `failure`.
+pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE queue_items SET state = 'queued', worker_pane = NULL, checks_head = ?2, pr_failure = ?3, attempts = 0,
+                updated_at = {NOW} WHERE id = ?1 AND state = 'checks'"
+        ),
+        params![id, head, failure],
     )
     .map(|_| ())
     .map_err(err)

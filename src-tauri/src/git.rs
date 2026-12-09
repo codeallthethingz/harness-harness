@@ -114,7 +114,7 @@ const NOT_YET_REPORTED: Duration = Duration::from_secs(120);
 /// state is pending, passed, failed or none (no checks, and the commit was first read over `NOT_YET_REPORTED` ago),
 /// failing the names of up to three failed checks, running the names of all checks still running. A failure wins over checks still running in
 /// `state`: the build is already broken, so it is worth looking at now.
-fn checks(rollup: &[Value], head: &Value) -> Value {
+pub(crate) fn checks(rollup: &[Value], head: &Value) -> Value {
     let name = |c: &Value| c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string();
     let (mut running, mut failing) = (Vec::new(), Vec::new());
     for c in rollup {
@@ -258,7 +258,7 @@ fn limit_reset(cwd: &Path) -> Option<u64> {
     (header("x-ratelimit-remaining:")? == 0).then(|| header("x-ratelimit-reset:")).flatten()
 }
 
-fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run(program: &str, cwd: &Path, args: &[&str]) -> Result<String, String> {
     run_bytes(program, cwd, args).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 

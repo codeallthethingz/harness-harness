@@ -5965,8 +5965,8 @@ type QueueItem = {
   // "hold": the user is writing what to change; "failed": the triager stopped, `error` says why;
   // "working": a worker (its own Claude Code in tmux pane `worker_pane`) is doing the brief;
   // "work_failed": its worker failed to start or stopped without a report too often, `error` says why;
-  // "stopped": the user ended its worker.
-  state: "triaging" | "queued" | "hold" | "failed" | "working" | "work_failed" | "stopped";
+  // "stopped": the user ended its worker; "checks": its pull request is open and its worker is kept while the checks run.
+  state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped";
   text: string;
   images: string[];
   description: string | null;
@@ -5988,6 +5988,9 @@ type QueueItem = {
   worktree: string | null;
   // What the last worker wrote when it stopped without finishing, until the triager rewrites the brief.
   worker_report: string | null;
+  // The item's pull request, while its checks run.
+  pr_number: number | null;
+  pr_url: string | null;
 };
 
 // A working queue item as the Sub-agents panel lists it: `label` names its project.
@@ -5999,11 +6002,15 @@ const QUEUE_LABEL: Record<QueueItem["state"], string> = {
   hold: "Changing",
   failed: "Triage failed",
   working: "Working",
+  checks: "Checks running",
   work_failed: "Work failed",
   stopped: "Stopped",
 };
 
 // What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
+// An item whose worker runs: working, or kept while its pull request's checks run.
+const hasWorker = (i: QueueItem) => i.state === "working" || i.state === "checks";
+
 const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "Images only";
 
 type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean>;
@@ -6158,7 +6165,7 @@ function QueueColumn({
   const [dragged, setDragged] = useState<number | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const move = (id: number, before: number | null, when: string) => call("move_queue_item", { id, before, when });
-  const working = items.filter((i) => i.state === "working");
+  const working = items.filter(hasWorker);
 
   // A drop on a row puts the item before it; a drop below a section's rows, at the section's bottom.
   const dropTarget = (key: string, before: number | null, when: string) => ({
@@ -6190,7 +6197,7 @@ function QueueColumn({
           setDragged(item.id);
         }}
         onDragEnd={() => (setDragged(null), setOver(null))}
-        {...(item.state !== "working" && dropTarget(`item-${item.id}`, item.id, item.when))}
+        {...(!hasWorker(item) && dropTarget(`item-${item.id}`, item.id, item.when))}
       >
         <div className="queue-state">
           {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
@@ -6218,7 +6225,16 @@ function QueueColumn({
             </div>
           </>
         )}
-        {item.state === "working" && (
+        {item.state === "checks" && item.pr_number && (
+          <a
+            className="queue-pr"
+            href={item.pr_url ?? undefined}
+            onClick={(e) => (e.preventDefault(), item.pr_url && invoke("open_url", { url: item.pr_url }).catch(() => {}))}
+          >
+            Pull request #{item.pr_number}
+          </a>
+        )}
+        {hasWorker(item) && (
           <div className="queue-meta">
             <span className="queue-badges">
               {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
@@ -6255,7 +6271,7 @@ function QueueColumn({
   }
 
   function section(title: string, when: string) {
-    const list = items.filter((i) => i.when === when && i.state !== "working");
+    const list = items.filter((i) => i.when === when && !hasWorker(i));
     return (
       <section className={over === when ? "queue-section drop" : "queue-section"} {...dropTarget(when, null, when)}>
         <h3>{title}</h3>
@@ -7210,7 +7226,7 @@ export default function App() {
   const queueHere = queue.filter((i) => i.project_id === selectedId);
   const briefItem = queueHere.find((i) => i.id === briefId);
   // The open worker, also when its project's queue is not loaded yet.
-  const openWorker = workers.find((i) => i.id === briefId) ?? (briefItem?.state === "working" ? briefItem : undefined);
+  const openWorker = workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
   const workerRows: Worker[] = workers.map((w) => ({ ...w, label: `${projects.find((p) => p.id === w.project_id)?.name ?? "Project"}: ${itemTitle(w)}` }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
   const queueCall: QueueCall = async (cmd, args) => {

@@ -8,10 +8,11 @@
 //! writing a file whose first line is `done`, `failed` or `brief wrong`; Harness reads it, closes the worker, and
 //! either removes the item (its pull request is open) or sends it back to the triager with the report.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -67,11 +68,13 @@ Conventional Commit (`feat: …`, `fix: …`). Do not merge it.
 - Do not start sub-agents, teammates or Remote Control. Do not ask questions: there is nobody to answer. Decide, \
 and say what you decided in the pull request.
 - Last of all, write your report to the report file, then stop. Its first line is one of these words alone:
-  - `done`: the pull request is open. The rest of the report gives its number and what was checked.
+  - `done`: the pull request is open. The second line is its number alone, as `#123`; the rest says what was \
+checked. Harness keeps you open while the pull request's checks run and sends you any that fail: fix them on the \
+same branch and push. Do not write the report again.
   - `brief wrong`: the brief cannot be done as written (wrong files, wrong cause, a missing step). The rest says \
 what is wrong and what you found, for whoever rewrites it.
   - `failed`: you could not finish for another reason. The rest says why and how far you got.
-- Write the report file once, as your last step: Harness closes you as soon as it appears.";
+- Write the report file once, as your last step: Harness reads it as soon as it appears.";
 
 /// The project's main folder, where its triagers start: its first folder, else its own folder under the home folder.
 fn main_folder(app: &AppHandle, project: &db::Project) -> Result<String, String> {
@@ -411,10 +414,18 @@ fn step(app: &AppHandle) -> Result<(), String> {
     // Without tmux's list, every worker would look gone.
     let Some(live) = sessions::live_panes() else { return Ok(()) };
     let db = app.state::<Db>();
-    for item in with_db(&db, db::all_queue_items)?.iter().filter(|i| i.state == "working") {
-        check_worker(app, item, &live)?;
-    }
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    for item in with_db(&db, db::all_queue_items)? {
+        match item.state.as_str() {
+            "working" => check_worker(app, &projects, &item, &live)?,
+            "checks" => {
+                if let Err(e) = check_pr(app, &item, &live) {
+                    eprintln!("queue: item {}: {e}", item.id);
+                }
+            }
+            _ => {}
+        }
+    }
     let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
     let items = with_db(&db, db::all_queue_items)?;
     let limit = with_db(&db, agents_at_once)?;
@@ -439,10 +450,15 @@ pub fn remove_worker_files(app: &AppHandle, id: i64) {
     }
 }
 
-/// Acts on a working item's report: `done` removes the item, anything else sends it back to the triager with the
-/// report, and the worker is closed. With no report, an item whose pane is gone starts again, up to
-/// db::WORK_ATTEMPTS times.
-fn check_worker(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
+/// The pull request number a `done` report gives, as `#123`.
+fn report_pr(report: &str) -> Option<i64> {
+    report.split(|c: char| c.is_whitespace()).find_map(|w| w.trim_end_matches(['.', ',', ':', ')']).strip_prefix('#')?.parse().ok())
+}
+
+/// Acts on a working item's report: `done` with a pull request number keeps the worker while the checks run
+/// (`check_pr`), `done` without one removes the item, anything else closes the worker and sends the item back to the
+/// triager with the report. With no report, an item whose pane is gone starts again, up to db::WORK_ATTEMPTS times.
+fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
     let db = app.state::<Db>();
     let pane = item.worker_pane.clone().unwrap_or_default();
     let path = report_path(app, item.id)?;
@@ -454,10 +470,16 @@ fn check_worker(app: &AppHandle, item: &QueueItem, live: &std::collections::Hash
         }
         return Ok(());
     };
-    let _ = tmux::kill_pane(&pane);
     let _ = std::fs::remove_file(&path);
     remove_worker_files(app, item.id);
-    if report.lines().next().is_some_and(|l| l.trim() == "done") {
+    let done = report.lines().next().is_some_and(|l| l.trim() == "done");
+    let folder = item.pr_folder.clone().or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
+    if let (true, Some(number), Some(folder)) = (done, report_pr(&report), folder) {
+        with_db(&db, |c| db::await_checks(c, item.id, number, &folder))?;
+        return Ok(());
+    }
+    let _ = tmux::kill_pane(&pane);
+    if done {
         with_db(&db, |c| db::delete_queue_item(c, item.id))?;
         remove_brief(app, item.id);
         return Ok(());
@@ -465,6 +487,62 @@ fn check_worker(app: &AppHandle, item: &QueueItem, live: &std::collections::Hash
     let session = uuid::Uuid::new_v4().to_string();
     with_db(&db, |c| db::report_work(c, item.id, &session, report.trim()))?;
     crate::start_triager(app, item.id, &session)
+}
+
+/// How often a kept worker's pull request is read with `gh`.
+const CHECKS_EVERY: Duration = Duration::from_secs(30);
+static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::default);
+
+/// Reads a kept worker's pull request: merged, closed, or its checks passed (or there are none) closes the worker and
+/// removes the item. Failed checks on a head not yet seen go to the worker as a message, or, if its pane is gone, back
+/// to the queue for a new worker. Still running: wait.
+fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
+    {
+        let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        if checked.get(&item.id).is_some_and(|t| t.elapsed() < CHECKS_EVERY) {
+            return Ok(());
+        }
+        checked.insert(item.id, Instant::now());
+    }
+    let (Some(number), Some(folder)) = (item.pr_number, item.pr_folder.as_deref()) else { return Ok(()) };
+    let n = number.to_string();
+    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefOid,statusCheckRollup"])?;
+    let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    let head = pr["headRefOid"].as_str().unwrap_or_default();
+    let url = pr["url"].as_str().unwrap_or_default();
+    let checks = crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"]);
+    let db = app.state::<Db>();
+    let pane = item.worker_pane.clone().unwrap_or_default();
+    if pr["state"] != "OPEN" || matches!(checks["state"].as_str(), Some("passed" | "none")) {
+        if !pane.is_empty() {
+            let _ = tmux::kill_pane(&pane);
+        }
+        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        remove_brief(app, item.id);
+        CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
+        return Ok(());
+    }
+    if checks["state"] != "failed" || item.checks_head.as_deref() == Some(head) {
+        if item.pr_url.as_deref() != Some(url) {
+            with_db(&db, |c| db::saw_checks(c, item.id, url, item.checks_head.as_deref().unwrap_or_default()))?;
+        }
+        return Ok(());
+    }
+    let failing: Vec<&str> = checks["failing"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
+    let failure = format!(
+        "Pull request #{number} has failed checks: {}. Read them with `gh pr checks {number}`, then `gh run view <run id> --log-failed`. \
+         Fix the cause on this branch and push; if the pull request did not cause it, re-run the failed jobs once with \
+         `gh run rerun <run id> --failed`. Never weaken or skip a check.",
+        failing.join(", ")
+    );
+    if live.contains(&pane) {
+        tmux::send(&pane, &[], &format!("{failure} Do not write the report again."))?;
+        with_db(&db, |c| db::saw_checks(c, item.id, url, head))?;
+    } else {
+        with_db(&db, |c| db::requeue_checks(c, item.id, head, &failure))?;
+        nudge();
+    }
+    Ok(())
 }
 
 /// Starts a worker for a queued item: `claude` with the item's persona and model, in the project's main folder, in a
@@ -506,6 +584,9 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let mut prompt = format!("Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display());
     if resumed {
         prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
+    }
+    if let Some(failure) = &item.pr_failure {
+        prompt.push_str(&format!("\nThis item's pull request is open, and its checks failed after the last worker stopped. {failure}\nOnce pushed, report `done` with the number again.\n"));
     }
     prompt.push_str(&format!(
         "\nThe brief:\n\nDescription: {}\nSize: {}\n\n{}\n\nThe item as the user wrote it:\n\n{}\n",
@@ -564,7 +645,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{model_unavailable, to_start};
+    use super::{model_unavailable, report_pr, to_start};
     use crate::db::QueueItem;
 
     fn item(id: i64, project: &str, state: &str, when: &str, overlaps: &[i64]) -> QueueItem {
@@ -593,6 +674,12 @@ mod tests {
             worktree: None,
             attempts: 0,
             worker_report: None,
+            kind: None,
+            pr_number: None,
+            pr_url: None,
+            pr_folder: None,
+            checks_head: None,
+            pr_failure: None,
             step: None,
         }
     }
@@ -621,6 +708,13 @@ mod tests {
         assert_eq!(to_start(&projects, &triaging, 4), (vec![], Some(("a".into(), 1))));
         let idle = vec![item(1, "a", "hold", "now", &[]), item(3, "a", "queued", "tonight", &[]), item(4, "a", "failed", "now", &[]), item(2, "b", "queued", "now", &[])];
         assert_eq!(to_start(&projects, &idle, 4), (vec![2], Some(("b".into(), 1))));
+    }
+
+    #[test]
+    fn reads_the_pull_request_number_from_a_done_report() {
+        assert_eq!(report_pr("done\n#273\nChecked with cargo test."), Some(273));
+        assert_eq!(report_pr("done\nOpened #41."), Some(41));
+        assert_eq!(report_pr("done\nNo number here, # 5"), None);
     }
 
     #[test]
