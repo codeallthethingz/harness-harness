@@ -462,7 +462,7 @@ span.name {
   text-align: center;
 }
 
-/* How many replies wait unseen in a project, shown in place of .waiting when nothing is waiting. */
+/* How many replies wait unseen in a project, shown after .waiting when both apply. */
 .unread {
   background: var(--unread);
 }
