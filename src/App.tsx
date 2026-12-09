@@ -5672,7 +5672,7 @@ function QueueColumn({
   open: number | null;
   ahead: [string, number] | null;
   call: QueueCall;
-  onOpen: (id: number) => void;
+  onOpen: (id: number, brief?: boolean) => void;
   onDelete: (item: QueueItem) => void;
 }) {
   // The item being dragged and where it would land: before the row `before`, or at the bottom of section `when`.
@@ -5750,9 +5750,14 @@ function QueueColumn({
                 </span>
               ))}
             </span>
-            <button className="queue-brief" onClick={() => onOpen(item.id)}>
-              Agent
-            </button>
+            <span className="queue-badges">
+              <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
+                Brief
+              </button>
+              <button className="queue-brief" onClick={() => onOpen(item.id)}>
+                Agent
+              </button>
+            </span>
           </div>
         )}
         {(item.state === "queued" || item.state === "hold") && (
@@ -6650,6 +6655,8 @@ export default function App() {
   const [queueError, setQueueError] = useState<string | null>(null);
   const [queueReload, setQueueReload] = useState(0);
   const [briefId, setBriefId] = useState<number | null>(null);
+  // A working item's Brief button shows its brief instead of its worker's page.
+  const [showBrief, setShowBrief] = useState(false);
   // Working items of every project, for the Sub-agents panel.
   const [workers, setWorkers] = useState<QueueItem[]>([]);
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
@@ -6689,7 +6696,7 @@ export default function App() {
   const queueHere = queue.filter((i) => i.project_id === selectedId);
   const briefItem = queueHere.find((i) => i.id === briefId);
   // The open worker, also when its project's queue is not loaded yet.
-  const openWorker = workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
+  const openWorker = showBrief ? undefined : workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
   const projectWorkers = workers.filter((w) => w.project_id === selectedId);
   const workerRows: Worker[] = projectWorkers.map((w) => ({ ...w, label: itemTitle(w) }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
@@ -7137,6 +7144,7 @@ export default function App() {
       setQueueError(null);
       setWorkers((w) => [...w, item]);
       setBriefId(item.id);
+      setShowBrief(false);
       return true;
     } catch (e) {
       setQueueError(String(e));
@@ -7355,6 +7363,7 @@ export default function App() {
               openWorker={briefId}
               onWorker={(id) => {
                 setBriefId(id);
+                setShowBrief(false);
                 closeNav();
               }}
               onView={(v) => {
@@ -7611,8 +7620,9 @@ export default function App() {
             open={briefId}
             ahead={queueAhead}
             call={queueCall}
-            onOpen={(id) => {
+            onOpen={(id, brief = false) => {
               setBriefId(id);
+              setShowBrief(brief);
               closeQueue();
             }}
             onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
