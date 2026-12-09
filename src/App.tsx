@@ -1489,7 +1489,7 @@ function DiffView({ cwd, number, workers, agents, multi, onMerged, onSent }: { c
   const busy = [
     running.length > 0 &&
       `Checks running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? ` and ${running.length - 3} more` : ""}`,
-    ...agentsOn(agents, cwd, worktrees ?? [], pr.headRefName).map(workingOn),
+    ...workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName),
   ].filter((t) => t !== false);
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
@@ -1998,8 +1998,19 @@ const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], br
 
 const workingOn = (a: Agent) => `Sub-agent ${a.name} is working on this${a.intent ? `: ${a.intent}` : ""}`;
 
+// Queue workers are their own Claude sessions, never in a session's agents: those whose worker runs on `branch`, checked out
+// in a linked working tree of this repository. An item without a branch works in the repository's own folder and never counts.
+const workersOn = (workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
+  workers.filter((i) => i.state === "working" && i.branch === branch && worktrees.some((w) => w.path !== cwd && w.branch === branch));
+
+// One line for each sub-agent and queue worker working on a pull request's branch.
+const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string) => [
+  ...agentsOn(agents, cwd, worktrees, branch).map(workingOn),
+  ...workersOn(workers, cwd, worktrees, branch).map((i) => `A queue worker is working on this: ${itemTitle(i)}`),
+];
+
 // Each repository's working trees as the open session panel last polled them, so the pull request
-// page can call agentsOn without polling git a second time.
+// page can call workOn without polling git a second time.
 let worktreesOf: Record<string, Repo["worktrees"]> = {};
 const worktreesListeners = new Set<() => void>();
 function setWorktrees(cwd: string, worktrees: Repo["worktrees"]) {
@@ -2445,13 +2456,13 @@ const wasReady = new Map<string, string>();
 // `cwd#number ready head`: whether `head` adds nothing since `ready` but the default branch; undefined while asking.
 const defaultOnly = new Map<string, boolean | undefined>();
 
-// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent working on it;
+// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent or queue worker working on it;
 // or once that held, checks running again on a head that only merged in the default branch. Failed checks, a conflict, a draft,
 // a sub-agent on it or any other new commit end it.
-const readyToMerge = (p: PullRequest, agents: Agent[], cwd: string, worktrees: Repo["worktrees"]) => {
+const readyToMerge = (p: PullRequest, agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"]) => {
   const key = `${cwd}#${p.number}`;
   const head = p.headRefOid ?? "";
-  if (p.checks.state === "failed" || p.isDraft || p.mergeable === "CONFLICTING" || agentsOn(agents, cwd, worktrees, p.headRefName).length > 0) {
+  if (p.checks.state === "failed" || p.isDraft || p.mergeable === "CONFLICTING" || workOn(agents, workers, cwd, worktrees, p.headRefName).length > 0) {
     wasReady.delete(key);
     return false;
   }
@@ -2727,13 +2738,13 @@ function SessionPanel({
   useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
   const agentsOnPr = (p: FolderPr) => {
     const r = repoList.find((r) => r.cwd === p.cwd);
-    return r ? agentsOn(allAgents, r.cwd, r.worktrees, p.headRefName) : [];
+    return r ? workOn(allAgents, workers, r.cwd, r.worktrees, p.headRefName) : [];
   };
   const agentOn = (p: FolderPr) => agentsOnPr(p).length > 0;
-  const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, allAgents, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []);
+  const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, allAgents, workers, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []);
   const spinnerLabel = (p: FolderPr) => {
     const on = agentsOnPr(p);
-    return on.length === 1 && on[0].intent ? workingOn(on[0]) : "A sub-agent is working on this";
+    return on.length === 1 ? on[0] : "Agents are working on this";
   };
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
   const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || agentOn(p));
@@ -7282,7 +7293,7 @@ export default function App() {
       const trees = worktreesOf[c] ?? swept[c]?.worktrees ?? [];
       // As SessionPanel's `relevant`, less "commented on", which the sweep does not fetch.
       const involved = (pr: PullRequest) => pr.involved !== false || trees.some((w) => w.branch === pr.headRefName);
-      return list.filter((pr) => involved(pr) && readyToMerge(pr, agents, c, trees));
+      return list.filter((pr) => involved(pr) && readyToMerge(pr, agents, workers.filter((w) => w.project_id === p.id), c, trees));
     });
     return { questions: sessions.filter((s) => s.asking).length + agents.filter((a) => a.asking && !a.closed).length, prs: prs.length };
   };
