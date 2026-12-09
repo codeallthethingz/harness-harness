@@ -2147,8 +2147,32 @@ li.muted,
 
 .whats-new ul {
   margin: 0;
-  padding-left: 20px;
+  padding-left: 0;
+  list-style: none;
   line-height: 1.5;
+}
+
+.whats-new-item {
+  display: flex;
+  gap: 8px;
+}
+
+.whats-new-item svg {
+  flex: none;
+  width: 14px;
+  margin-top: 3px;
+}
+
+.kind-bug svg {
+  color: var(--error);
+}
+
+.kind-feature svg {
+  color: var(--ok);
+}
+
+.kind-chore svg {
+  color: var(--muted);
 }
 
 .update-failed {
