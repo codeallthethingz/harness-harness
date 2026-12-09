@@ -873,6 +873,53 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     Ok(())
 }
 
+/// The first message a worker restarted mid-work by `move_off_limits` gets.
+const CONTINUE: &str = "Your Claude account reached its usage limit, so Harness restarted you on another account. Continue the work where you stopped.";
+
+/// Moves each running worker and conversation of a project on Automatic off an account at its usage limit, to the one
+/// `accounts::pick` gives: restarts its Claude in the same pane, resuming the same session. Run every minute (main.rs
+/// `watch_usage`). A session stays when every account is at its limit, so it moves once per limit hit.
+pub fn move_off_limits(app: &AppHandle) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let usage = crate::usage_dir(app)?;
+    let now = crate::usage::now();
+    let limited = |a: &str| crate::usage::limited_until(&usage, a, now).is_some();
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    for item in with_db(&db, db::all_queue_items)? {
+        let (Some(pane), Some(session_id)) = (item.worker_pane.as_deref(), item.worker_session_id.as_deref()) else { continue };
+        let on_auto = projects.iter().any(|p| p.id == item.project_id && p.automatic);
+        // A conversation's first seconds belong to `watch_start`.
+        let starting = STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id);
+        if !on_auto || starting || !matches!(item.state.as_str(), "working" | "checks" | "talking") {
+            continue;
+        }
+        let Some(session) = tmux::pane_session(pane) else { continue };
+        let current = tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into());
+        if !limited(&current) {
+            continue;
+        }
+        let next = with_db(&db, |c| accounts::pick(c, Some(accounts::AUTO), &usage))?;
+        if limited(&next) {
+            continue;
+        }
+        let token = accounts::token_for(&next)?;
+        let rules = data_dir(app)?.join(format!("worker-rules-{}.md", item.id));
+        let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
+        let mut command = claude_command(app, session_id, &rules, item.persona.as_deref(), model)?.replacen("--session-id", "--resume", 1);
+        // Only a worker cut off mid-work is told to go on; one waiting for its checks or for the user waits on.
+        if item.state == "working" && !report_path(app, item.id)?.exists() {
+            command += &format!(" {}", tmux::shell_quote(CONTINUE));
+        }
+        if let Some(w) = item.worktree.as_deref().filter(|w| !w.is_empty()) {
+            command += &format!(" --add-dir {}", tmux::shell_quote(w));
+        }
+        if let Err(e) = tmux::restart(&session, pane, &next, token.as_deref(), &command) {
+            eprintln!("queue: item {}: could not move it to {next}: {e}", item.id);
+        }
+    }
+    Ok(())
+}
+
 /// The `claude` command a worker or a conversation starts with, before its first message: its session, the agents
 /// file, the usage settings, its rules, its persona (if it still exists), its model and the permission mode from Settings.
 fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Option<&str>, model: Option<&str>) -> Result<String, String> {
