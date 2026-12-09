@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -724,7 +724,6 @@ fn remove_worktree(cwd: &Path, path: &str) -> Result<(), String> {
     }
     // git checks the tree is clean, deregisters it, then deletes the folder; a file Finder writes meanwhile makes that
     // last step fail. A folder git no longer lists held only committed files, so it goes.
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let listed = run("git", cwd, &["worktree", "list", "--porcelain"]);
     if listed.is_ok_and(|l| !l.lines().filter_map(|l| l.strip_prefix("worktree ")).any(|w| real(Path::new(w)) == real(Path::new(path)))) {
         return std::fs::remove_dir_all(path).map_err(|e| format!("The folder {path} was left behind: {e}."));
@@ -739,6 +738,98 @@ fn adds_nothing(cwd: &Path, base: &str, tip: &str) -> bool {
         return false; // Conflicts exit non-zero.
     };
     merged.lines().next() == Some(tree.trim())
+}
+
+/// Removes every linked working tree of the git repositories at `folders` that loses nothing, is merged into the default
+/// branch, has not changed for a day, is not in use and has no open pull request; and its local branch. Local only:
+/// nothing on GitHub changes. A working tree that is one of `folders` stays. Returns a line for each tree removed and for
+/// each merged one kept.
+pub fn sweep(folders: &[String]) -> Vec<String> {
+    let _one_at_a_time = CLEAN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    let keep: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
+    // One lsof for the whole sweep: the current folder of every process of this user.
+    let cwds: Result<Vec<PathBuf>, String> =
+        run("lsof", Path::new("/"), &["-a", "-d", "cwd", "-Fn"]).map(|o| o.lines().filter_map(|l| l.strip_prefix('n')).map(PathBuf::from).collect());
+    let in_use = |p: &Path| cwds.clone().map(|c| c.iter().any(|c| c.starts_with(real(p))));
+    let mut repos = Vec::new();
+    let mut notes = Vec::new();
+    for folder in folders {
+        let cwd = Path::new(folder);
+        // Each repository once, however many of its folders are listed.
+        let Ok(common) = run("git", cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { continue };
+        if repos.contains(&common) {
+            continue;
+        }
+        repos.push(common);
+        let prs = std::cell::OnceCell::new();
+        let open_pr = |branch: &str| {
+            prs.get_or_init(|| run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "1000", "--json", "headRefName", "--jq", ".[].headRefName"]))
+                .clone()
+                .map(|o| o.lines().any(|l| l == branch))
+        };
+        notes.extend(sweep_repo(cwd, &keep, SystemTime::now(), &in_use, &open_pr));
+    }
+    notes
+}
+
+/// One repository's part of `sweep`. `keep`: folders never removed. `in_use(path)` and `open_pr(branch)`: an Err keeps the tree.
+fn sweep_repo(
+    cwd: &Path,
+    keep: &[PathBuf],
+    now: SystemTime,
+    in_use: &dyn Fn(&Path) -> Result<bool, String>,
+    open_pr: &dyn Fn(&str) -> Result<bool, String>,
+) -> Vec<String> {
+    let git = |args: &[&str]| run("git", cwd, args);
+    let Some(default) = default_branch(cwd) else { return Vec::new() };
+    let _ = git(&["fetch", "--quiet", "origin", &default]);
+    let base = format!("origin/{default}");
+    let mut notes = Vec::new();
+    // The first entry is the main working tree, never removed.
+    for entry in git(&["worktree", "list", "--porcelain"]).unwrap_or_default().split("\n\n").skip(1) {
+        let field = |k: &str| entry.lines().find_map(|l| l.strip_prefix(k));
+        let (Some(path), Some(sha)) = (field("worktree "), field("HEAD ")) else { continue };
+        let branch = field("branch refs/heads/");
+        let p = Path::new(path);
+        if !p.is_dir() || field("locked").is_some() || keep.iter().any(|k| real(k) == real(p)) {
+            continue;
+        }
+        // A detached working tree counts by its commit.
+        if git(&["merge-base", "--is-ancestor", sha, &base]).is_err() && !adds_nothing(cwd, &base, sha) {
+            continue; // Work not yet merged: no note.
+        }
+        let name = branch.map_or_else(|| format!("The working tree at {path}"), |b| format!("The working tree at {path} (branch `{b}`)"));
+        let kept = if !quiet_for_a_day(p, now) {
+            Some("it changed in the last 24 hours".to_string())
+        } else if in_use(p) != Ok(false) {
+            Some("a program has it open, or Harness could not tell".into())
+        } else if branch.is_some_and(|b| open_pr(b) != Ok(false)) {
+            Some("its branch has an open pull request, or Harness could not tell".into())
+        } else {
+            remove_worktree(cwd, path).err()
+        };
+        match kept {
+            Some(why) => notes.push(format!("{name} is merged into `{default}` but was kept: {why}")),
+            None => {
+                let _ = branch.map(|b| git(&["branch", "-D", b]));
+                notes.push(format!("{name} was removed: it was merged into `{default}` and unused for a day."));
+            }
+        }
+    }
+    notes
+}
+
+/// Whether the working tree at `path` has not changed for 24 hours before `now`, by its git files: HEAD, index and the
+/// log of HEAD. False if that cannot be read.
+fn quiet_for_a_day(path: &Path, now: SystemTime) -> bool {
+    let Ok(dir) = run("git", path, &["rev-parse", "--absolute-git-dir"]) else { return false };
+    let newest = ["HEAD", "index", "logs/HEAD"].iter().filter_map(|f| std::fs::metadata(Path::new(dir.trim()).join(f)).and_then(|m| m.modified()).ok()).max();
+    newest.is_some_and(|t| now.duration_since(t).is_ok_and(|d| d >= Duration::from_secs(24 * 3600)))
+}
+
+/// `p` with symbolic links resolved (on macOS /var is /private/var), or as given if it does not exist.
+fn real(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// `text` for a URL path: `/` kept between segments, every other byte outside the unreserved set percent-encoded,
@@ -844,9 +935,10 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_nothing, remove_worktree, repo_name};
+    use super::{adds_nothing, remove_worktree, repo_name, sweep_repo};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::{Duration, SystemTime};
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -886,6 +978,78 @@ mod tests {
         std::fs::write(wt.join(".DS_Store"), "x").unwrap();
         std::fs::write(wt.join("sub/.DS_Store"), "x").unwrap();
         wt
+    }
+
+    /// A repository whose `origin/main` is its `main`, with a working tree on branch `b` at `main` that has `.DS_Store` files.
+    fn sweep_repo_setup(name: &str) -> (PathBuf, PathBuf) {
+        let dir = repo(name);
+        git(&dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        let wt = worktree_with_ds_store(&dir);
+        (dir, wt)
+    }
+
+    /// Sweeps `dir` as if a day had passed, with nothing in use and no open pull requests unless `in_use`/`open_pr` say so.
+    fn sweep_after(dir: &Path, later: Duration, in_use: bool, open_pr: bool) -> Vec<String> {
+        sweep_repo(dir, &[dir.to_path_buf()], SystemTime::now() + later, &|_| Ok(in_use), &|_| Ok(open_pr))
+    }
+
+    const DAY: Duration = Duration::from_secs(25 * 3600);
+
+    fn branch_exists(dir: &Path, branch: &str) -> bool {
+        Command::new("git").args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).current_dir(dir).output().unwrap().status.success()
+    }
+
+    #[test]
+    fn sweep_removes_a_merged_clean_old_worktree() {
+        let (dir, wt) = sweep_repo_setup("sweep-merged");
+        let notes = sweep_after(&dir, DAY, false, false);
+        assert!(!wt.exists(), "{notes:?}");
+        assert!(!branch_exists(&dir, "b"));
+        assert!(notes.iter().any(|n| n.contains("removed")), "{notes:?}");
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_with_a_commit_not_in_main() {
+        let (dir, wt) = sweep_repo_setup("sweep-unmerged");
+        commit(&wt, "b.txt", "work\n");
+        sweep_after(&dir, DAY, false, false);
+        assert!(wt.exists() && branch_exists(&dir, "b"));
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_with_another_untracked_file() {
+        let (dir, wt) = sweep_repo_setup("sweep-untracked");
+        std::fs::write(wt.join("notes.txt"), "mine").unwrap();
+        sweep_after(&dir, DAY, false, false);
+        assert!(wt.join("notes.txt").exists() && branch_exists(&dir, "b"));
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_changed_in_the_last_day() {
+        let (dir, wt) = sweep_repo_setup("sweep-recent");
+        sweep_after(&dir, Duration::ZERO, false, false);
+        assert!(wt.exists() && branch_exists(&dir, "b"));
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_in_use_or_with_an_open_pull_request() {
+        let (dir, wt) = sweep_repo_setup("sweep-in-use");
+        sweep_after(&dir, DAY, true, false);
+        assert!(wt.exists());
+        sweep_after(&dir, DAY, false, true);
+        assert!(wt.exists() && branch_exists(&dir, "b"));
+        // An error from either check keeps it too.
+        sweep_repo(&dir, &[], SystemTime::now() + DAY, &|_| Err("lsof failed".into()), &|_| Ok(false));
+        sweep_repo(&dir, &[], SystemTime::now() + DAY, &|_| Ok(false), &|_| Err("gh failed".into()));
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn sweep_keeps_a_worktree_that_is_a_project_folder() {
+        let (dir, wt) = sweep_repo_setup("sweep-project-folder");
+        sweep_repo(&dir, &[wt.clone()], SystemTime::now() + DAY, &|_| Ok(false), &|_| Ok(false));
+        assert!(wt.exists());
     }
 
     #[test]
