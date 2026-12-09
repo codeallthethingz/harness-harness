@@ -94,28 +94,33 @@ fn check_pane(pane: &str) -> Result<(), String> {
 /// Whether the tmux pane `pane` (`%<number>`) shows one of Claude Code's choice prompts, a question or a
 /// permission prompt, where typed text and Enter would answer it. An error when the pane is gone.
 /// shortcut: read from the screen: a selected numbered choice (`❯ 1.`) with "Esc to cancel" in the last
-/// 4 lines or a "Do you want to" line; a prompt Claude Code rewords is missed and the message is sent at once.
+/// 4 lines or a "Do you want to" line, or Claude Code's folder dialog; a prompt Claude Code rewords is missed and the message is sent at once.
 pub fn prompting(pane: &str) -> Result<bool, String> {
-    let (choice, lines) = screen_choice(pane)?;
+    screen_lines(pane).map(|l| prompting_lines(&l))
+}
+
+/// `prompting` for the screen's non-empty lines, trimmed.
+fn prompting_lines(lines: &[String]) -> bool {
     let footer = lines[lines.len().saturating_sub(4)..].iter().any(|l| l.contains("Esc to cancel"));
-    Ok(choice && (footer || lines.iter().any(|l| l.starts_with("Do you want to"))))
+    // The folder dialog (`--add-dir`, `/cd`) shows its choices without numbers.
+    let folder = ["Adding a new directory:", "Moving to a new directory:", "Now in a new directory:"];
+    (footer && lines.iter().any(|l| folder.iter().any(|t| l.starts_with(t))))
+        || choice(lines) && (footer || lines.iter().any(|l| l.starts_with("Do you want to")))
 }
 
 /// Whether the pane shows any selected numbered choice (`❯ 1.`): stricter than `prompting`, for the assistant, whose
 /// terminal is hidden, so Claude Code's first-start prompts (trusting the folder, signing in) count too.
 pub fn choosing(pane: &str) -> Result<bool, String> {
-    screen_choice(pane).map(|(choice, _)| choice)
+    screen_lines(pane).map(|l| choice(&l))
 }
 
-/// Whether the pane's screen has a selected numbered choice, and its non-empty lines, trimmed.
-fn screen_choice(pane: &str) -> Result<(bool, Vec<String>), String> {
-    let lines = screen_lines(pane)?;
-    let choice = lines.iter().any(|l| {
+/// Whether the screen's lines have a selected numbered choice.
+fn choice(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
         l.strip_prefix('❯')
             .and_then(|r| r.trim_start().split_once('.'))
             .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    });
-    Ok((choice, lines))
+    })
 }
 
 /// The non-empty lines of the pane's screen, trimmed.
@@ -552,6 +557,15 @@ fn default_shell() -> String {
         .unwrap_or_else(|| "/bin/sh".into())
 }
 
+/// The arguments for `respawn-pane` or `new-session` that run `command` in `shell` as an interactive login shell, so
+/// it finds what the user's shell setup puts on the PATH, then leave that shell open in the pane once `command` ends.
+/// Typing the command into a fresh shell instead loses it: keys that arrive before the shell reads them go through the
+/// terminal's line buffer, which on macOS drops everything past 1024 bytes.
+fn pane_command(shell: &str, command: &str) -> Vec<String> {
+    let rest = format!("{command}; exec {} -l", shell_quote(shell));
+    [shell, "-l", "-i", "-c", &rest].map(String::from).to_vec()
+}
+
 /// Ends the Orchestrator in the running session `session` and starts it again as `l` says, in the same pane: `claude`'s
 /// pane when given, else the session's lowest pane id, which only a session Harness started may use. The session's
 /// other panes (teammates) keep running, on the account they started with, until `restart_teammate`; panes opened
@@ -566,16 +580,15 @@ pub fn restart(session: &str, claude: Option<Claude>, l: &Launch) -> Result<(), 
             }
             // A pane the user opened may have started on a program, such as `claude`, that a plain respawn would run
             // again; its own folder is where Claude finds the conversation to resume.
-            respawn.extend([c.pane.to_string(), "-c".into(), c.cwd.to_string(), default_shell(), "-l".into()]);
+            respawn.extend([c.pane.to_string(), "-c".into(), c.cwd.to_string()]);
         }
         None if session.starts_with("harness-") => respawn.push(orchestrator_pane(session)?),
         None => return Err("Claude is not running in this Orchestrator's tmux session, so Harness cannot tell which terminal to restart.".into()),
     }
-    let pane = respawn[3].clone();
+    respawn.extend(pane_command(&default_shell(), &command));
     set_account(session, l.account, l.token)?;
     // -k ends what runs there; the new shell gets the session's environment as just set.
-    tmux_ok(&respawn.iter().map(String::as_str).collect::<Vec<_>>())?;
-    tmux_ok(&["send-keys", "-t", &pane, &command, "Enter"])
+    tmux_ok(&respawn.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// Starts the teammate in pane `pane` of `session` again in place, on the account `set_account` last gave the session:
@@ -623,10 +636,10 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Creates a detached tmux session in `folder` running the user's shell, types the command for `l` into it
+/// Creates a detached tmux session in `folder` running the user's shell, runs the command for `l` in it
 /// (`claude --name <slug>-orchestrator`, with `--remote-control` on the main login), and returns the session's name:
 /// `harness-<slug>`, with a number added if that name is taken. With `l.cloud`, names the session
-/// `harness-cloud-<folder name>`, and types `claude --teleport <session ID>` when `cloud` is an existing
+/// `harness-cloud-<folder name>`, and runs `claude --teleport <session ID>` when `cloud` is an existing
 /// cloud session's ID or claude.ai/code link (see `cloud_session_id`), else `claude --cloud <cloud>`,
 /// which starts a new cloud session on that task. The account goes into the session's environment (see
 /// `set_account`), so Claude Code and the teammates it opens in new panes of the session run on it.
@@ -654,15 +667,14 @@ pub fn start(folder: &str, l: &Launch) -> Result<String, String> {
         // new-session refuses a taken name, so an existing session is never touched.
         let out = tmux(&["new-session", "-d", "-s", &name, "-c", folder])?;
         if out.status.success() {
-            // The pane's shell started before the environment was set, so it is started again.
-            if let Err(e) = set_account(&name, l.account, l.token).and_then(|_| tmux_ok(&["respawn-pane", "-k", "-t", &format!("={name}:")])) {
+            // The pane's shell started before the environment was set, so it is started again, running the command.
+            let target = format!("={name}:");
+            let respawn = [vec!["respawn-pane".into(), "-k".into(), "-t".into(), target], pane_command(&default_shell(), &command)].concat();
+            if let Err(e) = set_account(&name, l.account, l.token).and_then(|_| tmux_ok(&respawn.iter().map(String::as_str).collect::<Vec<_>>())) {
                 kill(&name);
                 return Err(e);
             }
             watch_width(&name);
-            // The shell reads it once it is ready. If this fails the user is left at a shell prompt
-            // in the folder, which they can see, so the session is still returned.
-            let _ = tmux(&["send-keys", "-t", &format!("={name}:"), &command, "Enter"]);
             return Ok(name);
         }
         let err = String::from_utf8_lossy(&out.stderr);
@@ -678,12 +690,16 @@ pub const ASSISTANT: &str = "harness-assistant";
 /// The session option holding the app start (`tools::Tools::start`) the assistant's Claude was started under.
 const ASSISTANT_START: &str = "@harness-assistant-start";
 
-/// Starts the assistant's tmux session in `folder`, on the main login, typing `command` into it, or finds it running.
+/// Starts the assistant's tmux session in `folder`, on the main login, running `command` in it, or finds it running.
 /// One left from an earlier app start holds an old port and token for the tool server, so Claude is started again in
 /// its pane with `--continue`.
 pub fn assistant(folder: &str, start: &str, command: &str) -> Result<(), String> {
     let target = format!("={ASSISTANT}:");
-    let command = if sessions().iter().any(|s| s == ASSISTANT) {
+    let respawn = |command: &str| {
+        let args = [vec!["respawn-pane".into(), "-k".into(), "-t".into(), orchestrator_pane(ASSISTANT)?], pane_command(&default_shell(), command)].concat();
+        tmux_ok(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    if sessions().iter().any(|s| s == ASSISTANT) {
         let out = tmux(&["show-options", "-qv", "-t", &target, ASSISTANT_START])?;
         match String::from_utf8_lossy(&out.stdout).trim() {
             s if s == start => return Ok(()),
@@ -692,18 +708,15 @@ pub fn assistant(folder: &str, start: &str, command: &str) -> Result<(), String>
         }
         set_account(ASSISTANT, crate::accounts::MAIN, None)?;
         // -k ends the old Claude; the new shell gets the session's environment as just set.
-        tmux_ok(&["respawn-pane", "-k", "-t", &orchestrator_pane(ASSISTANT)?])?;
-        format!("{command} --continue")
+        respawn(&format!("{command} --continue"))?;
     } else {
         tmux_ok(&["new-session", "-d", "-s", ASSISTANT, "-c", folder])?;
-        // The pane's shell started before the environment was set, so it is started again.
-        if let Err(e) = set_account(ASSISTANT, crate::accounts::MAIN, None).and_then(|_| tmux_ok(&["respawn-pane", "-k", "-t", &target])) {
+        // The pane's shell started before the environment was set, so it is started again, running the command.
+        if let Err(e) = set_account(ASSISTANT, crate::accounts::MAIN, None).and_then(|_| respawn(command)) {
             kill(ASSISTANT);
             return Err(e);
         }
-        command.to_string()
-    };
-    tmux_ok(&["send-keys", "-t", &orchestrator_pane(ASSISTANT)?, &command, "Enter"])?;
+    }
     tmux_ok(&["set-option", "-t", &target, ASSISTANT_START, start])
 }
 
@@ -722,5 +735,30 @@ mod tests {
         assert_eq!(rules_update("## A\nold\n", "## A\nold\n\n## Secrets\nnew\n", true), Wait);
         // An Orchestrator started with no rules file.
         assert_eq!(rules_update("", "## Secrets\nnew", false), Restart);
+    }
+
+    #[test]
+    fn the_add_directory_dialog_counts_as_a_prompt() {
+        // Claude Code's dialog shows its two choices without numbers.
+        let screen = "Adding a new directory: ~/harness-harness/projects/demo\n\
+            This session hasn't worked here before. Is this a directory you created or one you trust?\n\
+            Claude Code'll be able to read, edit, and execute files here.\n\
+            Security guide\n\
+            ❯ No, leave it out\n\
+            Yes, add it\n\
+            Enter to confirm · Esc to cancel";
+        assert!(prompting_lines(&screen.lines().map(|l| l.trim().to_string()).collect::<Vec<_>>()));
+        assert!(!prompting_lines(&["❯ fix the build".to_string(), "? for shortcuts".to_string()]));
+    }
+
+    #[test]
+    fn a_pane_command_runs_claude_in_the_login_shell_and_keeps_the_shell_after() {
+        // A long command goes to the shell as an argument, never typed into the terminal, which drops input past
+        // 1024 bytes before the shell reads it.
+        let command = format!("claude --add-dir '{}'", "x".repeat(2000));
+        assert_eq!(
+            pane_command("/bin/zsh", &command),
+            ["/bin/zsh", "-l", "-i", "-c", &format!("{command}; exec '/bin/zsh' -l")]
+        );
     }
 }
