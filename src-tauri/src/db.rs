@@ -147,6 +147,8 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE queue_items ADD COLUMN pr_folder TEXT;
     ALTER TABLE queue_items ADD COLUMN checks_head TEXT;
     ALTER TABLE queue_items ADD COLUMN pr_failure TEXT;",
+    // Whether the triager judged an item a bug or a feature; NULL for items triaged before this.
+    "ALTER TABLE queue_items ADD COLUMN category TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -481,11 +483,13 @@ pub struct QueueItem {
     pub checks_head: Option<String>,
     /// The failed checks a new worker is to fix, when the kept worker's pane had gone.
     pub pr_failure: Option<String>,
+    /// `bug` or `feature`, from the triager; None for items triaged before it said.
+    pub category: Option<String>,
     /// While triaging, the triager's newest step; set by the `list_queue` command only.
     pub step: Option<String>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -520,6 +524,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         pr_folder: r.get(27)?,
         checks_head: r.get(28)?,
         pr_failure: r.get(29)?,
+        category: r.get(30)?,
         step: None,
     })
 }
@@ -604,6 +609,7 @@ pub struct Brief<'a> {
     pub model: &'a str,
     pub model_reason: &'a str,
     pub size: &'a str,
+    pub category: &'a str,
     pub when: &'a str,
     pub overlaps: &'a [i64],
 }
@@ -612,14 +618,14 @@ pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &B
     let overlaps = serde_json::to_string(b.overlaps).map_err(|e| e.to_string())?;
     let sql = format!(
         "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
-            run_when = ?8, overlaps = ?9, error = NULL, updated_at = {NOW},
+            run_when = ?8, overlaps = ?9, category = NULLIF(?10, ''), error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
             note = NULL, worker_report = NULL, attempts = 0
          WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"
     );
     let n = conn
-        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.when, overlaps])
+        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.when, overlaps, b.category])
         .map_err(err)?;
     Ok(n > 0)
 }

@@ -5498,7 +5498,11 @@ type QueueItem = {
   // The item's pull request, while its checks run.
   pr_number: number | null;
   pr_url: string | null;
+  // From the triager; null for items triaged before it said.
+  category: "bug" | "feature" | null;
 };
+
+const CATEGORY_LABEL = { bug: "Bug", feature: "Feature" };
 
 // A working queue item as the Sub-agents panel lists it: `label` names its project.
 type Worker = QueueItem & { label: string };
@@ -5618,7 +5622,7 @@ function DeleteItemDialog({ item, error, onDelete, onClose }: { item: QueueItem;
   );
 }
 
-// An item's model and persona, each a menu that changes it in place, and its size.
+// An item's model and persona, each a menu that changes it in place, its size, and whether it is a bug or a feature.
 function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Persona[] | null; call: QueueCall }) {
   const set = (field: string, value: string) => call("set_queue_item", { id: item.id, field, value });
   return (
@@ -5641,6 +5645,7 @@ function ItemBadges({ item, personas, call }: { item: QueueItem; personas: Perso
         {item.persona && !personas?.some((p) => p.name === item.persona) && <option value={item.persona}>{item.persona}</option>}
       </select>
       {item.size && <span className="queue-badge" title="Size">{item.size}</span>}
+      {item.category && <span className="queue-badge">{CATEGORY_LABEL[item.category]}</span>}
     </span>
   );
 }
@@ -5745,7 +5750,7 @@ function QueueColumn({
         {hasWorker(item) && (
           <div className="queue-meta">
             <span className="queue-badges">
-              {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
+              {[item.model, item.persona, item.size, item.category && CATEGORY_LABEL[item.category]].filter(Boolean).map((t) => (
                 <span key={t} className="queue-badge">
                   {t}
                 </span>
