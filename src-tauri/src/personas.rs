@@ -14,10 +14,6 @@ use crate::db;
 /// The settings key of the user's personas and guide, with what each default came from (`Store`, as JSON).
 const KEY: &str = "persona_store";
 
-/// The shipped project nav buttons, as (id, label). A button's id is its `Ask` kind in the frontend and stays when
-/// the user renames it; the personas name buttons by id.
-const DEFAULT_BUTTONS: &[(&str, &str)] = &[("bug", "Bug"), ("feature", "Feature"), ("research", "Conversation")];
-
 const DEFAULTS: &[&str] = &[
     include_str!("../../personas/coder.md"),
     include_str!("../../personas/simple-coder.md"),
@@ -41,24 +37,12 @@ pub struct Persona {
     pub model: String,
     /// Comma-separated tool names; empty for every tool.
     pub tools: String,
-    /// The ids of the nav buttons (`Store::buttons`) whose requests this persona takes.
-    pub buttons: Vec<String>,
     pub body: String,
 }
 
-/// A project nav button that sends a request to the Orchestrator.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-pub struct Button {
-    pub id: String,
-    pub label: String,
-}
-
-pub fn default_buttons() -> Vec<Button> {
-    DEFAULT_BUTTONS.iter().map(|(id, label)| Button { id: (*id).into(), label: (*label).into() }).collect()
-}
-
 /// What the database holds. A default's base is the shipped text the user's copy was last brought up to date with;
-/// a default with a base but no persona of its name was deleted by the user and stays deleted.
+/// a default with a base but no persona of its name was deleted by the user and stays deleted. A store saved while
+/// projects had request buttons also holds `buttons` and `button_bases`, and each persona its `buttons`: unread.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Store {
     pub personas: Vec<Persona>,
@@ -68,19 +52,13 @@ pub struct Store {
     /// Shipped defaults newer than their base, for personas the user changed: shown in Settings until they choose.
     pub newer: BTreeMap<String, Persona>,
     pub newer_guide: Option<String>,
-    /// The nav buttons, in the order the nav bar shows them, with the same bases as the personas. Absent in a store
-    /// saved before buttons could be edited, so they default to empty and reconcile adds the shipped ones.
-    #[serde(default)]
-    pub buttons: Vec<Button>,
-    #[serde(default)]
-    pub button_bases: BTreeMap<String, Button>,
 }
 
 /// Reads a persona file: `key: value` frontmatter lines between `---` lines, then the body. A value in double quotes
 /// is read as a JSON string.
 pub fn parse(text: &str) -> Option<Persona> {
     let (head, body) = text.strip_prefix("---\n")?.split_once("\n---\n")?;
-    let mut p = Persona { name: String::new(), description: String::new(), model: String::new(), tools: String::new(), buttons: Vec::new(), body: body.trim().to_string() };
+    let mut p = Persona { name: String::new(), description: String::new(), model: String::new(), tools: String::new(), body: body.trim().to_string() };
     for line in head.lines() {
         let Some((key, value)) = line.split_once(':') else { continue };
         let value = value.trim();
@@ -90,7 +68,6 @@ pub fn parse(text: &str) -> Option<Persona> {
             "description" => p.description = value,
             "model" => p.model = value,
             "tools" => p.tools = value,
-            "buttons" => p.buttons = value.split(',').map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect(),
             _ => {}
         }
     }
@@ -104,21 +81,17 @@ pub fn defaults() -> Vec<Persona> {
 /// Brings `stored` up to date with the shipped defaults; None (nothing stored yet) gives the defaults. A default whose
 /// shipped text changed replaces the user's copy while that copy still equals its base, and otherwise waits in
 /// `newer` for the user to choose. A deleted default stays deleted; a default new in this version is added.
-/// A button changed by the user keeps their copy, with no newer default offered.
-pub fn reconcile(shipped: &[Persona], shipped_guide: &str, shipped_buttons: &[Button], stored: Option<Store>) -> Store {
+pub fn reconcile(shipped: &[Persona], shipped_guide: &str, stored: Option<Store>) -> Store {
     let Some(mut s) = stored else {
         return Store {
             personas: shipped.to_vec(),
             guide: shipped_guide.into(),
             bases: shipped.iter().map(|d| (d.name.clone(), d.clone())).collect(),
             guide_base: shipped_guide.into(),
-            buttons: shipped_buttons.to_vec(),
-            button_bases: shipped_buttons.iter().map(|d| (d.id.clone(), d.clone())).collect(),
             ..Store::default()
         };
     };
     update(shipped, |p| &p.name, &mut s.personas, &mut s.bases, &mut s.newer);
-    update(shipped_buttons, |b| &b.id, &mut s.buttons, &mut s.button_bases, &mut BTreeMap::new());
     if s.guide == shipped_guide || s.guide == s.guide_base {
         s.guide = shipped_guide.into();
         s.guide_base = shipped_guide.into();
@@ -163,7 +136,7 @@ fn write_store(c: &Connection, s: &Store) -> Result<(), String> {
 /// Run at each app start: seeds the database on the first, and brings it up to date with this version's defaults.
 pub fn sync(c: &Connection) -> Result<Store, String> {
     let stored = load_store(c)?;
-    let s = reconcile(&defaults(), DEFAULT_GUIDE, &default_buttons(), stored.clone());
+    let s = reconcile(&defaults(), DEFAULT_GUIDE, stored.clone());
     if stored.as_ref() != Some(&s) {
         write_store(c, &s)?;
     }
@@ -171,13 +144,13 @@ pub fn sync(c: &Connection) -> Result<Store, String> {
 }
 
 pub fn load(c: &Connection) -> Result<Store, String> {
-    Ok(load_store(c)?.unwrap_or_else(|| reconcile(&defaults(), DEFAULT_GUIDE, &default_buttons(), None)))
+    Ok(load_store(c)?.unwrap_or_else(|| reconcile(&defaults(), DEFAULT_GUIDE, None)))
 }
 
-/// Saves the user's personas, guide and buttons. `pending` names the newer defaults the user has not chosen for yet, and
+/// Saves the user's personas and guide. `pending` names the newer defaults the user has not chosen for yet, and
 /// `guide_pending` says the same of the guide; for each newer default no longer pending, the choice was made (the
 /// user's copy or the new default is in `personas`), so it becomes the base.
-pub fn save(c: &Connection, personas: Vec<Persona>, guide: &str, buttons: Vec<Button>, pending: &[String], guide_pending: bool) -> Result<(), String> {
+pub fn save(c: &Connection, personas: Vec<Persona>, guide: &str, pending: &[String], guide_pending: bool) -> Result<(), String> {
     let mut s = load(c)?;
     let chosen: Vec<String> = s.newer.keys().filter(|n| !pending.contains(n)).cloned().collect();
     for name in chosen {
@@ -192,12 +165,10 @@ pub fn save(c: &Connection, personas: Vec<Persona>, guide: &str, buttons: Vec<Bu
     }
     s.personas = personas;
     s.guide = guide.into();
-    s.buttons = buttons;
     write_store(c, &s)
 }
 
 /// The JSON for Claude Code's `--agents`: each persona's description, instructions, and its model and tools when set.
-/// The buttons stay in Harness.
 pub fn agents_json(personas: &[Persona]) -> String {
     let all: serde_json::Map<String, serde_json::Value> = personas
         .iter()
@@ -217,15 +188,7 @@ pub fn agents_json(personas: &[Persona]) -> String {
 }
 
 /// Checks what the settings dialog sends before it is saved.
-pub fn validate(personas: &[Persona], buttons: &[Button], models: &[&str]) -> Result<(), String> {
-    for (i, b) in buttons.iter().enumerate() {
-        if b.id.is_empty() || b.label.trim().is_empty() || b.label.contains('\n') {
-            return Err("Each button needs a label of one line.".into());
-        }
-        if buttons[..i].iter().any(|c| c.id == b.id || c.label.trim() == b.label.trim()) {
-            return Err(format!("Two buttons are named {}.", b.label.trim()));
-        }
-    }
+pub fn validate(personas: &[Persona], models: &[&str]) -> Result<(), String> {
     for (i, p) in personas.iter().enumerate() {
         let ok_name = !p.name.is_empty() && p.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
         if !ok_name {
@@ -242,9 +205,6 @@ pub fn validate(personas: &[Persona], buttons: &[Button], models: &[&str]) -> Re
         }
         if p.tools.contains('\n') {
             return Err(format!("The tools of the persona {} must be on one line.", p.name));
-        }
-        if let Some(b) = p.buttons.iter().find(|b| !buttons.iter().any(|c| &c.id == *b)) {
-            return Err(format!("The persona {} names an unknown button, {b}.", p.name));
         }
     }
     Ok(())
@@ -269,7 +229,6 @@ pub fn rules(personas: &[Persona], guide: &str, start: &str) -> String {
 - Message a teammate, and shut it down, with `SendMessage` to its name, as with any teammate. It reports to you the same way.
 - Use the Agent tool, with no `subagent_type`, only for a task that needs the browser, a skill, or tools from an MCP server, as a persona's tool list leaves those out.
 - A research agent is still named `research-<topic>`.
-- A message from the Harness app may end with a line naming the personas for that request. Pick one of them.
 
 ### When to use each persona
 {}
@@ -286,51 +245,18 @@ mod tests {
     use super::*;
 
     fn named(name: &str, body: &str) -> Persona {
-        Persona { name: name.into(), description: "d".into(), model: String::new(), tools: String::new(), buttons: Vec::new(), body: body.into() }
+        Persona { name: name.into(), description: "d".into(), model: String::new(), tools: String::new(), body: body.into() }
     }
 
     fn reconcile_p(shipped: &[Persona], guide: &str, stored: Option<Store>) -> Store {
-        reconcile(shipped, guide, &[], stored)
-    }
-
-    fn button(id: &str, label: &str) -> Button {
-        Button { id: id.into(), label: label.into() }
-    }
-
-    #[test]
-    fn an_added_button_is_accepted_and_an_unknown_one_refused() {
-        let mut p = named("a", "x");
-        p.buttons = vec!["b-1".into()];
-        let mut buttons = default_buttons();
-        assert_eq!(validate(&[p.clone()], &buttons, &[]).unwrap_err(), "The persona a names an unknown button, b-1.");
-        buttons.push(button("b-1", "Docs"));
-        validate(&[p.clone()], &buttons, &[]).unwrap();
-        // Personas name a button by id, so a rename leaves them pointing at it.
-        buttons[3].label = "Documentation".into();
-        validate(&[p], &buttons, &[]).unwrap();
-        buttons.push(button("b-2", " Documentation"));
-        assert!(validate(&[], &buttons, &[]).is_err());
-    }
-
-    #[test]
-    fn a_deleted_default_button_stays_deleted_and_a_renamed_one_is_kept() {
-        let mut s = reconcile(&[], "g", &default_buttons(), None);
-        s.buttons.remove(0);
-        s.buttons[0].label = "Idea".into();
-        let mut shipped = default_buttons();
-        shipped[2].label = "Talk".into();
-        let s = reconcile(&[], "g", &shipped, Some(s));
-        assert_eq!(s.buttons, [button("feature", "Idea"), button("research", "Talk")]);
-        // A store saved before buttons existed gets the shipped ones.
-        let old: Store = serde_json::from_str(r#"{"personas":[],"guide":"g","bases":{},"guide_base":"g","newer":{},"newer_guide":null}"#).unwrap();
-        assert_eq!(reconcile(&[], "g", &shipped, Some(old)).buttons, shipped);
+        reconcile(shipped, guide, stored)
     }
 
     #[test]
     fn defaults_parse_and_validate() {
         let all = defaults();
         assert_eq!(all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["coder", "simple-coder", "researcher"]);
-        validate(&all, &default_buttons(), crate::tmux::MODELS).unwrap();
+        validate(&all, crate::tmux::MODELS).unwrap();
     }
 
     #[test]

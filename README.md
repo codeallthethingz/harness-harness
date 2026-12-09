@@ -26,7 +26,7 @@ Every session Harness shows is a Claude Code session. These tables list only wha
 | After a merge, a message to the project's Orchestrator saying which pull request merged | ✅ | 🟡 |
 | The local branches and linked working trees of all of a project's repositories in one list under the project, leaving out the default branch and any branch already listed as a pull request | ✅ | — |
 | The `CLAUDE.md` and other Markdown files that steer a project's agents, in one list next to its sessions, so you can review them often | ✅ | 🟡 |
-| Bug, Feature and Research buttons that hand a task to the project's Orchestrator, with the draft kept through a reload | ✅ | 🟡 |
+| A New item button that adds an item to the project's queue, and a Conversation button that starts a research agent, with the conversation's draft kept through a reload | ✅ | 🟡 |
 | A research agent's page as a conversation: its question, its answers and your messages, with a message field | ✅ | 🟡 |
 | A Production switch per project that sends code review rules to its running sessions and adds them to new ones | ✅ | 🟡 |
 | Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
@@ -44,7 +44,7 @@ Compared with Claude Code on a phone: Remote Control and the Claude mobile app.
 | Each project's open pull requests, by default only the ones you wrote, review, commented on or have checked out, with CI state | ✅ | 🟡 |
 | Merge, Update and merge, and LGTM on a pull request | ✅ | — |
 | Pasting a key an agent asked for, which goes to a file on the Mac and never into the chat | ✅ | — |
-| Bug, Feature and Research buttons, with the draft kept on the phone while the Mac cannot be reached | ✅ | 🟡 |
+| New item and Conversation buttons, with the conversation's draft kept on the phone while the Mac cannot be reached | ✅ | 🟡 |
 | A research agent's page as a conversation you can reply to | ✅ | — |
 
 ✅ has it · 🟡 has part of it · — does not have it
@@ -210,9 +210,9 @@ with "Add repository…" are cloned into the project folder.
 - Sub-agents and teammates, each showing its transcript. A teammate running in its own tmux pane has a message
   field under its transcript, and a research agent's page (its name starts with `research-`) shows only its question,
   its answers and your messages, as a conversation.
-- Bug, Feature and Research buttons above the Orchestrator's terminal: each opens a box whose text is sent to the
-  Orchestrator, starting with "Bug:", "Feature:" or "Research:". After a Research task, the new research agent's page
-  opens by itself.
+- New item and Conversation buttons above the Orchestrator's terminal. New item opens the same box as the queue
+  column and adds the item to the project's queue. Conversation opens a box whose text goes to the Orchestrator,
+  which starts a research agent; its page opens by itself.
 - Contexts: the project's folders, under the Orchestrator.
 - Open pull requests with their CI state and marks for your reviews and comments.
 - Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered.
