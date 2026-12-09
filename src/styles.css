@@ -1591,11 +1591,6 @@ li.muted,
   background: var(--ok);
 }
 
-/* A Dependabot pull request is open: steady red. */
-.orb.dependabot {
-  background: var(--error);
-}
-
 /* The status orb beside the version flashes red while the Mac reports warnings. */
 .orb.warning {
   --pulse: var(--error-light);
