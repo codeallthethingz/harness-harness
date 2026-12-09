@@ -5889,6 +5889,7 @@ function QueueColumn({
   call,
   onOpen,
   onDelete,
+  onPr,
 }: {
   name: string;
   items: QueueItem[];
@@ -5901,6 +5902,7 @@ function QueueColumn({
   call: QueueCall;
   onOpen: (id: number, brief?: boolean) => void;
   onDelete: (item: QueueItem) => void;
+  onPr: (number: number, cwd: string) => void;
 }) {
   // The item being dragged and where it would land: before the row `before`, or at the bottom of section `when`.
   const [drag, setDrag] = useState<{ id: number; before: number | null; when: string } | null>(null);
@@ -6053,7 +6055,11 @@ function QueueColumn({
           <a
             className="queue-pr"
             href={item.pr_url ?? undefined}
-            onClick={(e) => (e.preventDefault(), item.pr_url && invoke("open_url", { url: item.pr_url }).catch(() => {}))}
+            onClick={(e) => {
+              e.preventDefault();
+              if (item.pr_folder && !isRemote) onPr(item.pr_number!, item.pr_folder);
+              else if (item.pr_url) invoke("open_url", { url: item.pr_url }).catch(() => {});
+            }}
           >
             Pull request #{item.pr_number}
           </a>
@@ -7940,6 +7946,7 @@ export default function App() {
               closeQueue();
             }}
             onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
+            onPr={(pr, cwd) => (setView({ session: "project", pr, cwd }), closeQueue())}
           />
         </>
       )}
