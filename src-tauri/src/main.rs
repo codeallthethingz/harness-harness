@@ -1346,8 +1346,8 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
 
 /// Every project's queue items and conversations; the page takes its workers from them and marks the unseen ones blue.
 #[tauri::command]
-fn list_all_queue(db: State<Db>) -> Result<Vec<db::QueueItem>, String> {
-    with_db(&db, db::all_queue_items)
+async fn list_all_queue(app: AppHandle) -> Result<Vec<db::QueueItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || queue::list_all(&app)).await.map_err(|e| e.to_string())?
 }
 
 /// Starts a conversation in the project, outside the queue, whose first message is `text` with `images` (paths
