@@ -5813,6 +5813,7 @@ function QueueColumn({
   phone,
   open,
   ahead,
+  paused,
   call,
   onOpen,
   onDelete,
@@ -5824,6 +5825,7 @@ function QueueColumn({
   phone: boolean;
   open: number | null;
   ahead: [string, number] | null;
+  paused: boolean;
   call: QueueCall;
   onOpen: (id: number, brief?: boolean) => void;
   onDelete: (item: QueueItem) => void;
@@ -6041,8 +6043,12 @@ function QueueColumn({
     >
       <div className="queue-head">
         <h2>Queue</h2>
+        <button className="queue-brief" aria-pressed={paused} onClick={() => call("set_queue_paused", { on: !paused })}>
+          {paused ? "Resume" : "Pause"}
+        </button>
       </div>
-      {ahead && (
+      {paused && <p className="muted queue-ahead">Paused: no new item starts. Items already working carry on.</p>}
+      {!paused && ahead && (
         <p className="muted queue-ahead">
           Waiting for {ahead[0]}: {plural(ahead[1], "item", "items")} ahead
         </p>
@@ -6892,6 +6898,7 @@ export default function App() {
   const [workers, setWorkers] = useState<QueueItem[]>([]);
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
   const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
+  const [queuePaused, setQueuePaused] = useState(false);
   const [newItemOpen, setNewItemOpen] = useState<"item" | "talk" | null>(null);
   const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
@@ -6911,10 +6918,11 @@ export default function App() {
             poll<QueueItem[]>("list_queue", { project: selectedId }),
             poll<[string, number] | null>("queue_ahead", { project: selectedId }),
             poll<QueueItem[]>("list_workers"),
+            poll<boolean>("queue_paused"),
           ]),
         )
         .then(
-          ([q, a, w]) => !stopped && (setQueue(q), setQueueAhead(a), setWorkers(w), setQueueListError(null)),
+          ([q, a, w, p]) => !stopped && (setQueue(q), setQueueAhead(a), setWorkers(w), setQueuePaused(p), setQueueListError(null)),
           (e) => !stopped && e !== UNREACHABLE && setQueueListError(`The queue could not be loaded: ${String(e)}`),
         )
         .then(() => void (!stopped && (timer = setTimeout(load, 2000))));
@@ -7851,6 +7859,7 @@ export default function App() {
             phone={phoneLayout.matches}
             open={briefId}
             ahead={queueAhead}
+            paused={queuePaused}
             call={queueCall}
             onOpen={(id, brief = false) => {
               setBriefId(id);
