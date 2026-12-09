@@ -114,38 +114,45 @@ Report `done` with no number, listing what each step did.\n"
     )
 }
 
+/// How a worker on an open pull request's branch gets a working tree of its own: detached, because git checks a branch out
+/// in only one tree and another tree (the user's, running the app) may have it.
+fn detached(branch: &str) -> String {
+    format!(
+        "The branch `{branch}` is on GitHub already: instead of creating it, `git fetch origin {branch}`, then \
+`git worktree add --detach <working tree> origin/{branch}`. Work only in that working tree, never in another one that has the branch \
+checked out. Once the push succeeds, remove it with `git worktree remove <working tree>`."
+    )
+}
+
 /// What the item's worker does to fix the failed checks `failing` on pull request `number`.
 fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String {
     format!(
-        "## Files\n\n## Approach\nThe checks of pull request #{number} ({title}) failed: {failing}. The branch `{branch}` is on GitHub already: \
-instead of creating it, `git fetch origin {branch}` and `git worktree add <working tree> {branch}`. If `git worktree list` shows the branch \
-in another working tree, work there instead.\n\n\
-Read the failed runs with `gh pr checks {number}`, then `gh run view <run id> --log-failed`, find the cause, fix it on the branch, run the \
-check locally, and push. If the pull request did not cause the failure (a flaky run, an outage, or a failure also on the default branch), \
+        "## Files\n\n## Approach\nThe checks of pull request #{number} ({title}) failed: {failing}. {}\n\n\
+Read the failed runs with `gh pr checks {number}`, then `gh run view <run id> --log-failed`, find the cause, fix it, run the \
+check locally, commit, and push with `git push origin HEAD:{branch}`. If the pull request did not cause the failure (a flaky run, an outage, or a failure also on the default branch), \
 change no code: re-run it once with `gh run rerun <run id> --failed` and say so in the report. Never weaken or skip a check. Open no new \
-pull request; report `done` with #{number}.\n"
+pull request; report `done` with #{number}.\n",
+        detached(branch)
     )
 }
 
 /// What the item's worker does to resolve the conflicts of pull request `number` with its base branch `base`.
 fn conflict_brief(number: i64, title: &str, branch: &str, base: &str) -> String {
     format!(
-        "## Files\n\n## Approach\nPull request #{number} ({title}) conflicts with its base branch `{base}`. The branch `{branch}` is on GitHub \
-already: instead of creating it, `git fetch origin {branch}` and `git worktree add <working tree> {branch}`. If `git worktree list` shows the \
-branch in another working tree, work there instead.\n\n\
-`git fetch origin`, then `git merge origin/{base}` into the branch. Resolve each conflict keeping the behaviour of both sides, run the \
-project's checks, commit the merge and push. Merge only: never rebase, never force push. Open no new pull request; report `done` with \
-#{number}.\n"
+        "## Files\n\n## Approach\nPull request #{number} ({title}) conflicts with its base branch `{base}`. {}\n\n\
+`git fetch origin`, then `git merge origin/{base}`. Resolve each conflict keeping the behaviour of both sides, run the \
+project's checks, commit the merge and push with `git push origin HEAD:{branch}`. Merge only: never rebase, never force push. Open no new pull request; report `done` with \
+#{number}.\n",
+        detached(branch)
     )
 }
 
 /// What the item's worker does to make the change `instruction` on pull request `number`.
 fn change_brief(number: i64, title: &str, branch: &str, instruction: &str) -> String {
     format!(
-        "## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\nThe branch `{branch}` is on GitHub already: instead of \
-creating it, `git fetch origin {branch}` and `git worktree add <working tree> {branch}`. If `git worktree list` shows the branch in another \
-working tree, work there instead. To resolve conflicts, merge the default branch into it; never rebase or force push. Run the project's \
-checks and push. Open no new pull request; report `done` with #{number}.\n"
+        "## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\n{} To resolve conflicts, merge the default branch in; never rebase or force push. Run the project's \
+checks, commit, and push with `git push origin HEAD:{branch}`. Open no new pull request; report `done` with #{number}.\n",
+        detached(branch)
     )
 }
 
@@ -191,25 +198,16 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     let db = app.state::<Db>();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
+    // Named for the pull request, not the branch: `worktrees/<repo>/<branch>` may be the user's own tree with the branch checked out.
+    let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(format!("pr-{number}-{kind}")).to_string_lossy().into_owned();
     let (text, md, model, worktree) = match kind {
         "merged" => (format!("Clean up after merged pull request #{number}: {title}"), merged_brief(folder, number, title, branch, note), "sonnet", None),
-        "checks" => {
-            let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
-            // Opus, not sonnet: the cause of a failed check is not known yet.
-            (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree))
-        }
-        "conflict" => {
-            let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
-            // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
-            (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus", Some(worktree))
-        }
-        "change" => {
-            let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(branch).to_string_lossy().into_owned();
-            (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus", Some(worktree))
-        }
+        // Opus, not sonnet: the cause of a failed check is not known yet.
+        "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree)),
+        // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
+        "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus", Some(worktree)),
+        "change" => (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus", Some(worktree)),
         // Fable, not triaged: a wrong yes merges unreviewed code.
         "judge" => (format!("Judge whether pull request #{number} may merge by itself: {title}"), judge_brief(number, title), "fable", None),
         _ => return Err(format!("No item is added for {kind}.")),
