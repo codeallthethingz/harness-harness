@@ -5511,6 +5511,8 @@ type QueueItem = {
   // A judge item's answer to whether its pull request may merge without the user, and why.
   verdict: "yes" | "no" | null;
   verdict_reason: string | null;
+  // The first line of the conversation that added the item without the user (a cleanup chore); null for the rest.
+  added_by: string | null;
   // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
   wait: number | null;
 };
@@ -6012,7 +6014,8 @@ function BriefView({ item, items, error, call, onDelete }: { item: QueueItem; it
         {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
         <button className="close" onClick={onDelete}>Delete</button>
       </div>
-      <h3>What you asked for</h3>
+      <h3>{item.added_by ? "What a conversation added" : "What you asked for"}</h3>
+      {item.added_by && <p className="muted">Added without asking you, by the conversation “{item.added_by}”.</p>}
       {item.text && <p className="brief-text">{item.text}</p>}
       {item.images.length > 0 && (
         <div className="brief-images">

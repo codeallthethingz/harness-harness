@@ -152,6 +152,8 @@ const MIGRATIONS: &[&str] = &[
     // A judge item's answer, `yes` or `no`, to whether its pull request may merge without the user, and why (queue.rs).
     "ALTER TABLE queue_items ADD COLUMN verdict TEXT;
     ALTER TABLE queue_items ADD COLUMN verdict_reason TEXT;",
+    // The conversation that added an item without the user (`harness queue cleanup`, main.rs), by its first line.
+    "ALTER TABLE queue_items ADD COLUMN added_by TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -498,18 +500,20 @@ pub struct QueueItem {
     pub checks_head: Option<String>,
     /// The failed checks a new worker is to fix, when the kept worker's pane had gone.
     pub pr_failure: Option<String>,
-    /// `bug` or `feature`, from the triager; None for items triaged before it said.
+    /// `bug`, `feature` or `chore`, from the triager (always `chore` for an item a conversation added); None for items triaged before it said.
     pub category: Option<String>,
     /// A judge item's `yes` or `no`, and its one-line reason.
     pub verdict: Option<String>,
     pub verdict_reason: Option<String>,
+    /// The first line of the conversation that added the item without the user; None for every other item.
+    pub added_by: Option<String>,
     /// While triaging, the triager's newest step; set by the `list_queue` command only.
     pub step: Option<String>,
     /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
     pub wait: Option<u64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, verdict, verdict_reason";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, run_when, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, verdict, verdict_reason, added_by";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -547,6 +551,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         category: r.get(30)?,
         verdict: r.get(31)?,
         verdict_reason: r.get(32)?,
+        added_by: r.get(33)?,
         step: None,
         wait: None,
     })
@@ -593,11 +598,36 @@ pub fn add_proposed_queue_item(conn: &Connection, project: &str, text: &str) -> 
     .map_err(err)
 }
 
-/// The project of the conversation running in tmux pane `pane`, if one does.
-pub fn talking_project(conn: &Connection, pane: &str) -> Result<Option<String>, String> {
-    conn.query_row("SELECT project_id FROM queue_items WHERE state = 'talking' AND worker_pane = ?1", [pane], |r| r.get(0))
-        .optional()
-        .map_err(err)
+/// The conversation running in tmux pane `pane`, if one does: its project, the model Harness started it on, and its
+/// first line.
+pub fn talking_conversation(conn: &Connection, pane: &str) -> Result<Option<(String, Option<String>, String)>, String> {
+    conn.query_row("SELECT project_id, model, text FROM queue_items WHERE state = 'talking' AND worker_pane = ?1", [pane], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?.lines().next().unwrap_or("").chars().take(120).collect()))
+    })
+    .optional()
+    .map_err(err)
+}
+
+/// Adds a cleanup item a conversation queued without the user, at the bottom of the project's queue: a chore, Triaging
+/// with no triager yet, which the app's queue loop starts (queue.rs `step`). Returns its number.
+pub fn add_cleanup_item(conn: &Connection, project: &str, text: &str, added_by: &str) -> Result<i64, String> {
+    conn.query_row(
+        &format!(
+            "INSERT INTO queue_items (project_id, position, state, text, images, category, added_by, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'triaging', ?2, '[]', 'chore', ?3, {NOW}, {NOW})
+             RETURNING id"
+        ),
+        params![project, text, added_by],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
+/// Items in Triaging with no triager: cleanup items a conversation added while the app could not start one.
+pub fn untriaged(conn: &Connection) -> Result<Vec<i64>, String> {
+    let mut stmt = conn.prepare("SELECT id FROM queue_items WHERE state = 'triaging' AND triager_session_id IS NULL ORDER BY id").map_err(err)?;
+    let ids = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    ids
 }
 
 /// Moves a proposed item to Triaging under `triager_session_id`; refused for an item in any other state.
@@ -626,11 +656,11 @@ pub fn add_conversation(conn: &Connection, project: &str, text: &str, images: &[
 }
 
 /// Records the pane and session a conversation runs in; false when the conversation has ended meanwhile.
-pub fn set_talking(conn: &Connection, id: i64, pane: &str, session_id: &str) -> Result<bool, String> {
+pub fn set_talking(conn: &Connection, id: i64, pane: &str, session_id: &str, model: &str) -> Result<bool, String> {
     let n = conn
         .execute(
-            &format!("UPDATE queue_items SET worker_pane = ?2, worker_session_id = ?3, updated_at = {NOW} WHERE id = ?1 AND state = 'talking'"),
-            params![id, pane, session_id],
+            &format!("UPDATE queue_items SET worker_pane = ?2, worker_session_id = ?3, model = ?4, updated_at = {NOW} WHERE id = ?1 AND state = 'talking'"),
+            params![id, pane, session_id, model],
         )
         .map_err(err)?;
     Ok(n > 0)
@@ -677,7 +707,7 @@ pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &B
     let overlaps = serde_json::to_string(b.overlaps).map_err(|e| e.to_string())?;
     let sql = format!(
         "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
-            run_when = ?8, overlaps = ?9, category = NULLIF(?10, ''), error = NULL, updated_at = {NOW},
+            run_when = ?8, overlaps = ?9, category = CASE WHEN added_by IS NULL THEN NULLIF(?10, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
             note = NULL, worker_report = NULL, attempts = 0
@@ -1017,8 +1047,28 @@ mod tests {
         let conn = open(":memory:").unwrap();
         let p = create_project(&conn, "p").unwrap();
         let talk = add_conversation(&conn, &p.id, "hi", &[], "").unwrap();
-        set_talking(&conn, talk.id, "%7", "sess").unwrap();
-        assert_eq!(talking_project(&conn, "%7").unwrap(), Some(p.id));
-        assert_eq!(talking_project(&conn, "%8").unwrap(), None);
+        set_talking(&conn, talk.id, "%7", "sess", "fable").unwrap();
+        assert_eq!(talking_conversation(&conn, "%7").unwrap(), Some((p.id, Some("fable".into()), "hi".into())));
+        assert_eq!(talking_conversation(&conn, "%8").unwrap(), None);
+    }
+
+    #[test]
+    fn a_cleanup_item_waits_for_a_triager_and_stays_a_chore() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let mine = add_proposed_queue_item(&conn, &p.id, "Mine").unwrap();
+        confirm_proposed(&conn, mine, "s0").unwrap();
+        let id = add_cleanup_item(&conn, &p.id, "Remove dead code", "Talk about the queue").unwrap();
+        let item = queue_item(&conn, id).unwrap();
+        assert_eq!((item.state.as_str(), item.category.as_deref(), item.added_by.as_deref()), ("triaging", Some("chore"), Some("Talk about the queue")));
+        assert_eq!(untriaged(&conn).unwrap(), vec![id]);
+        start_triage(&conn, id, "s1", None).unwrap();
+        assert!(untriaged(&conn).unwrap().is_empty());
+        // The triager cannot make it anything but a chore; the user's items keep the triager's category.
+        let brief = Brief { description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature", when: "now", overlaps: &[] };
+        assert!(finish_triage(&conn, id, "s1", &brief).unwrap());
+        assert!(finish_triage(&conn, mine, "s0", &brief).unwrap());
+        assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));
+        assert_eq!(queue_item(&conn, mine).unwrap().category.as_deref(), Some("feature"));
     }
 }

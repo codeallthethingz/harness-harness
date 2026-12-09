@@ -732,6 +732,12 @@ fn step(app: &AppHandle) -> Result<(), String> {
     // Without tmux's list, every worker would look gone.
     let Some(live) = sessions::live_panes() else { return Ok(()) };
     let db = app.state::<Db>();
+    // Cleanup items a conversation added from outside the app (main.rs `queue_cleanup`) wait here for a triager.
+    for id in with_db(&db, db::untriaged)? {
+        let session = uuid::Uuid::new_v4().to_string();
+        with_db(&db, |c| db::start_triage(c, id, &session, None))?;
+        crate::start_triager(app, id, &session)?;
+    }
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     for item in with_db(&db, db::all_queue_items)? {
         match item.state.as_str() {
@@ -1067,10 +1073,11 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
 }
 
 /// The rules a conversation gets after the Settings rules, the project's and the secrets rules: how to talk, and how
-/// to propose a queue item (`harness queue add`, main.rs `queue_add`).
-fn conversation_rules() -> String {
+/// to propose a queue item (`harness queue add`, main.rs `queue_add`), and on Fable how to add a cleanup item without
+/// the user (`harness queue cleanup`, main.rs `queue_cleanup`).
+fn conversation_rules(fable: bool) -> String {
     let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
-    format!(
+    let rules = format!(
         "You are in a conversation with the user, started from Harness outside the work queue. \
 Talk the question through with them; change files only when they ask you to.
 
@@ -1079,7 +1086,18 @@ Talk the question through with them; change files only when they ask you to.
 file in your scratchpad, then run `{exe} queue add <file>`. It prints the item's number.
 - Then tell the user the item is proposed and waits for them in the project's queue, where they add or discard it.
 - If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
-    )
+    );
+    let cleanup = format!(
+        "
+
+## Adding a cleanup item
+- When you notice small cleanup work (dead code, a stale comment, a misleading name, a small inconsistency), you may \
+add it to the queue without asking: write what to clean up and where to a file in your scratchpad, then run \
+`{exe} queue cleanup <file>`. It goes in as a chore, through triage like any other item. Tell the user you added it.
+- Anything larger than small cleanup, or anything the user should decide, goes through `queue add` instead.
+- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
+    );
+    if fable { rules + &cleanup } else { rules }
 }
 
 /// The persona a conversation runs as.
@@ -1115,7 +1133,7 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
     let token = accounts::token_for(&account)?;
 
     let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), conversation_rules().trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), conversation_rules(tmux::MODELS[m] == "fable").trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The conversation has no rules.")?;
     let mut prompt = item.text.trim().to_string();
     if !item.images.is_empty() {
@@ -1137,7 +1155,7 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
 
     let pane = tmux::start_worker(&format!("queue-talk-{id}-{}", tmux::MODELS[m]), &folder, &account, token.as_deref(), &command)?;
     let old = item.worker_pane;
-    if !with_db(&db, |c| db::set_talking(c, id, &pane, &session_id))? {
+    if !with_db(&db, |c| db::set_talking(c, id, &pane, &session_id, tmux::MODELS[m]))? {
         // The user ended the conversation while it started.
         let _ = tmux::kill_pane(&pane);
         remove_worker_files(app, id);
@@ -1222,6 +1240,7 @@ mod tests {
             pr_failure: None,
             verdict: None,
             verdict_reason: None,
+            added_by: None,
             step: None,
             wait: None,
         }
