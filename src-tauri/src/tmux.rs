@@ -258,6 +258,23 @@ fn choice(lines: &[String]) -> bool {
     })
 }
 
+/// The shell command a Claude Code pane shows running, cut to what fits on its screen line.
+pub fn running_command(pane: &str) -> Option<String> {
+    running(&screen_lines(pane).ok()?)
+}
+
+/// The `⎿  $ <command>` line of the call just above the line Claude Code shows while busy (`✶ Burrowing… (6m 51s · …)`).
+/// A finished call collapses to "Ran 1 shell command", so a `$` line there is running.
+/// shortcut: relies on Claude Code's screen layout; finds nothing if it changes, and the log waits for the transcript.
+fn running(lines: &[String]) -> Option<String> {
+    let busy = lines.iter().rposition(|l| {
+        l.split_once(' ').is_some_and(|(g, rest)| g.chars().count() == 1 && !g.starts_with(char::is_alphanumeric) && rest.contains("… ("))
+    })?;
+    // A long command wraps onto lines below its `⎿` line; stop at the call's own `⏺` line.
+    let command = lines[..busy].iter().rev().take(6).take_while(|l| !l.starts_with('⏺')).find_map(|l| l.strip_prefix('⎿'))?;
+    Some(command.trim_start().strip_prefix("$ ")?.trim().to_string())
+}
+
 /// The non-empty lines of the pane's screen, trimmed.
 pub fn screen_lines(pane: &str) -> Result<Vec<String>, String> {
     check_pane(pane)?;
@@ -580,6 +597,18 @@ pub fn assistant(folder: &str, start: &str, command: &str) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_shell_command_is_read_from_the_screen() {
+        let lines = |s: &str| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
+        // Running: the call's ⎿ line, which may wrap, sits just above Claude Code's busy line.
+        let screen = "⏺ Run the tests\n  ⎿  $ cargo test --all-features -- --nocapture --test-threads 1 \n     sessions::tests…\n\n✶ Burrowing… (6m 51s · ↓ 18.5k tokens)\n───\n❯";
+        assert_eq!(running(&lines(screen)).as_deref(), Some("cargo test --all-features -- --nocapture --test-threads 1"));
+        // Finished calls collapse; a busy line under the agent's own text, or none at all, means no call is running.
+        assert_eq!(running(&lines("  Ran 1 shell command\n\n✶ Burrowing… (6m 51s)\n❯")), None);
+        assert_eq!(running(&lines("⏺ I am done.\n  ⎿  $ ls\n❯")), None);
+        assert_eq!(running(&lines("⏺ A thought… (with a bracket)\n❯")), None);
+    }
 
     #[test]
     fn the_add_directory_dialog_counts_as_a_prompt() {
