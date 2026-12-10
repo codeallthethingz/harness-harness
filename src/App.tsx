@@ -6400,10 +6400,10 @@ function QueueColumn({
   // The item being dragged and where it would land: before the row `before`, or at the bottom of section `to`.
   const [drag, setDrag] = useState<{ id: number; before: number | null; to: string } | null>(null);
   const dragStart = useRef<{ id: number; x: number; y: number } | null>(null);
-  // The grid of tiles, remembered per device; the phone always shows the list.
-  const [gridOn, setGridOn] = useState(() => localStorage.getItem("queueView") === "grid");
+  // The grid of tiles, remembered per device; the phone starts on the grid, other devices on the list.
+  const [gridOn, setGridOn] = useState(() => (localStorage.getItem("queueView") ?? (phone ? "grid" : "list")) === "grid");
   useEffect(() => localStorage.setItem("queueView", gridOn ? "grid" : "list"), [gridOn]);
-  const grid = gridOn && !phone;
+  const grid = gridOn;
   const verdicts = useVerdicts();
   const dragged = useRef(false);
   const listEl = useRef<HTMLElement>(null);
@@ -6682,16 +6682,14 @@ function QueueColumn({
       <div className="queue-head">
         <h2>Queue</h2>
         <span className="queue-badges">
-          {!phone && (
-            <span className="queue-view">
-              <button aria-label="List view" aria-pressed={!grid} onClick={() => setGridOn(false)}>
-                <ListIcon />
-              </button>
-              <button aria-label="Grid view" aria-pressed={grid} onClick={() => setGridOn(true)}>
-                <GridIcon />
-              </button>
-            </span>
-          )}
+          <span className="queue-view">
+            <button aria-label="List view" aria-pressed={!grid} onClick={() => setGridOn(false)}>
+              <ListIcon />
+            </button>
+            <button aria-label="Grid view" aria-pressed={grid} onClick={() => setGridOn(true)}>
+              <GridIcon />
+            </button>
+          </span>
           <button
             className="queue-brief"
             aria-label={paused ? "Resume the queue" : "Pause the queue"}
