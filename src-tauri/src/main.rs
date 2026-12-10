@@ -1215,6 +1215,12 @@ async fn send_to_pane(app: AppHandle, pane: String, text: String) -> Result<(), 
     tauri::async_runtime::spawn_blocking(move || send_message(&app, &pane, &text)).await.map_err(|e| e.to_string())?
 }
 
+/// Presses Escape in a session's own tmux pane, to stop the task it is running.
+#[tauri::command]
+async fn interrupt_pane(pane: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || tmux::interrupt(&pane)).await.map_err(|e| e.to_string())?
+}
+
 /// Every message typed into a session's pane goes through here: the saved images it carries are pasted on their own,
 /// so Claude Code attaches them (attachments::split, tmux::send).
 fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
@@ -1882,6 +1888,7 @@ fn main() {
             add_important_file,
             remove_important_file,
             send_to_pane,
+            interrupt_pane,
             save_attachment,
             read_attachment,
             pane_prompting,
