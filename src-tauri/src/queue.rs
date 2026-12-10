@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -423,14 +423,36 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
     let token = accounts::token_for(&account)?;
     let folder = main_folder(app, &project)?;
     let attachments = data_dir(app)?.join("attachments");
+    let rules = triager_rules(&personas);
+    let schema = triager_schema(&personas);
 
+    let message = message(app, &item);
+    let transcript = sessions::records_dir(&home(app)?.join(".claude"), &folder).join(format!("{triager_session_id}.jsonl"));
+    let schema = schema.to_string();
+    let session = triager_session_id.to_string();
+    let spawn = move |m: usize| spawn_triager(&folder, &session, &schema, &rules, &attachments, token.as_deref(), m);
+    let child = spawn(0)?;
+    let app = app.clone();
+    let triager_session_id = triager_session_id.to_string();
+    // shortcut: a triager runs to its end even if its item is deleted meanwhile; its result is then dropped.
+    std::thread::spawn(move || run_triager(&app, id, &triager_session_id, child, &message, &transcript, spawn));
+    Ok(())
+}
+
+/// The triager's rules: the fixed ones, then each persona it may pick.
+fn triager_rules(personas: &[personas::Persona]) -> String {
     let mut rules = format!("{RULES}\n\nPersonas (name, own model, what it is for):\n");
-    for p in &personas {
+    for p in personas {
         let model = if p.model.is_empty() { "the session's" } else { p.model.as_str() };
         rules.push_str(&format!("- {} ({model}): {}\n", p.name, p.description.replace('\n', " ")));
     }
+    rules
+}
+
+/// The JSON schema of the brief the triager returns.
+fn triager_schema(personas: &[personas::Persona]) -> Value {
     let names: Vec<&str> = personas.iter().map(|p| p.name.as_str()).chain([""]).collect();
-    let schema = json!({
+    json!({
         "type": "object",
         "properties": {
             "description": { "type": "string" },
@@ -444,66 +466,63 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
         },
         "required": ["description", "files", "approach", "persona", "model", "model_reason", "size", "category"],
         "additionalProperties": false,
-    });
+    })
+}
 
-    let message = message(app, &item);
-    let transcript = sessions::records_dir(&home(app)?.join(".claude"), &folder).join(format!("{triager_session_id}.jsonl"));
-    let schema = schema.to_string();
-    let session = triager_session_id.to_string();
-    // Starts the triager on tmux::MODELS[m]; --fallback-model covers a busy model, and the models below it in order.
-    let spawn = move |m: usize| {
-        let mut cmd = Command::new("claude");
-        cmd.current_dir(&folder)
-            .args(["-p", "--session-id", &session, "--model", tmux::MODELS[m]])
-            .args(["--output-format", "json", "--json-schema", &schema])
-            .args(["--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk"])
-            .args(["--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"])
-            .args(["--append-system-prompt", &rules])
-            .arg("--add-dir")
-            .arg(&attachments)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if m + 1 < tmux::MODELS.len() {
-            cmd.args(["--fallback-model", &tmux::MODELS[m + 1..].join(",")]);
+/// Starts the triager on tmux::MODELS[m]; --fallback-model covers a busy model, and the models below it in order.
+fn spawn_triager(folder: &str, session: &str, schema: &str, rules: &str, attachments: &Path, token: Option<&str>, m: usize) -> Result<Child, String> {
+    let mut cmd = Command::new("claude");
+    cmd.current_dir(folder)
+        .args(["-p", "--session-id", session, "--model", tmux::MODELS[m]])
+        .args(["--output-format", "json", "--json-schema", schema])
+        .args(["--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk"])
+        .args(["--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"])
+        .args(["--append-system-prompt", rules])
+        .arg("--add-dir")
+        .arg(attachments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if m + 1 < tmux::MODELS.len() {
+        cmd.args(["--fallback-model", &tmux::MODELS[m + 1..].join(",")]);
+    }
+    if let Some(t) = token {
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+    }
+    cmd.spawn().map_err(|e| format!("Could not start Claude Code: {e}"))
+}
+
+/// Runs a started triager to its end, on the next model down while its model cannot be used, and marks the item
+/// failed if no model gave a brief.
+fn run_triager(app: &AppHandle, id: i64, triager_session_id: &str, mut child: Child, message: &str, transcript: &Path, spawn: impl Fn(usize) -> Result<Child, String>) {
+    let mut m = 0;
+    let result = loop {
+        match triage_once(app, id, triager_session_id, child, message) {
+            Err(e) if m + 1 < tmux::MODELS.len() && model_unavailable(&e) => {}
+            r => break r,
         }
-        if let Some(t) = &token {
-            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
-        }
-        cmd.spawn().map_err(|e| format!("Could not start Claude Code: {e}"))
-    };
-    let mut child = spawn(0)?;
-    let app = app.clone();
-    let triager_session_id = triager_session_id.to_string();
-    // shortcut: a triager runs to its end even if its item is deleted meanwhile; its result is then dropped.
-    std::thread::spawn(move || {
-        let mut m = 0;
-        let result = loop {
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(message.as_bytes());
-            }
-            let out = child.wait_with_output();
-            let result = out.map_err(|e| e.to_string()).and_then(|o| finish(&app, id, &triager_session_id, &o.stdout, &o.stderr));
-            match result {
-                Err(e) if m + 1 < tmux::MODELS.len() && model_unavailable(&e) => {
-                    m += 1;
-                    // The failed run's transcript holds the session id, which Claude Code refuses to reuse while it exists.
-                    let _ = std::fs::remove_file(&transcript);
-                    match spawn(m) {
-                        Ok(c) => child = c,
-                        Err(e) => break Err(e),
-                    }
-                }
-                r => break r,
-            }
+        m += 1;
+        // The failed run's transcript holds the session id, which Claude Code refuses to reuse while it exists.
+        let _ = std::fs::remove_file(transcript);
+        child = match spawn(m) {
+            Ok(c) => c,
+            Err(e) => break Err(e),
         };
-        if let Err(e) = result {
-            let _ = with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, &triager_session_id, &e));
-        }
-        nudge();
-    });
-    Ok(())
+    };
+    if let Err(e) = result {
+        let _ = with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, triager_session_id, &e));
+    }
+    nudge();
+}
+
+/// Gives one triager run its message, waits for it and saves its brief.
+fn triage_once(app: &AppHandle, id: i64, triager_session_id: &str, mut child: Child, message: &str) -> Result<(), String> {
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(message.as_bytes());
+    }
+    let o = child.wait_with_output().map_err(|e| e.to_string())?;
+    finish(app, id, triager_session_id, &o.stdout, &o.stderr)
 }
 
 /// At app start: runs the triager again on each item whose triager failed, once and one at a time, so a
@@ -540,40 +559,58 @@ fn model_unavailable(error: &str) -> bool {
 /// current brief. The rest of the queue is left out, so no brief copies what blocks it; `to_start` works that out.
 fn message(app: &AppHandle, item: &QueueItem) -> String {
     let mut m = format!("The item to triage:\n\n{}\n", item.text.trim());
-    if !item.images.is_empty() {
-        m.push_str("\nImages that come with it; Read each one:\n");
-        item.images.iter().for_each(|i| m.push_str(&format!("- {i}\n")));
+    m.push_str(&image_lines(&item.images));
+    m.push_str(&revision(app, item));
+    m
+}
+
+/// The list of an item's images for a message, or nothing if it has none.
+fn image_lines(images: &[String]) -> String {
+    if images.is_empty() {
+        return String::new();
     }
-    let current = || {
-        format!(
-            "The current brief:\n\nDescription: {}\nPersona: {}\nModel: {} ({})\nSize: {}\nCategory: {}\n\n{}\n",
-            item.description.as_deref().unwrap_or_default(),
-            item.persona.as_deref().filter(|p| !p.is_empty()).unwrap_or("none"),
-            item.model.as_deref().unwrap_or_default(),
-            item.model_reason.as_deref().unwrap_or_default(),
-            item.size.as_deref().unwrap_or_default(),
-            item.category.as_deref().unwrap_or_default(),
-            brief(app, item.id).trim(),
-        )
-    };
+    let mut m = "\nImages that come with it; Read each one:\n".to_string();
+    images.iter().for_each(|i| m.push_str(&format!("- {i}\n")));
+    m
+}
+
+/// For a triager writing a brief again: the worker's report or the user's note, or the follow-up work, with the
+/// current brief. Nothing on a first triage.
+fn revision(app: &AppHandle, item: &QueueItem) -> String {
     if let Some(report) = &item.worker_report {
-        m.push_str(&format!(
+        return format!(
             "\nA worker tried the current brief and stopped without finishing. Its report starts with `brief wrong` (the \
 brief cannot be done as written) or `failed` (it could not finish for another reason). Rewrite the brief using the \
 report:\n\n{}\n\n{}",
             report.trim(),
-            current()
-        ));
-    } else if let Some(note) = &item.note {
-        m.push_str(&format!("\nThe user asked for changes to the brief:\n\n{}\n\n{}", note.trim(), current()));
-    } else if item.kind.is_some() {
-        m.push_str(&format!(
-            "\nThis is follow-up work on a pull request that is already open. Harness wrote a first brief for it; keep its \
-steps on the branch and the pull request, and fill in the rest:\n\n{}",
-            current()
-        ));
+            current_brief(app, item)
+        );
     }
-    m
+    if let Some(note) = &item.note {
+        return format!("\nThe user asked for changes to the brief:\n\n{}\n\n{}", note.trim(), current_brief(app, item));
+    }
+    if item.kind.is_none() {
+        return String::new();
+    }
+    format!(
+        "\nThis is follow-up work on a pull request that is already open. Harness wrote a first brief for it; keep its \
+steps on the branch and the pull request, and fill in the rest:\n\n{}",
+        current_brief(app, item)
+    )
+}
+
+/// The item's current brief, for a triager that writes it again.
+fn current_brief(app: &AppHandle, item: &QueueItem) -> String {
+    format!(
+        "The current brief:\n\nDescription: {}\nPersona: {}\nModel: {} ({})\nSize: {}\nCategory: {}\n\n{}\n",
+        item.description.as_deref().unwrap_or_default(),
+        item.persona.as_deref().filter(|p| !p.is_empty()).unwrap_or("none"),
+        item.model.as_deref().unwrap_or_default(),
+        item.model_reason.as_deref().unwrap_or_default(),
+        item.size.as_deref().unwrap_or_default(),
+        item.category.as_deref().unwrap_or_default(),
+        brief(app, item.id).trim(),
+    )
 }
 
 /// Saves the brief from the triager's output, or returns why there is none.
@@ -812,48 +849,73 @@ fn step(app: &AppHandle) -> Result<(), String> {
     // Without tmux's list, every worker would look gone.
     let Some(live) = sessions::live_panes() else { return Ok(()) };
     let db = app.state::<Db>();
-    // Cleanup items a conversation added from outside the app (main.rs `queue_cleanup`) wait here for a triager.
+    start_untriaged(app)?;
+    let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    for item in with_db(&db, db::all_queue_items)? {
+        check_item(app, &projects, &item, &live)?;
+    }
+    start_ready(app, &projects)
+}
+
+/// Cleanup items a conversation added from outside the app (main.rs `queue_cleanup`) wait here for a triager.
+fn start_untriaged(app: &AppHandle) -> Result<(), String> {
+    let db = app.state::<Db>();
     for id in with_db(&db, db::untriaged)? {
         let session = uuid::Uuid::new_v4().to_string();
         with_db(&db, |c| db::start_triage(c, id, &session, None))?;
         crate::start_triager(app, id, &session)?;
     }
-    let projects = with_db(&db, |c| db::list_projects(c, false))?;
-    for item in with_db(&db, db::all_queue_items)? {
-        match item.state.as_str() {
-            "working" => check_worker(app, &projects, &item, &live)?,
-            // A conversation whose pane closed has ended.
-            "talking" if !item.worker_pane.as_ref().is_some_and(|p| live.contains(p)) && !STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id) => {
-                remove_worker_files(app, item.id);
-                with_db(&db, |c| db::delete_queue_item(c, item.id))?;
-            }
-            "checks" => {
-                if let Err(e) = check_pr(app, &item, &live) {
-                    eprintln!("queue: item {}: {e}", item.id);
-                }
-            }
-            _ => {}
+    Ok(())
+}
+
+/// Follows up a running item: its worker, its ended conversation, or its pull request's checks.
+fn check_item(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &HashSet<String>) -> Result<(), String> {
+    match item.state.as_str() {
+        "working" => check_worker(app, projects, item, live)?,
+        "talking" if talk_ended(item, live) => {
+            remove_worker_files(app, item.id);
+            with_db(&app.state::<Db>(), |c| db::delete_queue_item(c, item.id))?;
         }
+        "checks" => {
+            if let Err(e) = check_pr(app, item, live) {
+                eprintln!("queue: item {}: {e}", item.id);
+            }
+        }
+        _ => {}
     }
+    Ok(())
+}
+
+/// A conversation whose pane closed has ended.
+fn talk_ended(item: &QueueItem, live: &HashSet<String>) -> bool {
+    !item.worker_pane.as_ref().is_some_and(|p| live.contains(p)) && !STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id)
+}
+
+/// Starts a worker on each item `to_start` picks, and fails an item whose worker could not start.
+fn start_ready(app: &AppHandle, projects: &[db::Project]) -> Result<(), String> {
+    let db = app.state::<Db>();
     // Paused projects neither start items nor hold lower ones back; their running workers still count toward the limit.
     let stopped = with_db(&db, paused)?;
     let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).filter(|p| !stopped.contains(p)).collect();
     let items = with_db(&db, db::all_queue_items)?;
     let limit = with_db(&db, agents_at_once)?;
     let now = Instant::now();
-    let waits = {
-        let mut w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
-        w.retain(|_, t| *t > now);
-        w.clone()
-    };
+    let waits = current_waits(now);
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for id in to_start(&ids, &items, limit, night(), &|id| ready(id, &held, &waits, now), &|id| files(app, id)).0 {
-        if let Err(e) = start_worker(app, &projects, id) {
+        if let Err(e) = start_worker(app, projects, id) {
             remove_worker_files(app, id);
             with_db(&db, |c| db::fail_work(c, id, "queued", &format!("The worker could not start: {e}")))?;
         }
     }
     Ok(())
+}
+
+/// The waits still running at `now`; the ended ones are dropped.
+fn current_waits(now: Instant) -> HashMap<i64, Instant> {
+    let mut w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    w.retain(|_, t| *t > now);
+    w.clone()
 }
 
 fn report_path(app: &AppHandle, id: i64) -> Result<PathBuf, String> {
@@ -975,22 +1037,9 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
     let token = accounts::token_for(&account)?;
 
-    // A started item keeps its branch and working tree, so a worker that starts again continues the last one's work.
-    // A merged pull request's clean-up has neither: it works in the main checkout.
+    // A merged pull request's clean-up has no branch or working tree: it works in the main checkout.
     let merged = item.kind.as_deref() == Some("merged");
-    let (branch, worktree) = match (item.branch.clone(), item.worktree.clone()) {
-        _ if merged => (String::new(), String::new()),
-        (Some(b), Some(w)) => (b, w),
-        _ => {
-            let title = item.description.as_deref().unwrap_or(&item.text);
-            let mut branch = format!("q{id}-{}", tmux::slug(title));
-            branch.truncate(branch.char_indices().nth(48).map_or(branch.len(), |(i, _)| i));
-            let branch = branch.trim_end_matches('-').to_string();
-            let repo = std::path::Path::new(&folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let worktree = home(app)?.join("harness-harness/worktrees").join(&repo).join(&branch).to_string_lossy().into_owned();
-            (branch, worktree)
-        }
-    };
+    let (branch, worktree) = branch_and_worktree(app, &item, &folder, merged)?;
     let resumed = !merged && std::path::Path::new(&worktree).join(".git").exists();
     // Made now, empty, so `--add-dir` names a folder that exists; `git worktree add` accepts an empty folder.
     if !merged {
@@ -1000,14 +1049,56 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     std::fs::create_dir_all(report.parent().unwrap_or(&data)).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&report);
 
-    // The rules from Settings, then the project's, then the secrets rules and the worker's own.
-    let global = with_db(&db, crate::read_settings)?.rules;
+    let rules = write_worker_rules(app, project, &item, &data)?;
+    let prompt = worker_prompt(app, &item, &folder, (!merged).then_some((&branch, &worktree)), &report, resumed);
+    let prompts = data.join("queue-prompts");
+    std::fs::create_dir_all(&prompts).map_err(|e| e.to_string())?;
+    let prompt_file = prompts.join(format!("{id}.md"));
+    std::fs::write(&prompt_file, prompt).map_err(|e| e.to_string())?;
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let command = worker_command(app, &item, &session_id, &rules, &prompt_file, (!merged).then_some(worktree.as_str()))?;
+    let pane = tmux::start_worker(&format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command)?;
+    if !with_db(&db, |c| db::start_work(c, id, &pane, &session_id, &branch, &worktree))? {
+        // The item left the queue (deleted, put on hold) while its worker started.
+        let _ = tmux::kill_pane(&pane);
+        remove_worker_files(app, id);
+    }
+    Ok(())
+}
+
+/// The item's branch and working tree: empty on a merged pull request's clean-up, the ones it has if it started before
+/// (so a worker that starts again continues the last one's work), or new ones named after the item.
+fn branch_and_worktree(app: &AppHandle, item: &QueueItem, folder: &str, merged: bool) -> Result<(String, String), String> {
+    if merged {
+        return Ok((String::new(), String::new()));
+    }
+    if let (Some(b), Some(w)) = (item.branch.clone(), item.worktree.clone()) {
+        return Ok((b, w));
+    }
+    let title = item.description.as_deref().unwrap_or(&item.text);
+    let mut branch = format!("q{}-{}", item.id, tmux::slug(title));
+    branch.truncate(branch.char_indices().nth(48).map_or(branch.len(), |(i, _)| i));
+    let branch = branch.trim_end_matches('-').to_string();
+    let repo = std::path::Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let worktree = home(app)?.join("harness-harness/worktrees").join(&repo).join(&branch).to_string_lossy().into_owned();
+    Ok((branch, worktree))
+}
+
+/// Writes the worker's rules file and returns its path: the rules from Settings, then the project's, then the secrets
+/// rules and the worker's own.
+fn write_worker_rules(app: &AppHandle, project: &db::Project, item: &QueueItem, data: &Path) -> Result<PathBuf, String> {
+    let global = with_db(&app.state::<Db>(), crate::read_settings)?.rules;
     let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES, worker_cleanup_rules(item.model.as_deref()).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
-    let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
-    let mut prompt = if merged {
-        format!("Main checkout: {folder}\nThis item has no branch: work in the main checkout.\nReport file: {}\n", report.display())
-    } else {
-        format!("Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display())
+    tmux::write_rules(data, &format!("worker-rules-{}.md", item.id), &format!("{rules}\n"))?.ok_or_else(|| "The worker has no rules.".to_string())
+}
+
+/// The worker's first message: where it works (`branch` and working tree, or none on a merged pull request's
+/// clean-up), its report file, a resumed or failed run, the brief and the item.
+fn worker_prompt(app: &AppHandle, item: &QueueItem, folder: &str, branch: Option<(&String, &String)>, report: &Path, resumed: bool) -> String {
+    let mut prompt = match branch {
+        None => format!("Main checkout: {folder}\nThis item has no branch: work in the main checkout.\nReport file: {}\n", report.display()),
+        Some((branch, worktree)) => format!("Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display()),
     };
     if resumed {
         prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
@@ -1019,35 +1110,24 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         "\nThe brief:\n\nDescription: {}\nSize: {}\n\n{}\n\nThe item as the user wrote it:\n\n{}\n",
         item.description.as_deref().unwrap_or_default(),
         item.size.as_deref().unwrap_or_default(),
-        brief(app, id).trim(),
+        brief(app, item.id).trim(),
         item.text.trim()
     ));
-    if !item.images.is_empty() {
-        prompt.push_str("\nImages that come with it; Read each one:\n");
-        item.images.iter().for_each(|i| prompt.push_str(&format!("- {i}\n")));
-    }
-    let prompts = data.join("queue-prompts");
-    std::fs::create_dir_all(&prompts).map_err(|e| e.to_string())?;
-    let prompt_file = prompts.join(format!("{id}.md"));
-    std::fs::write(&prompt_file, prompt).map_err(|e| e.to_string())?;
+    prompt.push_str(&image_lines(&item.images));
+    prompt
+}
 
-    let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
-    let session_id = uuid::Uuid::new_v4().to_string();
+/// The worker's shell command: `claude` with its rules, persona and model, its first message from `prompt_file`, and
+/// its working tree, if it has one.
+fn worker_command(app: &AppHandle, item: &QueueItem, session_id: &str, rules: &Path, prompt_file: &Path, worktree: Option<&str>) -> Result<String, String> {
     let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
-    let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), model)?;
+    let mut command = claude_command(app, session_id, rules, item.persona.as_deref(), model)?;
     // The prompt file is removed once read; `--add-dir` takes every word after it, so it comes last.
-    command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
-    if !merged {
-        command += &format!(" --add-dir {}", tmux::shell_quote(&worktree));
+    command += &format!(" \"$(cat {f} && rm {f})\"", f = tmux::shell_quote(&prompt_file.to_string_lossy()));
+    if let Some(w) = worktree {
+        command += &format!(" --add-dir {}", tmux::shell_quote(w));
     }
-
-    let pane = tmux::start_worker(&format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command)?;
-    if !with_db(&db, |c| db::start_work(c, id, &pane, &session_id, &branch, &worktree))? {
-        // The item left the queue (deleted, put on hold) while its worker started.
-        let _ = tmux::kill_pane(&pane);
-        remove_worker_files(app, id);
-    }
-    Ok(())
+    Ok(command)
 }
 
 /// The rule a worker on Fable gets after its own: how to add items to the queue when its item asks for that
@@ -1078,13 +1158,7 @@ pub fn move_off_limits(app: &AppHandle) -> Result<(), String> {
     let limited = |a: &str| crate::usage::limited_until(&usage, a, now).is_some();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     for item in with_db(&db, db::all_queue_items)? {
-        let (Some(pane), Some(session_id)) = (item.worker_pane.as_deref(), item.worker_session_id.as_deref()) else { continue };
-        let on_auto = projects.iter().any(|p| p.id == item.project_id && p.automatic);
-        // A conversation's first seconds belong to `watch_start`.
-        let starting = STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id);
-        if !on_auto || starting || !matches!(item.state.as_str(), "working" | "checks" | "talking") {
-            continue;
-        }
+        let Some((pane, session_id)) = movable(&item, &projects) else { continue };
         let Some(session) = tmux::pane_session(pane) else { continue };
         let current = tmux::account(&session).unwrap_or_else(|| accounts::MAIN.into());
         if !limited(&current) {
@@ -1095,21 +1169,38 @@ pub fn move_off_limits(app: &AppHandle) -> Result<(), String> {
             continue;
         }
         let token = accounts::token_for(&next)?;
-        let rules = data_dir(app)?.join(format!("worker-rules-{}.md", item.id));
-        let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
-        let mut command = claude_command(app, session_id, &rules, item.persona.as_deref(), model)?.replacen("--session-id", "--resume", 1);
-        // Only a worker cut off mid-work is told to go on; one waiting for its checks or for the user waits on.
-        if item.state == "working" && !report_path(app, item.id)?.exists() {
-            command += &format!(" {}", tmux::shell_quote(CONTINUE));
-        }
-        if let Some(w) = item.worktree.as_deref().filter(|w| !w.is_empty()) {
-            command += &format!(" --add-dir {}", tmux::shell_quote(w));
-        }
+        let command = resume_command(app, &item, session_id)?;
         if let Err(e) = tmux::restart(&session, pane, &next, token.as_deref(), &command) {
             eprintln!("queue: item {}: could not move it to {next}: {e}", item.id);
         }
     }
     Ok(())
+}
+
+/// The pane and session of a running worker or conversation `move_off_limits` may move: one of a project on Automatic,
+/// past its first seconds.
+fn movable<'a>(item: &'a QueueItem, projects: &[db::Project]) -> Option<(&'a str, &'a str)> {
+    let (Some(pane), Some(session_id)) = (item.worker_pane.as_deref(), item.worker_session_id.as_deref()) else { return None };
+    let on_auto = projects.iter().any(|p| p.id == item.project_id && p.automatic);
+    // A conversation's first seconds belong to `watch_start`.
+    let starting = STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id);
+    let running = matches!(item.state.as_str(), "working" | "checks" | "talking");
+    (on_auto && !starting && running).then_some((pane, session_id))
+}
+
+/// The command that restarts a moved worker or conversation's Claude on the same session.
+fn resume_command(app: &AppHandle, item: &QueueItem, session_id: &str) -> Result<String, String> {
+    let rules = data_dir(app)?.join(format!("worker-rules-{}.md", item.id));
+    let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
+    let mut command = claude_command(app, session_id, &rules, item.persona.as_deref(), model)?.replacen("--session-id", "--resume", 1);
+    // Only a worker cut off mid-work is told to go on; one waiting for its checks or for the user waits on.
+    if item.state == "working" && !report_path(app, item.id)?.exists() {
+        command += &format!(" {}", tmux::shell_quote(CONTINUE));
+    }
+    if let Some(w) = item.worktree.as_deref().filter(|w| !w.is_empty()) {
+        command += &format!(" --add-dir {}", tmux::shell_quote(w));
+    }
+    Ok(command)
 }
 
 /// The `claude` command a worker or a conversation starts with, before its first message: its session, the agents
@@ -1247,24 +1338,31 @@ const TALK_START: Duration = Duration::from_secs(30);
 /// shortcut: reads the screen for the triager's phrases for 30 s only, so a reply that quotes one of them moves the
 /// conversation too, and a model that runs out later stays; read the transcript's API errors if either happens.
 fn watch_start(app: &AppHandle, id: i64, pane: &str, m: usize) {
-    let until = Instant::now() + TALK_START;
-    let failed = loop {
-        std::thread::sleep(Duration::from_secs(3));
-        match tmux::screen_lines(pane) {
-            Err(_) => break true,
-            Ok(lines) if model_unavailable(&lines.join("\n")) => break true,
-            Ok(_) if Instant::now() >= until => break false,
-            Ok(_) => {}
-        }
-    };
-    if failed && m + 1 < tmux::MODELS.len() {
-        if let Err(e) = talk(app, id, m + 1) {
-            eprintln!("queue: conversation {id}: {e}");
-        } else {
-            return;
-        }
+    if start_failed(pane) && m + 1 < tmux::MODELS.len() && talk_again(app, id, m + 1) {
+        return;
     }
     STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+}
+
+/// Whether a conversation's pane closed or showed that its model cannot be used within its first `TALK_START`.
+fn start_failed(pane: &str) -> bool {
+    let until = Instant::now() + TALK_START;
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        match tmux::screen_lines(pane) {
+            Err(_) => return true,
+            Ok(lines) if model_unavailable(&lines.join("\n")) => return true,
+            Ok(_) if Instant::now() >= until => return false,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Starts conversation `id` again on tmux::MODELS[m]; whether it started.
+fn talk_again(app: &AppHandle, id: i64, m: usize) -> bool {
+    let Err(e) = talk(app, id, m) else { return true };
+    eprintln!("queue: conversation {id}: {e}");
+    false
 }
 
 /// The judge's instructions. The criteria are a first set, for the owner to tune.
@@ -1316,37 +1414,53 @@ fn judge_step(app: &AppHandle) -> Result<(), String> {
     let mut seen = HashSet::new();
     for project in &projects {
         for folder in project.folders.iter().map(|f| f.path.as_str()) {
-            // Not a GitHub repository, or GitHub did not answer: its verdicts stay until it does.
-            let Ok(prs) = crate::git::pull_requests(Path::new(folder)) else { continue };
-            let prs = prs.as_array().map_or(&[][..], |v| v);
-            let open = |n: i64, head: &str| prs.iter().any(|p| p["number"] == n && p["headRefOid"] == head);
-            for v in verdicts.iter().filter(|v| v.folder == folder && !open(v.number, &v.head)) {
-                with_db(&db, |c| db::delete_verdict(c, folder, v.number))?;
-            }
-            for pr in prs {
-                let (Some(number), Some(head)) = (pr["number"].as_i64(), pr["headRefOid"].as_str()) else { continue };
-                let key = (folder.to_string(), number, head.to_string());
-                seen.insert(key.clone());
-                let first = *FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(Instant::now);
-                // Only the user's own, ready pull requests: someone else's is theirs to merge.
-                if pr["mine"] != true || pr["isDraft"] == true || !heads.insert(head.to_string()) {
-                    continue;
-                }
-                let title = pr["title"].as_str().unwrap_or_default();
-                match verdicts.iter().find(|v| v.folder == folder && v.number == number && v.head == head) {
-                    Some(v) if v.yes && v.age >= MERGE_AFTER => merge_judged(app, folder, number, head)?,
-                    Some(_) => {}
-                    None if first.elapsed() >= JUDGE_AFTER => {
-                        let (yes, reason) = judge(app, project, folder, number).unwrap_or_else(|e| (false, format!("The judge failed: {e}")));
-                        with_db(&db, |c| db::save_verdict(c, folder, number, head, yes, &reason))?;
-                        eprintln!("judge: #{number} {title} in {folder}: {}: {reason}", if yes { "yes" } else { "no" });
-                    }
-                    None => {}
-                }
-            }
+            judge_folder(app, project, folder, &verdicts, &mut heads, &mut seen)?;
         }
     }
     FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| seen.contains(k));
+    Ok(())
+}
+
+/// One folder of `judge_step`: drops the verdicts on pull requests closed or pushed since, then judges or merges each
+/// open one.
+fn judge_folder(app: &AppHandle, project: &db::Project, folder: &str, verdicts: &[db::Verdict], heads: &mut HashSet<String>, seen: &mut HashSet<(String, i64, String)>) -> Result<(), String> {
+    // Not a GitHub repository, or GitHub did not answer: its verdicts stay until it does.
+    let Ok(prs) = crate::git::pull_requests(Path::new(folder)) else { return Ok(()) };
+    let prs = prs.as_array().map_or(&[][..], |v| v);
+    let open = |n: i64, head: &str| prs.iter().any(|p| p["number"] == n && p["headRefOid"] == head);
+    for v in verdicts.iter().filter(|v| v.folder == folder && !open(v.number, &v.head)) {
+        with_db(&app.state::<Db>(), |c| db::delete_verdict(c, folder, v.number))?;
+    }
+    for pr in prs {
+        judge_pr(app, project, folder, pr, verdicts, heads, seen)?;
+    }
+    Ok(())
+}
+
+/// One pull request of `judge_folder`: notes when its head was first seen, then, if it is the user's and ready, merges
+/// it after a yes, or judges it once its head has been open `JUDGE_AFTER`.
+fn judge_pr(app: &AppHandle, project: &db::Project, folder: &str, pr: &Value, verdicts: &[db::Verdict], heads: &mut HashSet<String>, seen: &mut HashSet<(String, i64, String)>) -> Result<(), String> {
+    let (Some(number), Some(head)) = (pr["number"].as_i64(), pr["headRefOid"].as_str()) else { return Ok(()) };
+    let key = (folder.to_string(), number, head.to_string());
+    seen.insert(key.clone());
+    let first = *FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(Instant::now);
+    // Only the user's own, ready pull requests: someone else's is theirs to merge.
+    if pr["mine"] != true || pr["isDraft"] == true || !heads.insert(head.to_string()) {
+        return Ok(());
+    }
+    let title = pr["title"].as_str().unwrap_or_default();
+    match verdicts.iter().find(|v| v.folder == folder && v.number == number && v.head == head) {
+        Some(v) if v.yes && v.age >= MERGE_AFTER => merge_judged(app, folder, number, head),
+        None if first.elapsed() >= JUDGE_AFTER => judge_and_save(app, project, folder, number, head, title),
+        _ => Ok(()),
+    }
+}
+
+/// Judges pull request `number` at `head` and saves the verdict; a judge that fails is a no.
+fn judge_and_save(app: &AppHandle, project: &db::Project, folder: &str, number: i64, head: &str, title: &str) -> Result<(), String> {
+    let (yes, reason) = judge(app, project, folder, number).unwrap_or_else(|e| (false, format!("The judge failed: {e}")));
+    with_db(&app.state::<Db>(), |c| db::save_verdict(c, folder, number, head, yes, &reason))?;
+    eprintln!("judge: #{number} {title} in {folder}: {}: {reason}", if yes { "yes" } else { "no" });
     Ok(())
 }
 
