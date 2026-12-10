@@ -418,8 +418,13 @@ span.name {
   color: var(--muted);
 }
 
-/* A queue worker's earlier steps before its newest: a green box with the tool's name, which shrinks to its first letter. */
-.line .intent .step {
+/* A queue worker's earlier steps before its newest, at the end of its log: a green box with the tool's name, which shrinks
+   to its first letter. */
+.log-steps {
+  white-space: nowrap;
+}
+
+.log-steps .step {
   display: inline-block;
   vertical-align: bottom;
   white-space: nowrap;
@@ -430,7 +435,7 @@ span.name {
   line-height: 13px;
 }
 
-.line .intent .step .rest {
+.log-steps .step .rest {
   display: inline-block;
   vertical-align: bottom;
   max-width: 8em;
@@ -438,7 +443,7 @@ span.name {
   transition: max-width 0.4s ease;
 }
 
-.line .intent .step.short .rest {
+.log-steps .step.short .rest {
   max-width: 0;
 }
 
