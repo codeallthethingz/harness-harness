@@ -1284,8 +1284,19 @@ function LogView({
     }
   }
 
+  // Escape in the log or its message box stops the agent's task, as in its terminal. Dialogs, menus and the
+  // full-window image keep their own Escape; an idle Claude Code would take Escape as editing its input.
+  function interrupt(e: KeyboardEvent<HTMLDivElement>) {
+    const pane = agent.pane;
+    if (e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing || !pane || !working) return;
+    if ((e.target as Element).closest("dialog, [role=menu]")) return;
+    e.preventDefault();
+    setSendError(null);
+    invoke("interrupt_pane", { pane }).catch((err) => setSendError(`Not stopped: ${String(err)}`));
+  }
+
   return (
-    <div className="pane">
+    <div className="pane" onKeyDown={interrupt}>
       <div className="log-bar">
         {agent.persona && <span className="persona">Persona: {agent.persona}</span>}
         {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}

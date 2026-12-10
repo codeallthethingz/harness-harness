@@ -71,6 +71,13 @@ pub fn send(pane: &str, images: &[String], text: &str) -> Result<(), String> {
     tmux_ok(&["send-keys", "-t", pane, "Enter"])
 }
 
+/// Presses Escape in the tmux pane `pane`, which stops the task Claude Code is running there.
+/// Changes no other tmux state.
+pub fn interrupt(pane: &str) -> Result<(), String> {
+    check_pane(pane)?;
+    tmux_ok(&["send-keys", "-t", pane, "Escape"])
+}
+
 /// One question's answer from the page: the chosen options' numbers (from 1), or for a single-choice question the
 /// number of its "Type something." line with `text`.
 #[derive(serde::Deserialize)]
