@@ -1836,8 +1836,11 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
               onClick={() =>
                 invoke("open_pull_request", { cwd, number }).then(() => setOpenError(null), (e) => setOpenError(String(e)))
               }
+              aria-label="Open on GitHub"
+              title="Open on GitHub"
             >
-              Open on GitHub
+              <GitHubIcon />
+              <ExternalIcon />
             </button>
             <button ref={requestButton} className="open" onClick={() => setAsking(true)}>
               Request changes
@@ -2131,6 +2134,18 @@ const ArtifactIcon = () => (
   </Icon>
 );
 
+// The GitHub mark is a filled shape drawn on a 16px grid, so it overrides the line style and scales down.
+const GitHubIcon = () => (
+  <Icon>
+    <path
+      transform="scale(.75)"
+      fill="currentColor"
+      stroke="none"
+      d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"
+    />
+  </Icon>
+);
+
 const ExternalIcon = () => (
   <Icon>
     <path d="M5 2H2v8h8V7M7 2h3v3M10 2 5.5 6.5" />
@@ -2142,6 +2157,18 @@ const ImageIcon = () => (
     <rect x="1.5" y="2" width="9" height="8" rx="1" />
     <circle cx="4.2" cy="4.7" r="0.9" />
     <path d="m1.5 9 3-3 2 2 1.5-1.5 2.5 2.5" />
+  </Icon>
+);
+
+const PlusIcon = () => (
+  <Icon>
+    <path d="M6 2v8M2 6h8" />
+  </Icon>
+);
+
+const TalkIcon = () => (
+  <Icon>
+    <path d="M1.5 2.5h9v5.5H6l-2.5 2v-2h-2z" />
   </Icon>
 );
 
@@ -5928,8 +5955,8 @@ function AskControls({ name, onTalk, onNewItem, production, onToggleProduction }
   );
 }
 
-// The phone layout's New item and Conversation entries and Production switch: a "⋯" button at the right of the top bar. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
-function AskMenu({ onTalk, onNewItem, production, onToggleProduction }: AskProps) {
+// The phone layout's Production switch: a "⋯" button at the right of the top bar. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
+function AskMenu({ production, onToggleProduction }: Pick<AskProps, "production" | "onToggleProduction">) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -5949,7 +5976,7 @@ function AskMenu({ onTalk, onNewItem, production, onToggleProduction }: AskProps
       <button
         ref={trigger}
         className="ask-menu-button"
-        aria-label="New item or conversation"
+        aria-label="More"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(true)}
@@ -5960,26 +5987,7 @@ function AskMenu({ onTalk, onNewItem, production, onToggleProduction }: AskProps
         createPortal(
           <>
             <div className="menu-backdrop" onClick={close} />
-            <div ref={menu} role="menu" aria-label="New item or conversation" className="menu" onKeyDown={(e) => e.key === "Escape" && close()}>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false);
-                  onNewItem();
-                }}
-              >
-                New item…
-              </button>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false);
-                  onTalk();
-                }}
-              >
-                New conversation…
-              </button>
-              <hr />
+            <div ref={menu} role="menu" aria-label="More" className="menu" onKeyDown={(e) => e.key === "Escape" && close()}>
               {/* Stays open on a flip, so the new state shows. */}
               <button role="menuitemcheckbox" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-menu" onClick={onToggleProduction}>
                 <QualityLabel production={production} />
@@ -8606,10 +8614,8 @@ export default function App() {
             ☰
           </button>
           <h1 className="main-title">
-            <span className="main-project">{selected?.name ?? "Harness"}</span>
             {view && viewRow && (
               <span className="muted">
-                ·{" "}
                 {view.label ??
                   view.agent ??
                   (view.pr !== undefined ? `Pull request #${view.pr}` : viewSession?.name ?? "Session")}
@@ -8617,12 +8623,15 @@ export default function App() {
             )}
           </h1>
           {context && !setupLocked && (
-            <AskMenu
-              onTalk={openTalk}
-              production={context.production}
-              onToggleProduction={() => toggleQuality(context)}
-              onNewItem={openNewItem}
-            />
+            <>
+              <button className="bar-new" aria-label="New item" title="New item" onClick={openNewItem}>
+                <PlusIcon />
+              </button>
+              <button className="bar-talk" aria-label="New conversation" title="New conversation" onClick={openTalk}>
+                <TalkIcon />
+              </button>
+              <AskMenu production={context.production} onToggleProduction={() => toggleQuality(context)} />
+            </>
           )}
           {context && !setupLocked && (
             <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
