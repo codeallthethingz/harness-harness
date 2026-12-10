@@ -238,31 +238,7 @@ pub fn refresh(app: &AppHandle) -> Result<Status, String> {
         Err(e) => (None, Some(e)),
     };
     if server.ip != ip {
-        if let Some(task) = server.task.take() {
-            task.abort();
-        }
-        stop_https(&mut server);
-        remote.cut_off();
-        server.ip = None;
-        server.error = None;
-        server.https_error = None;
-        if let Some(ip) = ip {
-            let host = format!("{ip}:{PORT}");
-            match listen((ip, PORT)) {
-                Ok(listener) => {
-                    server.task = Some(tauri::async_runtime::spawn(serve(app.clone(), host.clone(), format!("http://{host}"), listener)));
-                    server.ip = Some(ip);
-                    // shortcut: tried only when the server starts; a fix made in Tailscale needs phone access
-                    // switched off and on, as the message says. Retry on each refresh if that proves a nuisance.
-                    match start_https(app) {
-                        Ok(https) => server.https = Some(https),
-                        Err(e) => server.https_error = Some(e),
-                    }
-                }
-                // `ip` stays None, so the next refresh tries again.
-                Err(e) => server.error = Some(format!("Could not listen on {host}: {e}")),
-            }
-        }
+        restart(app, &remote, &mut server, ip);
     }
     if ip.is_none() {
         server.error = ip_error;
@@ -275,6 +251,42 @@ pub fn refresh(app: &AppHandle) -> Result<Status, String> {
         token: if on { token } else { String::new() },
         error: server.error.clone(),
     })
+}
+
+/// Stops the server, and starts it again on `ip` when there is one.
+fn restart(app: &AppHandle, remote: &Remote, server: &mut Running, ip: Option<Ipv4Addr>) {
+    if let Some(task) = server.task.take() {
+        task.abort();
+    }
+    stop_https(server);
+    remote.cut_off();
+    server.ip = None;
+    server.error = None;
+    server.https_error = None;
+    if let Some(ip) = ip {
+        start(app, server, ip);
+    }
+}
+
+/// Listens on `ip`, then sets up the HTTPS address.
+fn start(app: &AppHandle, server: &mut Running, ip: Ipv4Addr) {
+    let host = format!("{ip}:{PORT}");
+    let listener = match listen((ip, PORT)) {
+        Ok(listener) => listener,
+        // `ip` stays None, so the next refresh tries again.
+        Err(e) => {
+            server.error = Some(format!("Could not listen on {host}: {e}"));
+            return;
+        }
+    };
+    server.task = Some(tauri::async_runtime::spawn(serve(app.clone(), host.clone(), format!("http://{host}"), listener)));
+    server.ip = Some(ip);
+    // shortcut: tried only when the server starts; a fix made in Tailscale needs phone access
+    // switched off and on, as the message says. Retry on each refresh if that proves a nuisance.
+    match start_https(app) {
+        Ok(https) => server.https = Some(https),
+        Err(e) => server.https_error = Some(e),
+    }
 }
 
 /// Takes the HTTPS address down as the app quits. After a crash it stays in Tailscale, pointing at nothing (a phone
@@ -490,15 +502,8 @@ fn sent_token(headers: &HeaderMap) -> Option<&str> {
 /// as Host, and a page on another site sends its own Origin, so both are refused. Then only a request carrying the
 /// token gets through, apart from `/pair`, which checks the token itself, the pairing page at `/`, and `PUBLIC`.
 async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
-    // A block, so no borrow of `req` is held across `next.run`, which would make the future not Send.
-    {
-        let header = |name| req.headers().get(name).map(|v| v.to_str().ok());
-        if header(HOST) != Some(Some(s.host.as_str())) {
-            return reply(StatusCode::FORBIDDEN, "Open the address shown under Pair phone in Harness on the Mac.");
-        }
-        if header(ORIGIN).is_some_and(|o| o != Some(s.origin.as_str())) {
-            return reply(StatusCode::FORBIDDEN, "Requests from other sites are refused.");
-        }
+    if let Some(refused) = refused_origin(&s, req.headers()) {
+        return refused;
     }
     let (on, token) = match with_db(&s.app.state::<Db>(), read) {
         Ok(v) => v,
@@ -510,7 +515,7 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
     }
     let sent = sent_token(req.headers()).map(|t| same(t.as_bytes(), token.as_bytes()) && !token.is_empty());
     let path = req.uri().path().to_string();
-    if sent == Some(true) || path == "/pair" || (req.method() == Method::GET && PUBLIC.contains(&path.as_str())) {
+    if allowed(sent, req.method(), &path) {
         // The page itself and /sw.js still load, so the phone can say so instead of "Can't connect".
         if sent == Some(true) && (path.starts_with("/call/") || path == "/terminal") && !setup_done(&s.app).await {
             return reply(StatusCode::LOCKED, SETTING_UP);
@@ -522,6 +527,24 @@ async fn guard(State(s): State<Server>, req: Request, next: Next) -> Response {
         return ([(CONTENT_TYPE, "text/html; charset=utf-8")], PAIR_PAGE.replace("{note}", note)).into_response();
     }
     reply(StatusCode::UNAUTHORIZED, "This phone is not paired, or its pairing token was replaced. Reload the page.")
+}
+
+/// The refusal for a request whose Host is not this server or whose Origin is another site. A plain function, so no
+/// borrow of the request is held across `next.run` in `guard`, which would make its future not Send.
+fn refused_origin(s: &Server, headers: &HeaderMap) -> Option<Response> {
+    let header = |name| headers.get(name).map(|v| v.to_str().ok());
+    if header(HOST) != Some(Some(s.host.as_str())) {
+        return Some(reply(StatusCode::FORBIDDEN, "Open the address shown under Pair phone in Harness on the Mac."));
+    }
+    if header(ORIGIN).is_some_and(|o| o != Some(s.origin.as_str())) {
+        return Some(reply(StatusCode::FORBIDDEN, "Requests from other sites are refused."));
+    }
+    None
+}
+
+/// Whether `guard` lets a request through to its route: it carries the token, or it is `/pair` or a `PUBLIC` file.
+fn allowed(sent: Option<bool>, method: &Method, path: &str) -> bool {
+    sent == Some(true) || path == "/pair" || (method == Method::GET && PUBLIC.contains(&path))
 }
 
 /// Checks the token typed on the pairing page and keeps it in a cookie, which the browser then sends with every
@@ -541,19 +564,27 @@ async fn pair(State(s): State<Server>, headers: HeaderMap, body: String) -> Resp
         Ok((_, t)) => t,
         Err(e) => return reply(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
-    let typed = match body.trim() {
-        "" => sent_token(&headers).unwrap_or_default(),
-        t => t,
-    };
+    let typed = typed_token(&body, &headers);
     if token.is_empty() || !same(typed.as_bytes(), token.as_bytes()) {
         return reply(StatusCode::UNAUTHORIZED, "The Mac refused this token.");
     }
     if !setup_done(&s.app).await {
         return reply(StatusCode::LOCKED, SETTING_UP);
     }
-    let secure = if s.origin.starts_with("https:") { "; Secure" } else { "" };
-    let cookie = format!("{COOKIE_NAME}={typed}; Path=/; HttpOnly; SameSite=Lax; Max-Age=34560000{secure}");
-    (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response()
+    (StatusCode::NO_CONTENT, [(SET_COOKIE, pairing_cookie(typed, &s.origin))]).into_response()
+}
+
+/// The token in the body, or from the cookie when the body is empty.
+fn typed_token<'a>(body: &'a str, headers: &'a HeaderMap) -> &'a str {
+    match body.trim() {
+        "" => sent_token(headers).unwrap_or_default(),
+        t => t,
+    }
+}
+
+fn pairing_cookie(typed: &str, origin: &str) -> String {
+    let secure = if origin.starts_with("https:") { "; Secure" } else { "" };
+    format!("{COOKIE_NAME}={typed}; Path=/; HttpOnly; SameSite=Lax; Max-Age=34560000{secure}")
 }
 
 async fn call(State(s): State<Server>, Path(cmd): Path<String>, body: Bytes) -> Response {
@@ -649,43 +680,54 @@ async fn run_terminal(app: AppHandle, open: Open, mut socket: WebSocket) {
     // An id of its own, so a phone can never reach a terminal the window opened.
     let id = format!("remote-{}", uuid::Uuid::new_v4());
     let terms = app.state::<Terminals>();
-    let (tx, mut output) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, output) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let opened = terms.open(&id, &open.session, open.rows, open.cols, move |bytes| drop(tx.send(bytes)));
     let first = match &opened {
         Ok(()) => serde_json::json!({}),
         Err(e) => serde_json::json!({ "error": e }),
     };
-    let mut epoch = app.state::<Remote>().epoch.subscribe();
+    let epoch = app.state::<Remote>().epoch.subscribe();
     if socket.send(Message::Text(first.to_string().into())).await.is_ok() && opened.is_ok() {
-        loop {
-            tokio::select! {
-                bytes = output.recv() => match bytes {
-                    Some(b) => if socket.send(Message::Binary(b.into())).await.is_err() { break },
-                    None => break,
-                },
-                msg = socket.recv() => match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        let Ok(input) = serde_json::from_str::<Input>(&text) else { break };
-                        if let Some(data) = input.data {
-                            let _ = terms.write(&id, data.as_bytes());
-                        }
-                        if let (Some(rows), Some(cols)) = (input.rows, input.cols) {
-                            let _ = terms.resize(&id, rows, cols);
-                        }
-                        if input.ping == Some(true)
-                            && socket.send(Message::Text(r#"{"pong":true}"#.into())).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                    Some(Ok(_)) => {}
-                },
-                _ = epoch.changed() => break,
-            }
-        }
+        pump(&terms, &id, &mut socket, output, epoch).await;
     }
     let _ = terms.close(&id);
+}
+
+/// Sends the terminal's output to the socket and the socket's input to the terminal, until either ends or the
+/// epoch changes.
+async fn pump(
+    terms: &Terminals,
+    id: &str,
+    socket: &mut WebSocket,
+    mut output: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    mut epoch: watch::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            bytes = output.recv() => match bytes {
+                Some(b) => if socket.send(Message::Binary(b.into())).await.is_err() { break },
+                None => break,
+            },
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Text(text))) => if !handle_input(terms, id, socket, &text).await { break },
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+            _ = epoch.changed() => break,
+        }
+    }
+}
+
+/// Acts on one input message from the phone; false when the socket should close.
+async fn handle_input(terms: &Terminals, id: &str, socket: &mut WebSocket, text: &str) -> bool {
+    let Ok(input) = serde_json::from_str::<Input>(text) else { return false };
+    if let Some(data) = input.data {
+        let _ = terms.write(id, data.as_bytes());
+    }
+    if let (Some(rows), Some(cols)) = (input.rows, input.cols) {
+        let _ = terms.resize(id, rows, cols);
+    }
+    input.ping != Some(true) || socket.send(Message::Text(r#"{"pong":true}"#.into())).await.is_ok()
 }
 
 /// The built UI, embedded in the app at build time, as the window loads it.
