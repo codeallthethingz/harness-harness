@@ -771,6 +771,23 @@ pub fn set_queue_state(conn: &Connection, id: i64, state: &str) -> Result<(), St
         .map_err(err)
 }
 
+/// Moves a queued or held item to the bottom of `project`'s queue, on hold; refused once a worker has taken it.
+pub fn move_queue_item_to_project(conn: &Connection, id: i64, project: &str) -> Result<(), String> {
+    let n = conn
+        .execute(
+            &format!(
+                "UPDATE queue_items SET project_id = ?2, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?2),
+                    state = 'hold', error = NULL, updated_at = {NOW} WHERE id = ?1 AND state IN ('queued', 'hold')"
+            ),
+            params![id, project],
+        )
+        .map_err(err)?;
+    if n == 0 {
+        return Err("This item can no longer be moved.".into());
+    }
+    Ok(())
+}
+
 /// Starts a triager run on the item: Triaging under `triager_session_id`, with the change asked for (None for a first brief,
 /// or to keep the note of a run being retried).
 pub fn start_triage(conn: &Connection, id: i64, triager_session_id: &str, note: Option<&str>) -> Result<(), String> {
@@ -1160,6 +1177,25 @@ mod tests {
         assert_eq!(got, [(7, "bbb", false, "Schema.", true), (8, "ccc", false, "Its checks failed.", true)]);
         delete_verdict(&conn, "/r", 7).unwrap();
         assert_eq!(verdicts(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_moved_item_goes_on_hold_at_the_bottom_and_a_working_one_stays() {
+        let conn = open(":memory:").unwrap();
+        let a = create_project(&conn, "a").unwrap();
+        let b = create_project(&conn, "b").unwrap();
+        let id = add_proposed_queue_item(&conn, &a.id, "Move me").unwrap();
+        add_proposed_queue_item(&conn, &b.id, "One").unwrap();
+        add_proposed_queue_item(&conn, &b.id, "Two").unwrap();
+        conn.execute("UPDATE queue_items SET state = 'queued' WHERE id = ?1", [id]).unwrap();
+        move_queue_item_to_project(&conn, id, &b.id).unwrap();
+        let item = queue_item(&conn, id).unwrap();
+        assert_eq!((item.project_id.as_str(), item.state.as_str()), (b.id.as_str(), "hold"));
+        let max: i64 = conn.query_row("SELECT MAX(position) FROM queue_items WHERE project_id = ?1", [&b.id], |r| r.get(0)).unwrap();
+        assert_eq!(conn.query_row("SELECT position FROM queue_items WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap(), max);
+        conn.execute("UPDATE queue_items SET state = 'working' WHERE id = ?1", [id]).unwrap();
+        assert_eq!(move_queue_item_to_project(&conn, id, &a.id), Err("This item can no longer be moved.".into()));
+        assert_eq!(queue_item(&conn, id).unwrap().project_id, b.id);
     }
 
     #[test]
