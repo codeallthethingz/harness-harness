@@ -460,28 +460,8 @@ const NEAR_LIMIT: f64 = 90.0;
 /// The status orb's list; empty when all is well.
 #[tauri::command]
 fn health(app: AppHandle) -> Result<Vec<Warning>, String> {
-    let mut out = Vec::new();
-    let warn = |title: String, description: String, resets_at| Warning { title, description, resets_at };
-    if let Some(free) = free_space(&home(&app)?).filter(|&f| f < LOW_DISK) {
-        out.push(warn(
-            "The Mac's disk is nearly full".into(),
-            format!(
-                "{:.1} GB free on the Mac's disk. When it gets close to full, macOS quits apps to make room, the VPN app \
-                 the phone connects through among them. Empty the Trash and delete large files you no longer need.",
-                free as f64 / 1e9
-            ),
-            None,
-        ));
-    }
-    if remote::phone_cut_off(&app) {
-        out.push(warn(
-            "The phone cannot connect".into(),
-            "Phone access is switched on, but Harness is not listening for the phone. Open Pair phone to see why; \
-             most often Tailscale is not running on the Mac."
-                .into(),
-            None,
-        ));
-    }
+    let mut out: Vec<Warning> = disk_warning(&home(&app)?).into_iter().collect();
+    out.extend(phone_warning(&app));
     // The accounts in use: those of the running tmux sessions, the main login for a session started without one.
     let mut in_use: Vec<String> = tmux::sessions().iter().map(|s| tmux::account(s).unwrap_or_else(|| accounts::MAIN.into())).collect();
     in_use.sort();
@@ -489,30 +469,65 @@ fn health(app: AppHandle) -> Result<Vec<Warning>, String> {
     let usage = usage_dir(&app)?;
     let now = usage::now();
     for account in in_use {
-        let name = if account == accounts::MAIN { "Main login" } else { account.as_str() };
-        if let Some(until) = usage::limited_until(&usage, &account, now) {
-            out.push(warn(
-                format!("{name} has reached its Claude usage limit"),
-                format!(
-                    "Sessions on {name} get no answers from Claude until the limit resets. Queue workers and \
-                     conversations of projects set to Automatic move to another account with usage left within a \
-                     minute; for other sessions, choose another account in the project's settings."
-                ),
-                Some(until),
-            ));
-            continue;
-        }
-        for (used, resets, window) in usage::windows(&usage, &account) {
-            if used >= NEAR_LIMIT && resets > now {
-                out.push(warn(
-                    format!("{name} has used {used:.0}% of its {window} Claude limit"),
-                    format!("At 100%, sessions on {name} get no answers from Claude until the limit resets."),
-                    Some(resets),
-                ));
-            }
-        }
+        out.extend(account_warnings(&usage, &account, now));
     }
     Ok(out)
+}
+
+fn warn(title: String, description: String, resets_at: Option<u64>) -> Warning {
+    Warning { title, description, resets_at }
+}
+
+fn disk_warning(home: &Path) -> Option<Warning> {
+    let free = free_space(home).filter(|&f| f < LOW_DISK)?;
+    Some(warn(
+        "The Mac's disk is nearly full".into(),
+        format!(
+            "{:.1} GB free on the Mac's disk. When it gets close to full, macOS quits apps to make room, the VPN app \
+             the phone connects through among them. Empty the Trash and delete large files you no longer need.",
+            free as f64 / 1e9
+        ),
+        None,
+    ))
+}
+
+fn phone_warning(app: &AppHandle) -> Option<Warning> {
+    remote::phone_cut_off(app).then(|| {
+        warn(
+            "The phone cannot connect".into(),
+            "Phone access is switched on, but Harness is not listening for the phone. Open Pair phone to see why; \
+             most often Tailscale is not running on the Mac."
+                .into(),
+            None,
+        )
+    })
+}
+
+/// An account at its limit gets that warning alone; otherwise one per window at or above NEAR_LIMIT.
+fn account_warnings(usage: &Path, account: &str, now: u64) -> Vec<Warning> {
+    let name = if account == accounts::MAIN { "Main login" } else { account };
+    if let Some(until) = usage::limited_until(usage, account, now) {
+        return vec![warn(
+            format!("{name} has reached its Claude usage limit"),
+            format!(
+                "Sessions on {name} get no answers from Claude until the limit resets. Queue workers and \
+                 conversations of projects set to Automatic move to another account with usage left within a \
+                 minute; for other sessions, choose another account in the project's settings."
+            ),
+            Some(until),
+        )];
+    }
+    usage::windows(usage, account)
+        .into_iter()
+        .filter(|&(used, resets, _)| used >= NEAR_LIMIT && resets > now)
+        .map(|(used, resets, window)| {
+            warn(
+                format!("{name} has used {used:.0}% of its {window} Claude limit"),
+                format!("At 100%, sessions on {name} get no answers from Claude until the limit resets."),
+                Some(resets),
+            )
+        })
+        .collect()
 }
 
 /// One Claude account's limits for the sidebar footer: (percent used, reset time) for the five-hour window, then the
@@ -1682,36 +1697,112 @@ fn launch(args: &[String]) -> Launch {
     }
 }
 
-fn main() {
-    // Claude Code runs this binary as a session's status line and hook (see usage.rs): no window then.
-    let args: Vec<String> = std::env::args().collect();
-    if let [_, what, dir] = args.as_slice() {
-        if what == "statusline" || what == "limit-hit" {
-            std::process::exit(usage::run(what, Path::new(dir)));
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    ignore_unhandled_keys();
+    let dir = app.path().app_data_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let conn = db::open(dir.join("harness.db"))?;
+    db::forget_orchestrator_rules(&conn)?;
+    start_best_effort(&conn, app.handle());
+    app.manage::<Db>(Mutex::new(conn));
+    let handle = app.handle().clone();
+    std::thread::spawn(move || queue::retry_failed(&handle));
+    // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
+    // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.
+    let folders = all_folders(&app.state::<Db>());
+    std::thread::spawn(move || git::sweep(&folders).iter().for_each(|l| eprintln!("{l}")));
+    app.manage(Terminals::default());
+    app.manage(sessions::ArtifactScans::default());
+    app.manage(usage::TokenScans::default());
+    app.manage(remote::Remote::default());
+    remote::watch(app.handle().clone());
+    let handle = app.handle().clone();
+    std::thread::spawn(move || attachments::clean(&handle));
+    // Without it the app still runs; `start_assistant` says the tools did not start.
+    if let Ok(tools) = tools::start(app.handle()) {
+        app.manage(tools);
+    }
+    app.manage(update::Updates::default());
+    update::start(app.handle().clone());
+    queue::watch(app.handle().clone());
+    queue::judge_prs(app.handle().clone());
+    watch_usage(app.handle().clone());
+    notify::watch(app.handle().clone());
+    secrets::start(app.handle().clone());
+    Ok(())
+}
+
+/// Start-up work whose failure must not stop the app from starting.
+fn start_best_effort(conn: &Connection, app: &AppHandle) {
+    // Best effort: a folder that cannot be made must not stop the app from starting.
+    if let (Ok(home), Ok(projects)) = (home(app), db::list_projects(conn, true)) {
+        for p in projects {
+            let _ = workspace::ensure(&home, &p.id);
         }
     }
-    // An agent asking for a secret (see secrets.rs): no window then.
-    if args.get(1).is_some_and(|a| a == "secret") {
-        std::process::exit(secrets::run(&args[2..]));
+    let _ = setup::install_skill();
+    // Best effort: without it a session given a new working tree stops on Claude Code's folder trust dialog.
+    if let Err(e) = home(app).and_then(|h| tmux::trust_worktrees(&h)) {
+        eprintln!("Could not mark the working trees folder as trusted: {e}");
     }
-    // A conversation proposing a queue item (queue.rs `conversation_rules`): no window then.
+    // Best effort, like the skill: workers then start with the personas last written.
+    if let (Ok(dir), Ok(s)) = (data_dir(app), personas::sync(conn)) {
+        let _ = std::fs::write(dir.join(AGENTS_FILE), personas::agents_json(&s.personas));
+    }
+    // A triager does not outlive the app (see queue.rs).
+    let _ = db::fail_all_triage(conn);
+}
+
+/// Detach every tmux client; the tmux sessions themselves keep running. Also on Restart to update and Restart.
+fn on_exit(app: &AppHandle) {
+    update::hold();
+    app.state::<Terminals>().close_all();
+    remote::stop(app);
+}
+
+/// Runs a command that needs no window and returns its exit code; None to open the window.
+fn run_command(args: &[String]) -> Option<i32> {
+    // Claude Code runs this binary as a session's status line and hook (see usage.rs).
+    if let [_, what, dir] = args {
+        if what == "statusline" || what == "limit-hit" {
+            return Some(usage::run(what, Path::new(dir)));
+        }
+    }
+    // An agent asking for a secret (see secrets.rs).
+    if args.get(1).is_some_and(|a| a == "secret") {
+        return Some(secrets::run(&args[2..]));
+    }
+    // A conversation proposing a queue item (queue.rs `conversation_rules`).
     if args.get(1).is_some_and(|a| a == "queue") && args.get(2).is_some_and(|a| a == "add" || a == "cleanup") {
-        match if args[2] == "add" { queue_add(&args[3..]) } else { queue_cleanup(&args[3..]) } {
-            Ok(id) => println!("{id}"),
+        return Some(match if args[2] == "add" { queue_add(&args[3..]) } else { queue_cleanup(&args[3..]) } {
+            Ok(id) => {
+                println!("{id}");
+                0
+            }
             Err(e) => {
                 eprintln!("{e}");
-                std::process::exit(1);
+                1
             }
-        }
-        return;
+        });
     }
     match launch(&args[1..]) {
-        Launch::Open => {}
-        Launch::Help => return print!("{USAGE}"),
+        Launch::Open => None,
+        Launch::Help => {
+            print!("{USAGE}");
+            Some(0)
+        }
         Launch::Unknown => {
             eprint!("{USAGE}");
-            std::process::exit(2);
+            Some(2)
         }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = run_command(&args) {
+        std::process::exit(code);
     }
     // First, while this is the only thread: it sets PATH, which other threads may be reading.
     shell_path::fix();
@@ -1719,57 +1810,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .setup(|app| {
-            #[cfg(target_os = "macos")]
-            ignore_unhandled_keys();
-            let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
-            let conn = db::open(dir.join("harness.db"))?;
-            db::forget_orchestrator_rules(&conn)?;
-            // Best effort: a folder that cannot be made must not stop the app from starting.
-            if let (Ok(home), Ok(projects)) = (home(app.handle()), db::list_projects(&conn, true)) {
-                for p in projects {
-                    let _ = workspace::ensure(&home, &p.id);
-                }
-            }
-            let _ = setup::install_skill();
-            // Best effort: without it a session given a new working tree stops on Claude Code's folder trust dialog.
-            if let Err(e) = home(app.handle()).and_then(|h| tmux::trust_worktrees(&h)) {
-                eprintln!("Could not mark the working trees folder as trusted: {e}");
-            }
-            // Best effort, like the skill: workers then start with the personas last written.
-            if let (Ok(dir), Ok(s)) = (data_dir(app.handle()), personas::sync(&conn)) {
-                let _ = std::fs::write(dir.join(AGENTS_FILE), personas::agents_json(&s.personas));
-            }
-            // A triager does not outlive the app (see queue.rs).
-            let _ = db::fail_all_triage(&conn);
-            app.manage::<Db>(Mutex::new(conn));
-            let handle = app.handle().clone();
-            std::thread::spawn(move || queue::retry_failed(&handle));
-            // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
-            // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.
-            let folders = all_folders(&app.state::<Db>());
-            std::thread::spawn(move || git::sweep(&folders).iter().for_each(|l| eprintln!("{l}")));
-            app.manage(Terminals::default());
-            app.manage(sessions::ArtifactScans::default());
-            app.manage(usage::TokenScans::default());
-            app.manage(remote::Remote::default());
-            remote::watch(app.handle().clone());
-            let handle = app.handle().clone();
-            std::thread::spawn(move || attachments::clean(&handle));
-            // Without it the app still runs; `start_assistant` says the tools did not start.
-            if let Ok(tools) = tools::start(app.handle()) {
-                app.manage(tools);
-            }
-            app.manage(update::Updates::default());
-            update::start(app.handle().clone());
-            queue::watch(app.handle().clone());
-            queue::judge_prs(app.handle().clone());
-            watch_usage(app.handle().clone());
-            notify::watch(app.handle().clone());
-            secrets::start(app.handle().clone());
-            Ok(())
-        })
+        .setup(setup)
         .invoke_handler(tauri::generate_handler![
             list_projects,
             create_project,
@@ -1904,11 +1945,8 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while running Harness")
         .run(|app, event| {
-            // Detach every tmux client; the tmux sessions themselves keep running. Also on Restart to update and Restart.
             if let RunEvent::Exit = event {
-                update::hold();
-                app.state::<Terminals>().close_all();
-                remote::stop(app);
+                on_exit(app);
             }
         });
 }
