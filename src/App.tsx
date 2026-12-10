@@ -164,6 +164,16 @@ function addressLinks(term: Terminal, open: (url: string) => void): ILinkProvide
 }
 
 // An xterm in `el` that refits whenever `el` changes size, including when it is unhidden.
+// The address agents write a queue item's number as (queue.rs QUEUE_LINK); http(s), since xterm drops other schemes.
+const QUEUE_LINK = "https://harness.invalid/queue/";
+const QUEUE_LINK_EVENT = "harness-queue-link";
+// A link clicked outside App: a queue item link goes to App, which opens the item's brief; anything else opens in the
+// browser.
+function openLink(url: string) {
+  if (url.startsWith(QUEUE_LINK)) dispatchEvent(new CustomEvent(QUEUE_LINK_EVENT, { detail: url }));
+  else invoke("open_url", { url }).catch(() => {});
+}
+
 // `onLink` gets the http(s) address of a link clicked in it: a printed one or an OSC 8 hyperlink.
 function mountTerminal(el: HTMLElement, onLink: (url: string) => void) {
   // xterm drops OSC 8 links that are not http(s) before calling `linkHandler`, since allowNonHttpProtocols is off.
@@ -507,7 +517,7 @@ function Setup({ check }: { check: SetupCheck }) {
         key={key}
         setup={gh ? "gh" : missing}
         shown
-        onLink={(url) => void invoke("open_url", { url }).catch(() => {})}
+        onLink={openLink}
         onExit={() => setEnded(key)}
       />
     </div>
@@ -600,7 +610,7 @@ const MD_COMPONENTS: Components = {
   img: ({ alt }) => <>{alt}</>,
   a: ({ href, children }) =>
     /^https?:\/\//.test(href ?? "") ? (
-      <a href={href} onClick={(e) => (e.preventDefault(), invoke("open_url", { url: href }))}>{children}</a>
+      <a href={href} onClick={(e) => (e.preventDefault(), openLink(href!))}>{children}</a>
     ) : (
       <>{children}</>
     ),
@@ -7445,8 +7455,6 @@ function focusMessageBox() {
 // from the background does not lose it.
 // Input from outside the page: App only compares it with what it has loaded.
 const TARGET_KEY = "notification-target";
-// The address agents write a queue item's number as (queue.rs QUEUE_LINK); http(s), since xterm drops other schemes.
-const QUEUE_LINK = "https://harness.invalid/queue/";
 const TARGET_EVENT = "harness-notification-target";
 function keepTarget(open: string) {
   try {
@@ -8263,16 +8271,29 @@ export default function App() {
   // A link clicked in the shown terminal: a GitHub pull request opens in the pull request view when a folder of the
   // terminal's row, or else of its project, is a checkout of that repository; a queue item link opens the item's brief
   // in its project, nothing when the item is gone; anything else opens in the browser.
-  async function openTerminalLink(url: string) {
-    if (url.startsWith(QUEUE_LINK)) {
-      const item = allQueue.find((i) => String(i.id) === url.slice(QUEUE_LINK.length).replace(/[/?#].*/, ""));
-      if (!item) return;
-      setShowBrief(true);
-      if (item.project_id === selectedId) return setBriefId(item.id);
+  function openQueueLink(url: string) {
+    if (!url.startsWith(QUEUE_LINK)) return false;
+    const item = allQueue.find((i) => String(i.id) === url.slice(QUEUE_LINK.length).replace(/[/?#].*/, ""));
+    if (!item) return true;
+    setShowBrief(true);
+    if (item.project_id === selectedId) setBriefId(item.id);
+    else {
       briefNext.current = item.id;
       setSelectedId(item.project_id);
-      return setView(null);
+      setView(null);
     }
+    return true;
+  }
+  // Queue item links clicked outside App (markdown, the setup terminal), through openLink.
+  const queueLink = useRef(openQueueLink);
+  queueLink.current = openQueueLink;
+  useEffect(() => {
+    const clicked = (e: Event) => queueLink.current((e as CustomEvent<string>).detail);
+    addEventListener(QUEUE_LINK_EVENT, clicked);
+    return () => removeEventListener(QUEUE_LINK_EVENT, clicked);
+  }, []);
+  async function openTerminalLink(url: string) {
+    if (openQueueLink(url)) return;
     const pr = url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)(?:[/?#]|$)/);
     if (pr && selected && viewRow) {
       const paths = [...viewRow.cwds, ...selected.folders.map((f) => f.path)];
