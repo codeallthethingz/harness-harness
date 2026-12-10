@@ -6529,6 +6529,7 @@ function QueueColumn({
   open,
   ahead,
   paused,
+  limit,
   call,
   added,
   onOpen,
@@ -6548,6 +6549,8 @@ function QueueColumn({
   open: number | null;
   ahead: [string, number] | null;
   paused: boolean;
+  // How many items may be worked on at a time, and the "Agents at once" setting that bounds it.
+  limit: [number, number] | null;
   call: QueueCall;
   // Bumped once per item the user adds: the list scrolls to the bottom when the new item arrives.
   added: number;
@@ -6867,7 +6870,18 @@ function QueueColumn({
         </p>
       )}
       <section className={drag?.to === "working" ? "queue-section drop" : "queue-section"} data-to="working">
-        <h3>Working</h3>
+        <div className="queue-section-head">
+          <h3>Working</h3>
+          {limit && (
+            <select aria-label="Items worked on at a time" title="Items worked on at a time" value={limit[0]} onChange={(e) => call("set_queue_working_limit", { n: Number(e.target.value) })}>
+              {Array.from({ length: limit[1] + 1 }, (_, n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
         {working.length ? <ol className="list">{working.map((i, n) => row(i, working, n))}</ol> : <p className="muted queue-empty">Nothing is being worked on.</p>}
       </section>
       <section className={drag?.to === "next" && drag.before === null ? "queue-section drop" : "queue-section"} data-to="next">
@@ -7767,6 +7781,7 @@ export default function App() {
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
   const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
   const [queuePaused, setQueuePaused] = useState(false);
+  const [queueLimit, setQueueLimit] = useState<[number, number] | null>(null);
   const [newItemOpen, setNewItemOpen] = useState<"item" | "talk" | null>(null);
   const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
@@ -7791,10 +7806,11 @@ export default function App() {
             poll<[string, number] | null>("queue_ahead", { project: contextId }),
             poll<QueueItem[]>("list_all_queue"),
             poll<boolean>("queue_paused", { project: contextId }),
+            poll<[number, number]>("queue_working_limit"),
           ]),
         )
         .then(
-          ([q, a, w, p]) => !stopped && (setQueue(q), setQueueAhead(a), setAllQueue(w), setQueuePaused(p), setQueueListError(null)),
+          ([q, a, w, p, l]) => !stopped && (setQueue(q), setQueueAhead(a), setAllQueue(w), setQueuePaused(p), setQueueLimit(l), setQueueListError(null)),
           (e) => !stopped && e !== UNREACHABLE && setQueueListError(`The queue could not be loaded: ${String(e)}`),
         )
         .then(() => void (!stopped && (timer = setTimeout(load, 2000))));
@@ -8956,6 +8972,7 @@ export default function App() {
             open={briefId}
             ahead={queueAhead}
             paused={queuePaused}
+            limit={queueLimit}
             call={queueCall}
             added={queueAdded}
             onOpen={(id, brief = false) => {
