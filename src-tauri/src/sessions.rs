@@ -53,7 +53,7 @@ pub struct Session {
 }
 
 /// An unanswered AskUserQuestion: its record's `timestamp` and its questions, for the page to show and answer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Asked {
     pub time: String,
     pub questions: Vec<Ask>,
@@ -63,7 +63,7 @@ pub struct Asked {
 }
 
 /// One question of an AskUserQuestion call, as Claude Code's tool input holds it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ask {
     pub question: String,
@@ -75,7 +75,7 @@ pub struct Ask {
     pub multi_select: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Choice {
     pub label: String,
     #[serde(default)]
@@ -322,10 +322,10 @@ fn intent_of(lines: &[Value], max: usize) -> Option<String> {
     })
 }
 
-/// Whether the session `id` in `dir` is mid-turn, and whether its last turn asks the user something; false for both
-/// with no transcript.
-pub fn turn(dir: &Path, id: &str) -> (bool, bool) {
-    read_transcript(dir, id).map_or((false, false), |(_, working, asking, ..)| (working, asking))
+/// Whether the session `id` in `dir` is mid-turn, whether its last turn asks the user something, and its unanswered
+/// AskUserQuestion; false, false and None with no transcript.
+pub fn turn(dir: &Path, id: &str) -> (bool, bool, Option<Asked>) {
+    read_transcript(dir, id).map_or((false, false, None), |(_, working, asking, _, asked, ..)| (working, asking, asked))
 }
 
 /// Where Claude Code keeps the transcripts of conversations run in `folder`: a folder named by its path with each
@@ -1188,6 +1188,32 @@ mod tests {
         assert_eq!((q.len(), q[0].header.as_str(), q[0].multi_select, q[1].multi_select), (2, "Colour", false, true));
         assert_eq!((q[0].options[1].label.as_str(), q[0].options[1].description.as_str()), ("Blue", "cool"));
         assert_eq!((q[1].options[0].label.as_str(), q[1].options[0].description.as_str()), ("Apple", ""));
+    }
+
+    #[test]
+    fn a_queue_worker_turn_gives_its_unanswered_question() {
+        let dir = std::env::temp_dir().join(format!("harness-worker-asked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The records a queue researcher's transcript holds while its tabbed question shows in its terminal.
+        let question = |q: &str, h: &str| serde_json::json!({"question": q, "header": h, "multiSelect": false, "options": [
+            {"label": "Files on a volume (Recommended)", "description": "The phases stay as they are."},
+            {"label": "Straight into Postgres", "description": "Each phase is rewritten to read and write tables."}]});
+        let records = [
+            serde_json::json!({"type": "assistant", "isSidechain": false, "timestamp": "2026-12-10T02:31:23.463Z",
+                "message": {"model": "claude-opus-5-5", "stop_reason": null, "content": [{"type": "thinking", "thinking": ""}]}}),
+            serde_json::json!({"type": "assistant", "isSidechain": false, "timestamp": "2026-12-10T02:31:31.154Z",
+                "message": {"model": "claude-opus-5-5", "stop_reason": null, "content": [{"type": "tool_use", "id": "toolu_1", "name": "AskUserQuestion",
+                    "input": {"questions": [question("Where should results go?", "Record"), question("What starts a run?", "Trigger"), question("Who keeps the inputs?", "Hand inputs")]}}]}}),
+            serde_json::json!({"type": "tools-used", "tools": ["Bash", "AskUserQuestion"]}),
+        ];
+        let text: String = records.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(dir.join("s.jsonl"), text).unwrap();
+        let (_, asking, asked) = turn(&dir, "s");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(asking);
+        let asked = asked.unwrap();
+        assert_eq!(asked.questions.iter().map(|q| q.header.as_str()).collect::<Vec<_>>(), ["Record", "Trigger", "Hand inputs"]);
+        assert!(!asked.screen);
     }
 
     #[test]
