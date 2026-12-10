@@ -238,20 +238,20 @@ async function call<T>(cmd: string, args: Record<string, unknown> | Uint8Array<A
   waiting.add(sent);
   if (cmd === "restart_to_update" || cmd === "restart_app") updating = true;
   try {
-    res = await post(cmd, args, signal);
+    res = await postCommand(cmd, args, signal);
   } catch (e) {
     waiting.delete(sent);
     sendFailed(cmd, e, sent, signal);
     throw UNREACHABLE;
   }
-  checkStatus(cmd, res, sent);
+  noteCommandStatus(cmd, res, sent);
   const text = await res.text().finally(() => waiting.delete(sent));
   const value = text ? JSON.parse(text) : null;
   if (!res.ok) throw value;
   noteUpdate(cmd, value);
   return value as T;
 }
-function post(cmd: string, args: Record<string, unknown> | Uint8Array<ArrayBuffer>, signal: AbortSignal) {
+function postCommand(cmd: string, args: Record<string, unknown> | Uint8Array<ArrayBuffer>, signal: AbortSignal) {
   const raw = args instanceof Uint8Array;
   const headers = { "Content-Type": raw ? "application/octet-stream" : "application/json" };
   return fetch(`/call/${cmd}`, { method: "POST", headers, body: raw ? args : JSON.stringify(args), signal });
@@ -261,7 +261,7 @@ function sendFailed(cmd: string, e: unknown, sent: { at: number }, signal: Abort
   if (!signal.aborted) record("command failed", `${cmd}: ${errorText(e)} after ${Date.now() - sent.at} ms`), setTrouble("a command failed");
   checkConnection("failed command");
 }
-function checkStatus(cmd: string, res: Response, sent: { at: number }) {
+function noteCommandStatus(cmd: string, res: Response, sent: { at: number }) {
   // Tailscale's error page when Harness is not running, or Harness's own 5xx: the check tells which.
   if (res.status >= 500) record("command failed", `${cmd}: HTTP ${res.status} after ${Date.now() - sent.at} ms`), checkConnection("failed command");
   // The token was replaced: reloading brings up the pairing page, which says so.
@@ -438,7 +438,7 @@ function closeTerminal(args: Record<string, unknown>) {
   held.delete(args.id as string);
 }
 // Commands the phone handles itself; every other command goes to the Mac.
-const local: Record<string, (args: Record<string, unknown>) => unknown> = {
+const phoneCommands: Record<string, (args: Record<string, unknown>) => unknown> = {
   open_url: (args) => openHere(args.url as string),
   open_pull_request: openPullRequest,
   open_terminal: openTerminal,
@@ -450,7 +450,7 @@ const local: Record<string, (args: Record<string, unknown>) => unknown> = {
 async function remoteInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   if (args instanceof Uint8Array) return call<T>(cmd, args as Uint8Array<ArrayBuffer>);
   // hasOwn, so a command named like an Object prototype key ("toString") still goes to the Mac.
-  if (Object.hasOwn(local, cmd)) return (await local[cmd](args)) as T;
+  if (Object.hasOwn(phoneCommands, cmd)) return (await phoneCommands[cmd](args)) as T;
   return call<T>(cmd, args);
 }
 
