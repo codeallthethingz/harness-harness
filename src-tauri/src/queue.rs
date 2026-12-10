@@ -352,7 +352,8 @@ pub fn list(app: &AppHandle, project: &str) -> Result<Vec<QueueItem>, String> {
     Ok(items)
 }
 
-/// Every project's queue items, each running worker's and conversation's `step` set to its newest tool call, which
+/// Every project's queue items, each running worker's and conversation's `step` set to the description of its newest
+/// tool call (`sessions::last_intent`), not the command, which
 /// the page shows under its name as what it is doing now.
 pub fn list_all(app: &AppHandle) -> Result<Vec<QueueItem>, String> {
     let db = app.state::<Db>();
@@ -366,7 +367,7 @@ pub fn list_all(app: &AppHandle) -> Result<Vec<QueueItem>, String> {
         // Workers and conversations run in the project's main folder (`start_worker`), so their transcript is there.
         let (Some(s), Some(p)) = (&item.worker_session_id, projects.iter().find(|p| p.id == item.project_id)) else { continue };
         let dir = sessions::records_dir(&claude, &main_folder(app, p)?);
-        item.step = sessions::last_tool(&dir.join(format!("{s}.jsonl")), STEP_CHARS);
+        item.step = sessions::last_intent(&dir.join(format!("{s}.jsonl")), STEP_CHARS);
         (item.agent_working, item.agent_asking) = sessions::turn(&dir, s);
     }
     Ok(items)
