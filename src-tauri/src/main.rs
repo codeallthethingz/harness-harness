@@ -889,9 +889,11 @@ async fn assistant_state(app: AppHandle) -> Result<Option<sessions::Assistant>, 
     .map_err(|e| e.to_string())
 }
 
+/// `pane`: the agent's tmux pane (`%<number>`), read for a call it shows running before the transcript has it.
 #[tauri::command]
-fn transcript_log(app: AppHandle, session_id: String, transcript: String) -> Result<Vec<sessions::Entry>, String> {
-    sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript)
+fn transcript_log(app: AppHandle, session_id: String, transcript: String, pane: Option<String>) -> Result<Vec<sessions::Entry>, String> {
+    let running = pane.as_deref().and_then(tmux::running_command);
+    sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript, running.as_deref())
 }
 
 // usePoll names its one argument `cwd`; here it is the session id. On a blocking thread, as a first scan reads megabytes.

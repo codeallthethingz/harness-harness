@@ -424,7 +424,8 @@ struct Answered {
 
 /// What an agent was asked, what it said and the tools it called, from the transcript at
 /// `<session's projects/ child>/<transcript>.jsonl`: its task, then the end of the transcript.
-pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Result<Vec<Entry>, String> {
+/// `running`: the shell command the agent's tmux pane shows running, added as its last call until the transcript has it.
+pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str, running: Option<&str>) -> Result<Vec<Entry>, String> {
     // Both come from the front end; keep them to plain names so the path stays inside projects/.
     if !safe_name(session_id) || !transcript.split('/').all(safe_name) {
         return Err("Not a transcript name.".into());
@@ -456,6 +457,19 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str) -> Resu
         lines.iter().filter_map(|v| Some((v["message"]["content"][0]["tool_use_id"].as_str()?, v))).collect();
     for v in lines.iter().filter(|v| ours(v)) {
         out.extend(log_lines(v, &results));
+    }
+    // Claude Code writes a call to the transcript up to seconds after it starts, so a short one would show only once done.
+    let last_call = out.iter().rev().find_map(|e| match &e.kind {
+        Kind::Tool { name, arg, result, .. } => Some((name == "Bash", arg.as_str(), result.is_none())),
+        _ => None,
+    });
+    if let Some(command) = running.filter(|_| !sidechain) {
+        let shown = command.trim_end_matches('…');
+        // Not when the transcript has a call still running, or the pane still shows the one just finished.
+        if !last_call.is_some_and(|(bash, arg, open)| open || bash && arg.starts_with(shown)) {
+            let kind = Kind::Tool { name: "Bash".into(), arg: command.into(), diff: None, result: None };
+            out.push(Entry { key: format!("running:{command}"), time: None, kind });
+        }
     }
     // The log is polled every second, often over a phone's connection, and only the last response is shown.
     let mut tools = out.iter_mut().rev().filter_map(|e| match &mut e.kind {
@@ -1263,9 +1277,9 @@ mod tests {
         std::fs::create_dir_all(claude.join("projects/-x")).unwrap();
         let id = "794235d1-a93c-4c81-a603-a59a6a9703b4";
         // A worker started with `--session-id` before Claude Code writes its first line.
-        assert!(transcript_log(&claude, id, id).unwrap().is_empty());
+        assert!(transcript_log(&claude, id, id, None).unwrap().is_empty());
         // A sub-agent of a session that cannot be found is still an error.
-        assert!(transcript_log(&claude, id, "other").is_err());
+        assert!(transcript_log(&claude, id, "other", None).is_err());
         std::fs::remove_dir_all(&claude).unwrap();
     }
 
@@ -1314,5 +1328,45 @@ mod tests {
         ]}});
         merge_intents(&mut agents, &intents(&[send]));
         assert_eq!(agents[0].intent.as_deref(), Some("Fix the sort order"));
+    }
+
+    /// The log's last entry, for a transcript of `records` and a pane showing `running`.
+    fn last_entry(name: &str, records: &[Value], running: Option<&str>) -> Value {
+        let claude = std::env::temp_dir().join(format!("harness-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(claude.join("projects/-x")).unwrap();
+        let id = "794235d1-a93c-4c81-a603-a59a6a9703b4";
+        let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(claude.join(format!("projects/-x/{id}.jsonl")), lines).unwrap();
+        let log = transcript_log(&claude, id, id, running).unwrap();
+        std::fs::remove_dir_all(&claude).unwrap();
+        serde_json::to_value(log.last()).unwrap()
+    }
+
+    fn bash(uuid: &str, id: &str, command: &str) -> Value {
+        serde_json::json!({"type": "assistant", "uuid": uuid, "isSidechain": false,
+            "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}]}})
+    }
+
+    fn result(uuid: &str, id: &str) -> Value {
+        serde_json::json!({"type": "user", "uuid": uuid, "isSidechain": false,
+            "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+    }
+
+    #[test]
+    fn a_call_with_no_result_yet_is_the_logs_last_entry() {
+        let got = last_entry("running", &[bash("a", "t1", "ls"), result("b", "t1"), bash("c", "t2", "sleep 60")], None);
+        assert_eq!(got, serde_json::json!({"key": "c:0", "time": null, "kind": "tool", "name": "Bash", "arg": "sleep 60"}));
+        // The pane's call is the same one: not shown twice.
+        let got = last_entry("running-same", &[bash("a", "t1", "ls"), result("b", "t1"), bash("c", "t2", "sleep 60")], Some("sleep 60"));
+        assert_eq!(got["key"], "c:0");
+    }
+
+    #[test]
+    fn a_call_the_pane_shows_before_the_transcript_does_is_added() {
+        let got = last_entry("pane", &[bash("a", "t1", "ls"), result("b", "t1")], Some("sleep 60"));
+        assert_eq!(got, serde_json::json!({"key": "running:sleep 60", "time": null, "kind": "tool", "name": "Bash", "arg": "sleep 60"}));
+        // The pane still shows a call that has just finished, cut short by its width.
+        let got = last_entry("pane-done", &[bash("a", "t1", "sleep 60 && make all"), result("b", "t1")], Some("sleep 60 && ma…"));
+        assert_eq!(got["key"], "a:0");
     }
 }

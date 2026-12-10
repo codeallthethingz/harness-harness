@@ -1089,7 +1089,8 @@ function LogView({
     }
     let stopped = false;
     const load = () =>
-      poll<Entry[]>("transcript_log", { sessionId, transcript }).then(
+      // The pane shows a call running seconds before Claude Code writes it to the transcript.
+      poll<Entry[]>("transcript_log", { sessionId, transcript, pane: agent.pane ?? null }).then(
         (l) => {
           if (!stopped) {
             setLog(l);
@@ -1105,7 +1106,7 @@ function LogView({
       stopped = true;
       clearInterval(timer);
     };
-  }, [sessionId, transcript]);
+  }, [sessionId, transcript, agent.pane]);
 
   // A research agent's page is a conversation: its question, its text and the user's messages, and while it
   // works its latest tool call since then.
