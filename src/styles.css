@@ -1475,6 +1475,38 @@ li.muted,
   margin-left: 8px;
 }
 
+/* A sub-agent or check working on the pull request: its icon, a status glyph, then what it is doing, wrapping. */
+.pr-head .busy-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.pr-head .busy-row .busy-icon {
+  flex: none;
+  display: inline-flex;
+  align-self: center;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.pr-head .busy-row button.busy-icon {
+  cursor: pointer;
+}
+
+.pr-head .busy-row .icon {
+  margin: 0;
+  padding: 0;
+}
+
+.pr-head .busy-row > .spinner,
+.pr-head .busy-row > .mark {
+  flex: none;
+  align-self: center;
+  margin: 0;
+}
+
 .diff-head .open {
   border-color: var(--border);
 }
