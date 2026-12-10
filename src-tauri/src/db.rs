@@ -184,6 +184,22 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE queue_items ADD COLUMN mode TEXT;
     CREATE TRIGGER queue_items_archived BEFORE UPDATE OF state ON queue_items
         WHEN OLD.archived_at IS NOT NULL AND NEW.state IS NOT OLD.state BEGIN SELECT RAISE(IGNORE); END;",
+    // Each item's touch points, for its times (`times`): `kind` is a state it entered, `created`, `archived`, `report`,
+    // `asked`/`answered` (a question to the user), `conflict`/`conflict_cleared`, `checks_run` (detail: a JSON
+    // `{head, started, finished, passed}`) or `action` (detail: what the user did). States are written by the triggers.
+    "CREATE TABLE queue_events (item_id INTEGER NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT);
+    CREATE INDEX queue_events_item ON queue_events (item_id, at);
+    CREATE TRIGGER queue_events_created AFTER INSERT ON queue_items BEGIN
+        INSERT INTO queue_events VALUES (NEW.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'created', NULL),
+            (NEW.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NEW.state, NULL);
+    END;
+    CREATE TRIGGER queue_events_state AFTER UPDATE OF state ON queue_items WHEN NEW.state IS NOT OLD.state BEGIN
+        INSERT INTO queue_events VALUES (NEW.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NEW.state, NULL);
+    END;
+    CREATE TRIGGER queue_events_archived AFTER UPDATE OF archived_at ON queue_items
+        WHEN OLD.archived_at IS NULL AND NEW.archived_at IS NOT NULL BEGIN
+        INSERT INTO queue_events VALUES (NEW.id, NEW.archived_at, 'archived', NULL);
+    END;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -792,15 +808,166 @@ pub fn archive_queue_item(conn: &Connection, id: i64, deleted: bool) -> Result<(
     .map_err(err)
 }
 
+/// An archived item with the times worked out from its events.
+#[derive(Serialize)]
+pub struct Archived {
+    #[serde(flatten)]
+    pub item: QueueItem,
+    pub times: Times,
+}
+
 /// A project's archived items and conversations, newest first; discarded ones only with `deleted`.
-pub fn archived_queue_items(conn: &Connection, project: &str, deleted: bool) -> Result<Vec<QueueItem>, String> {
+pub fn archived_queue_items(conn: &Connection, project: &str, deleted: bool) -> Result<Vec<Archived>, String> {
     let sql = format!(
         "SELECT {QUEUE_COLUMNS} FROM queue_items WHERE project_id = ?1 AND archived_at IS NOT NULL AND (?2 OR deleted = 0)
          ORDER BY archived_at DESC"
     );
     let mut stmt = conn.prepare(&sql).map_err(err)?;
-    let items = stmt.query_map(params![project, deleted], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    let items: Vec<QueueItem> = stmt.query_map(params![project, deleted], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    let mut events = conn
+        .prepare(
+            "SELECT kind, detail, unixepoch(at, 'subsec'),
+                CASE WHEN kind = 'checks_run' THEN unixepoch(json_extract(detail, '$.started')) END,
+                CASE WHEN kind = 'checks_run' THEN unixepoch(json_extract(detail, '$.finished')) END
+             FROM queue_events WHERE item_id = ?1 ORDER BY at, rowid",
+        )
+        .map_err(err)?;
+    let now: f64 = conn.query_row("SELECT unixepoch('now', 'subsec')", [], |r| r.get(0)).map_err(err)?;
     items
+        .into_iter()
+        .map(|item| {
+            let list: Vec<Event> = events.query_map([item.id], |r| Ok(Event { kind: r.get(0)?, detail: r.get(1)?, at: r.get(2)?, started: r.get(3)?, finished: r.get(4)? })).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+            Ok(Archived { times: times(&list, now), item })
+        })
+        .collect()
+}
+
+/// Records a touch point on item `id`; see the `queue_events` table.
+pub fn add_event(conn: &Connection, id: i64, kind: &str, detail: Option<&str>) -> Result<(), String> {
+    conn.execute(&format!("INSERT INTO queue_events VALUES (?1, {NOW}, ?2, ?3)"), params![id, kind, detail]).map(|_| ()).map_err(err)
+}
+
+/// The newest of item `id`'s events whose kind is one of `kinds`.
+pub fn last_event(conn: &Connection, id: i64, kinds: &[&str]) -> Result<Option<String>, String> {
+    let kinds = serde_json::to_string(kinds).map_err(|e| e.to_string())?;
+    conn.query_row(
+        "SELECT kind FROM queue_events WHERE item_id = ?1 AND kind IN (SELECT value FROM json_each(?2)) ORDER BY at DESC, rowid DESC LIMIT 1",
+        params![id, kinds],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// Records what the user did to the live item in tmux pane `pane`, if one runs there.
+pub fn pane_action(conn: &Connection, pane: &str, action: &str) -> Result<(), String> {
+    let id: Option<i64> = conn.query_row("SELECT id FROM queue_items WHERE worker_pane = ?1 AND archived_at IS NULL", [pane], |r| r.get(0)).optional().map_err(err)?;
+    id.map_or(Ok(()), |id| add_event(conn, id, "action", Some(action)))
+}
+
+/// The first item that opened pull request `number` in `folder`, archived or not.
+pub fn item_for_pr(conn: &Connection, folder: &str, number: i64) -> Result<Option<i64>, String> {
+    conn.query_row("SELECT MIN(id) FROM queue_items WHERE pr_folder = ?1 AND pr_number = ?2", params![folder, number], |r| r.get(0)).map_err(err)
+}
+
+/// Whether item `id` has recorded the checks run on head commit `head`.
+pub fn has_checks_run(conn: &Connection, id: i64, head: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM queue_events WHERE item_id = ?1 AND kind = 'checks_run' AND json_extract(detail, '$.head') = ?2)",
+        params![id, head],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
+/// One row of `queue_events`, with its times in Unix seconds; `started` and `finished` for a `checks_run` only.
+pub struct Event {
+    pub kind: String,
+    pub detail: Option<String>,
+    pub at: f64,
+    pub started: Option<f64>,
+    pub finished: Option<f64>,
+}
+
+/// An item's times in seconds, and how often the user touched it, worked out from its events (`times`).
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub struct Times {
+    /// Created to archived (or now).
+    pub total: f64,
+    /// In the queue, waiting for a worker.
+    pub queued: f64,
+    /// A worker running, summed over its attempts.
+    pub working: f64,
+    /// Waiting for the user: proposed, on hold, failed or stopped, and each question until it was answered.
+    pub waiting: f64,
+    /// The pull request in conflict with its base until the conflict cleared.
+    pub conflict: f64,
+    /// Each question to the user, until answered.
+    pub questions: Vec<f64>,
+    /// GitHub Actions: each run's first start to last finish, summed; how many runs, and how many failed.
+    pub checks: f64,
+    pub checks_runs: i64,
+    pub checks_failed: i64,
+    /// From a failed run's finish to the next run's start: the time spent fixing it.
+    pub fixing: f64,
+    /// The user's actions on the item, by kind (add, answer, message, restart, stop, merge, discard, ...).
+    pub touches: std::collections::BTreeMap<String, i64>,
+}
+
+/// Adds `span` seconds spent in `state` to the figure it counts toward.
+fn add_span(t: &mut Times, state: Option<&str>, span: f64) {
+    match state {
+        Some("queued") => t.queued += span,
+        Some("working") => t.working += span,
+        Some("proposed" | "hold" | "failed" | "work_failed" | "stopped") => t.waiting += span,
+        _ => {}
+    }
+}
+
+/// Works out an item's `Times` from its events in time order; spans still open end at `now`.
+pub fn times(events: &[Event], now: f64) -> Times {
+    let mut t = Times::default();
+    let end = events.iter().find(|e| e.kind == "archived").map_or(now, |e| e.at);
+    t.total = end - events.first().map_or(end, |e| e.at);
+    let (mut state, mut since) = (None::<&str>, 0.0);
+    let (mut asked, mut conflict, mut failed_at) = (None, None, None::<f64>);
+    for e in events {
+        match e.kind.as_str() {
+            "created" | "report" => {}
+            "asked" => asked = asked.or(Some(e.at)),
+            "answered" => {
+                if let Some(a) = asked.take() {
+                    t.questions.push(e.at - a);
+                }
+            }
+            "conflict" => conflict = conflict.or(Some(e.at)),
+            "conflict_cleared" => t.conflict += conflict.take().map_or(0.0, |c| e.at - c),
+            "checks_run" => {
+                let (Some(a), Some(b)) = (e.started, e.finished) else { continue };
+                t.checks += b - a;
+                t.checks_runs += 1;
+                t.fixing += failed_at.take().map_or(0.0, |f| (a - f).max(0.0));
+                let passed = e.detail.as_deref().and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok()).is_some_and(|d| d["passed"] == true);
+                if !passed {
+                    t.checks_failed += 1;
+                    failed_at = Some(b);
+                }
+            }
+            "action" => *t.touches.entry(e.detail.clone().unwrap_or_default()).or_default() += 1,
+            // A state entered, or the item archived: the state it leaves gets its span.
+            kind if e.at <= end => {
+                add_span(&mut t, state, e.at - since);
+                (state, since) = (if kind == "archived" { None } else { Some(kind) }, e.at);
+            }
+            _ => {}
+        }
+    }
+    add_span(&mut t, state, end - since);
+    // A question or conflict still open when the item ended counts up to its end.
+    t.questions.extend(asked.map(|a| end - a));
+    t.conflict += conflict.map_or(0.0, |c| end - c);
+    t.waiting += t.questions.iter().sum::<f64>();
+    t
 }
 
 /// Sets the state and clears the error; `queued` from `hold` only, so a Cancel never undoes a triager's run.
@@ -1316,13 +1483,64 @@ mod tests {
         assert!(queue_items(&conn, &p.id).unwrap().is_empty() && all_queue_items(&conn).unwrap().is_empty());
         assert!(queue_item(&conn, a).is_err());
         let kept = archived_queue_items(&conn, &p.id, false).unwrap();
-        assert_eq!(kept.iter().map(|i| (i.id, i.deleted, i.mode.as_deref())).collect::<Vec<_>>(), [(a, false, Some("production"))]);
+        assert_eq!(kept.iter().map(|a| (a.item.id, a.item.deleted, a.item.mode.as_deref())).collect::<Vec<_>>(), [(a, false, Some("production"))]);
         assert_eq!(archived_queue_items(&conn, &p.id, true).unwrap().len(), 2);
         // An archived row's state stays as it ended, and a new item never takes its number.
         fail_all_triage(&conn).unwrap();
         conn.execute("UPDATE queue_items SET state = 'queued' WHERE id = ?1", [a]).unwrap();
         assert_eq!(conn.query_row("SELECT state FROM queue_items WHERE id = ?1", [a], |r| r.get::<_, String>(0)).unwrap(), "triaging");
         assert!(add_queue_item(&conn, &p.id, "c", &[], "s").unwrap().id > b);
+    }
+
+
+    #[test]
+    fn times_add_up_spans_between_events() {
+        let e = |kind: &str, at: f64| Event { kind: kind.into(), detail: None, at, started: None, finished: None };
+        let run = |at: f64, started: f64, finished: f64, passed: bool| Event {
+            kind: "checks_run".into(),
+            detail: Some(format!(r#"{{"head":"h","passed":{passed}}}"#)),
+            at,
+            started: Some(started),
+            finished: Some(finished),
+        };
+        let action = |what: &str, at: f64| Event { kind: "action".into(), detail: Some(what.into()), ..e("", at) };
+        let events = [
+            e("created", 0.0),
+            e("triaging", 0.0),
+            e("queued", 10.0),
+            e("working", 30.0),
+            e("asked", 40.0),
+            action("answer", 45.0),
+            e("answered", 45.0),
+            e("queued", 50.0), // the worker died; a second attempt
+            e("working", 60.0),
+            e("checks", 100.0),
+            e("conflict", 110.0),
+            run(120.0, 100.0, 115.0, false),
+            e("conflict_cleared", 125.0),
+            run(160.0, 130.0, 150.0, true),
+            e("archived", 160.0),
+            action("merge", 170.0),
+        ];
+        let t = times(&events, 1000.0);
+        assert_eq!((t.total, t.queued, t.working, t.waiting, t.conflict), (160.0, 30.0, 60.0, 5.0, 15.0));
+        assert_eq!((t.questions, t.checks, t.checks_runs, t.checks_failed, t.fixing), (vec![5.0], 35.0, 2, 1, 15.0));
+        assert_eq!(t.touches.into_iter().collect::<Vec<_>>(), [("answer".to_string(), 1), ("merge".to_string(), 1)]);
+        // Still live: spans run to now, and an open question counts as waiting.
+        let t = times(&[e("created", 0.0), e("working", 0.0), e("asked", 5.0)], 20.0);
+        assert_eq!((t.total, t.working, t.waiting), (20.0, 20.0, 15.0));
+    }
+
+    #[test]
+    fn state_changes_and_archiving_are_recorded_as_events() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let id = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        fail_all_triage(&conn).unwrap();
+        archive_queue_item(&conn, id, true).unwrap();
+        let kinds: Vec<String> = conn.prepare("SELECT kind FROM queue_events WHERE item_id = ?1 ORDER BY rowid").unwrap().query_map([id], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(kinds, ["created", "triaging", "failed", "archived"]);
+        assert_eq!(archived_queue_items(&conn, &p.id, true).unwrap()[0].times.touches.len(), 0);
     }
 
 }

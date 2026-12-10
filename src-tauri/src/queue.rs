@@ -842,7 +842,11 @@ fn step(app: &AppHandle) -> Result<(), String> {
         crate::start_triager(app, id, &session)?;
     }
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let claude = home(app)?.join(".claude");
     for item in with_db(&db, db::all_queue_items)? {
+        if let Err(e) = note_question(app, &claude, &projects, &item) {
+            eprintln!("queue: item {}: {e}", item.id);
+        }
         match item.state.as_str() {
             "working" => check_worker(app, &projects, &item, &live)?,
             // A conversation whose pane closed has ended.
@@ -875,6 +879,20 @@ fn step(app: &AppHandle) -> Result<(), String> {
             remove_worker_files(app, id);
             with_db(&db, |c| db::fail_work(c, id, "queued", &format!("The worker could not start: {e}")))?;
         }
+    }
+    Ok(())
+}
+
+/// Records when a running worker or conversation starts and stops waiting on a question to the user.
+fn note_question(app: &AppHandle, claude: &Path, projects: &[db::Project], item: &QueueItem) -> Result<(), String> {
+    let (true, Some(s), Some(p)) = (matches!(item.state.as_str(), "working" | "checks" | "talking"), &item.worker_session_id, projects.iter().find(|p| p.id == item.project_id)) else {
+        return Ok(());
+    };
+    let asking = sessions::turn(&sessions::records_dir(claude, &main_folder(app, p)?), s).1;
+    let db = app.state::<Db>();
+    let asked = with_db(&db, |c| db::last_event(c, item.id, &["asked", "answered"]))?.as_deref() == Some("asked");
+    if asking != asked {
+        with_db(&db, |c| db::add_event(c, item.id, if asking { "asked" } else { "answered" }, None))?;
     }
     Ok(())
 }
@@ -929,6 +947,7 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
         return Ok(());
     }
     let session = uuid::Uuid::new_v4().to_string();
+    with_db(&db, |c| db::add_event(c, item.id, "report", None))?;
     with_db(&db, |c| db::report_work(c, item.id, &session, report.trim()))?;
     crate::start_triager(app, item.id, &session)
 }
@@ -950,12 +969,21 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     }
     let (Some(number), Some(folder)) = (item.pr_number, item.pr_folder.as_deref()) else { return Ok(()) };
     let n = number.to_string();
-    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefOid,statusCheckRollup"])?;
+    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefOid,statusCheckRollup,mergeable"])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let head = pr["headRefOid"].as_str().unwrap_or_default();
     let url = pr["url"].as_str().unwrap_or_default();
     let checks = crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"]);
     let db = app.state::<Db>();
+    let conflict = pr["mergeable"] == "CONFLICTING";
+    if conflict != (with_db(&db, |c| db::last_event(c, item.id, &["conflict", "conflict_cleared"]))?.as_deref() == Some("conflict")) {
+        with_db(&db, |c| db::add_event(c, item.id, if conflict { "conflict" } else { "conflict_cleared" }, None))?;
+    }
+    if matches!(checks["state"].as_str(), Some("passed" | "failed")) {
+        if let Err(e) = record_checks_run(app, folder, item.id, head) {
+            eprintln!("queue: item {}: checks: {e}", item.id);
+        }
+    }
     let pane = item.worker_pane.clone().unwrap_or_default();
     if pr["state"] != "OPEN" || matches!(checks["state"].as_str(), Some("passed" | "none")) {
         if !pane.is_empty() {
@@ -987,6 +1015,31 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         nudge();
     }
     Ok(())
+}
+
+/// Records, once per head commit, the GitHub check runs on `head` of item `id`'s pull request in `folder`.
+fn record_checks_run(app: &AppHandle, folder: &str, id: i64, head: &str) -> Result<(), String> {
+    let db = app.state::<Db>();
+    if head.is_empty() || with_db(&db, |c| db::has_checks_run(c, id, head))? {
+        return Ok(());
+    }
+    // `gh api`, not `gh pr checks`, which exits non-zero when a check failed.
+    let api = format!("repos/{{owner}}/{{repo}}/commits/{head}/check-runs?per_page=100");
+    let out = crate::git::run("gh", Path::new(folder), &["api", &api, "--jq", ".check_runs"])?;
+    let runs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    if let Some(run) = checks_run(head, &runs) {
+        with_db(&db, |c| db::add_event(c, id, "checks_run", Some(&run.to_string())))?;
+    }
+    Ok(())
+}
+
+/// A head commit's check runs as one `{head, started, finished, passed}`: the first start, the last finish, and
+/// whether every run passed. None while any run is unfinished, or with none.
+fn checks_run(head: &str, runs: &[Value]) -> Option<Value> {
+    let times = |k: &str| runs.iter().map(|r| r[k].as_str()).collect::<Option<Vec<_>>>();
+    let (started, finished) = (times("started_at")?, times("completed_at")?);
+    let passed = runs.iter().all(|r| matches!(r["conclusion"].as_str(), Some("success" | "neutral" | "skipped")));
+    Some(serde_json::json!({ "head": head, "started": started.iter().min()?, "finished": finished.iter().max()?, "passed": passed }))
 }
 
 /// Starts a worker for a queued item: `claude` with the item's persona and model, in the project's main folder, in a
@@ -1211,6 +1264,7 @@ static STARTING_TALKS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLoc
 pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String]) -> Result<QueueItem, String> {
     let db = app.state::<Db>();
     let item = with_db(&db, |c| db::add_conversation(c, project, text, images, CONVERSATION_PERSONA))?;
+    with_db(&db, |c| db::add_event(c, item.id, "action", Some("add")))?;
     STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).insert(item.id);
     if let Err(e) = talk(app, item.id, 0) {
         STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
@@ -1474,7 +1528,8 @@ fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
     use crate::db::{self, QueueItem};
@@ -1787,4 +1842,17 @@ mod tests {
         assert!(!model_unavailable("The triager failed: it returned no brief"));
         assert!(!model_unavailable("The triager stopped: it gave no answer"));
     }
+
+    #[test]
+    fn a_heads_check_runs_count_once_all_have_finished() {
+        let run = |a: &str, b: Option<&str>, c: &str| json!({ "started_at": a, "completed_at": b, "conclusion": c });
+        let done = [run("2026-01-01T10:01:00Z", Some("2026-01-01T10:09:00Z"), "success"), run("2026-01-01T10:00:00Z", Some("2026-01-01T10:05:00Z"), "failure")];
+        assert_eq!(
+            checks_run("h", &done),
+            Some(json!({ "head": "h", "started": "2026-01-01T10:00:00Z", "finished": "2026-01-01T10:09:00Z", "passed": false }))
+        );
+        assert_eq!(checks_run("h", &[run("2026-01-01T10:00:00Z", None, "")]), None);
+        assert_eq!(checks_run("h", &[]), None);
+    }
+
 }

@@ -6956,14 +6956,55 @@ function QueueColumn({
 // When an ISO time was, as a short local date and time.
 const at = (iso: string | null) => (iso ? new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "");
 
+// An archived item's times in seconds and the user's actions on it, from its events (db.rs `times`).
+type Times = {
+  total: number;
+  queued: number;
+  working: number;
+  waiting: number;
+  conflict: number;
+  questions: number[];
+  checks: number;
+  checks_runs: number;
+  checks_failed: number;
+  fixing: number;
+  touches: Record<string, number>;
+};
+type ArchivedItem = QueueItem & { times: Times };
+
+// A number of seconds as a short span: 40 s, 12 min, 3 h 5 min, 2 d 3 h.
+function span(s: number) {
+  const m = Math.round(s / 60);
+  if (s < 60) return `${Math.round(s)} s`;
+  if (m < 60) return `${m} min`;
+  if (m < 24 * 60) return `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`;
+  const h = Math.round(m / 60);
+  return `${Math.floor(h / 24)} d${h % 24 ? ` ${h % 24} h` : ""}`;
+}
+
+// The parts of an item's times that are not zero, as one line.
+function timesLine(t: Times) {
+  const parts = [`total ${span(t.total)}`];
+  if (t.queued) parts.push(`queued ${span(t.queued)}`);
+  if (t.working) parts.push(`working ${span(t.working)}`);
+  if (t.waiting) parts.push(`waiting for you ${span(t.waiting)}`);
+  if (t.questions.length) parts.push(`${plural(t.questions.length, "question", "questions")} (${t.questions.map(span).join(", ")})`);
+  if (t.conflict) parts.push(`in conflict ${span(t.conflict)}`);
+  if (t.checks_runs) parts.push(`checks ${span(t.checks)} over ${plural(t.checks_runs, "run", "runs")}${t.checks_failed ? `, ${t.checks_failed} failed` : ""}`);
+  if (t.fixing) parts.push(`fixing checks ${span(t.fixing)}`);
+  const touches = Object.entries(t.touches);
+  if (touches.length) parts.push(`your actions: ${touches.map(([k, n]) => `${k} ${n}`).join(", ")}`);
+  return parts.join(" · ");
+}
+
 // The project's archived items and conversations, newest first: what each was, how it ended, and its report.
 function QueueArchive({ project }: { project: string }) {
   const [deleted, setDeleted] = useState(false);
-  const [items, setItems] = useState<QueueItem[] | null>(null);
+  const [items, setItems] = useState<ArchivedItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    invoke<QueueItem[]>("list_archived_queue", { project, deleted }).then(
+    invoke<ArchivedItem[]>("list_archived_queue", { project, deleted }).then(
       (r) => live && (setItems(r), setError(null)),
       (e) => live && setError(String(e)),
     );
@@ -6994,6 +7035,7 @@ function QueueArchive({ project }: { project: string }) {
                   Added {at(i.created_at)} · archived {at(i.archived_at)}
                   {i.mode && <> · {i.mode}</>}
                 </span>
+                <span className="muted">{timesLine(i.times)}</span>
               </summary>
               {i.worker_report ? <Markdown text={i.worker_report} /> : <p className="muted">No report.</p>}
             </details>
