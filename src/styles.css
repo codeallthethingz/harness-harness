@@ -2530,6 +2530,12 @@ li.muted,
   cursor: pointer;
 }
 
+.queue.grid .queue-item .dot {
+  display: inline-block;
+  margin: 0 4px 0 0;
+  vertical-align: middle;
+}
+
 .queue.grid .queue-item.movable {
   cursor: grab;
 }

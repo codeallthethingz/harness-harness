@@ -6554,9 +6554,10 @@ function QueueColumn({
           data-id={item.id}
           data-to={into ? to : undefined}
           data-movable={movable || undefined}
-          title={[`#${item.id}`, QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
+          title={[`#${item.id}`, unread.has(unreadKey.item(item.id)) && "Unread", QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
           onClick={() => (hasWorker(item) ? onOpen(item.id, true) : onOpen(item.id))}
         >
+          {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
           {itemTitle(item)}
         </li>
       );
