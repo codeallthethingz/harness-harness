@@ -158,49 +158,62 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
-        // `harness-cloud-` is the prefix `tmux::start_cloud` gives a cloud session's tmux session.
-        .filter(|s| {
-            let harness = |prefix: &str| s.tmux.as_deref().is_some_and(|t| t.starts_with(prefix));
-            // The assistant is never a project's session, even with Remote Control on.
-            let assistant = s.tmux.as_deref().is_some_and(|t| t.split(':').next() == Some(crate::tmux::ASSISTANT));
-            (s.bridge_session_id.is_some() || harness("harness-cloud-")) && !assistant && is_running(s.pid)
-        })
+        .filter(is_project_session)
         .map(|mut s| {
-            s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
-            s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
-            if let Some(id) = &s.session_id {
-                let dir = project_dir(claude, id);
-                let (model, working, asking, question, asked, cold, intents_in, _) =
-                    dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
-                s.cold = cold;
-                s.working = working;
-                s.asking = asking;
-                s.question = question;
-                s.asked = asked;
-                s.fable = is_fable(model.as_deref());
-                s.agents = teammates(claude, dir.as_deref(), id, s.pid, panes.as_ref()).unwrap_or_default();
-                let subagents = dir.and_then(|d| subagents(&d, id));
-                s.agents.extend(subagents.unwrap_or_default());
-                let intents = known.entry(id.clone()).or_default();
-                intents.extend(intents_in);
-                merge_intents(&mut s.agents, intents);
-                s.agents.sort_by_key(|a| a.closed);
-            }
-            if s.asked.is_none() {
-                if let Some(q) = on_screen(s.tmux_pane.as_deref()) {
-                    (s.asking, s.question, s.asked) = (true, Some(q.questions[0].question.clone()), Some(q));
-                }
-            }
-            for a in s.agents.iter_mut().filter(|a| !a.closed && a.asked.is_none()) {
-                if let Some(q) = on_screen(a.pane.as_deref()) {
-                    (a.asking, a.asked) = (true, Some(q));
-                }
-            }
+            fill(&mut s, claude, panes.as_ref(), &mut known);
             s
         })
         .collect();
     known.retain(|id, _| sessions.iter().any(|s| s.session_id.as_ref() == Some(id)));
     sessions
+}
+
+/// Whether `s` is a running project session: Remote Control on or a Harness cloud session, and not the assistant.
+fn is_project_session(s: &Session) -> bool {
+    // `harness-cloud-` is the prefix `tmux::start_cloud` gives a cloud session's tmux session.
+    let harness = |prefix: &str| s.tmux.as_deref().is_some_and(|t| t.starts_with(prefix));
+    // The assistant is never a project's session, even with Remote Control on.
+    let assistant = s.tmux.as_deref().is_some_and(|t| t.split(':').next() == Some(crate::tmux::ASSISTANT));
+    (s.bridge_session_id.is_some() || harness("harness-cloud-")) && !assistant && is_running(s.pid)
+}
+
+/// Fills in `s`'s tmux names, its state from its transcript, its agents and any question on screen.
+fn fill(s: &mut Session, claude: &Path, panes: Option<&HashSet<String>>, known: &mut BTreeMap<String, HashMap<String, String>>) {
+    s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
+    s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
+    if let Some(id) = &s.session_id {
+        let dir = project_dir(claude, id);
+        let (model, working, asking, question, asked, cold, intents_in, _) =
+            dir.as_deref().and_then(|d| read_transcript(d, id)).unwrap_or_default();
+        s.cold = cold;
+        s.working = working;
+        s.asking = asking;
+        s.question = question;
+        s.asked = asked;
+        s.fable = is_fable(model.as_deref());
+        s.agents = teammates(claude, dir.as_deref(), id, s.pid, panes).unwrap_or_default();
+        let subagents = dir.and_then(|d| subagents(&d, id));
+        s.agents.extend(subagents.unwrap_or_default());
+        let intents = known.entry(id.clone()).or_default();
+        intents.extend(intents_in);
+        merge_intents(&mut s.agents, intents);
+        s.agents.sort_by_key(|a| a.closed);
+    }
+    ask_on_screen(s);
+}
+
+/// The questions the session's pane and its open agents' panes show, where the transcript has none.
+fn ask_on_screen(s: &mut Session) {
+    if s.asked.is_none() {
+        if let Some(q) = on_screen(s.tmux_pane.as_deref()) {
+            (s.asking, s.question, s.asked) = (true, Some(q.questions[0].question.clone()), Some(q));
+        }
+    }
+    for a in s.agents.iter_mut().filter(|a| !a.closed && a.asked.is_none()) {
+        if let Some(q) = on_screen(a.pane.as_deref()) {
+            (a.asking, a.asked) = (true, Some(q));
+        }
+    }
 }
 
 /// The assistant's Claude Code session (see `tmux::assistant`), for its conversation page.
@@ -439,10 +452,26 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str, running
     // A sub-agent's own file is all sidechain; in a teammate's, sidechain lines are someone else's.
     let sidechain = transcript.contains('/');
     let ours = |v: &Value| v["isSidechain"] == sidechain;
+    let mut out = task_entries(&path, &lines, &ours);
+    // Tool result records by call id.
+    let results: HashMap<&str, &Value> =
+        lines.iter().filter_map(|v| Some((v["message"]["content"][0]["tool_use_id"].as_str()?, v))).collect();
+    for v in lines.iter().filter(|v| ours(v)) {
+        out.extend(log_lines(v, &results));
+    }
+    if let Some(command) = running.filter(|_| !sidechain) {
+        push_running(&mut out, command);
+    }
+    keep_last_result(&mut out);
+    Ok(out)
+}
+
+/// The agent's task, read from the head of the transcript at `path`, and a gap entry, when the tail `lines` no longer holds it.
+fn task_entries(path: &Path, lines: &[Value], ours: &dyn Fn(&Value) -> bool) -> Vec<Entry> {
     let mut out = Vec::new();
     // shortcut: assumes the task is within the first 64 KiB, as it is (at about 11 KiB) today.
     let none = HashMap::new();
-    let task = read_head(&path).and_then(|mut h| h.find(|v| v["type"] == "user" && ours(v) && !log_lines(v, &none).is_empty()));
+    let task = read_head(path).and_then(|mut h| h.find(|v| v["type"] == "user" && ours(v) && !log_lines(v, &none).is_empty()));
     if let Some(task) = task.filter(|t| !lines.iter().any(|v| v["uuid"] == t["uuid"])) {
         out.extend(log_lines(&task, &none).into_iter().map(|mut e| {
             if let Kind::Message { from, text } = e.kind {
@@ -452,25 +481,26 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str, running
         }));
         out.push(Entry { key: "gap".into(), time: None, kind: Kind::Gap });
     }
-    // Tool result records by call id.
-    let results: HashMap<&str, &Value> =
-        lines.iter().filter_map(|v| Some((v["message"]["content"][0]["tool_use_id"].as_str()?, v))).collect();
-    for v in lines.iter().filter(|v| ours(v)) {
-        out.extend(log_lines(v, &results));
-    }
+    out
+}
+
+/// Adds the Bash `command` the pane shows running as the last call, until the transcript has it.
+fn push_running(out: &mut Vec<Entry>, command: &str) {
     // Claude Code writes a call to the transcript up to seconds after it starts, so a short one would show only once done.
     let last_call = out.iter().rev().find_map(|e| match &e.kind {
         Kind::Tool { name, arg, result, .. } => Some((name == "Bash", arg.as_str(), result.is_none())),
         _ => None,
     });
-    if let Some(command) = running.filter(|_| !sidechain) {
-        let shown = command.trim_end_matches('…');
-        // Not when the transcript has a call still running, or the pane still shows the one just finished.
-        if !last_call.is_some_and(|(bash, arg, open)| open || bash && arg.starts_with(shown)) {
-            let kind = Kind::Tool { name: "Bash".into(), arg: command.into(), diff: None, result: None };
-            out.push(Entry { key: format!("running:{command}"), time: None, kind });
-        }
+    let shown = command.trim_end_matches('…');
+    // Not when the transcript has a call still running, or the pane still shows the one just finished.
+    if !last_call.is_some_and(|(bash, arg, open)| open || bash && arg.starts_with(shown)) {
+        let kind = Kind::Tool { name: "Bash".into(), arg: command.into(), diff: None, result: None };
+        out.push(Entry { key: format!("running:{command}"), time: None, kind });
     }
+}
+
+/// Clears every tool result but the last.
+fn keep_last_result(out: &mut [Entry]) {
     // The log is polled every second, often over a phone's connection, and only the last response is shown.
     let mut tools = out.iter_mut().rev().filter_map(|e| match &mut e.kind {
         Kind::Tool { result, .. } => Some(result),
@@ -478,7 +508,6 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str, running
     });
     tools.next();
     tools.for_each(|r| *r = None);
-    Ok(out)
 }
 
 fn safe_name(s: &str) -> bool {
@@ -571,53 +600,61 @@ fn scan_artifacts(path: &Path, scan: &mut ArtifactScan) {
             break;
         }
         scan.offset += line.len() as u64;
-        let Ok(text) = std::str::from_utf8(&line) else {
-            continue;
-        };
-        // Transcripts run to tens of megabytes, so only lines that can matter are parsed.
-        let call = text.contains("\"name\":\"mcp__claude-artifacts__") || text.contains("\"name\":\"Artifact\"");
-        let result = !scan.pending.is_empty() && text.contains("claude.ai/artifact/");
-        if !call && !result {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(text) else {
+        let has_pending = !scan.pending.is_empty();
+        let Some(v) = std::str::from_utf8(&line).ok().and_then(|text| artifact_record(text, has_pending)) else {
             continue;
         };
         for b in v["message"]["content"].as_array().into_iter().flatten() {
             if b["type"] == "tool_use" {
-                let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) else {
-                    continue;
-                };
-                if PUBLISH_TOOLS.contains(&name) || (name == "Artifact" && b["input"]["action"].is_null()) {
-                    scan.pending.insert(id.to_string(), name.to_string());
-                }
-                continue;
+                note_publish_call(b, &mut scan.pending);
+            } else if let Some(name) = b["tool_use_id"].as_str().and_then(|id| scan.pending.remove(id)) {
+                scan.found.extend(published(&v, b, &name));
             }
-            let Some(name) = b["tool_use_id"].as_str().and_then(|id| scan.pending.remove(id)) else {
-                continue;
-            };
-            if b["is_error"] == true {
-                continue;
-            }
-            // The built-in tool's result is an object on the record; an MCP tool's is JSON in its first text block.
-            let r = if name == "Artifact" {
-                v["toolUseResult"].clone()
-            } else {
-                let text = b["content"][0]["text"].as_str().or(b["content"].as_str()).unwrap_or_default();
-                serde_json::from_str(text).unwrap_or_default()
-            };
-            // The address is handed to open_url, so only claude.ai's own are kept.
-            let Some(url) = r["url"].as_str().filter(|u| u.starts_with("https://claude.ai/")) else {
-                continue;
-            };
-            scan.found.push(Artifact {
-                title: r["title"].as_str().unwrap_or(url).to_string(),
-                url: url.to_string(),
-                published_at: v["timestamp"].as_str().map(String::from),
-                key: r["slug"].as_str().or(r["artifact_id"].as_str()).unwrap_or(url).to_string(),
-            });
         }
     }
+}
+
+/// The transcript line `text` parsed, when it can hold a publish call or, with `has_pending`, a publish result.
+fn artifact_record(text: &str, has_pending: bool) -> Option<Value> {
+    // Transcripts run to tens of megabytes, so only lines that can matter are parsed.
+    let call = text.contains("\"name\":\"mcp__claude-artifacts__") || text.contains("\"name\":\"Artifact\"");
+    let result = has_pending && text.contains("claude.ai/artifact/");
+    if !call && !result {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
+/// Adds the `tool_use` block `b` to `pending` when it is a publish call.
+fn note_publish_call(b: &Value, pending: &mut HashMap<String, String>) {
+    let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) else {
+        return;
+    };
+    if PUBLISH_TOOLS.contains(&name) || (name == "Artifact" && b["input"]["action"].is_null()) {
+        pending.insert(id.to_string(), name.to_string());
+    }
+}
+
+/// The artifact that the result block `b` of record `v`, for a call to tool `name`, published.
+fn published(v: &Value, b: &Value, name: &str) -> Option<Artifact> {
+    if b["is_error"] == true {
+        return None;
+    }
+    // The built-in tool's result is an object on the record; an MCP tool's is JSON in its first text block.
+    let r = if name == "Artifact" {
+        v["toolUseResult"].clone()
+    } else {
+        let text = b["content"][0]["text"].as_str().or(b["content"].as_str()).unwrap_or_default();
+        serde_json::from_str(text).unwrap_or_default()
+    };
+    // The address is handed to open_url, so only claude.ai's own are kept.
+    let url = r["url"].as_str().filter(|u| u.starts_with("https://claude.ai/"))?;
+    Some(Artifact {
+        title: r["title"].as_str().unwrap_or(url).to_string(),
+        url: url.to_string(),
+        published_at: v["timestamp"].as_str().map(String::from),
+        key: r["slug"].as_str().or(r["artifact_id"].as_str()).unwrap_or(url).to_string(),
+    })
 }
 
 /// A transcript record as log entries: messages to the agent (sent or queued), its own text and its tool calls.
