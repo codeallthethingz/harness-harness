@@ -9,3 +9,11 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => undefined), C
 
 // jsdom has no matchMedia; App.tsx asks it at import whether the screen is touch.
 window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
+
+// Testing Library unmounts after each test only when vitest's globals are on; they are off here.
+import { afterEach } from "vitest";
+import { cleanup } from "@testing-library/react";
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});

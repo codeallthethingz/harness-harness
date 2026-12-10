@@ -783,7 +783,7 @@ function Time({ iso }: { iso: string }) {
 
 // An agent's unanswered question at the end of its log: a button per choice and, for a single choice, a field for
 // another answer. Answering presses the keys in its terminal (`answer_question`); a lone single choice answers on click.
-function AskCard({ asked, pane }: { asked: Asked; pane: string | null | undefined }) {
+export function AskCard({ asked, pane }: { asked: Asked; pane: string | null | undefined }) {
   const qs = asked.questions;
   const [picks, setPicks] = useState<number[][]>(() => qs.map(() => []));
   const [other, setOther] = useState<string[]>(() => qs.map(() => ""));
