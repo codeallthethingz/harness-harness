@@ -687,7 +687,17 @@ pub fn talking_conversation(conn: &Connection, pane: &str) -> Result<Option<(Str
     .map_err(err)
 }
 
-/// Adds a cleanup item a conversation queued without the user, at the bottom of the project's queue: a chore, Triaging
+/// The conversation or queue worker running in tmux pane `pane`, if one does: its project, the model Harness started
+/// it on, and its first line. For `harness queue cleanup` only; `harness queue add` stays with `talking_conversation`.
+pub fn cleanup_caller(conn: &Connection, pane: &str) -> Result<Option<(String, Option<String>, String)>, String> {
+    conn.query_row("SELECT project_id, model, text FROM queue_items WHERE state IN ('talking', 'working') AND worker_pane = ?1", [pane], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?.lines().next().unwrap_or("").chars().take(120).collect()))
+    })
+    .optional()
+    .map_err(err)
+}
+
+/// Adds a cleanup item a conversation or a queue worker queued without the user, at the bottom of the project's queue: a chore, Triaging
 /// with no triager yet, which the app's queue loop starts (queue.rs `step`). Returns its number.
 pub fn add_cleanup_item(conn: &Connection, project: &str, text: &str, added_by: &str) -> Result<i64, String> {
     conn.query_row(
@@ -1171,8 +1181,24 @@ mod tests {
         let p = create_project(&conn, "p").unwrap();
         let talk = add_conversation(&conn, &p.id, "hi", &[], "").unwrap();
         set_talking(&conn, talk.id, "%7", "sess", "fable").unwrap();
-        assert_eq!(talking_conversation(&conn, "%7").unwrap(), Some((p.id, Some("fable".into()), "hi".into())));
+        assert_eq!(talking_conversation(&conn, "%7").unwrap(), Some((p.id.clone(), Some("fable".into()), "hi".into())));
         assert_eq!(talking_conversation(&conn, "%8").unwrap(), None);
+        assert_eq!(cleanup_caller(&conn, "%7").unwrap(), Some((p.id, Some("fable".into()), "hi".into())));
+    }
+
+    #[test]
+    fn a_working_pane_is_a_cleanup_caller_and_not_a_conversation() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let id = add_proposed_queue_item(&conn, &p.id, "Survey\nthe code").unwrap();
+        let set = |state: &str| conn.execute("UPDATE queue_items SET state = ?1, worker_pane = '%9', model = 'fable' WHERE id = ?2", params![state, id]).unwrap();
+        set("working");
+        assert_eq!(cleanup_caller(&conn, "%9").unwrap(), Some((p.id, Some("fable".into()), "Survey".into())));
+        assert_eq!(talking_conversation(&conn, "%9").unwrap(), None);
+        for state in ["triaging", "done"] {
+            set(state);
+            assert_eq!(cleanup_caller(&conn, "%9").unwrap(), None, "{state}");
+        }
     }
 
     #[test]

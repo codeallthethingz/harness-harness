@@ -1477,22 +1477,25 @@ fn queue_add(args: &[String]) -> Result<i64, String> {
     db::add_proposed_queue_item(&conn, &project, &text)
 }
 
-/// `harness queue cleanup <file>`, run by a conversation on Fable: adds the file's text to the conversation's project
-/// as a chore, without the user, marked as added by that conversation. The app's queue loop starts its triager.
+/// `harness queue cleanup <file>`, run by a conversation or a queue worker on Fable: adds the file's text to the
+/// caller's project as a chore, without the user, marked as added by that caller, found from `$TMUX_PANE`. The app's
+/// queue loop starts its triager.
 fn queue_cleanup(args: &[String]) -> Result<i64, String> {
     let (conn, text) = queue_cli(args, "cleanup")?;
-    let (project, model, first_line) = conversation(&conn)?;
+    let pane = std::env::var("TMUX_PANE").map_err(|_| "Not in a tmux pane: only a Harness conversation or queue worker can add a cleanup item.".to_string())?;
+    let (project, model, first_line) = db::cleanup_caller(&conn, &pane)?
+        .ok_or("This pane is not a Harness conversation or a queue worker at work: only those can add a cleanup item.")?;
     cleanup_allowed(model.as_deref())?;
     db::add_cleanup_item(&conn, &project, &text, &first_line)
 }
 
-/// Only a conversation Harness started on Fable may queue without the user; the model is the one Harness recorded at
+/// Only a conversation or a queue worker Harness started on Fable may queue without the user; the model is the one Harness recorded at
 /// its start, never one the caller names.
 fn cleanup_allowed(model: Option<&str>) -> Result<(), String> {
     if model == Some("fable") {
         return Ok(());
     }
-    Err("Only a conversation running on Fable may add a cleanup item without the user. Propose it instead with \
+    Err("Only a conversation or queue worker running on Fable may add a cleanup item without the user. Propose it instead with \
 `harness queue add <file>`: it waits in the queue until the user adds or discards it."
         .into())
 }
@@ -1948,7 +1951,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_fable_conversation_adds_cleanup_items() {
+    fn only_a_fable_caller_adds_cleanup_items() {
         assert!(cleanup_allowed(Some("fable")).is_ok());
         for model in [Some("opus"), Some("sonnet"), Some("haiku"), None] {
             assert!(cleanup_allowed(model).unwrap_err().contains("harness queue add"));
