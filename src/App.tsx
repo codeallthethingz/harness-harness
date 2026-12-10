@@ -784,51 +784,51 @@ function Time({ iso }: { iso: string }) {
 // An agent's unanswered question at the end of its log: a button per choice and, for a single choice, a field for
 // another answer. Answering presses the keys in its terminal (`answer_question`); a lone single choice answers on click.
 export function AskCard({ asked, pane }: { asked: Asked; pane: string | null | undefined }) {
-  const qs = asked.questions;
-  const [picks, setPicks] = useState<number[][]>(() => qs.map(() => []));
-  const [other, setOther] = useState<string[]>(() => qs.map(() => ""));
+  const questions = asked.questions;
+  const [picks, setPicks] = useState<number[][]>(() => questions.map(() => []));
+  const [other, setOther] = useState<string[]>(() => questions.map(() => ""));
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const answer = (p: number[][], o: string[]) => {
+  const sendAnswers = (chosen: number[][], typed: string[]) => {
     if (!pane) return;
     setSending(true);
     setError(null);
     // Stays disabled once answered, until the card goes with the next poll: a second answer could land on a later prompt.
-    invoke("answer_question", { pane, answers: askAnswers(qs, p, o, asked.screen) }).catch((e) => {
+    invoke("answer_question", { pane, answers: buildAnswers(questions, chosen, typed, asked.screen) }).catch((e) => {
       setError(String(e));
       setSending(false);
     });
   };
-  const lone = qs.length === 1 && !qs[0].multiSelect;
+  const lone = questions.length === 1 && !questions[0].multiSelect;
   const pick = (i: number, n: number) => {
-    const p = replaceAt(picks, i, pickChoice(picks[i], n, qs[i].multiSelect));
-    const o = qs[i].multiSelect ? other : replaceAt(other, i, "");
-    setPicks(p);
-    setOther(o);
-    if (lone) answer(p, o);
+    const nextPicks = replaceAt(picks, i, pickChoice(picks[i], n, questions[i].multiSelect));
+    const nextOther = questions[i].multiSelect ? other : replaceAt(other, i, "");
+    setPicks(nextPicks);
+    setOther(nextOther);
+    if (lone) sendAnswers(nextPicks, nextOther);
   };
   const typeOther = (i: number, text: string) => {
     setOther(replaceAt(other, i, text));
     setPicks(replaceAt(picks, i, []));
   };
-  const ready = askAnswered(qs, picks, other);
+  const ready = isAllAnswered(questions, picks, other);
   const locked = sending || !pane;
   return (
     <div className="log-message ask">
-      {qs.map((q, i) => (
+      {questions.map((q, i) => (
         <AskFieldset
           key={i}
-          q={q}
+          question={q}
           picked={picks[i]}
           other={other[i]}
           disabled={locked}
           screen={asked.screen}
           onPick={(n) => pick(i, n)}
           onOther={(text) => typeOther(i, text)}
-          onEnter={() => ready && answer(picks, other)}
+          onEnter={() => ready && sendAnswers(picks, other)}
         />
       ))}
-      <AskAnswerButton lone={lone} typed={other[0]} ready={ready} sending={sending} locked={locked} onClick={() => answer(picks, other)} />
+      <AskAnswerButton lone={lone} typed={other[0]} ready={ready} sending={sending} locked={locked} onClick={() => sendAnswers(picks, other)} />
       {!pane && <p className="muted">This agent has no terminal of its own, so the question cannot be answered here.</p>}
       {error && <p className="error" role="alert">{error}</p>}
     </div>
@@ -839,8 +839,8 @@ type AskQuestion = Asked["questions"][number];
 
 // What `answer_question` presses for each question. An answer typed in the field is the choice after the listed ones,
 // Claude Code's "Type something." line.
-function askAnswers(qs: AskQuestion[], picks: number[][], other: string[], screen: boolean | undefined) {
-  return qs.map((q, i) => (!q.multiSelect && other[i].trim() ? { picks: [q.options.length + 1], text: other[i] } : { picks: picks[i], multi: q.multiSelect, screen }));
+function buildAnswers(questions: AskQuestion[], picks: number[][], other: string[], screen: boolean | undefined) {
+  return questions.map((q, i) => (!q.multiSelect && other[i].trim() ? { picks: [q.options.length + 1], text: other[i] } : { picks: picks[i], multi: q.multiSelect, screen }));
 }
 
 // `xs` with item `i` replaced by `x`.
@@ -849,8 +849,8 @@ function replaceAt<T>(xs: T[], i: number, x: T) {
 }
 
 // Whether every question has a choice or, for a single choice, an answer typed in the field.
-function askAnswered(qs: AskQuestion[], picks: number[][], other: string[]) {
-  return qs.every((q, i) => picks[i].length > 0 || (!q.multiSelect && other[i].trim()));
+function isAllAnswered(questions: AskQuestion[], picks: number[][], other: string[]) {
+  return questions.every((q, i) => picks[i].length > 0 || (!q.multiSelect && other[i].trim()));
 }
 
 // The card's Answer button. A lone single choice answers on click, so it has the button only for an answer typed in
@@ -874,12 +874,12 @@ function AskAnswerButton({ lone, typed, ready, sending, locked, onClick }: {
 // A question's choices after choice `n` is clicked: toggled in a multiple choice question, the only one in a single one.
 function pickChoice(picked: number[], n: number, multi: boolean) {
   if (!multi) return [n];
-  return picked.includes(n) ? picked.filter((y) => y !== n) : [...picked, n];
+  return picked.includes(n) ? picked.filter((c) => c !== n) : [...picked, n];
 }
 
 // One question of an AskCard: its choices and, for a single choice not shown on screen, the field for another answer.
-function AskFieldset({ q, picked, other, disabled, screen, onPick, onOther, onEnter }: {
-  q: AskQuestion;
+function AskFieldset({ question, picked, other, disabled, screen, onPick, onOther, onEnter }: {
+  question: AskQuestion;
   picked: number[];
   other: string;
   disabled: boolean;
@@ -890,16 +890,16 @@ function AskFieldset({ q, picked, other, disabled, screen, onPick, onOther, onEn
 }) {
   return (
     <fieldset disabled={disabled}>
-      <legend className="log-from">{q.header || "Question"}</legend>
-      <Markdown text={q.question} />
+      <legend className="log-from">{question.header || "Question"}</legend>
+      <Markdown text={question.question} />
       <div className="ask-choices">
-        {q.options.map((c, n) => (
-          <AskChoice key={n} choice={c} multi={q.multiSelect} pressed={picked.includes(n + 1)} onClick={() => onPick(n + 1)} />
+        {question.options.map((c, n) => (
+          <AskChoice key={n} choice={c} multi={question.multiSelect} pressed={picked.includes(n + 1)} onClick={() => onPick(n + 1)} />
         ))}
       </div>
-      {!q.multiSelect && !screen && (
+      {!question.multiSelect && !screen && (
         <input
-          aria-label={`Other answer to: ${q.question}`}
+          aria-label={`Other answer to: ${question.question}`}
           placeholder="Other"
           value={other}
           onChange={(e) => onOther(e.target.value)}
