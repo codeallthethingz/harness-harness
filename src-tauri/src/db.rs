@@ -545,7 +545,8 @@ pub struct QueueItem {
     pub model_reason: Option<String>,
     /// `paper cut`, `small`, `large` or `x-large`.
     pub size: Option<String>,
-    /// Other items of the queue that touch the same files.
+    /// The running items whose briefs change the same part of a file as this queued item's, worked out when the list
+    /// is read (queue.rs `fill_overlaps`); never stored. The table's `overlaps` column is no longer used.
     pub overlaps: Vec<i64>,
     /// The change the user asked for, while the triager rewrites the brief.
     pub note: Option<String>,
@@ -583,8 +584,6 @@ pub struct QueueItem {
     pub merged_prs: Vec<MergedPr>,
     /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call's description (`list_all_queue`).
     pub step: Option<String>,
-    /// While a worker or conversation runs, its newest few steps, oldest first (`list_all_queue`).
-    pub steps: Vec<crate::sessions::Step>,
     /// While a worker or conversation runs, whether its agent is mid-turn, and whether its last turn asks the user
     /// something (`list_all_queue`).
     pub agent_working: bool,
@@ -609,7 +608,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         model: r.get(8)?,
         model_reason: r.get(9)?,
         size: r.get(10)?,
-        overlaps: serde_json::from_str(&json(11)?).unwrap_or_default(),
+        overlaps: Vec::new(),
         note: r.get(12)?,
         triager_session_id: r.get(13)?,
         error: r.get(14)?,
@@ -632,7 +631,6 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         overnight: r.get(31)?,
         merged_prs: r.get::<_, Option<String>>(32)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         step: None,
-        steps: Vec::new(),
         agent_working: false,
         agent_asking: false,
         wait: None,
@@ -791,21 +789,19 @@ pub struct Brief<'a> {
     pub model_reason: &'a str,
     pub size: &'a str,
     pub category: &'a str,
-    pub overlaps: &'a [i64],
 }
 
 pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &Brief) -> Result<bool, String> {
-    let overlaps = serde_json::to_string(b.overlaps).map_err(|e| e.to_string())?;
     let sql = format!(
         "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
-            overlaps = ?8, category = CASE WHEN added_by IS NULL THEN NULLIF(?9, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
+            category = CASE WHEN added_by IS NULL THEN NULLIF(?8, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
             note = NULL, worker_report = NULL, attempts = 0
          WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"
     );
     let n = conn
-        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, overlaps, b.category])
+        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.category])
         .map_err(err)?;
     Ok(n > 0)
 }
@@ -1217,7 +1213,7 @@ mod tests {
         start_triage(&conn, id, "s1", None).unwrap();
         assert!(untriaged(&conn).unwrap().is_empty());
         // The triager cannot make it anything but a chore; the user's items keep the triager's category.
-        let brief = Brief { description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature", overlaps: &[] };
+        let brief = Brief { description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature" };
         assert!(finish_triage(&conn, id, "s1", &brief).unwrap());
         assert!(finish_triage(&conn, mine, "s0", &brief).unwrap());
         assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));
