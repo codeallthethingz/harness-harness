@@ -1945,11 +1945,13 @@ const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
   <span className={kind === "unread" ? "dot unread" : "dot"} role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
 );
 
-// Keys of what can turn blue: a session row, a sub-agent, a queue item, a pull request row (`row` is a Row's key).
+// Keys of what can turn blue: a session row, a sub-agent, a queue item, a queue worker's row under Sub-agents, a pull
+// request row (`row` is a Row's key).
 const unreadKey = {
   session: (row: string) => `s\n${row}`,
   agent: (row: string, name: string) => `a\n${row}\n${name}`,
   item: (id: number) => `q\n${id}`,
+  worker: (id: number) => `w\n${id}`,
   pr: (cwd: string, number: number) => `pr\n${cwd}\n${number}`,
 };
 
@@ -3122,6 +3124,7 @@ function SessionPanel({
                         ? "Waiting for checks"
                         : "Waiting"
                   }
+                  dot={unread.has(unreadKey.worker(w.id)) && <Dot kind="unread" />}
                   selected={openWorker === w.id}
                   onSelect={() => onWorker?.(w.id)}
                 />
@@ -8061,8 +8064,8 @@ export default function App() {
     });
     return { questions: sessions.filter((s) => s.asking).length + agents.filter((a) => a.asking && !a.closed).length, prs: prs.length };
   };
-  // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session or sub-agent is 1 once it
-  // stops working (it has replied), a queue item `itemRank`.
+  // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session, sub-agent or queue
+  // worker is 1 once it stops working (it has replied), a queue item `itemRank`.
   const ranks = (p: Project): [string, number][] => [
     ...projectRows(p).flatMap((r) =>
       r.session
@@ -8070,6 +8073,7 @@ export default function App() {
         : [],
     ),
     ...allQueue.filter((i) => i.project_id === p.id).map((i): [string, number] => [unreadKey.item(i.id), itemRank(i)]),
+    ...workers.filter((i) => i.project_id === p.id).map((i): [string, number] => [unreadKey.worker(i.id), i.agent_working ? 0 : 1]),
   ];
   const allRanks = active.flatMap(ranks);
   // The rank the user last saw of each key, stored so what changed while the app was closed is still blue. A key seen
@@ -8108,7 +8112,7 @@ export default function App() {
   }, []);
   // What is open now is seen as it changes: the selected session, sub-agent or pull request, and the open queue item.
   const opened = new Set<string>();
-  if (briefId !== null) opened.add(unreadKey.item(briefId));
+  if (briefId !== null) opened.add(unreadKey.item(briefId)).add(unreadKey.worker(briefId));
   if (selectedId && view) {
     if (view.agent) opened.add(unreadKey.agent(view.session, view.agent));
     else if (view.pr !== undefined)
