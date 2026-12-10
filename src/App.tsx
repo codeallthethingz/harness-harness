@@ -77,9 +77,6 @@ type Session = {
 // context: its next message re-sends all of them at the price of writing the cache again.
 type Cold = { minutes: number; tokens: number };
 
-// One step of a queue worker: a tool call (`tool` set) or a message (`tool` null), with its description or first line.
-type Step = { key: string; tool: string | null; text: string };
-
 type Agent = {
   name: string;
   working: boolean;
@@ -938,6 +935,28 @@ function useDraft(project: string | null, key: string): [string, (text: string) 
   return [text, setText];
 }
 
+// A log's "Trail" switch, off until turned on, saved in the project's state under `trail:<key>` as useDraft saves
+// text. Without a project (the assistant) it is kept in localStorage under the same key.
+function useTrail(project: string | null, key: string): [boolean, (on: boolean) => void] {
+  const k = `trail:${key}`;
+  const [state, setState] = useState(() => ({ k, on: !project && localStorage.getItem(k) === "true" }));
+  useEffect(() => {
+    if (!project) return setState({ k, on: localStorage.getItem(k) === "true" });
+    let live = true;
+    invoke<Record<string, unknown>>("get_project_state", { id: project })
+      .then((s) => live && setState({ k, on: s[k] === true }))
+      .catch(() => {});
+    return () => void (live = false);
+  }, [project, k]);
+  const set = (on: boolean) => {
+    setState({ k, on });
+    if (project) invoke("save_project_state", { id: project, state: { [k]: on || null } }).catch(() => {});
+    else if (on) localStorage.setItem(k, "true");
+    else localStorage.removeItem(k);
+  };
+  return [state.k === k && state.on, set];
+}
+
 function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   const [images, setImages] = useState<Image[]>([]);
   const [note, setNote] = useState<string | null>(null);
@@ -1067,7 +1086,6 @@ function LogView({
   agent,
   assistant,
   conversation,
-  steps,
   onTerminal,
   project = null,
 }: {
@@ -1076,9 +1094,6 @@ function LogView({
   agent: Agent;
   assistant?: AssistantParts;
   conversation?: boolean;
-  // A queue worker's newest steps, oldest first: while it works, the newest is written out at the end of the log, the
-  // one before it is a box with its tool name, and older ones shrink to the name's first letter.
-  steps?: Step[];
   // Shows the terminal of the agent's tmux pane in place of the transcript.
   onTerminal?: (pane: string) => Promise<void>;
   // Where the unsent text is saved; none for the assistant.
@@ -1094,6 +1109,7 @@ function LogView({
   const [error, setError] = useState<string | null>(null);
   // shortcut: same localStorage store as showClosed.
   const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
+  const [trail, setTrail] = useTrail(project, `log:${sessionId}`);
 
   useEffect(() => {
     // The Assistant before its first message: no transcript yet.
@@ -1122,18 +1138,21 @@ function LogView({
     };
   }, [sessionId, transcript, agent.pane]);
 
-  // A research agent's page is a conversation: its question, its text and the user's messages, and while it
-  // works its latest tool call since then.
+  // A research agent's first row is its question.
   const research = agent.name.startsWith("research-") || !!assistant || !!conversation;
   // A conversation is always passed working: derive it from the log: working until the agent's text arrives.
   const working = conversation ? !!log?.length && log[log.length - 1].kind !== "text" : agent.working;
   const who = assistant ? "Meta" : "the sub-agent";
-  let rows = log;
-  let live: Extract<Entry, { kind: "tool" }> | undefined;
-  if (research && log) {
-    rows = log.filter((e, i) => (i === 0 && (e.kind === "task" || e.kind === "message")) || e.kind === "text" || e.kind === "answered" || (e.kind === "message" && !e.from));
-    for (const e of log.slice(log.indexOf(rows[rows.length - 1]) + 1)) if (e.kind === "tool") live = e;
+  // Trailing on: each run of tool calls between other rows is one line of boxes; while the agent works, the newest call
+  // of the log's last run is also written out under its boxes.
+  const items: (Entry | Extract<Entry, { kind: "tool" }>[])[] = [];
+  for (const e of log ?? []) {
+    const last = items[items.length - 1];
+    if (trail && e.kind === "tool" && Array.isArray(last)) last.push(e);
+    else items.push(trail && e.kind === "tool" ? [e] : e);
   }
+  const tail = items[items.length - 1];
+  if (working && Array.isArray(tail)) items.push(tail.pop()!);
 
   // Follow new lines unless the reader has scrolled up.
   const atBottom = useRef(true);
@@ -1210,6 +1229,10 @@ function LogView({
             }}
           />
         </label>
+        <label>
+          Trail
+          <input type="checkbox" role="switch" className="switch" checked={trail} onChange={(e) => setTrail(e.target.checked)} />
+        </label>
       </div>
       {error && <p className="error">{error}</p>}
       <div
@@ -1222,8 +1245,20 @@ function LogView({
           atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
         }}
       >
-        {rows?.length
-          ? rows.map((e, i) => {
+        {items.length
+          ? items.map((e, i) => {
+            if (Array.isArray(e))
+              return e.length ? (
+                <div key={e[0].key} className="log-row">
+                  <span className="log-steps">
+                    {e.map((t) => (
+                      <span key={t.key} className="step" title={`${toolName(t.name)} ${t.arg}`}>
+                        {toolName(t.name)[0]}
+                      </span>
+                    ))}
+                  </span>
+                </div>
+              ) : null;
             const copy =
               e.kind === "gap" ? null
               : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
@@ -1246,33 +1281,9 @@ function LogView({
             <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
           </div>
         )}
-        {(research || !!steps?.length) && working && !agent.asked && (
+        {working && !agent.asked && (
           <div className="log-row" aria-live="off">
-            <div className="log-live">
-              <span className="spinner" role="img" aria-label="Working" />
-              {steps && steps.length > 1 && (
-                <span className="log-steps">
-                  {steps.slice(0, -1).map((s, i, older) => {
-                    const name = s.tool ?? "Message";
-                    // Keyed by the transcript record, so a box keeps its element as it shrinks and its width transitions.
-                    return (
-                      <span key={s.key} className={i === older.length - 1 ? "step" : "step short"} title={s.text || name}>
-                        {name[0]}
-                        <span className="rest">{name.slice(1)}</span>
-                      </span>
-                    );
-                  })}
-                </span>
-              )}
-              {live ? (
-                <div className="log-tool">
-                  <span className={`tool-name ${TOOL_FAMILY[live.name] ?? ""}`}>{toolName(live.name)}</span> {live.arg}
-                  {live.result && <pre>{live.result}</pre>}
-                </div>
-              ) : (
-                !!steps?.length && <div className="log-tool">{steps[steps.length - 1].text || steps[steps.length - 1].tool}</div>
-              )}
-            </div>
+            <span className="spinner" role="img" aria-label="Working" />
           </div>
         )}
       </div>
@@ -6191,8 +6202,6 @@ type QueueItem = {
   updated_at: string;
   // While triaging, what the triager is doing; while a worker or conversation runs, its newest tool call's description.
   step: string | null;
-  // While a worker or conversation runs, its newest few steps, oldest first.
-  steps: Step[];
   // While a worker or conversation runs: whether its agent is mid-turn, and whether its last turn asks the user something.
   agent_working: boolean;
   agent_asking: boolean;
@@ -8364,7 +8373,6 @@ export default function App() {
           transcript={openWorker.worker_session_id}
           agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, asked: workerAsked }}
           conversation={openWorker.state === "talking"}
-          steps={openWorker.steps}
           onTerminal={showPane}
           project={openWorker.project_id}
         />
