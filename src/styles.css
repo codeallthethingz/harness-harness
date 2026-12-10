@@ -2464,6 +2464,17 @@ li.muted,
   font-weight: 600;
 }
 
+.queue-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px 4px 0;
+}
+
+.queue-section-head h3 {
+  padding-bottom: 0;
+}
+
 .queue-section.drop {
   background: var(--hover);
 }

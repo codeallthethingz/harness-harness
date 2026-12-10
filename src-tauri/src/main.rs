@@ -1430,6 +1430,23 @@ fn set_queue_paused(db: State<Db>, project: String, on: bool) -> Result<(), Stri
     Ok(())
 }
 
+/// How many queue items may be worked on at a time, and the "Agents at once" setting that bounds it.
+#[tauri::command]
+fn queue_working_limit(db: State<Db>) -> Result<(usize, usize), String> {
+    with_db(&db, |c| {
+        let max = queue::agents_at_once(c)?;
+        Ok((queue::working_limit(c, max)?, max))
+    })
+}
+
+/// Caps how many queue items are worked on at a time; lowering it stops new starts, running workers carry on.
+#[tauri::command]
+fn set_queue_working_limit(db: State<Db>, n: usize) -> Result<(), String> {
+    with_db(&db, |c| queue::set_working_limit(c, n, queue::agents_at_once(c)?))?;
+    queue::nudge();
+    Ok(())
+}
+
 /// Starts a triager on an item already marked Triaging under `session`; a triager that cannot start marks it failed.
 fn start_triager(app: &AppHandle, id: i64, session: &str) -> Result<(), String> {
     if let Err(e) = queue::start(app, id, session) {
@@ -1897,6 +1914,8 @@ fn main() {
             queue_ahead,
             queue_paused,
             set_queue_paused,
+            queue_working_limit,
+            set_queue_working_limit,
             add_queue_item,
             confirm_queue_item,
             retry_queue_item,

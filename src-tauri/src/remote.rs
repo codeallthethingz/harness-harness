@@ -103,6 +103,8 @@ const REMOTE: &[&str] = &[
     "queue_ahead",
     "queue_paused",
     "set_queue_paused",
+    "queue_working_limit",
+    "set_queue_working_limit",
     "add_queue_item",
     "confirm_queue_item",
     "retry_queue_item",

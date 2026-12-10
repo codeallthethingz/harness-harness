@@ -706,6 +706,19 @@ pub fn set_paused(c: &rusqlite::Connection, project: &str, on: bool) -> Result<(
     db::set_setting(c, QUEUE_PAUSED, &serde_json::to_string(&list).map_err(|e| e.to_string())?)
 }
 
+/// The setting that caps how many queue items are worked on at a time, under "Agents at once"; unset means no cap.
+const WORKING_LIMIT: &str = "queue_working_limit";
+
+/// How many queue items may be worked on at a time: the saved cap, never more than "Agents at once" (`max`).
+pub fn working_limit(c: &rusqlite::Connection, max: usize) -> Result<usize, String> {
+    Ok(db::get_setting(c, WORKING_LIMIT)?.and_then(|v| v.parse().ok()).map_or(max, |n: usize| n.min(max)))
+}
+
+/// Saves the cap, clamped to `max`; 0 starts nothing.
+pub fn set_working_limit(c: &rusqlite::Connection, n: usize, max: usize) -> Result<(), String> {
+    db::set_setting(c, WORKING_LIMIT, &n.min(max).to_string())
+}
+
 /// Items that hold lower projects back until they leave the queue: any state but a conversation or an item it proposed
 /// that the user has not added yet. Overnight items do not, so that a running one does not stop the next one at night.
 fn holds(i: &QueueItem) -> bool {
@@ -849,7 +862,7 @@ fn step(app: &AppHandle) -> Result<(), String> {
     let stopped = with_db(&db, paused)?;
     let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).filter(|p| !stopped.contains(p)).collect();
     let items = with_db(&db, db::all_queue_items)?;
-    let limit = with_db(&db, agents_at_once)?;
+    let limit = with_db(&db, |c| working_limit(c, agents_at_once(c)?))?;
     let now = Instant::now();
     let waits = {
         let mut w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1458,7 +1471,7 @@ fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, to_start, worker_cleanup_rules, WAIT};
+    use super::{covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
     use crate::db::{self, QueueItem};
@@ -1543,6 +1556,23 @@ mod tests {
         // The project directly below counts even with no items: c still waits.
         let gap = vec![item(1, "a", "queued"), item(4, "c", "queued")];
         assert_eq!(to_start(&projects, &gap, 5, false, &|_| true, &|_| Vec::new()), (vec![1], Some(("a".into(), 1))));
+    }
+
+    #[test]
+    fn the_working_cap_limits_how_many_items_start() {
+        let c = db::open(":memory:").unwrap();
+        assert_eq!(working_limit(&c, 4).unwrap(), 4);
+        set_working_limit(&c, 9, 4).unwrap();
+        assert_eq!(working_limit(&c, 4).unwrap(), 4);
+        set_working_limit(&c, 3, 4).unwrap();
+        // "Agents at once" lowered below the cap wins.
+        assert_eq!(working_limit(&c, 2).unwrap(), 2);
+        let projects = vec!["a".to_string()];
+        let items = vec![item(1, "a", "queued"), item(2, "a", "queued")];
+        set_working_limit(&c, 1, 4).unwrap();
+        assert_eq!(to_start(&projects, &items, working_limit(&c, 4).unwrap(), false, &|_| true, &|_| Vec::new()).0, vec![1]);
+        set_working_limit(&c, 0, 4).unwrap();
+        assert_eq!(to_start(&projects, &items, working_limit(&c, 4).unwrap(), false, &|_| true, &|_| Vec::new()).0, Vec::<i64>::new());
     }
 
     #[test]
