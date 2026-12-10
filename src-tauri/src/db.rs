@@ -176,6 +176,14 @@ const MIGRATIONS: &[&str] = &[
     "INSERT INTO settings (key, value) SELECT 'queue_paused_projects', json_group_array(id) FROM projects
          WHERE EXISTS (SELECT 1 FROM settings WHERE key = 'queue_paused' AND value = '1') HAVING count(*) > 0;
      DELETE FROM settings WHERE key = 'queue_paused';",
+    // Finished, failed and discarded items are archived, not deleted (`archive_queue_item`): `archived_at` is set, `state`
+    // stays as it was at the end, `deleted` is 1 for an item the user discarded, and `mode` is the project's quality
+    // mode (production or prototype) when it was archived. An archived row's state no longer changes.
+    "ALTER TABLE queue_items ADD COLUMN archived_at TEXT;
+    ALTER TABLE queue_items ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE queue_items ADD COLUMN mode TEXT;
+    CREATE TRIGGER queue_items_archived BEFORE UPDATE OF state ON queue_items
+        WHEN OLD.archived_at IS NOT NULL AND NEW.state IS NOT OLD.state BEGIN SELECT RAISE(IGNORE); END;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -582,6 +590,12 @@ pub struct QueueItem {
     /// For a `merged` item, every pull request it cleans up after (queue.rs `add_finishing`); empty for other items
     /// and for `merged` items added before this, which cover `pr_number` only.
     pub merged_prs: Vec<MergedPr>,
+    /// When the item left the queue (`archive_queue_item`); None while it is live.
+    pub archived_at: Option<String>,
+    /// Whether the user discarded it rather than it finishing or failing.
+    pub deleted: bool,
+    /// The project's quality mode when it was archived: production or prototype.
+    pub mode: Option<String>,
     /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call's description (`list_all_queue`).
     pub step: Option<String>,
     /// While a worker or conversation runs, whether its agent is mid-turn, and whether its last turn asks the user
@@ -594,7 +608,7 @@ pub struct QueueItem {
     pub wait: Option<u64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -632,6 +646,9 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         added_by: r.get(30)?,
         overnight: r.get(31)?,
         merged_prs: r.get::<_, Option<String>>(32)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        archived_at: r.get(33)?,
+        deleted: r.get(34)?,
+        mode: r.get(35)?,
         step: None,
         agent_working: false,
         agent_asking: false,
@@ -642,14 +659,14 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
 
 /// A project's queue in order, without its conversations (`talking`), which are not queue work.
 pub fn queue_items(conn: &Connection, project: &str) -> Result<Vec<QueueItem>, String> {
-    let sql = format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE project_id = ?1 AND state <> 'talking' ORDER BY position");
+    let sql = format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE project_id = ?1 AND state <> 'talking' AND archived_at IS NULL ORDER BY position");
     let mut stmt = conn.prepare(&sql).map_err(err)?;
     let items = stmt.query_map([project], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
     items
 }
 
 pub fn queue_item(conn: &Connection, id: i64) -> Result<QueueItem, String> {
-    conn.query_row(&format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE id = ?1"), [id], to_queue_item)
+    conn.query_row(&format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE id = ?1 AND archived_at IS NULL"), [id], to_queue_item)
         .optional()
         .map_err(err)?
         .ok_or_else(|| "This item is no longer in the queue.".to_string())
@@ -684,7 +701,7 @@ pub fn add_proposed_queue_item(conn: &Connection, project: &str, text: &str) -> 
 /// The conversation running in tmux pane `pane`, if one does: its project, the model Harness started it on, and its
 /// first line.
 pub fn talking_conversation(conn: &Connection, pane: &str) -> Result<Option<(String, Option<String>, String)>, String> {
-    conn.query_row("SELECT project_id, model, text FROM queue_items WHERE state = 'talking' AND worker_pane = ?1", [pane], |r| {
+    conn.query_row("SELECT project_id, model, text FROM queue_items WHERE state = 'talking' AND worker_pane = ?1 AND archived_at IS NULL", [pane], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?.lines().next().unwrap_or("").chars().take(120).collect()))
     })
     .optional()
@@ -694,7 +711,7 @@ pub fn talking_conversation(conn: &Connection, pane: &str) -> Result<Option<(Str
 /// The conversation or queue worker running in tmux pane `pane`, if one does: its project, the model Harness started
 /// it on, and its first line. For `harness queue cleanup` only; `harness queue add` stays with `talking_conversation`.
 pub fn cleanup_caller(conn: &Connection, pane: &str) -> Result<Option<(String, Option<String>, String)>, String> {
-    conn.query_row("SELECT project_id, model, text FROM queue_items WHERE state IN ('talking', 'working') AND worker_pane = ?1", [pane], |r| {
+    conn.query_row("SELECT project_id, model, text FROM queue_items WHERE state IN ('talking', 'working') AND worker_pane = ?1 AND archived_at IS NULL", [pane], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?.lines().next().unwrap_or("").chars().take(120).collect()))
     })
     .optional()
@@ -718,7 +735,7 @@ pub fn add_cleanup_item(conn: &Connection, project: &str, text: &str, added_by: 
 
 /// Items in Triaging with no triager: cleanup items a conversation added while the app could not start one.
 pub fn untriaged(conn: &Connection) -> Result<Vec<i64>, String> {
-    let mut stmt = conn.prepare("SELECT id FROM queue_items WHERE state = 'triaging' AND triager_session_id IS NULL ORDER BY id").map_err(err)?;
+    let mut stmt = conn.prepare("SELECT id FROM queue_items WHERE state = 'triaging' AND triager_session_id IS NULL AND archived_at IS NULL ORDER BY id").map_err(err)?;
     let ids = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err);
     ids
 }
@@ -759,8 +776,31 @@ pub fn set_talking(conn: &Connection, id: i64, pane: &str, session_id: &str, mod
     Ok(n > 0)
 }
 
-pub fn delete_queue_item(conn: &Connection, id: i64) -> Result<(), String> {
-    conn.execute("DELETE FROM queue_items WHERE id = ?1", [id]).map(|_| ()).map_err(err)
+/// Archives an item: it leaves the queue but keeps its row, with the time, `deleted` (the user discarded it), and
+/// the project's quality mode. Item numbers are therefore never reused. Does nothing to an item already archived.
+pub fn archive_queue_item(conn: &Connection, id: i64, deleted: bool) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE queue_items SET archived_at = {NOW}, deleted = ?2, updated_at = {NOW},
+                mode = CASE WHEN (SELECT value FROM settings WHERE key = 'project_production:' || project_id) = '1'
+                    THEN 'production' ELSE 'prototype' END
+             WHERE id = ?1 AND archived_at IS NULL"
+        ),
+        params![id, deleted],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// A project's archived items and conversations, newest first; discarded ones only with `deleted`.
+pub fn archived_queue_items(conn: &Connection, project: &str, deleted: bool) -> Result<Vec<QueueItem>, String> {
+    let sql = format!(
+        "SELECT {QUEUE_COLUMNS} FROM queue_items WHERE project_id = ?1 AND archived_at IS NOT NULL AND (?2 OR deleted = 0)
+         ORDER BY archived_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let items = stmt.query_map(params![project, deleted], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    items
 }
 
 /// Sets the state and clears the error; `queued` from `hold` only, so a Cancel never undoes a triager's run.
@@ -837,7 +877,7 @@ pub fn fail_triage(conn: &Connection, id: i64, triager_session_id: &str, error: 
 
 /// The items whose triager failed, oldest first.
 pub fn failed_triages(conn: &Connection) -> Result<Vec<i64>, String> {
-    let mut stmt = conn.prepare("SELECT id FROM queue_items WHERE state = 'failed' ORDER BY id").map_err(err)?;
+    let mut stmt = conn.prepare("SELECT id FROM queue_items WHERE state = 'failed' AND archived_at IS NULL ORDER BY id").map_err(err)?;
     let ids = stmt.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err);
     ids
 }
@@ -845,7 +885,7 @@ pub fn failed_triages(conn: &Connection) -> Result<Vec<i64>, String> {
 /// At app start: a triager does not outlive the app, so a row still triaging has lost it.
 pub fn fail_all_triage(conn: &Connection) -> Result<(), String> {
     conn.execute(
-        &format!("UPDATE queue_items SET state = 'failed', error = 'Harness quit before the brief was written.', updated_at = {NOW} WHERE state = 'triaging'"),
+        &format!("UPDATE queue_items SET state = 'failed', error = 'Harness quit before the brief was written.', updated_at = {NOW} WHERE state = 'triaging' AND archived_at IS NULL"),
         [],
     )
     .map(|_| ())
@@ -854,7 +894,7 @@ pub fn fail_all_triage(conn: &Connection) -> Result<(), String> {
 
 /// Every queue item of every project, in queue order; the scheduler (queue.rs) groups them by project.
 pub fn all_queue_items(conn: &Connection) -> Result<Vec<QueueItem>, String> {
-    let mut stmt = conn.prepare(&format!("SELECT {QUEUE_COLUMNS} FROM queue_items ORDER BY position")).map_err(err)?;
+    let mut stmt = conn.prepare(&format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE archived_at IS NULL ORDER BY position")).map_err(err)?;
     let items = stmt.query_map([], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
     items
 }
@@ -927,6 +967,11 @@ pub fn report_work(conn: &Connection, id: i64, triager_session_id: &str, report:
 
 /// A worker reported `done` with pull request `number`, read in `folder`: the item waits on its checks with the worker
 /// kept.
+/// Keeps a worker's `done` report on the item, for the archive.
+pub fn save_report(conn: &Connection, id: i64, report: &str) -> Result<(), String> {
+    conn.execute("UPDATE queue_items SET worker_report = ?2 WHERE id = ?1", params![id, report]).map(|_| ()).map_err(err)
+}
+
 pub fn await_checks(conn: &Connection, id: i64, number: i64, folder: &str) -> Result<(), String> {
     conn.execute(
         &format!(
@@ -1121,7 +1166,7 @@ fn with_sessions(conn: &Connection, mut project: Project) -> Result<Project, Str
     };
     project.production = get_setting(conn, &production_key(&project.id))?.as_deref() == Some("1");
     project.queue = conn
-        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state <> 'talking'", [&project.id], |r| r.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM queue_items WHERE project_id = ?1 AND state <> 'talking' AND archived_at IS NULL", [&project.id], |r| r.get::<_, i64>(0))
         .map_err(err)? as usize;
     Ok(project)
 }
@@ -1258,4 +1303,26 @@ mod tests {
         assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));
         assert_eq!(queue_item(&conn, mine).unwrap().category.as_deref(), Some("feature"));
     }
+
+    #[test]
+    fn an_archived_item_leaves_the_queue_keeps_its_row_and_its_state() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        set_setting(&conn, &production_key(&p.id), "1").unwrap();
+        let a = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        let b = add_queue_item(&conn, &p.id, "b", &[], "s").unwrap().id;
+        archive_queue_item(&conn, a, false).unwrap();
+        archive_queue_item(&conn, b, true).unwrap();
+        assert!(queue_items(&conn, &p.id).unwrap().is_empty() && all_queue_items(&conn).unwrap().is_empty());
+        assert!(queue_item(&conn, a).is_err());
+        let kept = archived_queue_items(&conn, &p.id, false).unwrap();
+        assert_eq!(kept.iter().map(|i| (i.id, i.deleted, i.mode.as_deref())).collect::<Vec<_>>(), [(a, false, Some("production"))]);
+        assert_eq!(archived_queue_items(&conn, &p.id, true).unwrap().len(), 2);
+        // An archived row's state stays as it ended, and a new item never takes its number.
+        fail_all_triage(&conn).unwrap();
+        conn.execute("UPDATE queue_items SET state = 'queued' WHERE id = ?1", [a]).unwrap();
+        assert_eq!(conn.query_row("SELECT state FROM queue_items WHERE id = ?1", [a], |r| r.get::<_, String>(0)).unwrap(), "triaging");
+        assert!(add_queue_item(&conn, &p.id, "c", &[], "s").unwrap().id > b);
+    }
+
 }

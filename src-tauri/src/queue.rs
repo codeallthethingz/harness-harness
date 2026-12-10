@@ -848,7 +848,7 @@ fn step(app: &AppHandle) -> Result<(), String> {
             // A conversation whose pane closed has ended.
             "talking" if !item.worker_pane.as_ref().is_some_and(|p| live.contains(p)) && !STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id) => {
                 remove_worker_files(app, item.id);
-                with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+                with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
             }
             "checks" => {
                 if let Err(e) = check_pr(app, &item, &live) {
@@ -912,8 +912,11 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
         return Ok(());
     };
     let _ = std::fs::remove_file(&path);
-    remove_worker_files(app, item.id);
     let done = report.lines().next().is_some_and(|l| l.trim() == "done");
+    if done {
+        with_db(&db, |c| db::save_report(c, item.id, report.trim()))?;
+    }
+    remove_worker_files(app, item.id);
     let folder = item.pr_folder.clone().or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
     if let (true, Some(number), Some(folder)) = (done, report_pr(&report), folder) {
         with_db(&db, |c| db::await_checks(c, item.id, number, &folder))?;
@@ -921,7 +924,7 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
     }
     let _ = tmux::kill_pane(&pane);
     if done {
-        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
         remove_brief(app, item.id);
         return Ok(());
     }
@@ -958,7 +961,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         if !pane.is_empty() {
             let _ = tmux::kill_pane(&pane);
         }
-        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
         remove_brief(app, item.id);
         CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
         return Ok(());
@@ -1212,7 +1215,7 @@ pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[
     if let Err(e) = talk(app, item.id, 0) {
         STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
         remove_worker_files(app, item.id);
-        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
         return Err(e);
     }
     with_db(&db, |c| db::queue_item(c, item.id))
@@ -1511,6 +1514,9 @@ mod tests {
             added_by: None,
             overnight: false,
             merged_prs: vec![],
+            archived_at: None,
+            deleted: false,
+            mode: None,
             step: None,
             agent_working: false,
             agent_asking: false,

@@ -2365,6 +2365,13 @@ const GridIcon = () => (
   </Icon>
 );
 
+const ArchiveIcon = () => (
+  <Icon>
+    <rect x="1" y="1.5" width="10" height="3" rx="0.5" />
+    <path d="M2 4.5v6h8v-6M4.5 7h3" />
+  </Icon>
+);
+
 const BranchIcon = () => (
   <Icon>
     <circle cx="3" cy="2.5" r="1.2" />
@@ -6335,6 +6342,14 @@ type QueueItem = {
   overnight: boolean;
   // Seconds before a newly briefed item may start, so it can be looked at first; null once it may.
   wait: number | null;
+  created_at: string;
+  kind: string | null;
+  // When it left the queue (finished, failed or discarded); null while it is live.
+  archived_at: string | null;
+  // Whether the user discarded it.
+  deleted: boolean;
+  // The project's quality mode when it was archived.
+  mode: "production" | "prototype" | null;
 };
 
 // How far a queue item has come, for its blue dot: 1 once it is briefed, 2 once its pull request is open.
@@ -6592,7 +6607,8 @@ function QueueColumn({
   // The grid of tiles, remembered per device; the phone starts on the grid, other devices on the list.
   const [gridOn, setGridOn] = useState(() => (localStorage.getItem("queueView") ?? (phone ? "grid" : "list")) === "grid");
   useEffect(() => localStorage.setItem("queueView", gridOn ? "grid" : "list"), [gridOn]);
-  const grid = gridOn;
+  const [archive, setArchive] = useState(false);
+  const grid = gridOn && !archive;
   const verdicts = useVerdicts();
   const dragged = useRef(false);
   const listEl = useRef<HTMLElement>(null);
@@ -6868,11 +6884,14 @@ function QueueColumn({
         <h2>Queue</h2>
         <span className="queue-badges">
           <span className="queue-view">
-            <button aria-label="List view" aria-pressed={!grid} onClick={() => setGridOn(false)}>
+            <button aria-label="List view" aria-pressed={!gridOn && !archive} onClick={() => (setGridOn(false), setArchive(false))}>
               <ListIcon />
             </button>
-            <button aria-label="Grid view" aria-pressed={grid} onClick={() => setGridOn(true)}>
+            <button aria-label="Grid view" aria-pressed={grid} onClick={() => (setGridOn(true), setArchive(false))}>
               <GridIcon />
+            </button>
+            <button aria-label="Archive" title="Archive" aria-pressed={archive} onClick={() => setArchive(true)}>
+              <ArchiveIcon />
             </button>
           </span>
           <button
@@ -6897,6 +6916,10 @@ function QueueColumn({
           {error}
         </p>
       )}
+      {archive ? (
+        <QueueArchive project={project} />
+      ) : (
+        <>
       <section className={drag?.to === "working" ? "queue-section drop" : "queue-section"} data-to="working">
         <div className="queue-section-head">
           <h3>Working</h3>
@@ -6924,7 +6947,60 @@ function QueueColumn({
           <p className="muted queue-empty">Nothing here.</p>
         )}
       </section>
+        </>
+      )}
     </aside>
+  );
+}
+
+// When an ISO time was, as a short local date and time.
+const at = (iso: string | null) => (iso ? new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "");
+
+// The project's archived items and conversations, newest first: what each was, how it ended, and its report.
+function QueueArchive({ project }: { project: string }) {
+  const [deleted, setDeleted] = useState(false);
+  const [items, setItems] = useState<QueueItem[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    invoke<QueueItem[]>("list_archived_queue", { project, deleted }).then(
+      (r) => live && (setItems(r), setError(null)),
+      (e) => live && setError(String(e)),
+    );
+    return () => void (live = false);
+  }, [project, deleted]);
+  return (
+    <section className="queue-section queue-archive">
+      <h3>Archive</h3>
+      <label className="queue-archive-deleted">
+        <input type="checkbox" checked={deleted} onChange={(e) => setDeleted(e.target.checked)} /> Show discarded items
+      </label>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {items?.length === 0 && <p className="muted queue-empty">Nothing archived yet.</p>}
+      <ol className="list">
+        {items?.map((i) => (
+          <li key={i.id} className="queue-archive-item">
+            <details>
+              <summary>
+                <span className="queue-archive-title">
+                  #{i.id} {i.kind === "conversation" && <span className="queue-archive-tag">Conversation</span>}
+                  {i.deleted && <span className="queue-archive-tag">Discarded</span>} {i.description?.split("\n")[0] || i.text.split("\n")[0]}
+                </span>
+                <span className="muted">
+                  Added {at(i.created_at)} · archived {at(i.archived_at)}
+                  {i.mode && <> · {i.mode}</>}
+                </span>
+              </summary>
+              {i.worker_report ? <Markdown text={i.worker_report} /> : <p className="muted">No report.</p>}
+            </details>
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
 

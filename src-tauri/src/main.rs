@@ -1245,7 +1245,7 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
         }
         // A conversation ends with its pane.
         if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| i.state == "talking" && i.worker_pane.as_deref() == Some(pane.as_str())) {
-            with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+            with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
             queue::remove_worker_files(&app, item.id);
             return tmux::kill_pane(&pane);
         }
@@ -1391,6 +1391,12 @@ fn cancel_secret(id: String) {
 #[tauri::command]
 async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem>, String> {
     tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
+}
+
+/// The project's archived items and conversations, newest first; discarded ones too with `deleted`.
+#[tauri::command]
+fn list_archived_queue(db: State<Db>, project: String, deleted: bool) -> Result<Vec<db::QueueItem>, String> {
+    with_db(&db, |c| db::archived_queue_items(c, &project, deleted))
 }
 
 /// Every project's queue items and conversations; the page takes its workers from them and marks the unseen ones blue.
@@ -1635,11 +1641,11 @@ async fn add_finishing_item(app: AppHandle, cwd: String, kind: String, number: i
     tauri::async_runtime::spawn_blocking(move || queue::add_finishing(&app, &cwd, &kind, number, &title, &branch, &note)).await.map_err(|e| e.to_string())?
 }
 
-/// Deletes an item, closing its worker if it has one.
+/// Discards an item: archives it as deleted, closing its worker if it has one. The name stays for older phone clients.
 #[tauri::command]
 fn delete_queue_item(app: AppHandle, db: State<Db>, id: i64) -> Result<(), String> {
     let pane = with_db(&db, |c| db::queue_item(c, id))?.worker_pane;
-    with_db(&db, |c| db::delete_queue_item(c, id))?;
+    with_db(&db, |c| db::archive_queue_item(c, id, true))?;
     if let Some(p) = pane {
         let _ = tmux::kill_pane(&p);
     }
@@ -1943,6 +1949,7 @@ fn main() {
             start_queue_item_now,
             set_queue_item_overnight,
             delete_queue_item,
+            list_archived_queue,
             add_finishing_item,
             queue_brief,
             queue_image,

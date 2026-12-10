@@ -2576,6 +2576,11 @@ li.muted,
   border-bottom-right-radius: 0;
 }
 
+.queue-view button:not(:first-child):not(:last-child) {
+  margin-left: -1px;
+  border-radius: 0;
+}
+
 .queue-view button:last-child {
   margin-left: -1px;
   border-top-left-radius: 0;
@@ -2586,6 +2591,39 @@ li.muted,
   border-color: var(--accent);
   background: var(--hover);
   color: var(--fg);
+}
+
+/* Archive: one row per archived item; its report opens below. */
+.queue-archive-deleted {
+  display: block;
+  padding: 0 12px 6px;
+  font-size: 11px;
+}
+
+.queue-archive-item summary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 12px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.queue-archive-item summary .muted {
+  font-size: 10px;
+}
+
+.queue-archive-item details > :not(summary) {
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.queue-archive-tag {
+  margin-right: 4px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 10px;
 }
 
 /* Grid: tiles of 88 px in rows of two, read left to right; a row is as tall as its longer title.
