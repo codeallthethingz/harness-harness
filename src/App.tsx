@@ -1166,6 +1166,8 @@ function LogView({
     <div className="pane">
       <div className="log-bar">
         {agent.persona && <span className="persona">Persona: {agent.persona}</span>}
+        {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
+        {agent.tokens != null && <span className="persona">{Math.round(agent.tokens / 1000)}k</span>}
         {assistant?.bar}
         {onTerminal && (
           <button
@@ -1961,9 +1963,6 @@ function AgentLine({
   name,
   working,
   fable,
-  persona,
-  model,
-  tokens,
   closed,
   intent,
   waiting,
@@ -1974,7 +1973,7 @@ function AgentLine({
   icon,
   mark,
   dot,
-}: Pick<Agent, "name" | "working" | "closed" | "intent" | "persona" | "model" | "tokens"> & {
+}: Pick<Agent, "name" | "working" | "closed" | "intent"> & {
   fable?: boolean;
   waiting?: boolean;
   // What the hourglass says it waits for.
@@ -2009,9 +2008,6 @@ function AgentLine({
       <span className="label">
         <span className="top">
           <span className="who">{name}</span>
-          {persona && <span className="mark">{persona}</span>}
-          {model && <span className="mark">{model.replace(/^claude-/, "")}</span>}
-          {tokens != null && <span className="mark">{Math.round(tokens / 1000)}k</span>}
         </span>
         {/* An idle or closed sub-agent's intent is stale, so the grey line shows only while it works. */}
         {intent && working && !closed && (
