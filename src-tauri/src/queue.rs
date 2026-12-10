@@ -702,6 +702,16 @@ pub fn start_now(app: &AppHandle, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// "Do it now": starts a worker for item `id` at once, whatever its project's pause, the "Agents at once" limit and the
+/// project's place in the list, none of which `start_worker` looks at (they live in `to_start`).
+pub fn force_start(app: &AppHandle, id: i64) -> Result<(), String> {
+    let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false))?;
+    start_worker(app, &projects, id).inspect_err(|_| remove_worker_files(app, id))
+}
+
+/// Held for the whole of a worker's start, so `step` and `force_start` never start two workers for one item.
+static STARTING: Mutex<()> = Mutex::new(());
+
 /// The "Agents at once" setting: how many workers run at the same time, across all projects.
 pub const AGENTS_AT_ONCE: &str = "agents_at_once";
 
@@ -1029,8 +1039,13 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
 /// tmux session of its own on the project's account. Its fixed instructions go in a file passed as the system prompt;
 /// what varies (the working tree, the item and its brief) is its first message.
 fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<(), String> {
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     let db = app.state::<Db>();
     let item = with_db(&db, |c| db::queue_item(c, id))?;
+    // Another start got here first.
+    if item.state != "queued" {
+        return Ok(());
+    }
     let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This item's project no longer exists.")?;
     let folder = main_folder(app, project)?;
     let data = data_dir(app)?;
