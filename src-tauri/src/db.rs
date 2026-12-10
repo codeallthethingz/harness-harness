@@ -588,6 +588,8 @@ pub struct QueueItem {
     /// something (`list_all_queue`).
     pub agent_working: bool,
     pub agent_asking: bool,
+    /// Its unanswered AskUserQuestion, for the agent pane's question card (`list_all_queue`).
+    pub agent_asked: Option<crate::sessions::Asked>,
     /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
     pub wait: Option<u64>,
 }
@@ -633,6 +635,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         step: None,
         agent_working: false,
         agent_asking: false,
+        agent_asked: None,
         wait: None,
     })
 }
