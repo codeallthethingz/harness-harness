@@ -2838,14 +2838,6 @@ li.muted,
     transition: transform 200ms ease;
   }
 
-  .queue.grid {
-    width: min(320px, 85vw);
-  }
-
-  .queue.grid .list {
-    grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
-  }
-
   .app:not(.queue-open) .queue {
     visibility: hidden;
     transform: translateX(100%);
