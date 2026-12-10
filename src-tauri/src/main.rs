@@ -1567,6 +1567,15 @@ fn hold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
     with_db(&db, |c| db::set_queue_state(c, id, "hold"))
 }
 
+/// Moves a queued or held item to the bottom of another project's queue, on hold.
+#[tauri::command]
+fn move_queue_item_to_project(db: State<Db>, id: i64, project: String) -> Result<(), String> {
+    with_db(&db, |c| db::move_queue_item_to_project(c, id, &project))?;
+    // The old project's queue may now be free to start its next item.
+    queue::nudge();
+    Ok(())
+}
+
 /// Returns an item on hold to the queue, in the same place.
 #[tauri::command]
 fn unhold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
@@ -1903,6 +1912,7 @@ fn main() {
             retry_work,
             revise_queue_item,
             hold_queue_item,
+            move_queue_item_to_project,
             unhold_queue_item,
             start_queue_item_now,
             set_queue_item_overnight,

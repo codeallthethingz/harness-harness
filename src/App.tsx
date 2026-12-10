@@ -6903,15 +6903,19 @@ function BriefView({
   item,
   error,
   personas,
+  projects,
   call,
   onDelete,
+  onMoved,
   onPr,
 }: {
   item: QueueItem;
   error: string | null;
   personas: Persona[] | null;
+  projects: Project[];
   call: QueueCall;
   onDelete: () => void;
+  onMoved: () => void;
   onPr: (number: number, cwd: string) => void;
 }) {
   const [brief, setBrief] = useState<string | null>(null);
@@ -6964,6 +6968,24 @@ function BriefView({
         )}
         {(item.state === "queued" || item.state === "hold") && (
           <button onClick={() => call("start_queue_item_now", { id: item.id })}>Do it now</button>
+        )}
+        {(item.state === "queued" || item.state === "hold") && (
+          <select
+            aria-label="Move to project"
+            value=""
+            onChange={async (e) => (await call("move_queue_item_to_project", { id: item.id, project: e.target.value })) && onMoved()}
+          >
+            <option value="" disabled>
+              Move to project…
+            </option>
+            {projects
+              .filter((p) => !p.archived && p.id !== item.project_id)
+              .map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+          </select>
         )}
         {item.state === "proposed" && (
           <button className="primary" onClick={() => call("confirm_queue_item", { id: item.id })}>
@@ -8471,8 +8493,10 @@ export default function App() {
           item={briefItem}
           error={queueError}
           personas={personas}
+          projects={projects}
           call={queueCall}
           onDelete={() => (setQueueError(null), setDeleteItem(briefItem))}
+          onMoved={() => setBriefId(null)}
           onPr={(pr, cwd) => (context && setSelectedId(context.id), setView({ session: "project", pr, cwd }))}
         />
       ) : (
