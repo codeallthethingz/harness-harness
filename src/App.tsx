@@ -6365,6 +6365,7 @@ function QueuePrLink({ item, onPr }: { item: QueueItem; onPr: (number: number, c
 // one to Working starts it as soon as a place is free. A selected (clicked) queued item does not start until a click
 // elsewhere lets it go.
 function QueueColumn({
+  project,
   name,
   items,
   error,
@@ -6382,6 +6383,8 @@ function QueueColumn({
 }: {
   // Keys (`unreadKey`) of the items the user has not opened, for the blue dots.
   unread: Set<string>;
+  // The id of the project whose queue this is.
+  project: string;
   name: string;
   items: QueueItem[];
   error: string | null;
@@ -6697,7 +6700,7 @@ function QueueColumn({
             aria-label={paused ? "Resume the queue" : "Pause the queue"}
             title={paused ? "Resume the queue" : "Pause the queue"}
             aria-pressed={paused}
-            onClick={() => call("set_queue_paused", { on: !paused })}
+            onClick={() => call("set_queue_paused", { project, on: !paused })}
           >
             {paused ? <PlayIcon /> : <PauseIcon />}
           </button>
@@ -7614,7 +7617,8 @@ export default function App() {
     setBriefId(briefNext.current);
     briefNext.current = null;
   }, [selectedId, view]);
-  useEffect(() => setQueueError(null), [contextId]);
+  // Another project's pause must not show, even for a moment, before this project's state loads.
+  useEffect(() => (setQueueError(null), setQueuePaused(false)), [contextId]);
   useEffect(() => {
     if (!contextId) return;
     let stopped = false;
@@ -7626,7 +7630,7 @@ export default function App() {
             poll<QueueItem[]>("list_queue", { project: contextId }),
             poll<[string, number] | null>("queue_ahead", { project: contextId }),
             poll<QueueItem[]>("list_all_queue"),
-            poll<boolean>("queue_paused"),
+            poll<boolean>("queue_paused", { project: contextId }),
           ]),
         )
         .then(
@@ -8748,6 +8752,7 @@ export default function App() {
         <>
           {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
           <QueueColumn
+            project={context.id}
             name={context.name}
             items={queueHere}
             error={queueError ?? queueListError}

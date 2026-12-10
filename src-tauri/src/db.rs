@@ -172,6 +172,10 @@ const MIGRATIONS: &[&str] = &[
     // The pull requests a `merged` item cleans up after, as a JSON list of `MergedPr`; NULL for items added before
     // one item could cover several (they cover `pr_number` only).
     "ALTER TABLE queue_items ADD COLUMN merged_prs TEXT;",
+    // The queue's pause became one per project (queue.rs `paused`): a global pause carries over to every project.
+    "INSERT INTO settings (key, value) SELECT 'queue_paused_projects', json_group_array(id) FROM projects
+         WHERE EXISTS (SELECT 1 FROM settings WHERE key = 'queue_paused' AND value = '1') HAVING count(*) > 0;
+     DELETE FROM settings WHERE key = 'queue_paused';",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
