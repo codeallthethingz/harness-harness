@@ -1575,6 +1575,19 @@ fn unhold_queue_item(db: State<Db>, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// "Do it now": starts a queued or held item's worker at once, past its project's pause, the agent limit and the
+/// project order (queue::force_start).
+#[tauri::command]
+async fn start_queue_item_now(app: AppHandle, id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // A held item goes back to the queue first: `db::start_work` takes only queued items.
+        with_db(&app.state::<Db>(), |c| db::set_queue_state(c, id, "queued"))?;
+        queue::force_start(&app, id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Marks an item to start overnight (queue.rs `to_start`), or clears the mark.
 #[tauri::command]
 fn set_queue_item_overnight(db: State<Db>, id: i64, on: bool) -> Result<(), String> {
@@ -1891,6 +1904,7 @@ fn main() {
             revise_queue_item,
             hold_queue_item,
             unhold_queue_item,
+            start_queue_item_now,
             set_queue_item_overnight,
             delete_queue_item,
             add_finishing_item,

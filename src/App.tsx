@@ -6896,6 +6896,9 @@ function BriefView({
             </button>
           </>
         )}
+        {(item.state === "queued" || item.state === "hold") && (
+          <button onClick={() => call("start_queue_item_now", { id: item.id })}>Do it now</button>
+        )}
         {item.state === "proposed" && (
           <button className="primary" onClick={() => call("confirm_queue_item", { id: item.id })}>
             Add
