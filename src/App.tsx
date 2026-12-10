@@ -1513,7 +1513,8 @@ type PullRequestDiff = {
   author: Person | null;
   // Null when GitHub could not be asked; `state` is null for someone asked who has not reviewed yet.
   reviewers: (Person & { state: string | null })[] | null;
-  checks: PullRequest["checks"];
+  // `runs`: each check run and commit status, with the step a running GitHub Actions job is on (else its name).
+  checks: PullRequest["checks"] & { runs?: { name: string; state: "running" | "passed" | "failed"; step: string }[] };
   body: string;
   diff: string;
 };
@@ -1638,7 +1639,8 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 // `cwd` is its repository's folder; `workers` are the queue's items with a worker, so a change goes to the one kept
 // for this pull request; `multi` names the repository wherever the number is shown, for a project with several folders.
-function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSent }: { project: string; cwd: string; number: number; workers: QueueItem[]; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void }) {
+// `onAgent` opens a sub-agent's pane, `onWorker` a queue worker's agent log, as the Sub-agents list does.
+function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSent, onAgent, onWorker }: { project: string; cwd: string; number: number; workers: QueueItem[]; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void; onAgent: (name: string) => void; onWorker: (id: number) => void }) {
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
   // Bumped to reload the pull request at once.
@@ -1741,12 +1743,9 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
       : invoke("add_finishing_item", { cwd, kind: "change", number, title: pr.title, branch: pr.headRefName, note: instruction }).then(
           () => "Added to the front of the queue.",
         );
-  const running = pr.checks.running ?? [];
-  const busy = [
-    running.length > 0 &&
-      `Checks running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? ` and ${running.length - 3} more` : ""}`,
-    ...workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName),
-  ].filter((t) => t !== false);
+  const busy = workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName);
+  // Every check while any is running or failed; once all pass, none.
+  const runs = pr.checks.state === "pending" || pr.checks.state === "failed" ? (pr.checks.runs ?? []) : [];
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
   const cancel = () => {
@@ -2011,13 +2010,30 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
                   </span>
                 ))}
             </div>
-            {busy.map((t) => (
-              <div key={t} className="muted">
-                <span className="spinner" role="img" aria-label="In progress" />
-                {t}
+            {busy.map((w) => (
+              <div key={w.agent ?? `worker-${w.item}`} className="muted busy-row">
+                <button
+                  className="busy-icon"
+                  aria-label={w.agent ? `Open ${w.name}` : "Open the queue worker's log"}
+                  title={w.name}
+                  onClick={() => (w.agent ? onAgent(w.agent) : w.item !== undefined && onWorker(w.item))}
+                >
+                  <AgentIcon />
+                </button>
+                <span className="spinner" role="img" aria-label="Working" />
+                <span>{w.text}</span>
               </div>
             ))}
-            {pr.checks.state === "failed" && (
+            {runs.map((r, i) => (
+              <div key={`${i} ${r.name}`} className="muted busy-row">
+                <span className="busy-icon" role="img" aria-label="GitHub check" title={r.name}>
+                  <GitHubIcon />
+                </span>
+                <ChecksMark checks={{ state: r.state === "running" ? "pending" : r.state, failing: [r.name] }} conflict={false} gap={false} />
+                <span>{r.step}</span>
+              </div>
+            ))}
+            {pr.checks.state === "failed" && runs.length === 0 && (
               <div className="muted">
                 <ChecksMark checks={pr.checks} conflict={false} gap={false} /> Checks failed: {pr.checks.failing.join(", ")}
               </div>
@@ -2339,18 +2355,18 @@ const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], br
     (a) => a.working && !a.closed && worktrees.some((w) => w.path !== cwd && w.branch === branch && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))),
   );
 
-const workingOn = (a: Agent) => `Sub-agent ${a.name} is working on this${a.intent ? `: ${a.intent}` : ""}`;
-
 // Queue workers are their own Claude sessions, never in a session's agents: those whose worker runs on `branch`, checked out
 // in a linked working tree of this repository. An item without a branch works in the repository's own folder and never counts.
 // "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the Sub-agents list shows.
 const workersOn = (workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
   workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch && worktrees.some((w) => w.path !== cwd && w.branch === branch));
 
-// One line for each sub-agent and queue worker working on a pull request's branch.
-const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string) => [
-  ...agentsOn(agents, cwd, worktrees, branch).map(workingOn),
-  ...workersOn(workers, cwd, worktrees, branch).map((i) => `A queue worker is working on this: ${itemTitle(i)}${i.step ? ` (${i.step})` : ""}`),
+// One row for each sub-agent and queue worker working on a pull request's branch: who (`agent` names a sub-agent,
+// `item` is a queue worker's item id) and `text`, what it is doing.
+type Work = { name: string; text: string; agent?: string; item?: number };
+const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string): Work[] => [
+  ...agentsOn(agents, cwd, worktrees, branch).map((a) => ({ name: a.name, text: a.intent ?? "", agent: a.name })),
+  ...workersOn(workers, cwd, worktrees, branch).map((i) => ({ name: "Queue worker", text: `${itemTitle(i)}${i.step ? ` (${i.step})` : ""}`, item: i.id })),
 ];
 
 // Each repository's working trees as the open session panel last polled them, so the pull request
@@ -3100,7 +3116,7 @@ function SessionPanel({
   const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, allAgents, workers, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []);
   const spinnerLabel = (p: FolderPr) => {
     const on = agentsOnPr(p);
-    return on.length === 1 ? on[0] : "Agents are working on this";
+    return on.length === 1 ? on[0].text || `${on[0].name} is working on this` : "Agents are working on this";
   };
   // All listed pull requests, not only the first few, so titles do not shift when the list expands.
   const markGap = !!shownPrs && shownPrs.some((p) => p.checks.state !== "none" || p.mergeable === "CONFLICTING" || agentOn(p));
@@ -8514,6 +8530,11 @@ export default function App() {
           multi={viewRow.cwds.length > 1}
           onMerged={showTerminal}
           onSent={showTerminal}
+          onAgent={(agent) => setView({ session: view.session, agent })}
+          onWorker={(id) => {
+            setBriefId(id);
+            setShowBrief(false);
+          }}
         />
       ) : (
         <p className="muted">This session is not running.</p>
