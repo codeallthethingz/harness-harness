@@ -1451,6 +1451,35 @@ li.muted,
   margin-top: 8px;
 }
 
+/* The facts as one wrapping row of labelled items; the status rows (in progress, failed checks) sit below. */
+.pr-head .pr-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-bottom: 4px;
+}
+
+.pr-head .pr-facts > span {
+  min-width: 0;
+}
+
+.pr-head .pr-branch {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--accent);
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+}
+
+.pr-head .pr-tokens {
+  cursor: help;
+}
+
+.pr-head .pr-reviewer {
+  margin-left: 8px;
+}
+
 .diff-head .open {
   border-color: var(--border);
 }
