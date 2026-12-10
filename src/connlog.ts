@@ -44,15 +44,28 @@ export const errorText = (e: unknown) =>
 
 export const setVersion = (v: unknown) => void (typeof v === "string" && (version = v));
 
+function osName(ua: string) {
+  const ios = /OS (\d+)_(\d+)[^)]*like Mac/.exec(ua);
+  if (ios) return `iOS ${ios[1]}.${ios[2]}`;
+  const android = /Android (\d+)/.exec(ua)?.[1];
+  if (android) return `Android ${android}`;
+  if (/Mac OS X/.test(ua)) return "macOS";
+  if (/Windows/.test(ua)) return "Windows";
+  return "other OS";
+}
+
+const BROWSERS: Record<string, string> = { Edg: "Edge", CriOS: "Chrome", FxiOS: "Firefox", Version: "Safari" };
+
+function browserName(ua: string) {
+  const [, b, v] = /(Edg|CriOS|FxiOS|Firefox|Chrome|Version)\/(\d+)/.exec(ua) ?? [];
+  const browser = BROWSERS[b] ?? b;
+  return browser ? `${browser} ${v}` : "unknown browser";
+}
+
 // Browser and OS family with major versions; the rest of the user agent says nothing useful here.
 function device() {
   const ua = navigator.userAgent;
-  const ios = /OS (\d+)_(\d+)[^)]*like Mac/.exec(ua);
-  const android = /Android (\d+)/.exec(ua)?.[1];
-  const os = ios ? `iOS ${ios[1]}.${ios[2]}` : android ? `Android ${android}` : /Mac OS X/.test(ua) ? "macOS" : /Windows/.test(ua) ? "Windows" : "other OS";
-  const [, b, v] = /(Edg|CriOS|FxiOS|Firefox|Chrome|Version)\/(\d+)/.exec(ua) ?? [];
-  const browser = ({ Edg: "Edge", CriOS: "Chrome", FxiOS: "Firefox", Version: "Safari" } as Record<string, string>)[b] ?? b;
-  return `${browser ? `${browser} ${v}` : "unknown browser"} on ${os}`;
+  return `${browserName(ua)} on ${osName(ua)}`;
 }
 
 function page() {
@@ -67,65 +80,90 @@ export function context(calls: number, oldest?: number, lastOk?: number): Contex
   return { online: navigator.onLine, visible: !document.hidden, net: net || undefined, calls, oldest, lastOk };
 }
 
+const waitingText = (c: Context) => `${c.calls} commands waiting${c.oldest != null ? `, oldest ${secs(c.oldest)}` : ""}`;
+
+const lastOkText = (c: Context) => (c.lastOk != null ? `last good check ${secs(c.lastOk)} ago` : "no good check on this page yet");
+
 function contextText(c: Context) {
-  return [
-    c.online ? "online" : "offline",
-    c.visible ? "visible" : "hidden",
-    c.net && `network ${c.net}`,
-    `${c.calls} commands waiting${c.oldest != null ? `, oldest ${secs(c.oldest)}` : ""}`,
-    c.lastOk != null ? `last good check ${secs(c.lastOk)} ago` : "no good check on this page yet",
-  ]
+  return [c.online ? "online" : "offline", c.visible ? "visible" : "hidden", c.net && `network ${c.net}`, waitingText(c), lastOkText(c)]
     .filter(Boolean)
     .join(", ");
+}
+
+// Drops the oldest tenth of the entries until their JSON fits in MAX_CHARS, and returns that JSON.
+function trimmed() {
+  let json = JSON.stringify(entries);
+  while (json.length > MAX_CHARS && entries.length > 1) (entries = entries.slice(Math.ceil(entries.length / 10))), (json = JSON.stringify(entries));
+  return json;
+}
+
+function save(json: string) {
+  try {
+    localStorage.setItem(KEY, json);
+  } catch {}
 }
 
 export function record(kind: string, text = "", extra?: Partial<Entry>) {
   if (!on) return;
   entries = [...entries, { at: Date.now(), up: Math.round(performance.now()), kind, text, ...extra }].slice(-MAX_ENTRIES);
-  let json = JSON.stringify(entries);
-  while (json.length > MAX_CHARS && entries.length > 1) (entries = entries.slice(Math.ceil(entries.length / 10))), (json = JSON.stringify(entries));
-  try {
-    localStorage.setItem(KEY, json);
-  } catch {}
+  save(trimmed());
   listeners.forEach((l) => l());
 }
 
-export function startLog() {
-  on = true;
+function loadSaved() {
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) ?? "[]");
     if (Array.isArray(saved)) entries = saved;
   } catch {}
-  const nav = (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type ?? "unknown";
-  record("page load", `${nav}; ${page()}`);
+}
+
+const navigationType = () =>
+  (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type ?? "unknown";
+
+export function startLog() {
+  on = true;
+  loadSaved();
+  record("page load", `${navigationType()}; ${page()}`);
 }
 
 const time = (at: number) => new Date(at).toLocaleTimeString();
 
+// findLastIndex needs ES2023; tsconfig's lib is ES2022.
+function lastIndex(kind: string) {
+  let i = entries.length - 1;
+  while (i >= 0 && entries[i].kind !== kind) i--;
+  return i;
+}
+
+function neverLost() {
+  const failed = entries.filter((e) => e.kind === "check failed").length;
+  return failed
+    ? `The "Can't connect" screen has not been shown since this log began. ${failed} failed checks are recorded; each run of failures ended within 6 s.`
+    : "No connection problems recorded.";
+}
+
+function tally(since: number, end: number) {
+  const failed = entries.filter((e) => e.kind === "check failed" && e.at >= since && e.at <= end);
+  const kinds = new Map<string, number>();
+  for (const e of failed) kinds.set(e.fail!, (kinds.get(e.fail!) ?? 0) + 1);
+  return [...kinds].map(([k, n]) => `${n}× ${k}`).join(", ") || "no failed checks recorded";
+}
+
+function whereText(c?: Context) {
+  if (!c) return "";
+  return ` When it was lost — network: ${c.online ? "online" : "offline"}${c.net ? `, ${c.net}` : ""}. Page: ${c.visible ? "visible" : "hidden"}. ${c.calls} commands were waiting.`;
+}
+
 // A few sentences on the last time the Mac was lost, from the log alone, so it reads the same after the reload.
 export function summary(now = Date.now()) {
-  let i = entries.length - 1;
-  while (i >= 0 && entries[i].kind !== "unreachable") i--;
-  if (i < 0) {
-    const failed = entries.filter((e) => e.kind === "check failed").length;
-    return failed
-      ? `The "Can't connect" screen has not been shown since this log began. ${failed} failed checks are recorded; each run of failures ended within 6 s.`
-      : "No connection problems recorded.";
-  }
+  const i = lastIndex("unreachable");
+  if (i < 0) return neverLost();
   const lost = entries[i];
   const since = lost.since ?? lost.at;
   const back = entries.slice(i + 1).find((e) => e.kind === "reload");
-  const end = back?.at ?? now;
-  const kinds = new Map<string, number>();
-  for (const e of entries) if (e.kind === "check failed" && e.at >= since && e.at <= end) kinds.set(e.fail!, (kinds.get(e.fail!) ?? 0) + 1);
-  const tally = [...kinds].map(([k, n]) => `${n}× ${k}`).join(", ") || "no failed checks recorded";
-  const c = lost.ctx;
-  const where = c
-    ? ` When it was lost — network: ${c.online ? "online" : "offline"}${c.net ? `, ${c.net}` : ""}. Page: ${c.visible ? "visible" : "hidden"}. ${c.calls} commands were waiting.`
-    : "";
-  return back
-    ? `Last lost the Mac at ${time(lost.at)}, after checks had failed for ${secs(lost.at - since)}; back at ${time(back.at)}, ${secs(back.at - lost.at)} later. Checks: ${tally}.${where}`
-    : `Checks have failed for ${secs(now - since)}: ${tally}.${where}`;
+  const where = whereText(lost.ctx);
+  if (!back) return `Checks have failed for ${secs(now - since)}: ${tally(since, now)}.${where}`;
+  return `Last lost the Mac at ${time(lost.at)}, after checks had failed for ${secs(lost.at - since)}; back at ${time(back.at)}, ${secs(back.at - lost.at)} later. Checks: ${tally(since, back.at)}.${where}`;
 }
 
 const line = (e: Entry) =>
