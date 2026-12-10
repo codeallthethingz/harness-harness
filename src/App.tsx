@@ -1838,7 +1838,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
                 </button>
               ))}
             <button
-              className="open"
+              className="open github"
               onClick={() =>
                 invoke("open_pull_request", { cwd, number }).then(() => setOpenError(null), (e) => setOpenError(String(e)))
               }
