@@ -109,14 +109,15 @@ self.addEventListener("fetch", (e) => {
 });
 
 // A notification from Harness on the Mac (src-tauri/src/push.rs): one line as body, shown alone as the notification's
-// title, and what a tap opens: { project } for that project's page, plus { pr, repo } for a pull request in it.
+// title, and what a tap opens: { project } for that project's page, plus { pr, repo } for a pull request in it or
+// { item } for the queue worker that asked. Without `badge` Android shows Chrome's logo in the status bar.
 self.addEventListener("push", (e) => {
   let m = {};
   try {
     m = e.data.json();
   } catch {}
   const open = m.open && typeof m.open === "object" ? new URLSearchParams(m.open).toString() : "";
-  e.waitUntil(self.registration.showNotification(m.body || "Harness", { icon: "/icon-192.png", data: { open } }));
+  e.waitUntil(self.registration.showNotification(m.body || "Harness", { icon: "/icon-192.png", badge: "/badge-96.png", data: { open } }));
 });
 
 // A tap on it brings an open Harness page forward, or opens one; either way the page is told what to open (App.tsx
