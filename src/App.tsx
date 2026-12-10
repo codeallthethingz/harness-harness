@@ -6136,7 +6136,7 @@ type QueueItem = {
   note: string | null;
   error: string | null;
   updated_at: string;
-  // While triaging, what the triager is doing; while a worker or conversation runs, its newest tool call.
+  // While triaging, what the triager is doing; while a worker or conversation runs, its newest tool call's description.
   step: string | null;
   // While a worker or conversation runs: whether its agent is mid-turn, and whether its last turn asks the user something.
   agent_working: boolean;

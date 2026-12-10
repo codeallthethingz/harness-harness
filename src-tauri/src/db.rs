@@ -581,7 +581,7 @@ pub struct QueueItem {
     /// For a `merged` item, every pull request it cleans up after (queue.rs `add_finishing`); empty for other items
     /// and for `merged` items added before this, which cover `pr_number` only.
     pub merged_prs: Vec<MergedPr>,
-    /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call (`list_all_queue`).
+    /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call's description (`list_all_queue`).
     pub step: Option<String>,
     /// While a worker or conversation runs, whether its agent is mid-turn, and whether its last turn asks the user
     /// something (`list_all_queue`).

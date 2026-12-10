@@ -301,6 +301,27 @@ pub fn last_tool(path: &Path, max: usize) -> Option<String> {
     })
 }
 
+/// What a queue worker or conversation is doing now, for the grey line under its name: the `description` of its
+/// newest tool call that has one (Bash and Agent calls carry a short "Rebase the branch"), cut to `max` characters.
+/// Never the command itself, which says less than the description.
+pub fn last_intent(path: &Path, max: usize) -> Option<String> {
+    intent_of(&read_tail(path)?, max)
+}
+
+fn intent_of(lines: &[Value], max: usize) -> Option<String> {
+    let text = lines
+        .iter()
+        .rev()
+        .filter(|v| v["type"] == "assistant" && v["isSidechain"] != true)
+        .flat_map(|v| v["message"]["content"].as_array().into_iter().flatten().rev())
+        .filter(|b| b["type"] == "tool_use")
+        .find_map(|b| b["input"]["description"].as_str().map(str::trim).filter(|t| !t.is_empty()))?;
+    Some(match text.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_string(),
+    })
+}
+
 /// Whether the session `id` in `dir` is mid-turn, and whether its last turn asks the user something; false for both
 /// with no transcript.
 pub fn turn(dir: &Path, id: &str) -> (bool, bool) {
@@ -1201,6 +1222,18 @@ mod tests {
         // A sub-agent of a session that cannot be found is still an error.
         assert!(transcript_log(&claude, id, "other").is_err());
         std::fs::remove_dir_all(&claude).unwrap();
+    }
+
+    #[test]
+    fn a_worker_running_bash_has_its_description_as_intent() {
+        let line = |content: Value| serde_json::json!({"type": "assistant", "message": {"content": content}});
+        let lines = [
+            line(serde_json::json!([{"type": "tool_use", "name": "Bash", "input": {"command": "git rebase origin/main", "description": "Rebase the branch"}}])),
+            // A newer call with no description, such as a Read, leaves the line as it was.
+            line(serde_json::json!([{"type": "tool_use", "name": "Read", "input": {"file_path": "/a/b.rs"}}])),
+        ];
+        assert_eq!(intent_of(&lines, 80).as_deref(), Some("Rebase the branch"));
+        assert_eq!(intent_of(&lines, 6).as_deref(), Some("Rebase…"));
     }
 
     #[test]
