@@ -49,7 +49,7 @@ few of them run under a test. A file's score is the sum over its functions.
 
 ## Clean-up order
 
-The first eight files each get one clean-up item in the queue, done one at a time in rank order: `App.tsx`,
+The first eight files are the ones to clean up, one file per queue item, one at a time in rank order: `App.tsx`,
 `transport.ts`, `queue.rs`, `main.rs`, `git.rs`, `connlog.ts`, `remote.rs`, `sessions.rs`. Below `sessions.rs`
 the scores flatten: each file has at most two functions over 30.
 
