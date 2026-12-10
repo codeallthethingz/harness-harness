@@ -1876,35 +1876,54 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
           {approveError && <p className="error">{approveError}</p>}
           {openError && <p className="error">{openError}</p>}
           <div className="pr-meta">
-            <div className="muted">
-              {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.[1].concat(" · ")}
-              {pr.headRefName} · {files.length} {files.length === 1 ? "file" : "files"} changed ·{" "}
-              <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
-            </div>
-            <div className="muted">
-              Opened <time dateTime={pr.createdAt}>{new Date(pr.createdAt).toLocaleDateString(undefined, { dateStyle: "medium" })}</time>
-              {pr.author && ` by ${who(pr.author)}`}
-            </div>
-            {Array.isArray(tokens) && tokens.some((t) => t > 0) && (
-              <div className="muted" title="Tokens used by the Claude sessions that worked on this branch. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.">
-                {(() => {
+            <div className="pr-facts">
+              {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.slice(1).map((repo) => (
+                <span key={repo}>
+                  <span className="muted">Repository</span> {repo}
+                </span>
+              ))}
+              <span>
+                <span className="muted">Branch</span> <code className="pr-branch">{pr.headRefName}</code>
+              </span>
+              <span>
+                {files.length} {files.length === 1 ? "file" : "files"} changed{" "}
+                <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
+              </span>
+              <span>
+                <span className="muted">Opened</span>{" "}
+                <time dateTime={pr.createdAt}>{new Date(pr.createdAt).toLocaleDateString(undefined, { dateStyle: "medium" })}</time>
+                {pr.author && <span className="muted"> by</span>}
+                {pr.author && ` ${who(pr.author)}`}
+              </span>
+              {Array.isArray(tokens) &&
+                tokens.some((t) => t > 0) &&
+                (() => {
                   const n = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format;
                   // Price weights as in `assistant_tokens` in src-tauri/src/usage.rs.
                   const estimate = tokens[0] + 5 * tokens[1] + 0.1 * tokens[2] + 1.25 * tokens[3];
-                  return `~${n(estimate)} tokens estimated · ${n(tokens.reduce((a, b) => a + b, 0))} tokens: ${["input", "output", "cache read", "cache write"].map((l, i) => `${n(tokens[i])} ${l}`).join(" · ")}`;
+                  return (
+                    <span
+                      className="pr-tokens"
+                      title={`${n(tokens.reduce((a, b) => a + b, 0))} tokens: ${["input", "output", "cache read", "cache write"].map((l, i) => `${n(tokens[i])} ${l}`).join(" · ")}\n\nTokens used by the Claude sessions that worked on this branch. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.`}
+                    >
+                      <span className="muted">Tokens</span> ~{n(estimate)} estimated
+                    </span>
+                  );
                 })()}
-              </div>
-            )}
-            {pr.reviewers && (
-              <div className="muted">
-                {pr.reviewers.length === 0
-                  ? "No reviewers"
-                  : `Reviewers: ${pr.reviewers
-                      .filter(who)
-                      .map((r) => `${who(r)}: ${r.state ? r.state.toLowerCase().replace("_", " ") : "asked"}`)
-                      .join(", ")}`}
-              </div>
-            )}
+              {pr.reviewers &&
+                (pr.reviewers.length === 0 ? (
+                  <span className="muted">No reviewers</span>
+                ) : (
+                  <span>
+                    <span className="muted">Reviewers</span>
+                    {pr.reviewers.filter(who).map((r) => (
+                      <span key={who(r)} className="pr-reviewer">
+                        {who(r)} <span className="muted">{r.state ? r.state.toLowerCase().replace("_", " ") : "asked"}</span>
+                      </span>
+                    ))}
+                  </span>
+                ))}
+            </div>
             {busy.map((t) => (
               <div key={t} className="muted">
                 <span className="spinner" role="img" aria-label="In progress" />
