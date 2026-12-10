@@ -42,8 +42,8 @@ const HTTPS_PORT: u16 = 47616;
 const BACKEND: &str = "http://127.0.0.1:47615";
 /// Where the Tailscale app keeps its command-line tool, for when `tailscale` is not on the PATH.
 const TAILSCALE_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
-/// Served without the token: Chrome fetches the web app manifest, and the icons it names, without cookies.
-const PUBLIC: &[&str] = &["/manifest.json", "/icon-192.png", "/icon-512.png", "/icon-maskable.png"];
+/// Served without the token: Chrome fetches the web app manifest, and the icons it and notifications name, without cookies.
+const PUBLIC: &[&str] = &["/manifest.json", "/icon-192.png", "/icon-512.png", "/icon-maskable.png", "/badge-96.png"];
 /// How often the Tailscale address is looked up again, so the server follows Tailscale starting, stopping or
 /// changing address. The Pair phone dialog also looks it up when it opens and every few seconds while open.
 const RECHECK: Duration = Duration::from_secs(10);

@@ -21,7 +21,7 @@ pub const MAC: &str = "notify_mac";
 /// Hands one notification to every sender: `title` the project's name, `body` from `one_line`. Phones get every
 /// one, even while this Mac's window is focused or its own notifications are off. `open` is what a tap on a phone
 /// opens (public/sw.js, then App.tsx): `{ project }` for its project page, plus `pr` and `repo` (`owner/name`) for a
-/// pull request. Identifiers only: the page checks them against what it has loaded.
+/// pull request, or `item` for the queue worker that asked. Identifiers only: the page checks them against what it has loaded.
 pub fn send(app: &AppHandle, title: &str, body: &str, open: serde_json::Value) {
     crate::push::send(app, title, body, &open);
     mac(app, title, body);
@@ -98,7 +98,7 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(i64, String), bool>) -> HashM
         let key = (item.id, pane.clone());
         if starts_asking(seen.get(&key).copied(), asking) {
             let what = one_line(item.description.as_deref().unwrap_or(&item.text));
-            send(app, &p.name, &format!("Waiting for an answer: {what}"), serde_json::json!({ "project": p.id }));
+            send(app, &p.name, &format!("Waiting for an answer: {what}"), serde_json::json!({ "project": p.id, "item": item.id }));
         }
         now.insert(key, asking);
     }
