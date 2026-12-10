@@ -969,7 +969,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
 
     // The rules from Settings, then the project's, then the secrets rules and the worker's own.
     let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES, worker_cleanup_rules(item.model.as_deref()).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
     let mut prompt = if merged {
         format!("Main checkout: {folder}\nThis item has no branch: work in the main checkout.\nReport file: {}\n", report.display())
@@ -1015,6 +1015,21 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         remove_worker_files(app, id);
     }
     Ok(())
+}
+
+/// The rule a worker on Fable gets after its own: how to add items to the queue when its item asks for that
+/// (`harness queue cleanup`, main.rs `queue_cleanup`). Empty on any other model, which that command refuses.
+fn worker_cleanup_rules(model: Option<&str>) -> String {
+    if model != Some("fable") {
+        return String::new();
+    }
+    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
+    format!(
+        "## Adding items to the queue
+- Only when your item asks for items to be added to the queue: write each item's text to its own file in your \
+scratchpad, then run `{exe} queue cleanup <file>`. It prints the new item's number.
+- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
+    )
 }
 
 /// The first message a worker restarted mid-work by `move_off_limits` gets.
@@ -1395,7 +1410,7 @@ fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, to_start, WAIT};
+    use super::{covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, to_start, worker_cleanup_rules, WAIT};
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
     use crate::db::{self, QueueItem};
@@ -1442,6 +1457,15 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn only_a_fable_worker_is_told_how_to_add_queue_items() {
+        let rules = worker_cleanup_rules(Some("fable"));
+        assert!(rules.contains("queue cleanup <file>") && rules.contains("Only when your item asks"));
+        for model in [Some("opus"), Some("sonnet"), None] {
+            assert_eq!(worker_cleanup_rules(model), "");
+        }
+    }
 
     #[test]
     fn one_merged_clean_up_runs_per_repository() {
