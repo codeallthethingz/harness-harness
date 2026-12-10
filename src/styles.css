@@ -418,6 +418,30 @@ span.name {
   color: var(--muted);
 }
 
+/* A queue worker's earlier steps before its newest: a green box with the tool's name, which shrinks to its first letter. */
+.line .intent .step {
+  display: inline-block;
+  vertical-align: bottom;
+  white-space: nowrap;
+  margin-right: 4px;
+  padding: 0 4px;
+  border: 1px solid var(--ok);
+  border-radius: 3px;
+  line-height: 13px;
+}
+
+.line .intent .step .rest {
+  display: inline-block;
+  vertical-align: bottom;
+  max-width: 8em;
+  overflow: hidden;
+  transition: max-width 0.4s ease;
+}
+
+.line .intent .step.short .rest {
+  max-width: 0;
+}
+
 /* Read by screen readers, not shown. */
 .sr-only {
   position: absolute;
