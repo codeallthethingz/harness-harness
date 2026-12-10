@@ -1128,12 +1128,7 @@ function LogView({
   // A conversation is always passed working: derive it from the log: working until the agent's text arrives.
   const working = conversation ? !!log?.length && log[log.length - 1].kind !== "text" : agent.working;
   const who = assistant ? "Meta" : "the sub-agent";
-  let rows = log;
-  let live: Extract<Entry, { kind: "tool" }> | undefined;
-  if (research && log) {
-    rows = log.filter((e, i) => (i === 0 && (e.kind === "task" || e.kind === "message")) || e.kind === "text" || e.kind === "answered" || (e.kind === "message" && !e.from));
-    for (const e of log.slice(log.indexOf(rows[rows.length - 1]) + 1)) if (e.kind === "tool") live = e;
-  }
+  const { rows, live } = research && log ? conversationRows(log) : { rows: log, live: undefined };
 
   // Follow new lines unless the reader has scrolled up.
   const atBottom = useRef(true);
@@ -1182,35 +1177,7 @@ function LogView({
 
   return (
     <div className="pane">
-      <div className="log-bar">
-        {agent.persona && <span className="persona">Persona: {agent.persona}</span>}
-        {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
-        {agent.tokens != null && <span className="persona">{Math.round(agent.tokens / 1000)}k</span>}
-        {assistant?.bar}
-        {onTerminal && (
-          <button
-            className="close"
-            disabled={!agent.pane}
-            title={agent.pane ? undefined : "This agent has no tmux pane"}
-            onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
-          >
-            Show terminal
-          </button>
-        )}
-        <label>
-          Timestamps
-          <input
-            type="checkbox"
-            role="switch"
-            className="switch"
-            checked={times}
-            onChange={(e) => {
-              setTimes(e.target.checked);
-              localStorage.setItem(TIMESTAMPS_KEY, JSON.stringify(e.target.checked));
-            }}
-          />
-        </label>
-      </div>
+      <LogBar agent={agent} assistant={assistant} onTerminal={onTerminal} times={times} setTimes={setTimes} setSendError={setSendError} />
       {error && <p className="error">{error}</p>}
       <div
         ref={el}
@@ -1223,96 +1190,30 @@ function LogView({
         }}
       >
         {rows?.length
-          ? rows.map((e, i) => {
-            const copy =
-              e.kind === "gap" ? null
-              : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
-              : e.kind === "answered" ? e.questions.map((q) => `${q.question}\n${q.answer}`).join("\n\n")
-              : e.text;
-            return (
-              <div key={e.key} className="log-row">
-                {times && e.time && <Time iso={e.time} />}
-                <div className={`copy-box${copy && /\n/.test(copy) ? " tall" : ""}`}>
-                  {copy != null && <CopyButton text={copy} pos="top" />}
-                  {copy != null && <CopyButton text={copy} pos="bottom" />}
-                  {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
-                </div>
-              </div>
-            );
-          })
+          ? rows.map((e, i) => (
+            <LogRow key={e.key} e={e} times={times} question={research && !assistant && !conversation && i === 0} />
+          ))
           : (assistant?.intro ?? "No messages yet.")}
         {agent.asked && (
           <div className="log-row">
             <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
           </div>
         )}
-        {(research || !!steps?.length) && working && !agent.asked && (
-          <div className="log-row" aria-live="off">
-            <div className="log-live">
-              <span className="spinner" role="img" aria-label="Working" />
-              {steps && steps.length > 1 && (
-                <span className="log-steps">
-                  {steps.slice(0, -1).map((s, i, older) => {
-                    const name = s.tool ?? "Message";
-                    // Keyed by the transcript record, so a box keeps its element as it shrinks and its width transitions.
-                    return (
-                      <span key={s.key} className={i === older.length - 1 ? "step" : "step short"} title={s.text || name}>
-                        {name[0]}
-                        <span className="rest">{name.slice(1)}</span>
-                      </span>
-                    );
-                  })}
-                </span>
-              )}
-              {live ? (
-                <div className="log-tool">
-                  <span className={`tool-name ${TOOL_FAMILY[live.name] ?? ""}`}>{toolName(live.name)}</span> {live.arg}
-                  {live.result && <pre>{live.result}</pre>}
-                </div>
-              ) : (
-                !!steps?.length && <div className="log-tool">{steps[steps.length - 1].text || steps[steps.length - 1].tool}</div>
-              )}
-            </div>
-          </div>
-        )}
+        {(research || !!steps?.length) && working && !agent.asked && <LogLive steps={steps} live={live} />}
       </div>
       {assistant?.notice}
       {agent.pane || assistant ? (
-        <div className="log-send">
-          {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
-          {sendError && (
-            <p id="log-send-error" className="error" role="alert">
-              {sendError}
-            </p>
-          )}
-          <ImageField state={pictures} disabled={sending} />
-          <div className="log-send-row">
-            <AddImageButton state={pictures} disabled={sending} />
-            <textarea
-              ref={box}
-              rows={1}
-              aria-label={`Message to ${agent.name}`}
-              aria-describedby={sendError ? "log-send-error" : undefined}
-              autoFocus={!!assistant}
-              value={text}
-              readOnly={sending}
-              spellCheck
-              autoCorrect="on"
-              autoCapitalize="sentences"
-              onChange={(e) => setText(e.target.value)}
-              onPaste={pictures.onPaste}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
-            />
-            <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
-              {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
-            </button>
-          </div>
-        </div>
+        <LogSend
+          agent={agent}
+          box={box}
+          text={text}
+          setText={setText}
+          sending={sending}
+          sendError={sendError}
+          pictures={pictures}
+          autoFocus={!!assistant}
+          send={send}
+        />
       ) : (
         <p className="log-send muted">
           {agent.closed
@@ -1320,6 +1221,182 @@ function LogView({
             : "This sub-agent has no terminal of its own, so messages cannot be typed to it."}
         </p>
       )}
+    </div>
+  );
+}
+
+// A conversation's rows: its question, the agent's text and the user's messages; and its latest tool call since
+// the last of them.
+function conversationRows(log: Entry[]) {
+  const rows = log.filter((e, i) => (i === 0 && (e.kind === "task" || e.kind === "message")) || e.kind === "text" || e.kind === "answered" || (e.kind === "message" && !e.from));
+  let live: Extract<Entry, { kind: "tool" }> | undefined;
+  for (const e of log.slice(log.indexOf(rows[rows.length - 1]) + 1)) if (e.kind === "tool") live = e;
+  return { rows, live };
+}
+
+// The bar above an agent's log: its persona, model and tokens, the terminal button and the timestamps switch.
+function LogBar({
+  agent,
+  assistant,
+  onTerminal,
+  times,
+  setTimes,
+  setSendError,
+}: {
+  agent: Agent;
+  assistant?: AssistantParts;
+  onTerminal?: (pane: string) => Promise<void>;
+  times: boolean;
+  setTimes: (t: boolean) => void;
+  setSendError: (e: string | null) => void;
+}) {
+  return (
+    <div className="log-bar">
+      {agent.persona && <span className="persona">Persona: {agent.persona}</span>}
+      {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
+      {agent.tokens != null && <span className="persona">{Math.round(agent.tokens / 1000)}k</span>}
+      {assistant?.bar}
+      {onTerminal && (
+        <button
+          className="close"
+          disabled={!agent.pane}
+          title={agent.pane ? undefined : "This agent has no tmux pane"}
+          onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
+        >
+          Show terminal
+        </button>
+      )}
+      <label>
+        Timestamps
+        <input
+          type="checkbox"
+          role="switch"
+          className="switch"
+          checked={times}
+          onChange={(e) => {
+            setTimes(e.target.checked);
+            localStorage.setItem(TIMESTAMPS_KEY, JSON.stringify(e.target.checked));
+          }}
+        />
+      </label>
+    </div>
+  );
+}
+
+// What a log entry's copy buttons copy; none for a gap.
+function entryCopy(e: Entry): string | null {
+  return e.kind === "gap" ? null
+    : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
+    : e.kind === "answered" ? e.questions.map((q) => `${q.question}\n${q.answer}`).join("\n\n")
+    : e.text;
+}
+
+// One entry of an agent's log. `question`: a research agent's first row, drawn as its question when it is a task
+// or message.
+function LogRow({ e, times, question }: { e: Entry; times: boolean; question: boolean }) {
+  const copy = entryCopy(e);
+  return (
+    <div className="log-row">
+      {times && e.time && <Time iso={e.time} />}
+      <div className={`copy-box${copy && /\n/.test(copy) ? " tall" : ""}`}>
+        {copy != null && <CopyButton text={copy} pos="top" />}
+        {copy != null && <CopyButton text={copy} pos="bottom" />}
+        {question && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
+      </div>
+    </div>
+  );
+}
+
+// The end of the log while the agent works: a spinner, its older steps as boxes, and its latest tool call or step.
+function LogLive({ steps, live }: { steps?: Step[]; live?: Extract<Entry, { kind: "tool" }> }) {
+  return (
+    <div className="log-row" aria-live="off">
+      <div className="log-live">
+        <span className="spinner" role="img" aria-label="Working" />
+        {steps && steps.length > 1 && (
+          <span className="log-steps">
+            {steps.slice(0, -1).map((s, i, older) => {
+              const name = s.tool ?? "Message";
+              // Keyed by the transcript record, so a box keeps its element as it shrinks and its width transitions.
+              return (
+                <span key={s.key} className={i === older.length - 1 ? "step" : "step short"} title={s.text || name}>
+                  {name[0]}
+                  <span className="rest">{name.slice(1)}</span>
+                </span>
+              );
+            })}
+          </span>
+        )}
+        {live ? (
+          <div className="log-tool">
+            <span className={`tool-name ${TOOL_FAMILY[live.name] ?? ""}`}>{toolName(live.name)}</span> {live.arg}
+            {live.result && <pre>{live.result}</pre>}
+          </div>
+        ) : (
+          !!steps?.length && <div className="log-tool">{steps[steps.length - 1].text || steps[steps.length - 1].tool}</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// The field under an agent's log for typing it a message.
+function LogSend({
+  agent,
+  box,
+  text,
+  setText,
+  sending,
+  sendError,
+  pictures,
+  autoFocus,
+  send,
+}: {
+  agent: Agent;
+  box: React.RefObject<HTMLTextAreaElement | null>;
+  text: string;
+  setText: (t: string) => void;
+  sending: boolean;
+  sendError: string | null;
+  pictures: ReturnType<typeof useImages>;
+  autoFocus: boolean;
+  send: () => void;
+}) {
+  return (
+    <div className="log-send">
+      {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
+      {sendError && (
+        <p id="log-send-error" className="error" role="alert">
+          {sendError}
+        </p>
+      )}
+      <ImageField state={pictures} disabled={sending} />
+      <div className="log-send-row">
+        <AddImageButton state={pictures} disabled={sending} />
+        <textarea
+          ref={box}
+          rows={1}
+          aria-label={`Message to ${agent.name}`}
+          aria-describedby={sendError ? "log-send-error" : undefined}
+          autoFocus={autoFocus}
+          value={text}
+          readOnly={sending}
+          spellCheck
+          autoCorrect="on"
+          autoCapitalize="sentences"
+          onChange={(e) => setText(e.target.value)}
+          onPaste={pictures.onPaste}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              send();
+            }
+          }}
+        />
+        <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
+          {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
+        </button>
+      </div>
     </div>
   );
 }
@@ -1463,53 +1540,73 @@ type DiffFile = {
 const FILE_LINES = 500;
 const TOTAL_LINES = 3000;
 
+// The start of a file in a diff: `diff --git a/<from> b/<path>`.
+function diffFileStart(l: string): DiffFile {
+  const m = /^diff --git a\/(.*) b\/(.*)$/.exec(l);
+  return { path: m?.[2] ?? l, from: m?.[1] ?? l, status: "", binary: false, add: 0, del: 0, lines: [], left: 0 };
+}
+
+// One of a file's header lines, before its first hunk.
+function diffFileHeader(f: DiffFile, l: string) {
+  if (l.startsWith("new file")) f.status = "added";
+  else if (l.startsWith("deleted file")) f.status = "deleted";
+  else if (l.startsWith("rename from ")) {
+    f.status = "renamed";
+    f.from = l.slice(12);
+  }
+  else if (l.startsWith("rename to ")) f.path = l.slice(10);
+  else if (l.startsWith("Binary files ") || l === "GIT binary patch") f.binary = true;
+  else if (l.startsWith("--- a/")) f.from = l.slice(6);
+  else if (l.startsWith("+++ b/")) f.path = l.slice(6);
+}
+
+// The numbers a hunk header `@@ -old,n +new,n @@` starts its lines at.
+function diffHunkStart(l: string): [number, number] {
+  const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(l);
+  return [Number(m?.[1] ?? 0), Number(m?.[2] ?? 0)];
+}
+
+// A line inside a hunk, numbered from `n` (which it advances), or null for one that is not drawn:
+// "\ No newline at end of file", and the empty string after the last newline.
+function diffBodyLine(f: DiffFile, l: string, n: { old: number; new: number }): DiffLine | null {
+  if (l[0] === "+") {
+    f.add++;
+    return { kind: "add", text: l, new: n.new++ };
+  }
+  if (l[0] === "-") {
+    f.del++;
+    return { kind: "del", text: l, old: n.old++ };
+  }
+  if (l[0] === " ") return { kind: "ctx", text: l, old: n.old++, new: n.new++ };
+  return null;
+}
+
 // Parsed here rather than in Rust: one string crosses from Rust, and the caps and drawing live together.
 // shortcut: paths git quotes (with tabs, quotes or non-ASCII) show as git wrote them.
 function parseDiff(text: string): DiffFile[] {
   const files: DiffFile[] = [];
   let f: DiffFile | undefined;
   let inHunk = false;
-  let oldN = 0;
-  let newN = 0;
+  const n = { old: 0, new: 0 };
   let drawn = 0;
   for (const l of text.split("\n")) {
     if (l.startsWith("diff --git ")) {
-      const m = /^diff --git a\/(.*) b\/(.*)$/.exec(l);
-      f = { path: m?.[2] ?? l, from: m?.[1] ?? l, status: "", binary: false, add: 0, del: 0, lines: [], left: 0 };
+      f = diffFileStart(l);
       files.push(f);
       inHunk = false;
       continue;
     }
     if (!f) continue;
-    let line: DiffLine;
+    let line: DiffLine | null;
     if (l.startsWith("@@")) {
-      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(l);
-      oldN = Number(m?.[1] ?? 0);
-      newN = Number(m?.[2] ?? 0);
+      [n.old, n.new] = diffHunkStart(l);
       inHunk = true;
       line = { kind: "hunk", text: l };
     } else if (!inHunk) {
-      // The file's header lines, before its first hunk.
-      if (l.startsWith("new file")) f.status = "added";
-      else if (l.startsWith("deleted file")) f.status = "deleted";
-      else if (l.startsWith("rename from ")) {
-        f.status = "renamed";
-        f.from = l.slice(12);
-      }
-      else if (l.startsWith("rename to ")) f.path = l.slice(10);
-      else if (l.startsWith("Binary files ") || l === "GIT binary patch") f.binary = true;
-      else if (l.startsWith("--- a/")) f.from = l.slice(6);
-      else if (l.startsWith("+++ b/")) f.path = l.slice(6);
+      diffFileHeader(f, l);
       continue;
-    } else if (l[0] === "+") {
-      f.add++;
-      line = { kind: "add", text: l, new: newN++ };
-    } else if (l[0] === "-") {
-      f.del++;
-      line = { kind: "del", text: l, old: oldN++ };
-    } else if (l[0] === " ") {
-      line = { kind: "ctx", text: l, old: oldN++, new: newN++ };
-    } else continue; // "\ No newline at end of file", and the empty string after the last newline.
+    } else line = diffBodyLine(f, l, n);
+    if (!line) continue;
     if (f.lines.length < FILE_LINES && drawn < TOTAL_LINES) {
       f.lines.push(line);
       drawn++;
@@ -1568,13 +1665,14 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
   const [reload, setReload] = useState(0);
   const [pr] = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 30000, number, undefined, reload);
   // Input, output, cache read and cache write tokens of the sessions that worked on the branch (src-tauri/src/usage.rs).
-  const branch = pr !== null && typeof pr === "object" ? pr.headRefName : "";
+  const loaded = pr !== null && typeof pr === "object" ? pr : null;
+  const branch = loaded ? loaded.headRefName : "";
   const [tokens] = usePoll<[number, number, number, number]>("pull_request_tokens", cwd, branch !== "", 30000, undefined, branch);
-  const diff = pr !== null && typeof pr === "object" ? pr.diff : "";
+  const diff = loaded ? loaded.diff : "";
   // Keyed on the text, so a refresh that changed nothing keeps the same files and draws nothing new.
   const files = useMemo(() => parseDiff(diff), [diff]);
   // HTML comments come from description templates; the renderer would show them as text.
-  const body = pr !== null && typeof pr === "object" ? pr.body.replace(/<!--[\s\S]*?-->/g, "").trim() : "";
+  const body = loaded ? loaded.body.replace(/<!--[\s\S]*?-->/g, "").trim() : "";
   const description = useMemo(() => body && <Markdown text={body} html cwd={cwd} />, [body, cwd]);
   const [asking, setAsking] = useState(false);
   const requestButton = useRef<HTMLButtonElement>(null);
@@ -1595,7 +1693,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
   const worktrees = useSyncExternalStore(subscribeWorktrees, () => worktreesOf)[cwd];
 
   // Three seconds on the merged screen, then back to the session's terminal.
-  const merged = merge === "merged" || (pr !== null && typeof pr === "object" && pr.state === "MERGED");
+  const merged = merge === "merged" || loaded?.state === "MERGED";
   useEffect(() => {
     if (!merged) return;
     const timer = setTimeout(onMerged, 3000);
@@ -1647,14 +1745,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
   if (merged) return <p className="muted">This pull request was merged. {mergeNote}</p>;
   if (pr.state !== "OPEN") return <p className="muted">This pull request is no longer open.</p>;
 
-  // UNKNOWN mergeability (GitHub still computing it after a push) leaves the button enabled.
-  const blocked = pr.isDraft
-    ? "Draft"
-    : pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY"
-      ? "Has conflicts"
-      : pr.mergeStateStatus === "BLOCKED"
-        ? "Blocked by branch rules"
-        : null;
+  const blocked = mergeBlocked(pr);
   const context = `In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`;
   // To the worker kept for this pull request while its checks run, else a new item at the front of the queue.
   const holder = workers.find((w) => w.state === "checks" && w.branch === pr.headRefName && w.worker_pane);
@@ -1664,12 +1755,9 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
       : invoke("add_finishing_item", { cwd, kind: "change", number, title: pr.title, branch: pr.headRefName, note: instruction }).then(
           () => "Added to the front of the queue.",
         );
-  const running = pr.checks.running ?? [];
-  const busy = [
-    running.length > 0 &&
-      `Checks running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? ` and ${running.length - 3} more` : ""}`,
-    ...workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName),
-  ].filter((t) => t !== false);
+  const busy = [runningNote(pr.checks.running ?? []), ...workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName)].filter(
+    (t) => t !== false,
+  );
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
   const cancel = () => {
@@ -1714,6 +1802,109 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
       return next;
     });
 
+  function cancelAutoMerge() {
+    setMerge("cancelling");
+    setMergeError(null);
+    invoke("disable_auto_merge", { cwd, number })
+      .catch((e) => setMergeError(String(e)))
+      .finally(() => {
+        setMerge("idle");
+        setReload((n) => n + 1);
+      });
+  }
+
+  function enableAutoMerge(head: string) {
+    setScheduling(true);
+    setMergeError(null);
+    invoke("enable_auto_merge", { cwd, number, head })
+      .catch((e) => setMergeError(String(e)))
+      .finally(() => {
+        setScheduling(false);
+        setReload((n) => n + 1);
+      });
+  }
+
+  function updateBranch() {
+    // "updating" hides both buttons until this returns.
+    setMerge("updating");
+    setMergeError(null);
+    invoke("update_pull_request_branch", { cwd, number })
+      .catch((e) => setMergeError(String(e)))
+      .finally(() => {
+        setMerge("idle");
+        setReload((n) => n + 1);
+      });
+  }
+
+  function markReady() {
+    setReadying(true);
+    setMergeError(null);
+    invoke("ready_pull_request", { cwd, number })
+      .catch((e) => setMergeError(String(e)))
+      .finally(() => {
+        setReadying(false);
+        setReload((n) => n + 1);
+      });
+  }
+
+  function resolveConflicts(head: string) {
+    setResolveAsked(head);
+    setMergeError(null);
+    request("Resolve conflicts.")
+      .then(setResolveSent)
+      .catch((e) => {
+        setMergeError(String(e));
+        setResolveAsked("");
+      });
+  }
+
+  function approvePr(reviewRequested: boolean) {
+    setApprove("approving");
+    setApproveError(null);
+    invoke(reviewRequested ? "approve_pull_request" : "add_reviewer_and_approve", { cwd, number }).then(
+      () => setApprove("approved"),
+      (e) => {
+        setApproveError(String(e));
+        setApprove("idle");
+      },
+    );
+  }
+
+  // What the merge part of the bar shows for the state `merge` is in.
+  const mergeAction = () =>
+    pr.autoMergeRequest ? (
+      <AutoMergeOn cancelling={merge === "cancelling"} onCancel={cancelAutoMerge} />
+    ) : merge === "idle" ? (
+      <MergeButtons
+        pr={pr}
+        mergeRef={mergeFocus.ref}
+        blocked={blocked}
+        behind={behind}
+        onMerge={() => setMerge("confirm")}
+        canAutoMerge={canAutoMerge}
+        scheduling={scheduling}
+        onAutoMerge={() => enableAutoMerge(pr.headRefOid)}
+        onUpdateBranch={updateBranch}
+        readying={readying}
+        onReady={markReady}
+        resolveAsked={resolveAsked}
+        resolveSent={resolveSent}
+        onResolve={() => resolveConflicts(pr.headRefOid)}
+      />
+    ) : merge === "updating" || merge === "waiting" ? (
+      <span className="muted" role="status">
+        {merge === "updating" || pr.headRefOid === updatedFrom ? "Updating the branch…" : "Waiting for checks…"}
+      </span>
+    ) : (
+      <MergeConfirm
+        merge={merge}
+        checksNote={checksNote}
+        behind={behind}
+        base={pr.baseRefName}
+        onMerge={behind ? updateAndMerge : () => mergeAt(pr.headRefOid)}
+        cancel={cancel}
+      />
+    );
   return (
     <div className="pane">
       <div className="diff" tabIndex={0} aria-label={`Changes in pull request ${ref}`}>
@@ -1722,151 +1913,11 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
             {ref} {pr.title}
           </h2>
           <div className="actions">
-            {pr.autoMergeRequest ? (
-              <>
-                <span className="muted" role="status">
-                  GitHub will merge this when its checks pass.
-                </span>
-                <button
-                  disabled={merge === "cancelling"}
-                  onClick={() => {
-                    setMerge("cancelling");
-                    setMergeError(null);
-                    invoke("disable_auto_merge", { cwd, number })
-                      .catch((e) => setMergeError(String(e)))
-                      .finally(() => {
-                        setMerge("idle");
-                        setReload((n) => n + 1);
-                      });
-                  }}
-                >
-                  Cancel
-                </button>
-              </>
-            ) : merge === "idle" ? (
-              <>
-                <button ref={mergeFocus.ref} className="primary" disabled={blocked !== null} onClick={() => setMerge("confirm")}>
-                  {behind ? "Update and merge" : "Merge"}
-                </button>
-                {canAutoMerge && (
-                  <button
-                    disabled={scheduling}
-                    onClick={() => {
-                      setScheduling(true);
-                      setMergeError(null);
-                      invoke("enable_auto_merge", { cwd, number, head: pr.headRefOid })
-                        .catch((e) => setMergeError(String(e)))
-                        .finally(() => {
-                          setScheduling(false);
-                          setReload((n) => n + 1);
-                        });
-                    }}
-                  >
-                    {scheduling ? "Turning on auto-merge…" : "Merge when checks pass"}
-                  </button>
-                )}
-                {behind && (
-                  <button
-                    onClick={() => {
-                      // "updating" hides both buttons until this returns.
-                      setMerge("updating");
-                      setMergeError(null);
-                      invoke("update_pull_request_branch", { cwd, number })
-                        .catch((e) => setMergeError(String(e)))
-                        .finally(() => {
-                          setMerge("idle");
-                          setReload((n) => n + 1);
-                        });
-                    }}
-                  >
-                    Update branch
-                  </button>
-                )}
-                {pr.isDraft && (
-                  <button
-                    disabled={readying}
-                    onClick={() => {
-                      setReadying(true);
-                      setMergeError(null);
-                      invoke("ready_pull_request", { cwd, number })
-                        .catch((e) => setMergeError(String(e)))
-                        .finally(() => {
-                          setReadying(false);
-                          setReload((n) => n + 1);
-                        });
-                    }}
-                  >
-                    {readying ? "Marking ready…" : "Ready for review"}
-                  </button>
-                )}
-                {blocked && <span className="muted">{blocked}</span>}
-                {blocked === "Has conflicts" && (
-                  <button
-                    className="open"
-                    disabled={resolveAsked === pr.headRefOid}
-                    onClick={() => {
-                      setResolveAsked(pr.headRefOid);
-                      setMergeError(null);
-                      request("Resolve conflicts.")
-                        .then(setResolveSent)
-                        .catch((e) => {
-                          setMergeError(String(e));
-                          setResolveAsked("");
-                        });
-                    }}
-                  >
-                    Resolve conflicts
-                  </button>
-                )}
-                {blocked === "Has conflicts" && resolveAsked === pr.headRefOid && (
-                  <span className="muted" role="status">
-                    {resolveSent}
-                  </span>
-                )}
-              </>
-            ) : merge === "updating" || merge === "waiting" ? (
-              <span className="muted" role="status">
-                {merge === "updating" || pr.headRefOid === updatedFrom ? "Updating the branch…" : "Waiting for checks…"}
-              </span>
-            ) : (
-              <div
-                className="confirm"
-                onKeyDown={(e) => {
-                  if (e.key === "Escape" && merge === "confirm") cancel();
-                }}
-              >
-                {checksNote && <span>{checksNote}</span>}
-                <button className="primary" disabled={merge === "merging"} onClick={behind ? updateAndMerge : () => mergeAt(pr.headRefOid)}>
-                  {merge === "merging" ? "Merging…" : behind ? "Update, then squash and merge" : `Squash and merge into ${pr.baseRefName}`}
-                </button>
-                <button autoFocus disabled={merge === "merging"} onClick={cancel}>
-                  Cancel
-                </button>
-              </div>
-            )}
+            {mergeAction()}
             {/* Without a request, offer to add yourself first; GitHub refuses reviews of your own pull request. */}
-            {(pr.reviewRequested || !pr.mine) &&
-              (approve === "approved" ? (
-                <span className="muted">Approved</span>
-              ) : (
-                <button
-                  className="open"
-                  disabled={approve === "approving"}
-                  onClick={() => {
-                    setApprove("approving");
-                    setApproveError(null);
-                    invoke(pr.reviewRequested ? "approve_pull_request" : "add_reviewer_and_approve", { cwd, number }).then(
-                      () => setApprove("approved"),
-                      (e) => {
-                        setApproveError(String(e));
-                        setApprove("idle");
-                      },
-                    );
-                  }}
-                >
-                  {approve === "approving" ? "Approving…" : pr.reviewRequested ? "LGTM" : "Add me as reviewer and LGTM"}
-                </button>
-              ))}
+            {(pr.reviewRequested || !pr.mine) && (
+              <ApproveButton approve={approve} reviewRequested={pr.reviewRequested} onApprove={() => approvePr(pr.reviewRequested)} />
+            )}
             <button
               className="open github"
               onClick={() =>
@@ -1885,96 +1936,13 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
           {mergeError && <p className="error">{mergeError}</p>}
           {approveError && <p className="error">{approveError}</p>}
           {openError && <p className="error">{openError}</p>}
-          <div className="pr-meta">
-            <div className="pr-facts">
-              {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.slice(1).map((repo) => (
-                <span key={repo}>
-                  <span className="muted">Repository</span> {repo}
-                </span>
-              ))}
-              <span>
-                <span className="muted">Branch</span> <code className="pr-branch">{pr.headRefName}</code>
-              </span>
-              <span>
-                {files.length} {files.length === 1 ? "file" : "files"} changed{" "}
-                <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
-              </span>
-              <span>
-                <span className="muted">Opened</span>{" "}
-                <time dateTime={pr.createdAt}>{new Date(pr.createdAt).toLocaleDateString(undefined, { dateStyle: "medium" })}</time>
-                {pr.author && <span className="muted"> by</span>}
-                {pr.author && ` ${who(pr.author)}`}
-              </span>
-              {Array.isArray(tokens) &&
-                tokens.some((t) => t > 0) &&
-                (() => {
-                  const n = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format;
-                  // Price weights as in `assistant_tokens` in src-tauri/src/usage.rs.
-                  const estimate = tokens[0] + 5 * tokens[1] + 0.1 * tokens[2] + 1.25 * tokens[3];
-                  return (
-                    <span
-                      className="pr-tokens"
-                      title={`${n(tokens.reduce((a, b) => a + b, 0))} tokens: ${["input", "output", "cache read", "cache write"].map((l, i) => `${n(tokens[i])} ${l}`).join(" · ")}\n\nTokens used by the Claude sessions that worked on this branch. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.`}
-                    >
-                      <span className="muted">Tokens</span> ~{n(estimate)} estimated
-                    </span>
-                  );
-                })()}
-              {pr.reviewers &&
-                (pr.reviewers.length === 0 ? (
-                  <span className="muted">No reviewers</span>
-                ) : (
-                  <span>
-                    <span className="muted">Reviewers</span>
-                    {pr.reviewers.filter(who).map((r) => (
-                      <span key={who(r)} className="pr-reviewer">
-                        {who(r)} <span className="muted">{r.state ? r.state.toLowerCase().replace("_", " ") : "asked"}</span>
-                      </span>
-                    ))}
-                  </span>
-                ))}
-            </div>
-            {busy.map((t) => (
-              <div key={t} className="muted">
-                <span className="spinner" role="img" aria-label="In progress" />
-                {t}
-              </div>
-            ))}
-            {pr.checks.state === "failed" && (
-              <div className="muted">
-                <ChecksMark checks={pr.checks} conflict={false} gap={false} /> Checks failed: {pr.checks.failing.join(", ")}
-              </div>
-            )}
-          </div>
+          <PrMeta pr={pr} files={files} tokens={tokens} busy={busy} />
         </header>
         {description && <div className="pr-description">{description}</div>}
         {files.length === 0 && <p className="muted diff-note">This pull request changes no files.</p>}
-        {files.map((f) => {
-          const open = opened.has(f.path);
-          return (
-            <section key={f.path} className="diff-file">
-              <h3>
-                <button aria-expanded={open} onClick={() => toggle(f.path)}>
-                  <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-                  <span className="label">{f.status === "renamed" ? `${f.from} → ${f.path}` : f.path}</span>
-                  {f.status && <span className="status">{f.status}</span>}
-                  <Counts f={f} />
-                </button>
-              </h3>
-              {open &&
-                (f.binary ? (
-                  <p className="muted diff-note">Binary file, not shown.</p>
-                ) : f.lines.length === 0 && f.left === 0 ? (
-                  <p className="muted diff-note">No changes to the text.</p>
-                ) : (
-                  <>
-                    {f.lines.length > 0 && <DiffBody f={f} />}
-                    {f.left > 0 && <p className="muted diff-note">{f.left} more lines not shown.</p>}
-                  </>
-                ))}
-            </section>
-          );
-        })}
+        {files.map((f) => (
+          <DiffFileSection key={f.path} f={f} open={opened.has(f.path)} toggle={toggle} />
+        ))}
       </div>
       {asking && (
         <RequestDialog
@@ -1991,6 +1959,252 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
         />
       )}
     </div>
+  );
+}
+
+// Why GitHub will not merge a pull request now, or null.
+// UNKNOWN mergeability (GitHub still computing it after a push) leaves the button enabled.
+function mergeBlocked(pr: PullRequestDiff) {
+  return pr.isDraft
+    ? "Draft"
+    : pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY"
+      ? "Has conflicts"
+      : pr.mergeStateStatus === "BLOCKED"
+        ? "Blocked by branch rules"
+        : null;
+}
+
+// "Checks running: …" for the checks still running, or false for none.
+function runningNote(running: string[]) {
+  return (
+    running.length > 0 &&
+    `Checks running: ${running.slice(0, 3).join(", ")}${running.length > 3 ? ` and ${running.length - 3} more` : ""}`
+  );
+}
+
+// Shown in place of the merge buttons while GitHub's auto-merge is on.
+function AutoMergeOn({ cancelling, onCancel }: { cancelling: boolean; onCancel: () => void }) {
+  return (
+    <>
+      <span className="muted" role="status">
+        GitHub will merge this when its checks pass.
+      </span>
+      <button disabled={cancelling} onClick={onCancel}>
+        Cancel
+      </button>
+    </>
+  );
+}
+
+// The merge buttons of an open pull request, before "Merge" is pressed.
+function MergeButtons({
+  pr,
+  mergeRef,
+  blocked,
+  behind,
+  onMerge,
+  canAutoMerge,
+  scheduling,
+  onAutoMerge,
+  onUpdateBranch,
+  readying,
+  onReady,
+  resolveAsked,
+  resolveSent,
+  onResolve,
+}: {
+  pr: PullRequestDiff;
+  mergeRef: (el: HTMLElement | null) => void;
+  blocked: string | null;
+  behind: boolean;
+  onMerge: () => void;
+  canAutoMerge: boolean;
+  scheduling: boolean;
+  onAutoMerge: () => void;
+  onUpdateBranch: () => void;
+  readying: boolean;
+  onReady: () => void;
+  resolveAsked: string;
+  resolveSent: string;
+  onResolve: () => void;
+}) {
+  return (
+    <>
+      <button ref={mergeRef} className="primary" disabled={blocked !== null} onClick={onMerge}>
+        {behind ? "Update and merge" : "Merge"}
+      </button>
+      {canAutoMerge && (
+        <button disabled={scheduling} onClick={onAutoMerge}>
+          {scheduling ? "Turning on auto-merge…" : "Merge when checks pass"}
+        </button>
+      )}
+      {behind && <button onClick={onUpdateBranch}>Update branch</button>}
+      {pr.isDraft && (
+        <button disabled={readying} onClick={onReady}>
+          {readying ? "Marking ready…" : "Ready for review"}
+        </button>
+      )}
+      {blocked && <span className="muted">{blocked}</span>}
+      {blocked === "Has conflicts" && (
+        <button className="open" disabled={resolveAsked === pr.headRefOid} onClick={onResolve}>
+          Resolve conflicts
+        </button>
+      )}
+      {blocked === "Has conflicts" && resolveAsked === pr.headRefOid && (
+        <span className="muted" role="status">
+          {resolveSent}
+        </span>
+      )}
+    </>
+  );
+}
+
+// After "Merge": the button that merges, and Cancel.
+function MergeConfirm({
+  merge,
+  checksNote,
+  behind,
+  base,
+  onMerge,
+  cancel,
+}: {
+  merge: string;
+  checksNote: string;
+  behind: boolean;
+  base: string;
+  onMerge: () => void;
+  cancel: () => void;
+}) {
+  return (
+    <div
+      className="confirm"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && merge === "confirm") cancel();
+      }}
+    >
+      {checksNote && <span>{checksNote}</span>}
+      <button className="primary" disabled={merge === "merging"} onClick={onMerge}>
+        {merge === "merging" ? "Merging…" : behind ? "Update, then squash and merge" : `Squash and merge into ${base}`}
+      </button>
+      <button autoFocus disabled={merge === "merging"} onClick={cancel}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
+function ApproveButton({
+  approve,
+  reviewRequested,
+  onApprove,
+}: {
+  approve: "idle" | "approving" | "approved";
+  reviewRequested: boolean;
+  onApprove: () => void;
+}) {
+  return approve === "approved" ? (
+    <span className="muted">Approved</span>
+  ) : (
+    <button className="open" disabled={approve === "approving"} onClick={onApprove}>
+      {approve === "approving" ? "Approving…" : reviewRequested ? "LGTM" : "Add me as reviewer and LGTM"}
+    </button>
+  );
+}
+
+// The details under a pull request's title: repository, branch, size, author, tokens, reviewers, and what is running.
+function PrMeta({ pr, files, tokens, busy }: { pr: PullRequestDiff; files: DiffFile[]; tokens: [number, number, number, number] | string | null; busy: string[] }) {
+  return (
+    <div className="pr-meta">
+      <div className="pr-facts">
+        {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.slice(1).map((repo) => (
+          <span key={repo}>
+            <span className="muted">Repository</span> {repo}
+          </span>
+        ))}
+        <span>
+          <span className="muted">Branch</span> <code className="pr-branch">{pr.headRefName}</code>
+        </span>
+        <span>
+          {files.length} {files.length === 1 ? "file" : "files"} changed{" "}
+          <Counts f={{ add: files.reduce((n, f) => n + f.add, 0), del: files.reduce((n, f) => n + f.del, 0) }} />
+        </span>
+        <span>
+          <span className="muted">Opened</span>{" "}
+          <time dateTime={pr.createdAt}>{new Date(pr.createdAt).toLocaleDateString(undefined, { dateStyle: "medium" })}</time>
+          {pr.author && <span className="muted"> by</span>}
+          {pr.author && ` ${who(pr.author)}`}
+        </span>
+        {Array.isArray(tokens) && tokens.some((t) => t > 0) && <PrTokens tokens={tokens} />}
+        {pr.reviewers && <PrReviewers reviewers={pr.reviewers} />}
+      </div>
+      {busy.map((t) => (
+        <div key={t} className="muted">
+          <span className="spinner" role="img" aria-label="In progress" />
+          {t}
+        </div>
+      ))}
+      {pr.checks.state === "failed" && (
+        <div className="muted">
+          <ChecksMark checks={pr.checks} conflict={false} gap={false} /> Checks failed: {pr.checks.failing.join(", ")}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PrTokens({ tokens }: { tokens: [number, number, number, number] }) {
+  const n = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format;
+  // Price weights as in `assistant_tokens` in src-tauri/src/usage.rs.
+  const estimate = tokens[0] + 5 * tokens[1] + 0.1 * tokens[2] + 1.25 * tokens[3];
+  return (
+    <span
+      className="pr-tokens"
+      title={`${n(tokens.reduce((a, b) => a + b, 0))} tokens: ${["input", "output", "cache read", "cache write"].map((l, i) => `${n(tokens[i])} ${l}`).join(" · ")}\n\nTokens used by the Claude sessions that worked on this branch. The estimate weights each kind of token by its price against input: cache reads count a tenth, cache writes 1.25 times and output 5 times.`}
+    >
+      <span className="muted">Tokens</span> ~{n(estimate)} estimated
+    </span>
+  );
+}
+
+function PrReviewers({ reviewers }: { reviewers: NonNullable<PullRequestDiff["reviewers"]> }) {
+  return reviewers.length === 0 ? (
+    <span className="muted">No reviewers</span>
+  ) : (
+    <span>
+      <span className="muted">Reviewers</span>
+      {reviewers.filter(who).map((r) => (
+        <span key={who(r)} className="pr-reviewer">
+          {who(r)} <span className="muted">{r.state ? r.state.toLowerCase().replace("_", " ") : "asked"}</span>
+        </span>
+      ))}
+    </span>
+  );
+}
+
+// One file of a pull request's diff: its name, and its lines while open.
+function DiffFileSection({ f, open, toggle }: { f: DiffFile; open: boolean; toggle: (path: string) => void }) {
+  return (
+    <section className="diff-file">
+      <h3>
+        <button aria-expanded={open} onClick={() => toggle(f.path)}>
+          <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+          <span className="label">{f.status === "renamed" ? `${f.from} → ${f.path}` : f.path}</span>
+          {f.status && <span className="status">{f.status}</span>}
+          <Counts f={f} />
+        </button>
+      </h3>
+      {open &&
+        (f.binary ? (
+          <p className="muted diff-note">Binary file, not shown.</p>
+        ) : f.lines.length === 0 && f.left === 0 ? (
+          <p className="muted diff-note">No changes to the text.</p>
+        ) : (
+          <>
+            {f.lines.length > 0 && <DiffBody f={f} />}
+            {f.left > 0 && <p className="muted diff-note">{f.left} more lines not shown.</p>}
+          </>
+        ))}
+    </section>
   );
 }
 
@@ -3000,20 +3214,11 @@ function SessionPanel({
   const relevantRef = useRef(relevant);
   const verdicts = useVerdicts();
   relevantRef.current = relevant;
-  const involvedPrs = prs && worktreePrsOnly && repoList.length ? prs.filter((p) => relevant(p) || isOpen(p)) : prs;
-  const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
-  const shownPrs = prsAll && involvedPrs ? [...involvedPrs, ...otherPrs] : involvedPrs;
+  const { otherPrs, shownPrs } = filterPrs(prs, worktreePrsOnly && repoList.length > 0, (p) => relevant(p) || isOpen(p), prsAll);
   // Pull requests of different repositories on the same branch sit together under that branch's name;
   // the groups come first, and the rest follow under "Not grouped".
   const shared = (p: FolderPr) => multi && !!shownPrs?.some((q) => q.cwd !== p.cwd && q.headRefName === p.headRefName);
-  const orderedPrs = shownPrs && [
-    ...shownPrs.flatMap((p, _, all) => {
-      if (!shared(p)) return [];
-      const group = all.filter((q) => q.headRefName === p.headRefName);
-      return group[0] === p ? group : [];
-    }),
-    ...shownPrs.filter((p) => !shared(p)),
-  ];
+  const orderedPrs = shownPrs && groupPrs(shownPrs, shared);
   useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
   const agentsOnPr = (p: FolderPr) => {
     const r = repoList.find((r) => r.cwd === p.cwd);
@@ -3064,89 +3269,44 @@ function SessionPanel({
           count={shownPrs?.length}
           alert={shownPrs?.some(ready)}
         >
-            {repoList.length === 0 && !repoErrors.length && <p className="muted">Loading…</p>}
-            {repoErrors.map((e) => (
-              <p key={e} className="muted">{e}</p>
-            ))}
-            {/* A message every folder gives (GitHub's hourly limit) shows once, without a folder name. */}
-            {repoList.length > 0 &&
-              Object.entries(prsErrors)
-                .filter(([cwd, e]) => Object.entries(prsErrors).find(([, f]) => f === e)![0] === cwd)
-                .map(([cwd, e]) => (
-                  <p key={cwd} className="muted">{`${Object.values(prsErrors).filter((f) => f === e).length > 1 ? "" : pre(cwd)}${e}`}</p>
-                ))}
-            {repoList.length > 0 && shownPrs && visiblePrs && (
-              <ul>
-                {visiblePrs.flatMap((p, i) => [
-                  ...(shared(p) && visiblePrs[i - 1]?.headRefName !== p.headRefName
-                    ? [
-                        <li key={`branch:${p.headRefName}`} className="item pr-branch" title={p.headRefName}>
-                          <span className="label">{p.headRefName}</span>
-                        </li>,
-                      ]
-                    : []),
-                  ...(!shared(p) && i > 0 && shared(visiblePrs[i - 1])
-                    ? [
-                        <li key="not-grouped" className="item pr-branch">
-                          <span className="label">Not grouped</span>
-                        </li>,
-                      ]
-                    : []),
-                  <li key={prKey(p)} className={i % 2 ? "stripe" : undefined} title={p.title}>
-                    <button
-                      className={relevant(p) ? "item pr relevant" : "item pr"}
-                      aria-current={isOpen(p) ? "true" : undefined}
-                      onClick={() => onView({ session: rowKey, pr: p.number, cwd: p.cwd })}
-                    >
-                      {agentOn(p) && p.checks.state !== "pending" ? (
-                        <span className="spinner" role="img" aria-label={spinnerLabel(p)} title={spinnerLabel(p)} />
-                      ) : (
-                        <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} />
-                      )}
-                      <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
-                      {(() => {
-                        const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
-                        return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
-                      })()}
-                      {ready(p) && <Dot kind="ready" />}{unread.has(unreadKey.pr(p.cwd, p.number)) && <Dot kind="unread" />}
-                      {p.reviewer && <ReviewIcon />}
-                      {commentedOn(p) && <CommentIcon />}
-                    </button>
-                  </li>,
-                ])}
-                {(shownPrs.length > PR_ROWS || prsAll) && (
-                  <li>
-                    <button
-                      className="item muted"
-                      aria-expanded={showAllPrs}
-                      disabled={selectedHidden}
-                      title={selectedHidden ? "The open pull request is past the first five" : undefined}
-                      onClick={() => {
-                        setPrsExpanded(!showAllPrs);
-                        setPrsAll(false);
-                      }}
-                    >
-                      {markGap && <span className="mark" />}
-                      <span className="label">{showAllPrs ? "Show fewer" : `${shownPrs.length - PR_ROWS} more…`}</span>
-                    </button>
-                  </li>
-                )}
-                {(showAllPrs || shownPrs.length <= PR_ROWS) && !prsAll && otherPrs.length > 0 && (
-                  <li>
-                    <button
-                      className="item muted"
-                      onClick={() => {
-                        setPrsAll(true);
-                        setPrsExpanded(true);
-                      }}
-                    >
-                      {markGap && <span className="mark" />}
-                      <span className="label">Show all</span>
-                    </button>
-                  </li>
-                )}
-              </ul>
-            )}
+            <PullRequestList
+              repoCount={repoList.length}
+              repoErrors={repoErrors}
+              prsErrors={prsErrors}
+              pre={pre}
+              shownPrs={shownPrs}
+              visiblePrs={visiblePrs}
+              shared={shared}
+              row={(p, i) => (
+                <PrRow
+                  key={prKey(p)}
+                  p={p}
+                  i={i}
+                  label={`${pre(p.cwd)}#${p.number} ${p.title}`}
+                  relevant={relevant(p)}
+                  open={isOpen(p)}
+                  agentsOn={agentsOnPr(p)}
+                  markGap={markGap}
+                  verdict={verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid)}
+                  ready={ready(p)}
+                  unread={unread.has(unreadKey.pr(p.cwd, p.number))}
+                  commented={commentedOn(p)}
+                  onOpen={() => onView({ session: rowKey, pr: p.number, cwd: p.cwd })}
+                />
+              )}
+              more={
+                <PrListMore
+                  shownCount={shownPrs?.length ?? 0}
+                  prsAll={prsAll}
+                  showAllPrs={showAllPrs}
+                  selectedHidden={selectedHidden}
+                  otherCount={otherPrs.length}
+                  markGap={markGap}
+                  setPrsExpanded={setPrsExpanded}
+                  setPrsAll={setPrsAll}
+                />
+              }
+            />
         </Group>
         <Group
           project={project}
@@ -3160,58 +3320,19 @@ function SessionPanel({
           <ul>
             {/* Queue workers, from Harness's own record of each item's pane and transcript. */}
             {workers.map((w) => (
-              <li key={`worker-${w.id}`} className="agent-row">
-                <AgentLine
-                  name={w.label}
-                  intent={w.step ?? undefined}
-                  working={w.agent_working}
-                  waiting={!w.agent_working}
-                  waitingLabel={
-                    w.state === "talking" || w.agent_asking
-                      ? "Waiting for your reply"
-                      : w.state === "checks"
-                        ? "Waiting for checks"
-                        : "Waiting"
-                  }
-                  dot={unread.has(unreadKey.worker(w.id)) && <Dot kind="unread" />}
-                  selected={openWorker === w.id}
-                  onSelect={() => onWorker?.(w.id)}
-                />
-                {w.worker_pane && (
-                  <button
-                    className="remove"
-                    aria-label={w.state === "talking" ? `End the conversation ${w.label}` : `End the worker on ${w.label}`}
-                    title={w.state === "talking" ? "End this conversation" : "End this worker; its item goes to Stopped"}
-                    onClick={() => invoke("end_teammate", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
-                  >
-                    <TrashIcon />
-                  </button>
-                )}
-              </li>
+              <WorkerRow key={`worker-${w.id}`} w={w} unread={unread.has(unreadKey.worker(w.id))} selected={openWorker === w.id} onWorker={onWorker} />
             ))}
             {agents.map((a, i) => (
-              <li key={i} className="agent-row">
-                <AgentLine
-                  {...a}
-                  dot={<>{a.asking && !a.closed && <Dot kind="asking" />}{unread.has(unreadKey.agent(rowKey, a.name)) && <Dot kind="unread" />}</>}
-                  selected={view?.session === rowKey && view.agent === a.name}
-                  onSelect={() => {
-                    onView({ session: rowKey, agent: a.name });
-                    focusMessageBox();
-                  }}
-                />
-                {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
-                {a.pane && !a.closed && (
-                  <button
-                    className="remove"
-                    aria-label={`End ${a.name}`}
-                    title="End this sub-agent"
-                    onClick={() => invoke("end_teammate", { pane: a.pane }).catch((e) => console.error("Ending a sub-agent:", e))}
-                  >
-                    <TrashIcon />
-                  </button>
-                )}
-              </li>
+              <AgentRow
+                key={i}
+                a={a}
+                unread={unread.has(unreadKey.agent(rowKey, a.name))}
+                selected={view?.session === rowKey && view.agent === a.name}
+                onSelect={() => {
+                  onView({ session: rowKey, agent: a.name });
+                  focusMessageBox();
+                }}
+              />
             ))}
           </ul>
         </Group>
@@ -3309,6 +3430,256 @@ function SessionPanel({
         </Group>
       </div>
     </div>
+  );
+}
+
+// With `filter`, only the pull requests `keep` passes, until `all` appends the others.
+function filterPrs(prs: FolderPr[] | undefined, filter: boolean, keep: (p: FolderPr) => boolean, all: boolean) {
+  const involvedPrs = prs && filter ? prs.filter(keep) : prs;
+  const otherPrs = prs && involvedPrs ? prs.filter((p) => !involvedPrs.includes(p)) : [];
+  const shownPrs = all && involvedPrs ? [...involvedPrs, ...otherPrs] : involvedPrs;
+  return { otherPrs, shownPrs };
+}
+
+// The pull requests `shared` with another repository's branch first, grouped by branch, then the rest.
+function groupPrs(shownPrs: FolderPr[], shared: (p: FolderPr) => boolean) {
+  return [
+    ...shownPrs.flatMap((p, _, all) => {
+      if (!shared(p)) return [];
+      const group = all.filter((q) => q.headRefName === p.headRefName);
+      return group[0] === p ? group : [];
+    }),
+    ...shownPrs.filter((p) => !shared(p)),
+  ];
+}
+
+// Everything under a session's "Pull requests": loading and error notes, the list and its buttons for more.
+function PullRequestList({
+  repoCount,
+  repoErrors,
+  prsErrors,
+  pre,
+  shownPrs,
+  visiblePrs,
+  shared,
+  row,
+  more,
+}: {
+  repoCount: number;
+  repoErrors: string[];
+  prsErrors: Record<string, string>;
+  pre: (cwd: string) => string;
+  shownPrs: FolderPr[] | undefined;
+  visiblePrs: FolderPr[] | undefined;
+  shared: (p: FolderPr) => boolean;
+  row: (p: FolderPr, i: number) => ReactNode;
+  more: ReactNode;
+}) {
+  return (
+    <>
+      {repoCount === 0 && !repoErrors.length && <p className="muted">Loading…</p>}
+      {repoErrors.map((e) => (
+        <p key={e} className="muted">{e}</p>
+      ))}
+      {/* A message every folder gives (GitHub's hourly limit) shows once, without a folder name. */}
+      {repoCount > 0 &&
+        Object.entries(prsErrors)
+          .filter(([cwd, e]) => Object.entries(prsErrors).find(([, f]) => f === e)![0] === cwd)
+          .map(([cwd, e]) => (
+            <p key={cwd} className="muted">{`${Object.values(prsErrors).filter((f) => f === e).length > 1 ? "" : pre(cwd)}${e}`}</p>
+          ))}
+      {repoCount > 0 && shownPrs && visiblePrs && (
+        <ul>
+          {visiblePrs.flatMap((p, i) => [...prBranchHeads(visiblePrs, i, shared), row(p, i)])}
+          {more}
+        </ul>
+      )}
+    </>
+  );
+}
+
+// The rows a pull request in the list starts with: its branch's name when it starts a group of pull requests on the
+// same branch, and "Not grouped" when it is the first after the groups.
+function prBranchHeads(visiblePrs: FolderPr[], i: number, shared: (p: FolderPr) => boolean) {
+  const p = visiblePrs[i];
+  return [
+    ...(shared(p) && visiblePrs[i - 1]?.headRefName !== p.headRefName
+      ? [
+          <li key={`branch:${p.headRefName}`} className="item pr-branch" title={p.headRefName}>
+            <span className="label">{p.headRefName}</span>
+          </li>,
+        ]
+      : []),
+    ...(!shared(p) && i > 0 && shared(visiblePrs[i - 1])
+      ? [
+          <li key="not-grouped" className="item pr-branch">
+            <span className="label">Not grouped</span>
+          </li>,
+        ]
+      : []),
+  ];
+}
+
+// One pull request in a session's list. `agentsOn`: what is working on its branch.
+function PrRow({
+  p,
+  i,
+  label,
+  relevant,
+  open,
+  agentsOn,
+  markGap,
+  verdict,
+  ready,
+  unread,
+  commented,
+  onOpen,
+}: {
+  p: FolderPr;
+  i: number;
+  label: string;
+  relevant: boolean;
+  open: boolean;
+  agentsOn: string[];
+  markGap: boolean;
+  verdict: Verdict | undefined;
+  ready: boolean;
+  unread: boolean;
+  commented: boolean;
+  onOpen: () => void;
+}) {
+  const spinnerLabel = agentsOn.length === 1 ? agentsOn[0] : "Agents are working on this";
+  return (
+    <li className={i % 2 ? "stripe" : undefined} title={p.title}>
+      <button className={relevant ? "item pr relevant" : "item pr"} aria-current={open ? "true" : undefined} onClick={onOpen}>
+        {agentsOn.length > 0 && p.checks.state !== "pending" ? (
+          <span className="spinner" role="img" aria-label={spinnerLabel} title={spinnerLabel} />
+        ) : (
+          <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} />
+        )}
+        <span className="label">{label}</span>
+        {verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />}
+        {ready && <Dot kind="ready" />}{unread && <Dot kind="unread" />}
+        {p.reviewer && <ReviewIcon />}
+        {commented && <CommentIcon />}
+      </button>
+    </li>
+  );
+}
+
+// "N more…" or "Show fewer", and "Show all", under a session's pull requests.
+function PrListMore({
+  shownCount,
+  prsAll,
+  showAllPrs,
+  selectedHidden,
+  otherCount,
+  markGap,
+  setPrsExpanded,
+  setPrsAll,
+}: {
+  shownCount: number;
+  prsAll: boolean;
+  showAllPrs: boolean;
+  selectedHidden: boolean;
+  otherCount: number;
+  markGap: boolean;
+  setPrsExpanded: (v: boolean) => void;
+  setPrsAll: (v: boolean) => void;
+}) {
+  return (
+    <>
+      {(shownCount > PR_ROWS || prsAll) && (
+        <li>
+          <button
+            className="item muted"
+            aria-expanded={showAllPrs}
+            disabled={selectedHidden}
+            title={selectedHidden ? "The open pull request is past the first five" : undefined}
+            onClick={() => {
+              setPrsExpanded(!showAllPrs);
+              setPrsAll(false);
+            }}
+          >
+            {markGap && <span className="mark" />}
+            <span className="label">{showAllPrs ? "Show fewer" : `${shownCount - PR_ROWS} more…`}</span>
+          </button>
+        </li>
+      )}
+      {(showAllPrs || shownCount <= PR_ROWS) && !prsAll && otherCount > 0 && (
+        <li>
+          <button
+            className="item muted"
+            onClick={() => {
+              setPrsAll(true);
+              setPrsExpanded(true);
+            }}
+          >
+            {markGap && <span className="mark" />}
+            <span className="label">Show all</span>
+          </button>
+        </li>
+      )}
+    </>
+  );
+}
+
+// A queue worker under a session's Sub-agents.
+function WorkerRow({ w, unread, selected, onWorker }: { w: Worker; unread: boolean; selected: boolean; onWorker?: (id: number) => void }) {
+  return (
+    <li className="agent-row">
+      <AgentLine
+        name={w.label}
+        intent={w.step ?? undefined}
+        working={w.agent_working}
+        waiting={!w.agent_working}
+        waitingLabel={
+          w.state === "talking" || w.agent_asking
+            ? "Waiting for your reply"
+            : w.state === "checks"
+              ? "Waiting for checks"
+              : "Waiting"
+        }
+        dot={unread && <Dot kind="unread" />}
+        selected={selected}
+        onSelect={() => onWorker?.(w.id)}
+      />
+      {w.worker_pane && (
+        <button
+          className="remove"
+          aria-label={w.state === "talking" ? `End the conversation ${w.label}` : `End the worker on ${w.label}`}
+          title={w.state === "talking" ? "End this conversation" : "End this worker; its item goes to Stopped"}
+          onClick={() => invoke("end_teammate", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
+        >
+          <TrashIcon />
+        </button>
+      )}
+    </li>
+  );
+}
+
+// A sub-agent of a session.
+function AgentRow({ a, unread, selected, onSelect }: { a: Agent; unread: boolean; selected: boolean; onSelect: () => void }) {
+  return (
+    <li className="agent-row">
+      <AgentLine
+        {...a}
+        dot={<>{a.asking && !a.closed && <Dot kind="asking" />}{unread && <Dot kind="unread" />}</>}
+        selected={selected}
+        onSelect={onSelect}
+      />
+      {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
+      {a.pane && !a.closed && (
+        <button
+          className="remove"
+          aria-label={`End ${a.name}`}
+          title="End this sub-agent"
+          onClick={() => invoke("end_teammate", { pane: a.pane }).catch((e) => console.error("Ending a sub-agent:", e))}
+        >
+          <TrashIcon />
+        </button>
+      )}
+    </li>
   );
 }
 
@@ -4838,56 +5209,20 @@ function PhoneWelcome() {
     setBusy(false);
   };
 
+  const close = () => dialog.current?.close();
+
   return (
     <dialog ref={dialog} className="connect welcome" aria-labelledby="welcome-title" onClose={finish}>
       <h2 id="welcome-title" ref={title} tabIndex={-1}>
         {steps > 1 && <span className="welcome-step">{`Step ${n} of ${steps}`}</span>}
         {step === "home" ? "Add Harness to your home screen" : "Notifications"}
       </h2>
-      {step === "home" && ios && (
-        <>
-          <p>Harness then opens from an icon on your Home Screen, like an app, without the browser around it.</p>
-          <ol>
-            <li>
-              Tap the Share button: a square with an arrow pointing up. If you don't see it, tap the button with three
-              dots first.
-            </li>
-            <li>Tap Add to Home Screen. You may need to scroll down, or tap View More, to find it.</li>
-            <li>Tap Add, then open Harness from its new icon on your Home Screen.</li>
-          </ol>
-          <p>
-            The Home Screen app keeps its data apart from this browser, so it may ask you to pair again. Enter the
-            pairing token shown under Pair phone in Harness on your Mac.
-          </p>
-        </>
-      )}
-      {step === "home" && !ios && prompt && (
-        <p>Install Harness on this phone so it opens from an icon on your home screen, like an app.</p>
-      )}
-      {step === "home" && !ios && !prompt && (
-        <p>To open Harness from an icon on your home screen, choose Install app or Add to Home Screen in this browser's menu.</p>
-      )}
-      {step === "notify" && (
-        <>
-          <p>
-            Harness can tell you on this phone when an agent working on a project asks you a question, and when a pull request
-            you wrote or review opens or its checks fail or pass.
-          </p>
-          <p>Nothing else sends one, so routine work in your projects stays quiet.</p>
-          {push === "home-screen" ? (
-            <p>On an iPhone, notifications work only in Harness opened from the Home Screen. Add it there first, then turn them on in the Home Screen app.</p>
-          ) : push === "blocked" ? (
-            <p>Notifications are blocked for this page. Allow them in the phone's settings, then turn them on in Settings in Harness.</p>
-          ) : (
-            <p>You can turn them on or off later in Settings.</p>
-          )}
-        </>
-      )}
+      {step === "home" ? <WelcomeHomeText prompt={!!prompt} /> : <WelcomeNotifyText push={push} />}
       {error && <p className="error">{error}</p>}
       <div className="settings-row settings-actions">
-        {step === "home" && (
+        {step === "home" ? (
           <>
-            <button type="button" className="close" onClick={() => dialog.current?.close()}>
+            <button type="button" className="close" onClick={close}>
               Skip
             </button>
             {!ios && prompt && (
@@ -4899,34 +5234,102 @@ function PhoneWelcome() {
               {skipNotify ? "Done" : "Next"}
             </button>
           </>
-        )}
-        {step === "notify" && push === "home-screen" && (
-          <>
-            <button type="button" className="close" onClick={() => setStep("home")}>
-              Back
-            </button>
-            <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
-              Done
-            </button>
-          </>
-        )}
-        {step === "notify" && push === "off" && (
-          <>
-            <button type="button" className="close" disabled={busy} onClick={() => dialog.current?.close()}>
-              Not now
-            </button>
-            <button type="button" className="close" disabled={busy} data-primary onClick={turnOn}>
-              Turn on notifications
-            </button>
-          </>
-        )}
-        {step === "notify" && push === "blocked" && (
-          <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
-            Done
-          </button>
+        ) : (
+          <WelcomeNotifyButtons push={push} busy={busy} close={close} back={() => setStep("home")} turnOn={turnOn} />
         )}
       </div>
     </dialog>
+  );
+}
+
+// The welcome's first step: how to add Harness to the home screen. `prompt`: the browser offers to install it.
+function WelcomeHomeText({ prompt }: { prompt: boolean }) {
+  if (ios)
+    return (
+      <>
+        <p>Harness then opens from an icon on your Home Screen, like an app, without the browser around it.</p>
+        <ol>
+          <li>
+            Tap the Share button: a square with an arrow pointing up. If you don't see it, tap the button with three
+            dots first.
+          </li>
+          <li>Tap Add to Home Screen. You may need to scroll down, or tap View More, to find it.</li>
+          <li>Tap Add, then open Harness from its new icon on your Home Screen.</li>
+        </ol>
+        <p>
+          The Home Screen app keeps its data apart from this browser, so it may ask you to pair again. Enter the
+          pairing token shown under Pair phone in Harness on your Mac.
+        </p>
+      </>
+    );
+  return prompt ? (
+    <p>Install Harness on this phone so it opens from an icon on your home screen, like an app.</p>
+  ) : (
+    <p>To open Harness from an icon on your home screen, choose Install app or Add to Home Screen in this browser's menu.</p>
+  );
+}
+
+// The welcome's notifications step.
+function WelcomeNotifyText({ push }: { push: PushState }) {
+  return (
+    <>
+      <p>
+        Harness can tell you on this phone when an agent working on a project asks you a question, and when a pull request
+        you wrote or review opens or its checks fail or pass.
+      </p>
+      <p>Nothing else sends one, so routine work in your projects stays quiet.</p>
+      {push === "home-screen" ? (
+        <p>On an iPhone, notifications work only in Harness opened from the Home Screen. Add it there first, then turn them on in the Home Screen app.</p>
+      ) : push === "blocked" ? (
+        <p>Notifications are blocked for this page. Allow them in the phone's settings, then turn them on in Settings in Harness.</p>
+      ) : (
+        <p>You can turn them on or off later in Settings.</p>
+      )}
+    </>
+  );
+}
+
+function WelcomeNotifyButtons({
+  push,
+  busy,
+  close,
+  back,
+  turnOn,
+}: {
+  push: PushState;
+  busy: boolean;
+  close: () => void;
+  back: () => void;
+  turnOn: () => void;
+}) {
+  return (
+    <>
+      {push === "home-screen" && (
+        <>
+          <button type="button" className="close" onClick={back}>
+            Back
+          </button>
+          <button type="button" className="close" data-primary onClick={close}>
+            Done
+          </button>
+        </>
+      )}
+      {push === "off" && (
+        <>
+          <button type="button" className="close" disabled={busy} onClick={close}>
+            Not now
+          </button>
+          <button type="button" className="close" disabled={busy} data-primary onClick={turnOn}>
+            Turn on notifications
+          </button>
+        </>
+      )}
+      {push === "blocked" && (
+        <button type="button" className="close" data-primary onClick={close}>
+          Done
+        </button>
+      )}
+    </>
   );
 }
 
@@ -6543,154 +6946,30 @@ function QueueColumn({
     setDrag(null);
   }
 
-  function row(item: QueueItem, section: QueueItem[], n: number, to?: string) {
-    // A triaging item moves too: it still holds every item below it from agents wherever it lands. So does a failed one.
-    const canMove = item.state === "queued" || item.state === "triaging" || item.state === "failed";
-    const movable = !phone && canMove;
-    const into = !hasWorker(item);
-    const blocked = item.state === "queued" ? blockers(item) : "";
-    const openPr = () => {
-      if (item.pr_folder && !isRemote) onPr(item.pr_number!, item.pr_folder);
-      else if (item.pr_url) invoke("open_url", { url: item.pr_url }).catch(() => {});
-    };
-    const state = (
-      <div className="queue-state">
-        {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
-        #{item.id}{" "}
-        {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
-        {item.state === "queued" && held !== item.id && item.wait ? `Paused for analysis for ${item.wait} s` : QUEUE_LABEL[item.state]}
-        {item.state === "queued" && held === item.id && ": held while selected"}
-        {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
-        {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
-        {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
-      </div>
-    );
-    const className = `queue-item ${item.state}${item.model === "fable" ? " fable" : ""}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`;
-    // A tile: the title only; the hover text and the brief carry the rest.
-    if (grid)
-      return (
-        <li
-          key={item.id}
-          className={className}
-          data-id={item.id}
-          data-to={into ? to : undefined}
-          data-movable={movable || undefined}
-          title={[`#${item.id}`, unread.has(unreadKey.item(item.id)) && "Unread", QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
-          onClick={() => (hasWorker(item) ? onOpen(item.id, true) : onOpen(item.id))}
-        >
-          {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
-          {itemTitle(item)}
-        </li>
-      );
-    return (
-      <li
-        key={item.id}
-        className={className}
-        data-id={item.id}
-        data-to={into ? to : undefined}
-        data-movable={movable || undefined}
-        onClick={(e) => {
-          if (item.state !== "queued") return;
-          // On the phone a second tap releases; taps on the row's buttons and links do not count.
-          const release = phone && !(e.target as Element).closest("button, a");
-          setHeld((h) => (release && h === item.id ? null : item.id));
-        }}
-      >
-        {hasWorker(item) ? (
-          <div className="queue-meta">
-            <span className="queue-lead">
-              {state}
-              <span className="queue-badges">
-                {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
-                  <span key={t} className={t === item.model ? "queue-badge model" : "queue-badge"}>
-                    {t}
-                  </span>
-                ))}
-              </span>
-            </span>
-            <span className="queue-badges">
-              <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
-                Brief
-              </button>
-              <button className="queue-brief" onClick={() => onOpen(item.id)}>
-                Agent
-              </button>
-              {item.pr_number && (
-                <button className="queue-brief" onClick={openPr}>
-                  PR #{item.pr_number}
-                </button>
-              )}
-            </span>
-          </div>
-        ) : item.state === "queued" || item.state === "hold" ? (
-          <div className="queue-meta">
-            <span className="queue-lead">
-              {state}
-              <ItemBadges item={item} personas={personas} call={call}>
-                {blocked && (
-                  <span className="queue-blocked" title={blocked} aria-label={blocked} role="img">
-                    ⏳
-                  </span>
-                )}
-              </ItemBadges>
-            </span>
-            <button className="queue-brief" onClick={() => onOpen(item.id)}>
-              Brief
-            </button>
-          </div>
-        ) : (
-          state
-        )}
-        <button
-          className="queue-title"
-          onClick={() => (item.pr_number ? openPr() : onOpen(item.id))}
-          title={item.pr_number ? "Show the pull request" : "Show the brief"}
-        >
-          {/* Only Fable conversations get `harness queue cleanup`, the one way an item gets added_by. */}
-          {(() => {
-            const verdict = verdicts.find((v) => v.yes && v.number === item.pr_number && v.folder === item.pr_folder);
-            const why = [item.added_by && "Added by Fable", verdict && `Merges by itself: ${verdict.reason}`].filter(Boolean).join(". ");
-            return why && <RobotHead title={why} />;
-          })()}
-          {itemTitle(item)}
-        </button>
-        {item.state === "failed" && (
-          <>
-            {item.error && <p className="error">{item.error}</p>}
-            <div className="queue-actions">
-              <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>
-              <button onClick={() => onDelete(item)}>Delete</button>
-            </div>
-          </>
-        )}
-        {item.state === "proposed" && (
-          <div className="queue-actions">
-            <button onClick={() => call("confirm_queue_item", { id: item.id })}>Add</button>
-            <button onClick={() => call("delete_queue_item", { id: item.id })}>Discard</button>
-          </div>
-        )}
-        {(item.state === "work_failed" || item.state === "stopped") && (
-          <>
-            {item.error && item.state === "work_failed" && <p className="error">{item.error}</p>}
-            <div className="queue-actions">
-              <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>
-              <button onClick={() => onDelete(item)}>Delete</button>
-            </div>
-          </>
-        )}
-        {phone && canMove && (
-          <div className="queue-actions">
-            <button disabled={n === 0} onClick={() => move(item.id, section[0].id)}>
-              Move to top
-            </button>
-            <button disabled={n === section.length - 1} onClick={() => move(item.id, null)}>
-              Move to bottom
-            </button>
-          </div>
-        )}
-      </li>
-    );
-  }
+  const row = (item: QueueItem, section: QueueItem[], n: number, to?: string) => (
+    <QueueRow
+      key={item.id}
+      item={item}
+      section={section}
+      n={n}
+      to={to}
+      phone={phone}
+      grid={grid}
+      open={open}
+      held={held}
+      setHeld={setHeld}
+      drag={drag}
+      blocked={item.state === "queued" ? blockers(item) : ""}
+      verdicts={verdicts}
+      unread={unread}
+      personas={personas}
+      call={call}
+      move={move}
+      onOpen={onOpen}
+      onDelete={onDelete}
+      onPr={onPr}
+    />
+  );
 
   // An overnight item that has started has a worker, so it is under Working.
   const overnight = items.filter((i) => i.overnight && !hasWorker(i));
@@ -6793,6 +7072,240 @@ function QueueColumn({
   );
 }
 
+// One item in the queue: a row of the list, or a tile of the grid. `section` is the list it is in, at `n`, and
+// `to` the section it drops into.
+function QueueRow({
+  item,
+  section,
+  n,
+  to,
+  phone,
+  grid,
+  open,
+  held,
+  setHeld,
+  drag,
+  blocked,
+  verdicts,
+  unread,
+  personas,
+  call,
+  move,
+  onOpen,
+  onDelete,
+  onPr,
+}: {
+  item: QueueItem;
+  section: QueueItem[];
+  n: number;
+  to?: string;
+  phone: boolean;
+  grid: boolean;
+  open: number | null;
+  held: number | null;
+  setHeld: React.Dispatch<React.SetStateAction<number | null>>;
+  drag: { id: number; before: number | null; to: string } | null;
+  // Why a queued item waits, or "".
+  blocked: string;
+  verdicts: Verdict[];
+  unread: Set<string>;
+  personas: Persona[] | null;
+  call: QueueCall;
+  move: (id: number, before: number | null) => void;
+  onOpen: (id: number, brief?: boolean) => void;
+  onDelete: (item: QueueItem) => void;
+  onPr: (number: number, cwd: string) => void;
+}) {
+  // A triaging item moves too: it still holds every item below it from agents wherever it lands. So does a failed one.
+  const canMove = item.state === "queued" || item.state === "triaging" || item.state === "failed";
+  const movable = !phone && canMove;
+  const into = !hasWorker(item);
+  const openPr = () => {
+    if (item.pr_folder && !isRemote) onPr(item.pr_number!, item.pr_folder);
+    else if (item.pr_url) invoke("open_url", { url: item.pr_url }).catch(() => {});
+  };
+  const isUnread = unread.has(unreadKey.item(item.id));
+  const state = <QueueState item={item} held={held} unread={isUnread} />;
+  const className = queueRowClass(item, held, movable, drag, open);
+  // A tile: the title only; the hover text and the brief carry the rest.
+  if (grid)
+    return (
+      <li
+        className={className}
+        data-id={item.id}
+        data-to={into ? to : undefined}
+        data-movable={movable || undefined}
+        title={[`#${item.id}`, isUnread && "Unread", QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
+        onClick={() => (hasWorker(item) ? onOpen(item.id, true) : onOpen(item.id))}
+      >
+        {isUnread && <Dot kind="unread" />}
+        {itemTitle(item)}
+      </li>
+    );
+  return (
+    <li
+      className={className}
+      data-id={item.id}
+      data-to={into ? to : undefined}
+      data-movable={movable || undefined}
+      onClick={(e) => {
+        if (item.state !== "queued") return;
+        // On the phone a second tap releases; taps on the row's buttons and links do not count.
+        const release = phone && !(e.target as Element).closest("button, a");
+        setHeld((h) => (release && h === item.id ? null : item.id));
+      }}
+    >
+      {hasWorker(item) ? (
+        <WorkingMeta item={item} state={state} onOpen={onOpen} openPr={openPr} />
+      ) : item.state === "queued" || item.state === "hold" ? (
+        <div className="queue-meta">
+          <span className="queue-lead">
+            {state}
+            <ItemBadges item={item} personas={personas} call={call}>
+              {blocked && (
+                <span className="queue-blocked" title={blocked} aria-label={blocked} role="img">
+                  ⏳
+                </span>
+              )}
+            </ItemBadges>
+          </span>
+          <button className="queue-brief" onClick={() => onOpen(item.id)}>
+            Brief
+          </button>
+        </div>
+      ) : (
+        state
+      )}
+      <button
+        className="queue-title"
+        onClick={() => (item.pr_number ? openPr() : onOpen(item.id))}
+        title={item.pr_number ? "Show the pull request" : "Show the brief"}
+      >
+        {/* Only Fable conversations get `harness queue cleanup`, the one way an item gets added_by. */}
+        <ItemRobot item={item} verdicts={verdicts} />
+        {itemTitle(item)}
+      </button>
+      <QueueRowActions item={item} call={call} onDelete={onDelete} />
+      {phone && canMove && (
+        <div className="queue-actions">
+          <button disabled={n === 0} onClick={() => move(item.id, section[0].id)}>
+            Move to top
+          </button>
+          <button disabled={n === section.length - 1} onClick={() => move(item.id, null)}>
+            Move to bottom
+          </button>
+        </div>
+      )}
+    </li>
+  );
+}
+
+function queueRowClass(
+  item: QueueItem,
+  held: number | null,
+  movable: boolean,
+  drag: { id: number; before: number | null } | null,
+  open: number | null,
+) {
+  return `queue-item ${item.state}${item.model === "fable" ? " fable" : ""}${held === item.id ? " held" : item.state === "queued" && item.wait ? " delayed" : ""}${movable ? " movable" : ""}${drag?.id === item.id ? " dragging" : ""}${drag && drag.id !== item.id && drag.before === item.id ? " drop" : ""}${open === item.id ? " open" : ""}`;
+}
+
+// A queue item's number, state and kind.
+function QueueState({ item, held, unread }: { item: QueueItem; held: number | null; unread: boolean }) {
+  return (
+    <div className="queue-state">
+      {unread && <Dot kind="unread" />}
+      #{item.id}{" "}
+      {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
+      {item.state === "queued" && held !== item.id && item.wait ? `Paused for analysis for ${item.wait} s` : QUEUE_LABEL[item.state]}
+      {item.state === "queued" && held === item.id && ": held while selected"}
+      {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
+      {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
+      {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
+    </div>
+  );
+}
+
+// The line above a worked-on item's title: its state, badges, and buttons for its brief, agent and pull request.
+function WorkingMeta({
+  item,
+  state,
+  onOpen,
+  openPr,
+}: {
+  item: QueueItem;
+  state: ReactNode;
+  onOpen: (id: number, brief?: boolean) => void;
+  openPr: () => void;
+}) {
+  return (
+    <div className="queue-meta">
+      <span className="queue-lead">
+        {state}
+        <span className="queue-badges">
+          {[item.model, item.persona, item.size].filter(Boolean).map((t) => (
+            <span key={t} className={t === item.model ? "queue-badge model" : "queue-badge"}>
+              {t}
+            </span>
+          ))}
+        </span>
+      </span>
+      <span className="queue-badges">
+        <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
+          Brief
+        </button>
+        <button className="queue-brief" onClick={() => onOpen(item.id)}>
+          Agent
+        </button>
+        {item.pr_number && (
+          <button className="queue-brief" onClick={openPr}>
+            PR #{item.pr_number}
+          </button>
+        )}
+      </span>
+    </div>
+  );
+}
+
+// The robot before a queue item's title, when Fable added it or its pull request merges by itself.
+function ItemRobot({ item, verdicts }: { item: QueueItem; verdicts: Verdict[] }) {
+  const verdict = verdicts.find((v) => v.yes && v.number === item.pr_number && v.folder === item.pr_folder);
+  const why = [item.added_by && "Added by Fable", verdict && `Merges by itself: ${verdict.reason}`].filter(Boolean).join(". ");
+  return why && <RobotHead title={why} />;
+}
+
+// A failed, proposed or stopped queue item's error and buttons.
+function QueueRowActions({ item, call, onDelete }: { item: QueueItem; call: QueueCall; onDelete: (item: QueueItem) => void }) {
+  return (
+    <>
+      {item.state === "failed" && (
+        <>
+          {item.error && <p className="error">{item.error}</p>}
+          <div className="queue-actions">
+            <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>
+            <button onClick={() => onDelete(item)}>Delete</button>
+          </div>
+        </>
+      )}
+      {item.state === "proposed" && (
+        <div className="queue-actions">
+          <button onClick={() => call("confirm_queue_item", { id: item.id })}>Add</button>
+          <button onClick={() => call("delete_queue_item", { id: item.id })}>Discard</button>
+        </div>
+      )}
+      {(item.state === "work_failed" || item.state === "stopped") && (
+        <>
+          {item.error && item.state === "work_failed" && <p className="error">{item.error}</p>}
+          <div className="queue-actions">
+            <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>
+            <button onClick={() => onDelete(item)}>Delete</button>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
 // One of an item's images, read from the Mac.
 function QueueImage({ path, n }: { path: string; n: number }) {
   const [shown, setShown] = useState<{ url?: string; error?: string }>({});
@@ -6839,46 +7352,11 @@ function BriefView({
   return (
     <div className="brief">
       <h2>{itemTitle(item)}</h2>
-      <p className={`queue-state ${item.state}`}>
-        {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
-        {QUEUE_LABEL[item.state]}
-        {item.state === "triaging" && item.step && `: ${item.step}`}
-        {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
-        {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
-      </p>
+      <BriefState item={item} />
       {(item.state === "queued" || item.state === "hold") && <ItemBadges item={item} personas={personas} call={call} />}
       {item.state === "checks" && item.pr_number && <QueuePrLink item={item} onPr={onPr} />}
       {item.error && (item.state === "failed" || item.state === "work_failed") && <p className="error">{item.error}</p>}
-      <div className="brief-actions">
-        {item.state === "queued" && <button className="primary" onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
-        {item.state === "queued" && (
-          <button aria-pressed={item.overnight} onClick={() => call("set_queue_item_overnight", { id: item.id, on: !item.overnight })}>
-            {item.overnight ? "Overnight: starts after 3 am when the queues are empty" : "Overnight"}
-          </button>
-        )}
-        {item.state === "hold" && (
-          <>
-            <button disabled={sending} onClick={() => (setNote(""), call("unhold_queue_item", { id: item.id }))}>
-              Cancel
-            </button>
-            <button
-              disabled={!note.trim() || sending}
-              onClick={send}
-            >
-              {sending ? "Sending…" : "Send"}
-            </button>
-          </>
-        )}
-        {item.state === "proposed" && (
-          <button className="primary" onClick={() => call("confirm_queue_item", { id: item.id })}>
-            Add
-          </button>
-        )}
-        {item.state === "proposed" && <button onClick={() => call("delete_queue_item", { id: item.id })}>Discard</button>}
-        {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
-        {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
-        <button className="close" onClick={onDelete}>Delete</button>
-      </div>
+      <BriefActions item={item} call={call} sending={sending} note={note} setNote={setNote} send={send} onDelete={onDelete} />
       {item.state === "hold" && (
         <div className="brief-change">
           <label htmlFor="brief-note">What should change?</label>
@@ -6892,6 +7370,91 @@ function BriefView({
           />
         </div>
       )}
+      <BriefAsked item={item} />
+      <h3>Brief</h3>
+      {(item.state === "triaging" || item.state === "proposed") && !item.description ? (
+        <p className="muted">Not written yet.</p>
+      ) : (
+        <BriefText item={item} brief={brief} />
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+// A queue item's state and kind, under its title in the brief.
+function BriefState({ item }: { item: QueueItem }) {
+  return (
+    <p className={`queue-state ${item.state}`}>
+      {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
+      {QUEUE_LABEL[item.state]}
+      {item.state === "triaging" && item.step && `: ${item.step}`}
+      {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
+      {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
+    </p>
+  );
+}
+
+// The buttons above a queue item's brief, for what its state allows.
+function BriefActions({
+  item,
+  call,
+  sending,
+  note,
+  setNote,
+  send,
+  onDelete,
+}: {
+  item: QueueItem;
+  call: QueueCall;
+  sending: boolean;
+  note: string;
+  setNote: (n: string) => void;
+  send: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <div className="brief-actions">
+      {item.state === "queued" && <button className="primary" onClick={() => call("hold_queue_item", { id: item.id })}>Request changes</button>}
+      {item.state === "queued" && (
+        <button aria-pressed={item.overnight} onClick={() => call("set_queue_item_overnight", { id: item.id, on: !item.overnight })}>
+          {item.overnight ? "Overnight: starts after 3 am when the queues are empty" : "Overnight"}
+        </button>
+      )}
+      {item.state === "hold" && (
+        <>
+          <button disabled={sending} onClick={() => (setNote(""), call("unhold_queue_item", { id: item.id }))}>
+            Cancel
+          </button>
+          <button
+            disabled={!note.trim() || sending}
+            onClick={send}
+          >
+            {sending ? "Sending…" : "Send"}
+          </button>
+        </>
+      )}
+      {item.state === "proposed" && (
+        <button className="primary" onClick={() => call("confirm_queue_item", { id: item.id })}>
+          Add
+        </button>
+      )}
+      {item.state === "proposed" && <button onClick={() => call("delete_queue_item", { id: item.id })}>Discard</button>}
+      {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
+      {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
+      <button className="close" onClick={onDelete}>Delete</button>
+    </div>
+  );
+}
+
+// What the user (or a conversation) asked for, the changes asked for since, and the worker's report.
+function BriefAsked({ item }: { item: QueueItem }) {
+  return (
+    <>
       <h3>{item.added_by ? "What a conversation added" : "What you asked for"}</h3>
       {item.added_by && <p className="muted">Added without asking you, by the conversation “{item.added_by}”.</p>}
       {item.text && <p className="brief-text">{item.text}</p>}
@@ -6914,21 +7477,17 @@ function BriefView({
           <p className="brief-text">{item.worker_report}</p>
         </>
       )}
-      <h3>Brief</h3>
-      {(item.state === "triaging" || item.state === "proposed") && !item.description ? (
-        <p className="muted">Not written yet.</p>
-      ) : (
-        <>
-          {item.model_reason && <p className="muted">Model: {item.model_reason}</p>}
-          {brief ? <Markdown text={brief} /> : <p className="muted">No brief.</p>}
-        </>
-      )}
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
-    </div>
+    </>
+  );
+}
+
+// A queue item's written brief.
+function BriefText({ item, brief }: { item: QueueItem; brief: string | null }) {
+  return (
+    <>
+      {item.model_reason && <p className="muted">Model: {item.model_reason}</p>}
+      {brief ? <Markdown text={brief} /> : <p className="muted">No brief.</p>}
+    </>
   );
 }
 
@@ -7090,6 +7649,9 @@ function ProjectRow({
   async function removeFolder(path: string) {
     setError(await onRemoveFolder(path));
   }
+
+  // What every SessionPanel in this project's list is given.
+  const panel = { project: project.id, showClosed, worktreePrsOnly, sessionsFetches, sessionsBusy, view, onView, onPrs, unread };
 
   return (
     <li
@@ -7302,81 +7864,26 @@ function ProjectRow({
       {rows.length > 0 && (
         <div className="slide" data-open={projectSelected} inert={!projectSelected}>
         <ul className="sessions">
-          {rows.map((r) => {
-            const s = r.session;
-            // The project's own row has no line of its own: its lists sit under the project's name, open while it is.
-            if (r.project)
-              return (
-                <li key={r.key}>
-                  <SessionPanel
-                    project={project.id}
-                    rowKey={r.key}
-                    folders={project.folders.map((f) => f.path)}
-                    onRemoveFolder={removeFolder}
-                    addedFiles={project.files}
-                    onAddFile={onAddFile}
-                    onRemoveFile={async (path) => setError(await onRemoveFile(path))}
-                    cwds={r.cwds}
-                    open={projectSelected}
-                    showClosed={showClosed}
-                    worktreePrsOnly={worktreePrsOnly}
-                    sessionsFetches={sessionsFetches}
-                    sessionsBusy={sessionsBusy}
-                    view={view}
-                    onView={onView}
-                    onPrs={onPrs}
-                    unread={unread}
-                    workers={workers}
-                    openWorker={openWorker}
-                    onWorker={onWorker}
-                  />
-                </li>
-              );
-            const name = r.old
-                ? s?.name ?? baseName(r.old.path)
-                : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
-            const open = !!s && projectSelected && view?.session === r.key && hidden !== view;
-            const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined;
-            return (
-              <li key={r.key}>
-                <div className="row-line" title={(r.old ?? r.cloud)?.path || undefined}>
-                  <AgentLine
-                    name={name}
-                    working={!!s?.working}
-                    fable={!!s?.fable}
-                    waiting={s?.agents.some((a) => a.working && !a.closed)}
-                    mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
-                    dot={<>{s?.asking && <Dot kind="asking" />}{unread.has(unreadKey.session(r.key)) && <Dot kind="unread" />}</>}
-                    selected={selected}
-                    expanded={s ? open : undefined}
-                    // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
-                    onSelect={() => {
-                      if (open && selected && !phoneLayout.matches) return setHidden(view);
-                      onView({ session: r.key });
-                      focusMessageBox();
-                    }}
-                  />
-                </div>
-                {s && (
-                  <SessionPanel
-                    project={project.id}
-                    session={s}
-                    rowKey={r.key}
-                    cwds={r.cwds}
-                    open={open}
-                    showClosed={showClosed}
-                    worktreePrsOnly={worktreePrsOnly}
-                    sessionsFetches={sessionsFetches}
-                    sessionsBusy={sessionsBusy}
-                    view={view}
-                    onView={onView}
-                    onPrs={onPrs}
-                    unread={unread}
-                  />
-                )}
-              </li>
-            );
-          })}
+          {rows.map((r) =>
+            r.project ? (
+              <ProjectListsRow
+                key={r.key}
+                r={r}
+                panel={panel}
+                folders={project.folders.map((f) => f.path)}
+                onRemoveFolder={removeFolder}
+                addedFiles={project.files}
+                onAddFile={onAddFile}
+                onRemoveFile={async (path) => setError(await onRemoveFile(path))}
+                open={projectSelected}
+                workers={workers}
+                openWorker={openWorker}
+                onWorker={onWorker}
+              />
+            ) : (
+              <SessionRow key={r.key} r={r} panel={panel} projectSelected={projectSelected} hidden={hidden} setHidden={setHidden} />
+            ),
+          )}
         </ul>
         </div>
       )}
@@ -7386,6 +7893,118 @@ function ProjectRow({
         </p>
       )}
       {note && <p className={note.error ? "error" : "muted"}>{note.message}</p>}
+    </li>
+  );
+}
+
+// The props of a SessionPanel that are the same for every row of a project.
+type PanelProps = Pick<
+  Parameters<typeof SessionPanel>[0],
+  "project" | "showClosed" | "worktreePrsOnly" | "sessionsFetches" | "sessionsBusy" | "view" | "onView" | "onPrs" | "unread"
+>;
+
+// The project's own row has no line of its own: its lists sit under the project's name, open while it is.
+function ProjectListsRow({
+  r,
+  panel,
+  folders,
+  onRemoveFolder,
+  addedFiles,
+  onAddFile,
+  onRemoveFile,
+  open,
+  workers,
+  openWorker,
+  onWorker,
+}: {
+  r: Row;
+  panel: PanelProps;
+  folders: string[];
+  onRemoveFolder: (path: string) => void;
+  addedFiles?: string[];
+  onAddFile: () => void;
+  onRemoveFile: (path: string) => void;
+  open: boolean;
+  workers?: Worker[];
+  openWorker?: number | null;
+  onWorker?: (id: number) => void;
+}) {
+  return (
+    <li>
+      <SessionPanel
+        {...panel}
+        rowKey={r.key}
+        folders={folders}
+        onRemoveFolder={onRemoveFolder}
+        addedFiles={addedFiles}
+        onAddFile={onAddFile}
+        onRemoveFile={onRemoveFile}
+        cwds={r.cwds}
+        open={open}
+        workers={workers}
+        openWorker={openWorker}
+        onWorker={onWorker}
+      />
+    </li>
+  );
+}
+
+// A session's name in the sidebar: its own, else its folder's, else what kind of session it is.
+function sessionName(r: Row) {
+  const s = r.session;
+  return r.old
+    ? s?.name ?? baseName(r.old.path)
+    : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
+}
+
+// Whether the main area shows the session `key` itself, not one of its agents, pull requests, files or artifacts.
+function sessionSelected(view: View | null, key: string) {
+  return view?.session === key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined;
+}
+
+// What the ring of a row with no session stands for.
+const ringLabel = (r: Row) => (r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running");
+
+// A session in a project's list: its line, and its lists while it is open.
+function SessionRow({
+  r,
+  panel,
+  projectSelected,
+  hidden,
+  setHidden,
+}: {
+  r: Row;
+  panel: PanelProps;
+  projectSelected: boolean;
+  hidden: View | null;
+  setHidden: (v: View | null) => void;
+}) {
+  const { view, onView, unread } = panel;
+  const s = r.session;
+  const name = sessionName(r);
+  const open = !!s && projectSelected && view?.session === r.key && hidden !== view;
+  const selected = sessionSelected(view, r.key);
+  return (
+    <li>
+      <div className="row-line" title={(r.old ?? r.cloud)?.path || undefined}>
+        <AgentLine
+          name={name}
+          working={!!s?.working}
+          fable={!!s?.fable}
+          waiting={s?.agents.some((a) => a.working && !a.closed)}
+          mark={s ? undefined : <span className="ring" role="img" aria-label={ringLabel(r)} />}
+          dot={<>{s?.asking && <Dot kind="asking" />}{unread.has(unreadKey.session(r.key)) && <Dot kind="unread" />}</>}
+          selected={selected}
+          expanded={s ? open : undefined}
+          // On the phone the row sits in the drawer over its pane, so a tap always goes to the pane.
+          onSelect={() => {
+            if (open && selected && !phoneLayout.matches) return setHidden(view);
+            onView({ session: r.key });
+            focusMessageBox();
+          }}
+        />
+      </div>
+      {s && <SessionPanel {...panel} session={s} rowKey={r.key} cwds={r.cwds} open={open} />}
     </li>
   );
 }
@@ -7458,37 +8077,20 @@ if (new URLSearchParams(location.hash.slice(1)).has("project")) {
 // At module load, before the page finishes loading, so a message sent while it reloads is not missed.
 navigator.serviceWorker?.addEventListener("message", (e) => typeof e.data?.open === "string" && keepTarget(e.data.open));
 
-export default function App() {
-  const [projects, setProjects] = useState<Project[]>([]);
-  // Each folder's open pull requests and working trees, as the sweep below last found them.
-  const [swept, setSwept] = useState<Record<string, { prs: PullRequest[]; worktrees: Repo["worktrees"] }>>({});
-  // The open project's 5 s poll replaces the sweep's older list, so the sidebar counts what the project shows.
-  const onPrs = useCallback(
-    (cwd: string, prs: PullRequest[]) =>
-      setSwept((s) => (JSON.stringify(s[cwd]?.prs) === JSON.stringify(prs) ? s : { ...s, [cwd]: { prs, worktrees: s[cwd]?.worktrees ?? [] } })),
-    [],
-  );
-  const [saved] = useState(readSelection);
-  const [selectedId, setSelectedId] = useState<string | null>(saved.project);
-  const [creating, setCreating] = useState(false);
-  const [archivedOpen, setArchivedOpen] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const collapsedFailed = useSyncExternalStore(subscribeCollapsed, () => collapsedError);
-  const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
-  const [addError, setAddError] = useState<{ id: string; message: string } | null>(null);
-  // What the app is doing for a cloud session the user added, or why it stopped, under the project's row.
-  const [cloudNote, setCloudNote] = useState<{ id: string; message: string; error?: true } | null>(null);
-  const [sessions, setSessions] = useState<Session[]>([]);
-  const [sessionsFetches, setSessionsFetches] = useState(0);
-  // Calls answered, so overlapping calls (the 5 s poll and refreshes after actions) count as in flight until all answer.
-  const [sessionsDone, setSessionsDone] = useState(0);
-  const sessionsBusy = sessionsDone < sessionsFetches;
-  const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
-  // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
-  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "file" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  // 0 while the find bar is closed; otherwise counts Cmd/Ctrl+F presses.
-  const [findFocus, setFindFocus] = useState(0);
+// The `unreadKey`s of what is open: the brief or worker `briefId`, and the selected project's `view`.
+function openedKeys(briefId: number | null, view: View | null | "", allQueue: QueueItem[]) {
+  const opened = new Set<string>();
+  if (briefId !== null) opened.add(unreadKey.item(briefId)).add(unreadKey.worker(briefId));
+  if (view) {
+    if (view.agent) opened.add(unreadKey.agent(view.session, view.agent));
+    else if (view.pr !== undefined)
+      allQueue.filter((i) => i.pr_number === view.pr && i.pr_folder === view.cwd).forEach((i) => opened.add(unreadKey.item(i.id)));
+    else if (view.file === undefined && view.artifact === undefined) opened.add(unreadKey.session(view.session));
+  }
+  return opened;
+}
+
+function useSetup() {
   // First-start setup, Mac window only: the last check while something Harness needs is missing, and `done` once all
   // of it is found. Null when nothing was missing at start. Until it is done, the rest of the window is disabled.
   const [setup, setSetup] = useState<{ check: SetupCheck; done: boolean } | null>(null);
@@ -7520,6 +8122,111 @@ export default function App() {
       clearTimeout(timer);
     };
   }, []);
+  return { setup, setSetup, setupLocked, setupLockedRef };
+}
+
+function useWorkerAsked(workerPane: string | null | undefined) {
+  const [workerAsked, setWorkerAsked] = useState<Asked | null>(null);
+  useEffect(() => {
+    setWorkerAsked(null);
+    if (!workerPane) return;
+    let stopped = false;
+    const load = () => invoke<Asked | null>("pane_dialog", { pane: workerPane }).then((a) => !stopped && setWorkerAsked(a), () => {});
+    load();
+    const timer = setInterval(load, 2000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [workerPane]);
+  return workerAsked;
+}
+
+function useShortcuts(setupLockedRef: { current: boolean }, setSettingsOpen: (open: boolean) => void, setFindFocus: (f: (n: number) => number) => void) {
+  // Capture phase on the window, so the shortcut works inside a terminal and never reaches xterm.
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "," && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!setupLockedRef.current) setSettingsOpen(true);
+      }
+      if (e.key.toLowerCase() === "f" && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setFindFocus((n) => n + 1);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+}
+
+function useSeen() {
+  const [seen, setSeen] = useState<Record<string, number> | null>(null);
+  const [seenError, setSeenError] = useState<string | null>(null);
+  // Bumped by each save, so a load that started before it cannot put back the ranks from before it.
+  const seenSaves = useRef(0);
+  // Read again every 5 s, so what another device opened stops being blue here too.
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () => {
+      const n = seenSaves.current;
+      shown()
+        .then(() => invoke<Record<string, number> | null>("get_seen"))
+        .then(
+          (s) => {
+            if (stopped || n !== seenSaves.current) return;
+            const next = s ?? {};
+            setSeen((old) => (old && JSON.stringify(old) === JSON.stringify(next) ? old : next));
+            setSeenError((e) => (e?.startsWith("Could not load") ? null : e));
+          },
+          (e) => !stopped && e !== UNREACHABLE && setSeenError(`Could not load which items were already read: ${e}`),
+        )
+        .then(() => void (!stopped && (timer = setTimeout(load, 5000))));
+    };
+    load();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, []);
+  return { seen, setSeen, seenError, setSeenError, seenSaves };
+}
+
+export default function App() {
+  const [projects, setProjects] = useState<Project[]>([]);
+  // Each folder's open pull requests and working trees, as the sweep below last found them.
+  const [swept, setSwept] = useState<Record<string, { prs: PullRequest[]; worktrees: Repo["worktrees"] }>>({});
+  // The open project's 5 s poll replaces the sweep's older list, so the sidebar counts what the project shows.
+  const onPrs = useCallback(
+    (cwd: string, prs: PullRequest[]) =>
+      setSwept((s) => (JSON.stringify(s[cwd]?.prs) === JSON.stringify(prs) ? s : { ...s, [cwd]: { prs, worktrees: s[cwd]?.worktrees ?? [] } })),
+    [],
+  );
+  const [saved] = useState(readSelection);
+  const [selectedId, setSelectedId] = useState<string | null>(saved.project);
+  const [creating, setCreating] = useState(false);
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const collapsedFailed = useSyncExternalStore(subscribeCollapsed, () => collapsedError);
+  const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
+  const [addError, setAddError] = useState<{ id: string; message: string } | null>(null);
+  // What the app is doing for a cloud session the user added, or why it stopped, under the project's row.
+  const [cloudNote, setCloudNote] = useState<{ id: string; message: string; error?: true } | null>(null);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionsFetches, setSessionsFetches] = useState(0);
+  // Calls answered, so overlapping calls (the 5 s poll and refreshes after actions) count as in flight until all answer.
+  const [sessionsDone, setSessionsDone] = useState(0);
+  const sessionsBusy = sessionsDone < sessionsFetches;
+  const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
+  // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
+  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "file" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // 0 while the find bar is closed; otherwise counts Cmd/Ctrl+F presses.
+  const [findFocus, setFindFocus] = useState(0);
+  const { setup, setSetup, setupLocked, setupLockedRef } = useSetup();
   const [pairOpen, setPairOpen] = useState(false);
   const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
@@ -7692,19 +8399,7 @@ export default function App() {
   const openWorker = showBrief ? undefined : workers.find((i) => i.id === briefId) ?? (briefItem && hasWorker(briefItem) ? briefItem : undefined);
   // A Claude Code dialog in the open worker's pane, such as a choice of model, which its transcript never holds.
   const workerPane = openWorker?.worker_pane;
-  const [workerAsked, setWorkerAsked] = useState<Asked | null>(null);
-  useEffect(() => {
-    setWorkerAsked(null);
-    if (!workerPane) return;
-    let stopped = false;
-    const load = () => invoke<Asked | null>("pane_dialog", { pane: workerPane }).then((a) => !stopped && setWorkerAsked(a), () => {});
-    load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, [workerPane]);
+  const workerAsked = useWorkerAsked(workerPane);
   const projectWorkers = workers.filter((w) => w.project_id === selectedId);
   const workerRows: Worker[] = workers.filter((w) => w.project_id === contextId).map((w) => ({ ...w, label: itemTitle(w) }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
@@ -7721,23 +8416,7 @@ export default function App() {
     }
   };
 
-  // Capture phase on the window, so the shortcut works inside a terminal and never reaches xterm.
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "," && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!setupLockedRef.current) setSettingsOpen(true);
-      }
-      if (e.key.toLowerCase() === "f" && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        setFindFocus((n) => n + 1);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, []);
+  useShortcuts(setupLockedRef, setSettingsOpen, setFindFocus);
 
   // The project whose saved view is being read; its view is not saved meanwhile, so an empty one does not overwrite it.
   const viewLoading = useRef<string | null>(saved.project);
@@ -8116,44 +8795,9 @@ export default function App() {
   // shortcut: keys of things gone from the lists stay stored; prune them if the stored list grows large.
   // Kept in the database's settings table, so the Mac's window and the phone agree; null until the first load answers,
   // so nothing is taken as seen for the first time before the stored ranks are known.
-  const [seen, setSeen] = useState<Record<string, number> | null>(null);
-  const [seenError, setSeenError] = useState<string | null>(null);
-  // Bumped by each save, so a load that started before it cannot put back the ranks from before it.
-  const seenSaves = useRef(0);
-  // Read again every 5 s, so what another device opened stops being blue here too.
-  useEffect(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const load = () => {
-      const n = seenSaves.current;
-      shown()
-        .then(() => invoke<Record<string, number> | null>("get_seen"))
-        .then(
-          (s) => {
-            if (stopped || n !== seenSaves.current) return;
-            const next = s ?? {};
-            setSeen((old) => (old && JSON.stringify(old) === JSON.stringify(next) ? old : next));
-            setSeenError((e) => (e?.startsWith("Could not load") ? null : e));
-          },
-          (e) => !stopped && e !== UNREACHABLE && setSeenError(`Could not load which items were already read: ${e}`),
-        )
-        .then(() => void (!stopped && (timer = setTimeout(load, 5000))));
-    };
-    load();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, []);
+  const { seen, setSeen, seenError, setSeenError, seenSaves } = useSeen();
   // What is open now is seen as it changes: the selected session, sub-agent or pull request, and the open queue item.
-  const opened = new Set<string>();
-  if (briefId !== null) opened.add(unreadKey.item(briefId)).add(unreadKey.worker(briefId));
-  if (selectedId && view) {
-    if (view.agent) opened.add(unreadKey.agent(view.session, view.agent));
-    else if (view.pr !== undefined)
-      allQueue.filter((i) => i.pr_number === view.pr && i.pr_folder === view.cwd).forEach((i) => opened.add(unreadKey.item(i.id)));
-    else if (view.file === undefined && view.artifact === undefined) opened.add(unreadKey.session(view.session));
-  }
+  const opened = openedKeys(briefId, selectedId && view, allQueue);
   const ranksKey = JSON.stringify([allRanks, [...opened]]);
   useEffect(() => {
     if (!seen) return;
@@ -8354,101 +8998,111 @@ export default function App() {
     }
   }
 
-  function paneContent() {
-    // A working item shows its worker's page instead of its brief; an open brief switches when the worker starts.
-    if (openWorker?.worker_session_id)
-      return agentPage(
-        <LogView
-          key={`worker-${openWorker.id}`}
-          sessionId={openWorker.worker_session_id}
-          transcript={openWorker.worker_session_id}
-          agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, asked: workerAsked }}
-          conversation={openWorker.state === "talking"}
-          steps={openWorker.steps}
-          onTerminal={showPane}
-          project={openWorker.project_id}
-        />
-      );
-    if (briefId !== null)
-      return briefItem ? (
-        <BriefView
-          key={briefItem.id}
-          item={briefItem}
-          error={queueError}
-          personas={personas}
-          call={queueCall}
-          onDelete={() => (setQueueError(null), setDeleteItem(briefItem))}
-          onPr={(pr, cwd) => (context && setSelectedId(context.id), setView({ session: "project", pr, cwd }))}
-        />
-      ) : (
-        <p className="muted">This item is no longer in the queue.</p>
-      );
-    // Nothing in it: no folder and no session running.
-    if (selected && !selected.folders.length && projectRows(selected).every((r) => r.project)) {
-      const a = adds(selected);
-      const id = selected.id;
-      return (
-        <div className="start">
-          <p className="muted">This project is empty. Add something to start:</p>
-          <div>
-            <button
-              onClick={async () => {
-                const message = await a.onAddFolder();
-                setAddError(message ? { id, message } : null);
-              }}
-            >
-              Add context…
-            </button>
-            <button onClick={a.onAddRepo}>Add repository…</button>
-            <button onClick={a.onConnect}>Add Remote Control session…</button>
-            <button onClick={a.onAddCloud}>Add Claude cloud session…</button>
-          </div>
-          {addError?.id === id && <p className="error">{addError.message}</p>}
+  // A working item shows its worker's page instead of its brief; an open brief switches when the worker starts.
+  function workerPage(w: QueueItem, sessionId: string) {
+    return agentPage(
+      <LogView
+        key={`worker-${w.id}`}
+        sessionId={sessionId}
+        transcript={sessionId}
+        agent={{ name: itemTitle(w), working: w.agent_working, pane: w.worker_pane, persona: w.persona, asked: workerAsked }}
+        conversation={w.state === "talking"}
+        steps={w.steps}
+        onTerminal={showPane}
+        project={w.project_id}
+      />
+    );
+  }
+
+  function briefPage() {
+    return briefItem ? (
+      <BriefView
+        key={briefItem.id}
+        item={briefItem}
+        error={queueError}
+        personas={personas}
+        call={queueCall}
+        onDelete={() => (setQueueError(null), setDeleteItem(briefItem))}
+        onPr={(pr, cwd) => (context && setSelectedId(context.id), setView({ session: "project", pr, cwd }))}
+      />
+    ) : (
+      <p className="muted">This item is no longer in the queue.</p>
+    );
+  }
+
+  // Nothing in it: no folder and no session running.
+  function emptyProject(p: Project) {
+    const a = adds(p);
+    const id = p.id;
+    return (
+      <div className="start">
+        <p className="muted">This project is empty. Add something to start:</p>
+        <div>
+          <button
+            onClick={async () => {
+              const message = await a.onAddFolder();
+              setAddError(message ? { id, message } : null);
+            }}
+          >
+            Add context…
+          </button>
+          <button onClick={a.onAddRepo}>Add repository…</button>
+          <button onClick={a.onConnect}>Add Remote Control session…</button>
+          <button onClick={a.onAddCloud}>Add Claude cloud session…</button>
         </div>
-      );
-    }
-    if (!viewRow) return <p className="muted">Select a session or sub-agent to show it here.</p>;
-    // Only from the view that asked, so a late reply does not move a user who has gone elsewhere.
-    const showTerminal = () =>
-      setView((v) => (v && view && v.session === view.session && v.pr === view.pr && v.cwd === view.cwd && v.file === view.file ? { session: v.session } : v));
-    if (view?.file !== undefined)
-      return (
-        <FileView
-          key={`${viewRow.key}/${view.file}`}
-          cwd={view.cwd ?? viewSession?.cwd ?? viewRow.cwds[0] ?? ""}
-          path={view.file}
-          name={view.label ?? view.file}
-          project={selected!.id}
-          onSent={showTerminal}
-        />
-      );
-    if (view?.artifact !== undefined) return <ArtifactView url={view.artifact} />;
-    if (view?.pr !== undefined)
-      return view.cwd ? (
-        <DiffView
-          key={`${view.cwd}#${view.pr}`}
-          project={selected!.id}
-          cwd={view.cwd}
-          number={view.pr}
-          workers={projectWorkers}
-          agents={viewSession?.agents ?? []}
-          multi={viewRow.cwds.length > 1}
-          onMerged={showTerminal}
-          onSent={showTerminal}
-        />
-      ) : (
-        <p className="muted">This session is not running.</p>
-      );
-    if (!view?.agent) {
-      if (viewRow.tmux) return null;
-      return viewSession ? (
-        <p className="muted">This session is not running inside tmux, so it cannot be shown here.</p>
-      ) : (
-        <p className="muted">This session is not running.</p>
-      );
-    }
+        {addError?.id === id && <p className="error">{addError.message}</p>}
+      </div>
+    );
+  }
+
+  // Only from the view that asked, so a late reply does not move a user who has gone elsewhere.
+  function showTerminal() {
+    setView((v) => (v && view && v.session === view.session && v.pr === view.pr && v.cwd === view.cwd && v.file === view.file ? { session: v.session } : v));
+  }
+
+  function filePage(row: Row, v: View, file: string) {
+    return (
+      <FileView
+        key={`${row.key}/${file}`}
+        cwd={v.cwd ?? viewSession?.cwd ?? row.cwds[0] ?? ""}
+        path={file}
+        name={v.label ?? file}
+        project={selected!.id}
+        onSent={showTerminal}
+      />
+    );
+  }
+
+  function prPage(row: Row, pr: number, cwd: string | undefined) {
+    return cwd ? (
+      <DiffView
+        key={`${cwd}#${pr}`}
+        project={selected!.id}
+        cwd={cwd}
+        number={pr}
+        workers={projectWorkers}
+        agents={viewSession?.agents ?? []}
+        multi={row.cwds.length > 1}
+        onMerged={showTerminal}
+        onSent={showTerminal}
+      />
+    ) : (
+      <p className="muted">This session is not running.</p>
+    );
+  }
+
+  function terminalPage(row: Row) {
+    if (row.tmux) return null;
+    return viewSession ? (
+      <p className="muted">This session is not running inside tmux, so it cannot be shown here.</p>
+    ) : (
+      <p className="muted">This session is not running.</p>
+    );
+  }
+
+  function subAgentPage(agent: string) {
     if (!viewSession) return <p className="muted">This sub-agent is no longer listed.</p>;
-    const key = `${viewSession.bridgeSessionId}/${view.agent}`;
+    const key = `${viewSession.bridgeSessionId}/${agent}`;
     if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
       return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} project={selected?.id} />);
@@ -8456,6 +9110,322 @@ export default function App() {
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}
       </p>
+    );
+  }
+
+  function paneContent() {
+    if (openWorker?.worker_session_id) return workerPage(openWorker, openWorker.worker_session_id);
+    if (briefId !== null) return briefPage();
+    if (selected && !selected.folders.length && projectRows(selected).every((r) => r.project)) return emptyProject(selected);
+    if (!viewRow) return <p className="muted">Select a session or sub-agent to show it here.</p>;
+    if (view?.file !== undefined) return filePage(viewRow, view, view.file);
+    if (view?.artifact !== undefined) return <ArtifactView url={view.artifact} />;
+    if (view?.pr !== undefined) return prPage(viewRow, view.pr, view.cwd);
+    if (!view?.agent) return terminalPage(viewRow);
+    return subAgentPage(view.agent);
+  }
+
+  function sidebarTop() {
+    return (
+      creating ? (
+        <NameField
+          id="new-project"
+          label="New project name"
+          onSubmit={(name) =>
+            mutate("create_project", { name }, (p) => {
+              setSelectedId(p.id);
+              stopCreating();
+            })
+          }
+          onCancel={stopCreating}
+        />
+      ) : (
+        <>
+          <button ref={newFocus.ref} className="new" onClick={() => setCreating(true)}>
+            New project
+          </button>
+          <button title="Perform workspace actions, report bugs, ask for features." onClick={openAssistant}>
+            Meta
+          </button>
+        </>
+      )
+    );
+  }
+
+  function archivedSection() {
+    return (
+      <section className="archived" inert={setupLocked}>
+        <div className="archived-head">
+          <button
+            className="disclosure"
+            aria-expanded={archivedOpen}
+            aria-controls="archived-list"
+            onClick={() => setArchivedOpen(!archivedOpen)}
+          >
+            Archived
+          </button>
+          {!isRemote && (
+            <button className="pair-open" onClick={() => setPairOpen(true)}>
+              <QrIcon /> Pair phone
+            </button>
+          )}
+        </div>
+        <ul id="archived-list" className="list" hidden={!archivedOpen}>
+          {archived.map((p) => (
+            <li key={p.id} className="row">
+              <div className="row-main">
+                <span className="name">{p.name}</span>
+                <button
+                  className="unarchive"
+                  aria-label={`Unarchive ${p.name}`}
+                  aria-describedby={unarchiveError?.id === p.id ? `unarchive-${p.id}-error` : undefined}
+                  onClick={() => unarchive(p.id)}
+                >
+                  Unarchive
+                </button>
+              </div>
+              {unarchiveError?.id === p.id && (
+                <p id={`unarchive-${p.id}-error`} className="error">
+                  {unarchiveError.message}
+                </p>
+              )}
+            </li>
+          ))}
+          {archived.length === 0 && <li className="muted">No archived projects</li>}
+        </ul>
+      </section>
+    );
+  }
+
+  function mainTitle() {
+    return (
+      <h1 className="main-title">
+        {view && viewRow && (
+          <span className="muted">
+            {view.label ??
+              view.agent ??
+              (view.pr !== undefined ? `Pull request #${view.pr}` : viewSession?.name ?? "Session")}
+          </span>
+        )}
+      </h1>
+    );
+  }
+
+  function barButtons() {
+    return (
+      <>
+        {context && !setupLocked && (
+          <>
+            <button className="bar-new" aria-label="New item" title="New item" onClick={openNewItem}>
+              <PlusIcon />
+            </button>
+            <button className="bar-talk" aria-label="New conversation" title="New conversation" onClick={openTalk}>
+              <TalkIcon />
+            </button>
+            <AskMenu production={context.production} onToggleProduction={() => toggleQuality(context)} />
+          </>
+        )}
+        {context && !setupLocked && (
+          <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
+            <QueueIcon />
+            {context.queue > 0 && <span className="queue-count">{context.queue}</span>}
+          </button>
+        )}
+      </>
+    );
+  }
+
+  function connectDialog() {
+    return (
+      dialog?.kind === "connect" && dialogProject && (
+        <ConnectDialog
+          sessions={sessions.filter((s): s is Session & { bridgeSessionId: string } => !!s.bridgeSessionId)}
+          linked={dialogProject.session_ids}
+          onToggle={(sessionId, connected) =>
+            mutate("set_project_session", { id: dialogProject.id, sessionId, connected })
+          }
+          onClose={closeDialog}
+        />
+      )
+    );
+  }
+
+  function projectDialogs() {
+    return (
+      <>
+        {dialog?.kind === "repo" && dialogProject && (
+          <RepoDialog onAdd={(repo) => addRepo(dialogProject, repo)} onClose={closeDialog} />
+        )}
+        {dialog?.kind === "folder" && dialogProject && (
+          <FolderDialog
+            folders={dialogProject.folders}
+            onAdd={async (path) => {
+              try {
+                return await addPath(dialogProject, path);
+              } catch (e) {
+                return String(e);
+              }
+            }}
+            onClose={closeDialog}
+          />
+        )}
+        {dialog?.kind === "file" && dialogProject && (
+          <FileDialog
+            project={dialogProject}
+            onAdd={async (path) => {
+              try {
+                await invoke("add_important_file", { id: dialogProject.id, path });
+                await load();
+                return null;
+              } catch (e) {
+                return String(e);
+              }
+            }}
+            onClose={closeDialog}
+          />
+        )}
+        {dialog?.kind === "cloud" && dialogProject && (
+          <CloudDialog
+            project={dialogProject.id}
+            folders={dialogProject.folders}
+            onStart={(path, text) => startCloud(dialogProject, path, text)}
+            onClose={closeDialog}
+          />
+        )}
+        {dialog?.kind === "delete" && dialogProject && (
+          <DeleteDialog project={dialogProject} onDelete={() => deleteProject(dialogProject.id)} onClose={closeDialog} />
+        )}
+        {dialog?.kind === "archive" && dialogProject && (
+          <ArchiveDialog
+            project={dialogProject}
+            onArchive={() =>
+              mutate("archive_project", { id: dialogProject.id }, () => {
+                setDialog(null);
+                setSelectedId((s) => (s === dialogProject.id ? null : s));
+              })
+            }
+            onClose={closeDialog}
+          />
+        )}
+        {dialog?.kind === "settings" && dialogProject && (
+          <ProjectSettingsDialog
+            project={dialogProject}
+            onAccount={async (account) => {
+              await invoke("set_project_account", { id: dialogProject.id, account });
+              await Promise.all([load(), loadTmux()]);
+            }}
+            onClose={closeDialog}
+          />
+        )}
+      </>
+    );
+  }
+
+  function mainPane() {
+    return (
+      setup && !setup.done ? (
+        <Setup check={setup.check} />
+      ) : selected && !setup ? (
+        paneContent()
+      ) : assistantShown && !setup ? (
+        <AssistantView session={assistant} error={assistantError} onRetry={openAssistant} terminal={assistantTerminal} onTerminal={setAssistantTerminal} />
+      ) : (
+        <div className="empty">
+          <p>{setup ? "Setup is finished: Harness has everything it needs." : "No project selected."}</p>
+          {setup?.check.restart && <p>Quit Harness (⌘Q) and open it again, so it can run what was just installed.</p>}
+          <p className="muted">
+            Pick a project from the sidebar, or use <strong>New project</strong> to create one.
+          </p>
+        </div>
+      )
+    );
+  }
+
+  // Inert under the phone's open drawer, so a terminal cannot take focus (and open the keyboard) behind it.
+  function panes() {
+    return (
+      <div className="panes" inert={(navOpen || queueOpen) && phoneLayout.matches}>
+        {assistant && (
+          <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
+        )}
+        {terminals.map((t) => (
+          <SessionTerminal key={t} tmuxSession={t} shown={!setup && (paneTerminal ? paneTerminal === t : briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined)} onLink={openTerminalLink} />
+        ))}
+        {/* A queue worker or conversation runs in a tmux session of its own, which no row attaches. */}
+        {paneTerminal && !terminals.includes(paneTerminal) && (
+          <SessionTerminal key={`pane:${paneTerminal}`} tmuxSession={paneTerminal} shown={!setup} onLink={openTerminalLink} />
+        )}
+      </div>
+    );
+  }
+
+  function queueSide() {
+    return (
+      context && !setup && (
+        <>
+          {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
+          <QueueColumn
+            project={context.id}
+            name={context.name}
+            items={queueHere}
+            error={queueError ?? queueListError}
+            personas={personas}
+            phone={phoneLayout.matches}
+            open={briefId}
+            ahead={queueAhead}
+            paused={queuePaused}
+            call={queueCall}
+            added={queueAdded}
+            onOpen={(id, brief = false) => {
+              setBriefId(id);
+              setShowBrief(brief);
+              closeQueue();
+            }}
+            onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
+            onPr={(pr, cwd) => (setSelectedId(context.id), setView({ session: "project", pr, cwd }), closeQueue())}
+            unread={unread(context)}
+          />
+        </>
+      )
+    );
+  }
+
+  function itemDialogs() {
+    return (
+      <>
+        {context && newItemOpen && (
+          <NewItemDialog
+            key={newItemOpen}
+            project={context.id}
+            name={context.name}
+            talk={newItemOpen === "talk"}
+            error={queueError}
+            onAdd={async (text, images) => {
+              if (newItemOpen === "talk") return startConversation(context, text, images);
+              const ok = await queueCall("add_queue_item", { project: context.id, text, images });
+              if (ok) {
+                if (phoneLayout.matches) openQueue();
+                setQueueAdded((n) => n + 1);
+              }
+              return ok;
+            }}
+            onClose={() => setNewItemOpen(null)}
+          />
+        )}
+        {deleteItem && (
+          <DeleteItemDialog
+            item={deleteItem}
+            error={queueError}
+            onDelete={async () => {
+              const ok = await queueCall("delete_queue_item", { id: deleteItem.id });
+              if (ok && briefId === deleteItem.id) setBriefId(null);
+              return ok;
+            }}
+            onClose={() => setDeleteItem(null)}
+          />
+        )}
+        {findFocus > 0 && <FindBar focus={findFocus} onClose={() => setFindFocus(0)} />}
+      </>
     );
   }
 
@@ -8474,28 +9444,7 @@ export default function App() {
       >
         {/* While setup runs, all but the update check is inert: no clicks, no keyboard focus. */}
         <div className="sidebar-top" inert={setupLocked}>
-          {creating ? (
-            <NameField
-              id="new-project"
-              label="New project name"
-              onSubmit={(name) =>
-                mutate("create_project", { name }, (p) => {
-                  setSelectedId(p.id);
-                  stopCreating();
-                })
-              }
-              onCancel={stopCreating}
-            />
-          ) : (
-            <>
-              <button ref={newFocus.ref} className="new" onClick={() => setCreating(true)}>
-                New project
-              </button>
-              <button title="Perform workspace actions, report bugs, ask for features." onClick={openAssistant}>
-                Meta
-              </button>
-            </>
-          )}
+          {sidebarTop()}
         </div>
         {loadError && <p className="error">{loadError}</p>}
         {collapsedFailed && <p className="error">{collapsedFailed}</p>}
@@ -8609,46 +9558,7 @@ export default function App() {
             />
           ))}
         </ul>
-        <section className="archived" inert={setupLocked}>
-          <div className="archived-head">
-            <button
-              className="disclosure"
-              aria-expanded={archivedOpen}
-              aria-controls="archived-list"
-              onClick={() => setArchivedOpen(!archivedOpen)}
-            >
-              Archived
-            </button>
-            {!isRemote && (
-              <button className="pair-open" onClick={() => setPairOpen(true)}>
-                <QrIcon /> Pair phone
-              </button>
-            )}
-          </div>
-          <ul id="archived-list" className="list" hidden={!archivedOpen}>
-            {archived.map((p) => (
-              <li key={p.id} className="row">
-                <div className="row-main">
-                  <span className="name">{p.name}</span>
-                  <button
-                    className="unarchive"
-                    aria-label={`Unarchive ${p.name}`}
-                    aria-describedby={unarchiveError?.id === p.id ? `unarchive-${p.id}-error` : undefined}
-                    onClick={() => unarchive(p.id)}
-                  >
-                    Unarchive
-                  </button>
-                </div>
-                {unarchiveError?.id === p.id && (
-                  <p id={`unarchive-${p.id}-error`} className="error">
-                    {unarchiveError.message}
-                  </p>
-                )}
-              </li>
-            ))}
-            {archived.length === 0 && <li className="muted">No archived projects</li>}
-          </ul>
-        </section>
+        {archivedSection()}
         {pairOpen && <PairPhoneDialog onClose={() => setPairOpen(false)} />}
         <button className="settings-open" inert={setupLocked} onClick={() => setSettingsOpen(true)}>
           Settings <kbd>{SETTINGS_SHORTCUT}</kbd>
@@ -8677,110 +9587,14 @@ export default function App() {
           >
             ☰
           </button>
-          <h1 className="main-title">
-            {view && viewRow && (
-              <span className="muted">
-                {view.label ??
-                  view.agent ??
-                  (view.pr !== undefined ? `Pull request #${view.pr}` : viewSession?.name ?? "Session")}
-              </span>
-            )}
-          </h1>
-          {context && !setupLocked && (
-            <>
-              <button className="bar-new" aria-label="New item" title="New item" onClick={openNewItem}>
-                <PlusIcon />
-              </button>
-              <button className="bar-talk" aria-label="New conversation" title="New conversation" onClick={openTalk}>
-                <TalkIcon />
-              </button>
-              <AskMenu production={context.production} onToggleProduction={() => toggleQuality(context)} />
-            </>
-          )}
-          {context && !setupLocked && (
-            <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
-              <QueueIcon />
-              {context.queue > 0 && <span className="queue-count">{context.queue}</span>}
-            </button>
-          )}
+          {mainTitle()}
+          {barButtons()}
         </div>
-        {dialog?.kind === "connect" && dialogProject && (
-          <ConnectDialog
-            sessions={sessions.filter((s): s is Session & { bridgeSessionId: string } => !!s.bridgeSessionId)}
-            linked={dialogProject.session_ids}
-            onToggle={(sessionId, connected) =>
-              mutate("set_project_session", { id: dialogProject.id, sessionId, connected })
-            }
-            onClose={closeDialog}
-          />
-        )}
+        {connectDialog()}
         <ColdDialog />
         <SecretDialog />
         {isRemote && <PhoneWelcome />}
-        {dialog?.kind === "repo" && dialogProject && (
-          <RepoDialog onAdd={(repo) => addRepo(dialogProject, repo)} onClose={closeDialog} />
-        )}
-        {dialog?.kind === "folder" && dialogProject && (
-          <FolderDialog
-            folders={dialogProject.folders}
-            onAdd={async (path) => {
-              try {
-                return await addPath(dialogProject, path);
-              } catch (e) {
-                return String(e);
-              }
-            }}
-            onClose={closeDialog}
-          />
-        )}
-        {dialog?.kind === "file" && dialogProject && (
-          <FileDialog
-            project={dialogProject}
-            onAdd={async (path) => {
-              try {
-                await invoke("add_important_file", { id: dialogProject.id, path });
-                await load();
-                return null;
-              } catch (e) {
-                return String(e);
-              }
-            }}
-            onClose={closeDialog}
-          />
-        )}
-        {dialog?.kind === "cloud" && dialogProject && (
-          <CloudDialog
-            project={dialogProject.id}
-            folders={dialogProject.folders}
-            onStart={(path, text) => startCloud(dialogProject, path, text)}
-            onClose={closeDialog}
-          />
-        )}
-        {dialog?.kind === "delete" && dialogProject && (
-          <DeleteDialog project={dialogProject} onDelete={() => deleteProject(dialogProject.id)} onClose={closeDialog} />
-        )}
-        {dialog?.kind === "archive" && dialogProject && (
-          <ArchiveDialog
-            project={dialogProject}
-            onArchive={() =>
-              mutate("archive_project", { id: dialogProject.id }, () => {
-                setDialog(null);
-                setSelectedId((s) => (s === dialogProject.id ? null : s));
-              })
-            }
-            onClose={closeDialog}
-          />
-        )}
-        {dialog?.kind === "settings" && dialogProject && (
-          <ProjectSettingsDialog
-            project={dialogProject}
-            onAccount={async (account) => {
-              await invoke("set_project_account", { id: dialogProject.id, account });
-              await Promise.all([load(), loadTmux()]);
-            }}
-            onClose={closeDialog}
-          />
-        )}
+        {projectDialogs()}
         {context && !setupLocked && (
           <AskControls
             name={context.name}
@@ -8790,93 +9604,11 @@ export default function App() {
             onNewItem={openNewItem}
           />
         )}
-        {setup && !setup.done ? (
-          <Setup check={setup.check} />
-        ) : selected && !setup ? (
-          paneContent()
-        ) : assistantShown && !setup ? (
-          <AssistantView session={assistant} error={assistantError} onRetry={openAssistant} terminal={assistantTerminal} onTerminal={setAssistantTerminal} />
-        ) : (
-          <div className="empty">
-            <p>{setup ? "Setup is finished: Harness has everything it needs." : "No project selected."}</p>
-            {setup?.check.restart && <p>Quit Harness (⌘Q) and open it again, so it can run what was just installed.</p>}
-            <p className="muted">
-              Pick a project from the sidebar, or use <strong>New project</strong> to create one.
-            </p>
-          </div>
-        )}
-        {/* Inert under the phone's open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
-        <div className="panes" inert={(navOpen || queueOpen) && phoneLayout.matches}>
-          {assistant && (
-            <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
-          )}
-          {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={!setup && (paneTerminal ? paneTerminal === t : briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined)} onLink={openTerminalLink} />
-          ))}
-          {/* A queue worker or conversation runs in a tmux session of its own, which no row attaches. */}
-          {paneTerminal && !terminals.includes(paneTerminal) && (
-            <SessionTerminal key={`pane:${paneTerminal}`} tmuxSession={paneTerminal} shown={!setup} onLink={openTerminalLink} />
-          )}
-        </div>
+        {mainPane()}
+        {panes()}
       </main>
-      {context && !setup && (
-        <>
-          {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
-          <QueueColumn
-            project={context.id}
-            name={context.name}
-            items={queueHere}
-            error={queueError ?? queueListError}
-            personas={personas}
-            phone={phoneLayout.matches}
-            open={briefId}
-            ahead={queueAhead}
-            paused={queuePaused}
-            call={queueCall}
-            added={queueAdded}
-            onOpen={(id, brief = false) => {
-              setBriefId(id);
-              setShowBrief(brief);
-              closeQueue();
-            }}
-            onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
-            onPr={(pr, cwd) => (setSelectedId(context.id), setView({ session: "project", pr, cwd }), closeQueue())}
-            unread={unread(context)}
-          />
-        </>
-      )}
-      {context && newItemOpen && (
-        <NewItemDialog
-          key={newItemOpen}
-          project={context.id}
-          name={context.name}
-          talk={newItemOpen === "talk"}
-          error={queueError}
-          onAdd={async (text, images) => {
-            if (newItemOpen === "talk") return startConversation(context, text, images);
-            const ok = await queueCall("add_queue_item", { project: context.id, text, images });
-            if (ok) {
-              if (phoneLayout.matches) openQueue();
-              setQueueAdded((n) => n + 1);
-            }
-            return ok;
-          }}
-          onClose={() => setNewItemOpen(null)}
-        />
-      )}
-      {deleteItem && (
-        <DeleteItemDialog
-          item={deleteItem}
-          error={queueError}
-          onDelete={async () => {
-            const ok = await queueCall("delete_queue_item", { id: deleteItem.id });
-            if (ok && briefId === deleteItem.id) setBriefId(null);
-            return ok;
-          }}
-          onClose={() => setDeleteItem(null)}
-        />
-      )}
-      {findFocus > 0 && <FindBar focus={findFocus} onClose={() => setFindFocus(0)} />}
+      {queueSide()}
+      {itemDialogs()}
     </div>
   );
 }
