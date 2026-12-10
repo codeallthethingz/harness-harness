@@ -1057,6 +1057,7 @@ function LogView({
   agent,
   assistant,
   conversation,
+  steps,
   onTerminal,
   project = null,
 }: {
@@ -1065,6 +1066,9 @@ function LogView({
   agent: Agent;
   assistant?: AssistantParts;
   conversation?: boolean;
+  // A queue worker's newest steps, oldest first: while it works, the newest is written out at the end of the log, the
+  // one before it is a box with its tool name, and older ones shrink to the name's first letter.
+  steps?: Step[];
   // Shows the terminal of the agent's tmux pane in place of the transcript.
   onTerminal?: (pane: string) => Promise<void>;
   // Where the unsent text is saved; none for the assistant.
@@ -1232,15 +1236,31 @@ function LogView({
             <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
           </div>
         )}
-        {research && working && !agent.asked && (
+        {(research || !!steps?.length) && working && !agent.asked && (
           <div className="log-row" aria-live="off">
             <div className="log-live">
               <span className="spinner" role="img" aria-label="Working" />
-              {live && (
+              {steps && steps.length > 1 && (
+                <span className="log-steps">
+                  {steps.slice(0, -1).map((s, i, older) => {
+                    const name = s.tool ?? "Message";
+                    // Keyed by the transcript record, so a box keeps its element as it shrinks and its width transitions.
+                    return (
+                      <span key={s.key} className={i === older.length - 1 ? "step" : "step short"} title={s.text || name}>
+                        {name[0]}
+                        <span className="rest">{name.slice(1)}</span>
+                      </span>
+                    );
+                  })}
+                </span>
+              )}
+              {live ? (
                 <div className="log-tool">
                   <span className={`tool-name ${TOOL_FAMILY[live.name] ?? ""}`}>{toolName(live.name)}</span> {live.arg}
                   {live.result && <pre>{live.result}</pre>}
                 </div>
+              ) : (
+                !!steps?.length && <div className="log-tool">{steps[steps.length - 1].text || steps[steps.length - 1].tool}</div>
               )}
             </div>
           </div>
@@ -1969,7 +1989,6 @@ function AgentLine({
   fable,
   closed,
   intent,
-  steps,
   waiting,
   waitingLabel = "Waiting for a sub-agent",
   selected,
@@ -1979,9 +1998,6 @@ function AgentLine({
   mark,
   dot,
 }: Pick<Agent, "name" | "working" | "closed" | "intent"> & {
-  // A queue worker's newest steps, oldest first: the newest is written out, the one before it is a box with its tool
-  // name, and older ones shrink to the name's first letter.
-  steps?: Step[];
   fable?: boolean;
   waiting?: boolean;
   // What the hourglass says it waits for.
@@ -2018,28 +2034,10 @@ function AgentLine({
           <span className="who">{name}</span>
         </span>
         {/* An idle or closed sub-agent's intent is stale, so the grey line shows only while it works. */}
-        {steps?.length && working && !closed ? (
-          <span className="intent" title={steps[steps.length - 1].text}>
-            {steps.slice(0, -1).map((s, i, older) => {
-              const name = s.tool ?? "Message";
-              // Keyed by the transcript record, so a box keeps its element as it shrinks and its width transitions.
-              return (
-                <span key={s.key} className={i === older.length - 1 ? "step" : "step short"} title={s.text || name}>
-                  {name[0]}
-                  <span className="rest">{name.slice(1)}</span>
-                </span>
-              );
-            })}
-            {steps[steps.length - 1].text || steps[steps.length - 1].tool}
+        {intent && working && !closed && (
+          <span className="intent" title={intent}>
+            {intent}
           </span>
-        ) : (
-          intent &&
-          working &&
-          !closed && (
-            <span className="intent" title={intent}>
-              {intent}
-            </span>
-          )
         )}
       </span>
       {fable && (
@@ -3137,7 +3135,6 @@ function SessionPanel({
                 <AgentLine
                   name={w.label}
                   intent={w.step ?? undefined}
-                  steps={w.steps}
                   working={w.agent_working}
                   waiting={!w.agent_working}
                   waitingLabel={
@@ -8343,8 +8340,9 @@ export default function App() {
           key={`worker-${openWorker.id}`}
           sessionId={openWorker.worker_session_id}
           transcript={openWorker.worker_session_id}
-          agent={{ name: itemTitle(openWorker), working: true, pane: openWorker.worker_pane, persona: openWorker.persona, asked: workerAsked }}
+          agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, asked: workerAsked }}
           conversation={openWorker.state === "talking"}
+          steps={openWorker.steps}
           onTerminal={showPane}
           project={openWorker.project_id}
         />
