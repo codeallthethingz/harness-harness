@@ -418,10 +418,12 @@ span.name {
   color: var(--muted);
 }
 
-/* A queue worker's earlier steps before its newest, at the end of its log: a green box with the tool's name, which shrinks
-   to its first letter. */
+/* With the log's Trail switch on, a run of tool calls: one green box per call with the first letter of its tool's name,
+   wrapping when the line is full. */
 .log-steps {
-  white-space: nowrap;
+  display: flex;
+  flex-wrap: wrap;
+  row-gap: 4px;
 }
 
 .log-steps .step {
@@ -433,18 +435,6 @@ span.name {
   border: 1px solid var(--ok);
   border-radius: 3px;
   line-height: 13px;
-}
-
-.log-steps .step .rest {
-  display: inline-block;
-  vertical-align: bottom;
-  max-width: 8em;
-  overflow: hidden;
-  transition: max-width 0.4s ease;
-}
-
-.log-steps .step.short .rest {
-  max-width: 0;
 }
 
 /* Read by screen readers, not shown. */
@@ -3264,18 +3254,6 @@ li.muted,
 }
 
 /* A research agent's latest tool call, beside the spinner that shows it is working. */
-.log-live {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin: 8px 0;
-}
-
-.log-live .log-tool {
-  flex: 1;
-  min-width: 0;
-}
-
 .log-send .muted {
   margin: 0 0 6px;
 }
