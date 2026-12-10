@@ -224,7 +224,7 @@ with "Add repository…" are cloned into the project folder.
 
 **Pull request view**
 - The diff with syntax colouring, the description, and an "Open on GitHub" button.
-- Merge pull request, Update and merge, Update branch, Ready for review, LGTM, and Request changes.
+- Merge, Update and merge, Update branch, Ready for review, LGTM, and Request changes.
 
 ![A pull request in Harness: its title, branch, author and reviewers, a note that a sub-agent is working on it, its description, and the diff with syntax colouring](docs/screenshots/pull-request.png)
 
@@ -238,7 +238,7 @@ with "Add repository…" are cloned into the project folder.
 - **Request changes** on a file adds your text to the project's queue. On a pull request it types your
   text into the terminal of the worker kept for that pull request while its checks run, and otherwise
   adds a task for it at the front of the queue.
-- **Merge pull request** squash-merges with `gh pr merge`. "Update and merge" updates the branch on
+- **Merge** squash-merges with `gh pr merge`. "Update and merge" updates the branch on
   GitHub and can switch on GitHub's auto-merge, which merges later even if the app is closed.
 - **Update branch**, **Ready for review** and **LGTM** change the pull request on GitHub without
   asking first. "Add me as reviewer and LGTM" also adds you as a reviewer.
