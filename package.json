@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite build --watch & vite; s=$?; kill $!; exit $s",
     "build": "vite build",
-    "test": "vitest run"
+    "test": "vitest run",
+    "coverage": "vitest run --coverage"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
@@ -28,6 +29,7 @@
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "@vitest/coverage-v8": "^5.1.2",
     "jsdom": "^31.0.1",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
