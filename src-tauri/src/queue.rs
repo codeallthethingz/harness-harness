@@ -405,7 +405,7 @@ pub fn list_all(app: &AppHandle) -> Result<Vec<QueueItem>, String> {
         let dir = sessions::records_dir(&claude, &main_folder(app, p)?);
         let path = dir.join(format!("{s}.jsonl"));
         item.step = sessions::last_intent(&path, STEP_CHARS);
-        (item.agent_working, item.agent_asking) = sessions::turn(&dir, s);
+        (item.agent_working, item.agent_asking, item.agent_asked) = sessions::turn(&dir, s);
     }
     Ok(items)
 }
@@ -1486,6 +1486,7 @@ mod tests {
             step: None,
             agent_working: false,
             agent_asking: false,
+            agent_asked: None,
             wait: None,
         }
     }
