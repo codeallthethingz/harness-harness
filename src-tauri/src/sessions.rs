@@ -160,7 +160,7 @@ pub fn list(claude: &Path) -> Vec<Session> {
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
         .filter(is_project_session)
         .map(|mut s| {
-            fill(&mut s, claude, panes.as_ref(), &mut known);
+            fill_session(&mut s, claude, panes.as_ref(), &mut known);
             s
         })
         .collect();
@@ -178,7 +178,7 @@ fn is_project_session(s: &Session) -> bool {
 }
 
 /// Fills in `s`'s tmux names, its state from its transcript, its agents and any question on screen.
-fn fill(s: &mut Session, claude: &Path, panes: Option<&HashSet<String>>, known: &mut BTreeMap<String, HashMap<String, String>>) {
+fn fill_session(s: &mut Session, claude: &Path, panes: Option<&HashSet<String>>, known: &mut BTreeMap<String, HashMap<String, String>>) {
     s.tmux_session = s.tmux.as_deref().and_then(|t| t.split(':').next()).map(String::from);
     s.tmux_pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
     if let Some(id) = &s.session_id {
@@ -199,11 +199,11 @@ fn fill(s: &mut Session, claude: &Path, panes: Option<&HashSet<String>>, known: 
         merge_intents(&mut s.agents, intents);
         s.agents.sort_by_key(|a| a.closed);
     }
-    ask_on_screen(s);
+    add_questions_on_screen(s);
 }
 
 /// The questions the session's pane and its open agents' panes show, where the transcript has none.
-fn ask_on_screen(s: &mut Session) {
+fn add_questions_on_screen(s: &mut Session) {
     if s.asked.is_none() {
         if let Some(q) = on_screen(s.tmux_pane.as_deref()) {
             (s.asking, s.question, s.asked) = (true, Some(q.questions[0].question.clone()), Some(q));
@@ -407,7 +407,7 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str, running
     // A sub-agent's own file is all sidechain; in a teammate's, sidechain lines are someone else's.
     let sidechain = transcript.contains('/');
     let ours = |v: &Value| v["isSidechain"] == sidechain;
-    let mut out = task_entries(&path, &lines, &ours);
+    let mut out = restore_lost_task(&path, &lines, &ours);
     // Tool result records by call id.
     let results: HashMap<&str, &Value> =
         lines.iter().filter_map(|v| Some((v["message"]["content"][0]["tool_use_id"].as_str()?, v))).collect();
@@ -415,14 +415,14 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str, running
         out.extend(log_lines(v, &results));
     }
     if let Some(command) = running.filter(|_| !sidechain) {
-        push_running(&mut out, command);
+        push_running_command(&mut out, command);
     }
     keep_last_result(&mut out);
     Ok(out)
 }
 
 /// The agent's task, read from the head of the transcript at `path`, and a gap entry, when the tail `lines` no longer holds it.
-fn task_entries(path: &Path, lines: &[Value], ours: &dyn Fn(&Value) -> bool) -> Vec<Entry> {
+fn restore_lost_task(path: &Path, lines: &[Value], ours: &dyn Fn(&Value) -> bool) -> Vec<Entry> {
     let mut out = Vec::new();
     // shortcut: assumes the task is within the first 64 KiB, as it is (at about 11 KiB) today.
     let none = HashMap::new();
@@ -440,7 +440,7 @@ fn task_entries(path: &Path, lines: &[Value], ours: &dyn Fn(&Value) -> bool) -> 
 }
 
 /// Adds the Bash `command` the pane shows running as the last call, until the transcript has it.
-fn push_running(out: &mut Vec<Entry>, command: &str) {
+fn push_running_command(out: &mut Vec<Entry>, command: &str) {
     // Claude Code writes a call to the transcript up to seconds after it starts, so a short one would show only once done.
     let last_call = out.iter().rev().find_map(|e| match &e.kind {
         Kind::Tool { name, arg, result, .. } => Some((name == "Bash", arg.as_str(), result.is_none())),
@@ -556,21 +556,21 @@ fn scan_artifacts(path: &Path, scan: &mut ArtifactScan) {
         }
         scan.offset += line.len() as u64;
         let has_pending = !scan.pending.is_empty();
-        let Some(v) = std::str::from_utf8(&line).ok().and_then(|text| artifact_record(text, has_pending)) else {
+        let Some(record) = std::str::from_utf8(&line).ok().and_then(|text| parse_artifact_record(text, has_pending)) else {
             continue;
         };
-        for b in v["message"]["content"].as_array().into_iter().flatten() {
-            if b["type"] == "tool_use" {
-                note_publish_call(b, &mut scan.pending);
-            } else if let Some(name) = b["tool_use_id"].as_str().and_then(|id| scan.pending.remove(id)) {
-                scan.found.extend(published(&v, b, &name));
+        for block in record["message"]["content"].as_array().into_iter().flatten() {
+            if block["type"] == "tool_use" {
+                note_publish_call(block, &mut scan.pending);
+            } else if let Some(name) = block["tool_use_id"].as_str().and_then(|id| scan.pending.remove(id)) {
+                scan.found.extend(read_published_artifact(&record, block, &name));
             }
         }
     }
 }
 
 /// The transcript line `text` parsed, when it can hold a publish call or, with `has_pending`, a publish result.
-fn artifact_record(text: &str, has_pending: bool) -> Option<Value> {
+fn parse_artifact_record(text: &str, has_pending: bool) -> Option<Value> {
     // Transcripts run to tens of megabytes, so only lines that can matter are parsed.
     let call = text.contains("\"name\":\"mcp__claude-artifacts__") || text.contains("\"name\":\"Artifact\"");
     let result = has_pending && text.contains("claude.ai/artifact/");
@@ -580,35 +580,35 @@ fn artifact_record(text: &str, has_pending: bool) -> Option<Value> {
     serde_json::from_str(text).ok()
 }
 
-/// Adds the `tool_use` block `b` to `pending` when it is a publish call.
-fn note_publish_call(b: &Value, pending: &mut HashMap<String, String>) {
-    let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) else {
+/// Adds the `tool_use` `block` to `pending` when it is a publish call.
+fn note_publish_call(block: &Value, pending: &mut HashMap<String, String>) {
+    let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else {
         return;
     };
-    if PUBLISH_TOOLS.contains(&name) || (name == "Artifact" && b["input"]["action"].is_null()) {
+    if PUBLISH_TOOLS.contains(&name) || (name == "Artifact" && block["input"]["action"].is_null()) {
         pending.insert(id.to_string(), name.to_string());
     }
 }
 
-/// The artifact that the result block `b` of record `v`, for a call to tool `name`, published.
-fn published(v: &Value, b: &Value, name: &str) -> Option<Artifact> {
-    if b["is_error"] == true {
+/// The artifact that the result `block` of transcript `record`, for a call to tool `name`, published.
+fn read_published_artifact(record: &Value, block: &Value, name: &str) -> Option<Artifact> {
+    if block["is_error"] == true {
         return None;
     }
     // The built-in tool's result is an object on the record; an MCP tool's is JSON in its first text block.
-    let r = if name == "Artifact" {
-        v["toolUseResult"].clone()
+    let result = if name == "Artifact" {
+        record["toolUseResult"].clone()
     } else {
-        let text = b["content"][0]["text"].as_str().or(b["content"].as_str()).unwrap_or_default();
+        let text = block["content"][0]["text"].as_str().or(block["content"].as_str()).unwrap_or_default();
         serde_json::from_str(text).unwrap_or_default()
     };
     // The address is handed to open_url, so only claude.ai's own are kept.
-    let url = r["url"].as_str().filter(|u| u.starts_with("https://claude.ai/"))?;
+    let url = result["url"].as_str().filter(|u| u.starts_with("https://claude.ai/"))?;
     Some(Artifact {
-        title: r["title"].as_str().unwrap_or(url).to_string(),
+        title: result["title"].as_str().unwrap_or(url).to_string(),
         url: url.to_string(),
-        published_at: v["timestamp"].as_str().map(String::from),
-        key: r["slug"].as_str().or(r["artifact_id"].as_str()).unwrap_or(url).to_string(),
+        published_at: record["timestamp"].as_str().map(String::from),
+        key: result["slug"].as_str().or(result["artifact_id"].as_str()).unwrap_or(url).to_string(),
     })
 }
 
