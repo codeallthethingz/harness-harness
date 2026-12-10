@@ -2874,7 +2874,7 @@ li.muted,
     background: var(--bg);
   }
 
-  /* The project name gives way to the view's label, which stays whole. */
+  /* The view's label only: the project name is left out on the phone, to make room for the buttons. */
   .main-title {
     display: flex;
     gap: 6px;
@@ -2885,10 +2885,32 @@ li.muted,
     font-weight: 600;
   }
 
-  .main-project {
+  .main-title > .muted {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* New item and New conversation, at the top bar's right end before the ⋯ menu. */
+  .bar-new,
+  .bar-talk {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+  }
+
+  .bar-new {
+    margin-left: auto;
+  }
+
+  .bar-new .icon,
+  .bar-talk .icon {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    padding: 0;
   }
 
   button,
@@ -3034,12 +3056,11 @@ li.muted,
     display: none;
   }
 
-  /* At the top bar's right end, away from the ☰ on its left. */
+  /* At the top bar's right end, after New item and New conversation. */
   .ask-menu-button {
     flex: none;
     min-width: 44px;
     position: relative;
-    margin-left: auto;
     font-size: 20px;
   }
 
