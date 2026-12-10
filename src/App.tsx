@@ -1710,7 +1710,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
             ) : merge === "idle" ? (
               <>
                 <button ref={mergeFocus.ref} className="primary" disabled={blocked !== null} onClick={() => setMerge("confirm")}>
-                  {behind ? "Update and merge" : "Merge pull request"}
+                  {behind ? "Update and merge" : "Merge"}
                 </button>
                 {canAutoMerge && (
                   <button
