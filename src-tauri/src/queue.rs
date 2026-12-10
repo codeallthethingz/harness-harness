@@ -657,11 +657,22 @@ pub fn agents_at_once(c: &rusqlite::Connection) -> Result<usize, String> {
     Ok(((bytes >> 30) / 4).max(1) as usize)
 }
 
-/// The setting that pauses the queue: while it is "1", no new worker starts; running ones carry on.
-pub const QUEUE_PAUSED: &str = "queue_paused";
+/// The setting that holds the ids of the projects whose queue is paused, as a JSON list: no new worker starts in them,
+/// running ones carry on, and they do not hold lower projects back.
+const QUEUE_PAUSED: &str = "queue_paused_projects";
 
-pub fn paused(c: &rusqlite::Connection) -> Result<bool, String> {
-    Ok(db::get_setting(c, QUEUE_PAUSED)?.as_deref() == Some("1"))
+pub fn paused(c: &rusqlite::Connection) -> Result<Vec<String>, String> {
+    let saved = db::get_setting(c, QUEUE_PAUSED)?;
+    Ok(saved.map(|v| serde_json::from_str(&v).map_err(|e| e.to_string())).transpose()?.unwrap_or_default())
+}
+
+/// Pauses or resumes project `project`'s queue.
+pub fn set_paused(c: &rusqlite::Connection, project: &str, on: bool) -> Result<(), String> {
+    let mut list: Vec<String> = paused(c)?.into_iter().filter(|p| p != project).collect();
+    if on {
+        list.push(project.to_string());
+    }
+    db::set_setting(c, QUEUE_PAUSED, &serde_json::to_string(&list).map_err(|e| e.to_string())?)
 }
 
 /// Items that hold lower projects back until they leave the queue: any state but a conversation or an item it proposed
@@ -726,7 +737,11 @@ pub fn ahead(app: &AppHandle, project: &str) -> Result<Option<(String, usize)>, 
     let db = app.state::<Db>();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let items = with_db(&db, db::all_queue_items)?;
-    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let stopped = with_db(&db, paused)?;
+    if stopped.iter().any(|p| p == project) {
+        return Ok(None);
+    }
+    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).filter(|p| !stopped.contains(p)).collect();
     let mine = |i: &&QueueItem| i.project_id == project;
     if items.iter().filter(mine).any(|i| i.state == "working") || !items.iter().filter(mine).any(|i| i.state == "queued") {
         return Ok(None);
@@ -786,7 +801,9 @@ fn step(app: &AppHandle) -> Result<(), String> {
             _ => {}
         }
     }
-    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    // Paused projects neither start items nor hold lower ones back; their running workers still count toward the limit.
+    let stopped = with_db(&db, paused)?;
+    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).filter(|p| !stopped.contains(p)).collect();
     let items = with_db(&db, db::all_queue_items)?;
     let limit = with_db(&db, agents_at_once)?;
     let now = Instant::now();
@@ -795,9 +812,6 @@ fn step(app: &AppHandle) -> Result<(), String> {
         w.retain(|_, t| *t > now);
         w.clone()
     };
-    if with_db(&db, paused)? {
-        return Ok(());
-    }
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for id in to_start(&ids, &items, limit, night(), &|id| ready(id, &held, &waits, now)).0 {
         if let Err(e) = start_worker(app, &projects, id) {
@@ -1534,6 +1548,14 @@ mod tests {
         assert_eq!(to_start(&projects, &only, 4, false, &|_| true), (vec![2], Some(("b".into(), 1))));
         let above = vec![item(1, "a", "proposed", &[]), item(2, "a", "queued", &[]), item(3, "a", "queued", &[])];
         assert_eq!(to_start(&projects, &above, 2, false, &|_| true), (vec![2, 3], Some(("a".into(), 2))));
+    }
+
+    #[test]
+    fn a_project_left_out_of_to_start_neither_starts_nor_holds_lower_projects() {
+        // A paused project is left out of `projects`; its running worker still takes a place.
+        let projects = vec!["b".to_string()];
+        let items = vec![item(1, "a", "queued", &[]), item(2, "a", "working", &[]), item(3, "b", "queued", &[]), item(4, "b", "queued", &[])];
+        assert_eq!(to_start(&projects, &items, 2, false, &|_| true), (vec![3], Some(("b".into(), 2))));
     }
 
     fn overnight(id: i64, project: &str, state: &str) -> QueueItem {

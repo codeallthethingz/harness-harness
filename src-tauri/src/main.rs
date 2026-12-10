@@ -1414,16 +1414,16 @@ async fn queue_ahead(app: AppHandle, project: String) -> Result<Option<(String, 
     tauri::async_runtime::spawn_blocking(move || queue::ahead(&app, &project)).await.map_err(|e| e.to_string())?
 }
 
-/// Whether the queue is paused: no new worker starts until it is resumed.
+/// Whether project `project`'s queue is paused: no new worker starts in it until it is resumed.
 #[tauri::command]
-fn queue_paused(db: State<Db>) -> Result<bool, String> {
-    with_db(&db, queue::paused)
+fn queue_paused(db: State<Db>, project: String) -> Result<bool, String> {
+    Ok(with_db(&db, queue::paused)?.contains(&project))
 }
 
-/// Pauses or resumes the queue; workers already running carry on either way.
+/// Pauses or resumes project `project`'s queue; workers already running carry on either way.
 #[tauri::command]
-fn set_queue_paused(db: State<Db>, on: bool) -> Result<(), String> {
-    with_db(&db, |c| db::set_setting(c, queue::QUEUE_PAUSED, if on { "1" } else { "0" }))?;
+fn set_queue_paused(db: State<Db>, project: String, on: bool) -> Result<(), String> {
+    with_db(&db, |c| queue::set_paused(c, &project, on))?;
     queue::nudge();
     Ok(())
 }
