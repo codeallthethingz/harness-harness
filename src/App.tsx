@@ -1710,7 +1710,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
             ) : merge === "idle" ? (
               <>
                 <button ref={mergeFocus.ref} className="primary" disabled={blocked !== null} onClick={() => setMerge("confirm")}>
-                  {behind ? "Update and merge" : "Merge pull request"}
+                  {behind ? "Update and merge" : "Merge"}
                 </button>
                 {canAutoMerge && (
                   <button
@@ -2159,6 +2159,18 @@ const ImageIcon = () => (
     <rect x="1.5" y="2" width="9" height="8" rx="1" />
     <circle cx="4.2" cy="4.7" r="0.9" />
     <path d="m1.5 9 3-3 2 2 1.5-1.5 2.5 2.5" />
+  </Icon>
+);
+
+const PlusIcon = () => (
+  <Icon>
+    <path d="M6 2v8M2 6h8" />
+  </Icon>
+);
+
+const TalkIcon = () => (
+  <Icon>
+    <path d="M1.5 2.5h9v5.5H6l-2.5 2v-2h-2z" />
   </Icon>
 );
 
@@ -5946,8 +5958,8 @@ function AskControls({ name, onTalk, onNewItem, production, onToggleProduction }
   );
 }
 
-// The phone layout's New item and Conversation entries and Production switch: a "⋯" button at the right of the top bar. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
-function AskMenu({ onTalk, onNewItem, production, onToggleProduction }: AskProps) {
+// The phone layout's Production switch: a "⋯" button at the right of the top bar. The menu is portalled to the body, as the sticky top bar's stacking context sits under the terminal's layers.
+function AskMenu({ production, onToggleProduction }: Pick<AskProps, "production" | "onToggleProduction">) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -5967,7 +5979,7 @@ function AskMenu({ onTalk, onNewItem, production, onToggleProduction }: AskProps
       <button
         ref={trigger}
         className="ask-menu-button"
-        aria-label="New item or conversation"
+        aria-label="More"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(true)}
@@ -5978,26 +5990,7 @@ function AskMenu({ onTalk, onNewItem, production, onToggleProduction }: AskProps
         createPortal(
           <>
             <div className="menu-backdrop" onClick={close} />
-            <div ref={menu} role="menu" aria-label="New item or conversation" className="menu" onKeyDown={(e) => e.key === "Escape" && close()}>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false);
-                  onNewItem();
-                }}
-              >
-                New item…
-              </button>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false);
-                  onTalk();
-                }}
-              >
-                New conversation…
-              </button>
-              <hr />
+            <div ref={menu} role="menu" aria-label="More" className="menu" onKeyDown={(e) => e.key === "Escape" && close()}>
               {/* Stays open on a flip, so the new state shows. */}
               <button role="menuitemcheckbox" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-menu" onClick={onToggleProduction}>
                 <QualityLabel production={production} />
@@ -8625,10 +8618,8 @@ export default function App() {
             ☰
           </button>
           <h1 className="main-title">
-            <span className="main-project">{selected?.name ?? "Harness"}</span>
             {view && viewRow && (
               <span className="muted">
-                ·{" "}
                 {view.label ??
                   view.agent ??
                   (view.pr !== undefined ? `Pull request #${view.pr}` : viewSession?.name ?? "Session")}
@@ -8636,12 +8627,15 @@ export default function App() {
             )}
           </h1>
           {context && !setupLocked && (
-            <AskMenu
-              onTalk={openTalk}
-              production={context.production}
-              onToggleProduction={() => toggleQuality(context)}
-              onNewItem={openNewItem}
-            />
+            <>
+              <button className="bar-new" aria-label="New item" title="New item" onClick={openNewItem}>
+                <PlusIcon />
+              </button>
+              <button className="bar-talk" aria-label="New conversation" title="New conversation" onClick={openTalk}>
+                <TalkIcon />
+              </button>
+              <AskMenu production={context.production} onToggleProduction={() => toggleQuality(context)} />
+            </>
           )}
           {context && !setupLocked && (
             <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
