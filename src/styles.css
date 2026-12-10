@@ -1455,6 +1455,20 @@ li.muted,
   border-color: var(--border);
 }
 
+/* Open on GitHub: the mark larger than the arrow, which overlaps its lower-right edge. */
+.diff-head .open.github .icon:first-child {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+}
+
+.diff-head .open.github .icon + .icon {
+  margin: 0 0 -6px -5px;
+  padding: 0;
+  position: relative;
+}
+
 .diff-head .confirm button {
   border-color: var(--border);
 }
