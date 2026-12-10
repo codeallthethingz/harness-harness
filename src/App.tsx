@@ -77,6 +77,9 @@ type Session = {
 // context: its next message re-sends all of them at the price of writing the cache again.
 type Cold = { minutes: number; tokens: number };
 
+// One step of a queue worker: a tool call (`tool` set) or a message (`tool` null), with its description or first line.
+type Step = { key: string; tool: string | null; text: string };
+
 type Agent = {
   name: string;
   working: boolean;
@@ -1965,6 +1968,7 @@ function AgentLine({
   fable,
   closed,
   intent,
+  steps,
   waiting,
   waitingLabel = "Waiting for a sub-agent",
   selected,
@@ -1974,6 +1978,9 @@ function AgentLine({
   mark,
   dot,
 }: Pick<Agent, "name" | "working" | "closed" | "intent"> & {
+  // A queue worker's newest steps, oldest first: the newest is written out, the one before it is a box with its tool
+  // name, and older ones shrink to the name's first letter.
+  steps?: Step[];
   fable?: boolean;
   waiting?: boolean;
   // What the hourglass says it waits for.
@@ -2010,10 +2017,28 @@ function AgentLine({
           <span className="who">{name}</span>
         </span>
         {/* An idle or closed sub-agent's intent is stale, so the grey line shows only while it works. */}
-        {intent && working && !closed && (
-          <span className="intent" title={intent}>
-            {intent}
+        {steps?.length && working && !closed ? (
+          <span className="intent" title={steps[steps.length - 1].text}>
+            {steps.slice(0, -1).map((s, i, older) => {
+              const name = s.tool ?? "Message";
+              // Keyed by the transcript record, so a box keeps its element as it shrinks and its width transitions.
+              return (
+                <span key={s.key} className={i === older.length - 1 ? "step" : "step short"} title={s.text || name}>
+                  {name[0]}
+                  <span className="rest">{name.slice(1)}</span>
+                </span>
+              );
+            })}
+            {steps[steps.length - 1].text || steps[steps.length - 1].tool}
           </span>
+        ) : (
+          intent &&
+          working &&
+          !closed && (
+            <span className="intent" title={intent}>
+              {intent}
+            </span>
+          )
         )}
       </span>
       {fable && (
@@ -3111,6 +3136,7 @@ function SessionPanel({
                 <AgentLine
                   name={w.label}
                   intent={w.step ?? undefined}
+                  steps={w.steps}
                   working={w.agent_working}
                   waiting={!w.agent_working}
                   waitingLabel={
@@ -6138,6 +6164,8 @@ type QueueItem = {
   updated_at: string;
   // While triaging, what the triager is doing; while a worker or conversation runs, its newest tool call's description.
   step: string | null;
+  // While a worker or conversation runs, its newest few steps, oldest first.
+  steps: Step[];
   // While a worker or conversation runs: whether its agent is mid-turn, and whether its last turn asks the user something.
   agent_working: boolean;
   agent_asking: boolean;

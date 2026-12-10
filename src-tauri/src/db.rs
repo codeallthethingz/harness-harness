@@ -583,6 +583,8 @@ pub struct QueueItem {
     pub merged_prs: Vec<MergedPr>,
     /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call's description (`list_all_queue`).
     pub step: Option<String>,
+    /// While a worker or conversation runs, its newest few steps, oldest first (`list_all_queue`).
+    pub steps: Vec<crate::sessions::Step>,
     /// While a worker or conversation runs, whether its agent is mid-turn, and whether its last turn asks the user
     /// something (`list_all_queue`).
     pub agent_working: bool,
@@ -630,6 +632,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         overnight: r.get(31)?,
         merged_prs: r.get::<_, Option<String>>(32)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         step: None,
+        steps: Vec::new(),
         agent_working: false,
         agent_asking: false,
         wait: None,

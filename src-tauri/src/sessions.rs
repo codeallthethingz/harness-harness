@@ -322,6 +322,51 @@ fn intent_of(lines: &[Value], max: usize) -> Option<String> {
     })
 }
 
+/// One step of a queue worker's trail: a tool call (`tool` set, `text` its description or argument) or a message
+/// (`tool` None, `text` its first line). `key` is the transcript record and block, so a step keeps it as newer ones come.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Step {
+    pub key: String,
+    pub tool: Option<String>,
+    pub text: String,
+}
+
+/// The newest `n` steps of a transcript, oldest first, each text cut to `max` characters.
+pub fn last_steps(path: &Path, n: usize, max: usize) -> Vec<Step> {
+    read_tail(path).map_or_else(Vec::new, |lines| steps_of(&lines, n, max))
+}
+
+fn steps_of(lines: &[Value], n: usize, max: usize) -> Vec<Step> {
+    let cut = |t: &str| match t.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &t[..i]),
+        None => t.to_string(),
+    };
+    let mut steps: Vec<Step> = lines
+        .iter()
+        .filter(|v| v["type"] == "assistant" && v["isSidechain"] != true)
+        .flat_map(|v| {
+            let uuid = v["uuid"].as_str().unwrap_or_default();
+            v["message"]["content"].as_array().into_iter().flatten().enumerate().filter_map(move |(i, b)| {
+                let (tool, text) = match b["type"].as_str()? {
+                    "text" => (None, b["text"].as_str()?.trim().lines().next()?.to_string()),
+                    "tool_use" => {
+                        let input = &b["input"];
+                        let text = ["description", "file_path", "command", "pattern", "prompt", "query", "url", "path", "skill"]
+                            .iter()
+                            .find_map(|k| input[k].as_str().map(str::trim).filter(|t| !t.is_empty()))
+                            .unwrap_or_default();
+                        (Some(b["name"].as_str()?.to_string()), text.lines().next().unwrap_or_default().to_string())
+                    }
+                    _ => return None,
+                };
+                Some(Step { key: format!("{uuid}:{i}"), tool, text: cut(&text) })
+            })
+        })
+        .collect();
+    steps.drain(..steps.len().saturating_sub(n));
+    steps
+}
+
 /// Whether the session `id` in `dir` is mid-turn, and whether its last turn asks the user something; false for both
 /// with no transcript.
 pub fn turn(dir: &Path, id: &str) -> (bool, bool) {
@@ -1234,6 +1279,20 @@ mod tests {
         ];
         assert_eq!(intent_of(&lines, 80).as_deref(), Some("Rebase the branch"));
         assert_eq!(intent_of(&lines, 6).as_deref(), Some("Rebase…"));
+    }
+
+    #[test]
+    fn a_worker_trail_holds_its_newest_steps_oldest_first() {
+        let line = |uuid: &str, content: Value| serde_json::json!({"type": "assistant", "uuid": uuid, "message": {"content": content}});
+        let lines = [
+            line("a", serde_json::json!([{"type": "tool_use", "name": "Bash", "input": {"command": "ls", "description": "List files"}}])),
+            line("b", serde_json::json!([{"type": "text", "text": "Done.\nMore"}, {"type": "tool_use", "name": "Read", "input": {"file_path": "/a/b.rs"}}])),
+            line("c", serde_json::json!([{"type": "tool_use", "name": "Edit", "input": {"file_path": "/a/c.rs"}}])),
+        ];
+        let steps = steps_of(&lines, 3, 80);
+        let got: Vec<_> = steps.iter().map(|s| (s.key.as_str(), s.tool.as_deref(), s.text.as_str())).collect();
+        assert_eq!(got, [("b:0", None, "Done."), ("b:1", Some("Read"), "/a/b.rs"), ("c:0", Some("Edit"), "/a/c.rs")]);
+        assert_eq!(steps_of(&lines, 9, 4)[0].text, "List…");
     }
 
     #[test]
