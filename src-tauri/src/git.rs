@@ -115,25 +115,12 @@ const NOT_YET_REPORTED: Duration = Duration::from_secs(120);
 /// failing the names of up to three failed checks, running the names of all checks still running. A failure wins over checks still running in
 /// `state`: the build is already broken, so it is worth looking at now.
 pub(crate) fn checks(rollup: &[Value], head: &Value) -> Value {
-    let name = |c: &Value| c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string();
     let (mut running, mut failing) = (Vec::new(), Vec::new());
     for c in rollup {
-        let s = |k: &str| c[k].as_str().unwrap_or("").to_string();
-        // A commit status has a state; a check run has a status, then a conclusion once completed.
-        let state = if c["__typename"] == "StatusContext" {
-            s("state")
-        } else if s("status") != "COMPLETED" {
-            "PENDING".into()
-        } else {
-            s("conclusion")
-        };
-        match state.as_str() {
-            "PENDING" | "EXPECTED" => running.push(name(c)),
-            // Neutral, skipped and stale (abandoned by GitHub) checks neither pass nor fail.
-            "SUCCESS" | "NEUTRAL" | "SKIPPED" | "STALE" => {}
-            // FAILURE, ERROR, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STARTUP_FAILURE, or a value
-            // GitHub adds later: anything not known to be fine.
-            _ => failing.push(name(c)),
+        match run_state(c) {
+            "running" => running.push(check_name(c)),
+            "passed" => {}
+            _ => failing.push(check_name(c)),
         }
     }
     let state = match () {
@@ -148,6 +135,45 @@ pub(crate) fn checks(rollup: &[Value], head: &Value) -> Value {
     };
     failing.truncate(3);
     serde_json::json!({ "state": state, "failing": failing, "running": running })
+}
+
+fn check_name(c: &Value) -> String {
+    c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string()
+}
+
+/// A check run's or commit status's state: running, passed or failed.
+fn run_state(c: &Value) -> &'static str {
+    let s = |k: &str| c[k].as_str().unwrap_or("");
+    // A commit status has a state; a check run has a status, then a conclusion once completed.
+    let state = if c["__typename"] == "StatusContext" {
+        s("state")
+    } else if s("status") != "COMPLETED" {
+        "PENDING"
+    } else {
+        s("conclusion")
+    };
+    match state {
+        "PENDING" | "EXPECTED" => "running",
+        // Neutral, skipped and stale (abandoned by GitHub) checks neither pass nor fail.
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" | "STALE" => "passed",
+        // FAILURE, ERROR, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STARTUP_FAILURE, or a value
+        // GitHub adds later: anything not known to be fine.
+        _ => "failed",
+    }
+}
+
+/// One `{name, state, step}` per check run and commit status: state is running, passed or failed, and step the
+/// step a running GitHub Actions job is on, which `step` reads from the job id in its `detailsUrl`; else the name.
+pub(crate) fn runs(rollup: &[Value], step: impl Fn(&str) -> Option<String>) -> Value {
+    rollup
+        .iter()
+        .map(|c| {
+            let (name, state) = (check_name(c), run_state(c));
+            let job = c["detailsUrl"].as_str().and_then(|u| u.split("/job/").nth(1)).and_then(|j| j.split(['/', '?', '#']).next());
+            let step = job.filter(|j| state == "running" && !j.is_empty() && j.bytes().all(|b| b.is_ascii_digit())).and_then(&step);
+            serde_json::json!({ "name": name, "state": state, "step": step.unwrap_or_else(|| name.clone()) })
+        })
+        .collect()
 }
 
 /// The last answer of each polled `gh` read, under `"{kind} {repository}"`. Each entry has its own lock,
@@ -295,7 +321,7 @@ fn run_bytes(program: &str, cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String
 /// mergeStateStatus, createdAt and author (`{login, name}`) as `gh pr view` returns them, with `autoMergeAllowed`: whether the
 /// repository allows auto-merge, `reviewRequested`: whether review is
 /// asked of the `gh` user, `mine`: whether the `gh` user wrote it, `reviewers` as `reviewers` gives it (null if that call failed),
-/// `checks` as `pull_requests` gives it and
+/// `checks` as `pull_requests` gives it, plus `runs` as `runs` gives it, and
 /// `diff`: the unified diff `gh pr diff` prints. The diff is parsed by the front end, which draws it.
 pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     let n = number.to_string();
@@ -307,7 +333,14 @@ pub fn pull_request_diff(cwd: &Path, number: u32) -> Result<Value, String> {
     // If the login can't be read, `mine` is false and GitHub's refusal shows instead.
     pr["mine"] = viewer(cwd).is_ok_and(|me| pr["author"]["login"] == me.as_str()).into();
     pr["reviewers"] = reviewers(cwd, &n).unwrap_or(Value::Null);
-    pr["checks"] = checks(rollup.as_ref().and_then(Value::as_array).map_or(&[], |v| v), &pr["headRefOid"]);
+    let rollup = rollup.as_ref().and_then(Value::as_array).map_or(&[][..], |v| v);
+    pr["checks"] = checks(rollup, &pr["headRefOid"]);
+    // One REST call per running Actions job, for its current step; only here, not in the list poll.
+    pr["checks"]["runs"] = runs(rollup, |job| {
+        let path = format!("repos/{{owner}}/{{repo}}/actions/jobs/{job}");
+        let out = run("gh", cwd, &["api", &path, "--jq", r#"[.steps[]? | select(.status == "in_progress") | .name][0] // """#]).ok()?;
+        Some(out.trim().to_string()).filter(|s| !s.is_empty())
+    });
     // Fetched after headRefOid, so the diff may be newer than it; then the merge is refused, which is safe.
     // The REST form of `gh pr diff`, which first looks the pull request up with a GraphQL call.
     pr["diff"] = run("gh", cwd, &["api", "-H", "Accept: application/vnd.github.diff", &format!("repos/{{owner}}/{{repo}}/pulls/{n}")])?.into();
@@ -1050,7 +1083,7 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_nothing, adds_only_base, remove_worktree, repo_name, sort_open, sweep_repo};
+    use super::{adds_nothing, adds_only_base, remove_worktree, repo_name, runs, sort_open, sweep_repo};
     use serde_json::Value;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1278,5 +1311,34 @@ mod tests {
         for bad in ["", "widgets", "-acme/widgets", "acme/../x", "acme/a b", "a/b/c", "file:///x", "ext::sh", "https://x/..", "acme/.."] {
             assert!(repo_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn runs_give_each_check_its_state_and_step() {
+        let rollup: Vec<Value> = serde_json::from_str(
+            r#"[
+                {"__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/42"},
+                {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/43"},
+                {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/44"},
+                {"__typename": "StatusContext", "context": "ci/legacy", "state": "PENDING", "targetUrl": "https://ci.example/1"},
+                {"__typename": "CheckRun", "name": "deploy", "status": "QUEUED", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/45"}
+            ]"#,
+        )
+        .unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let got = runs(&rollup, |job| {
+            asked.borrow_mut().push(job.to_string());
+            (job == "42").then(|| "Run tests".to_string())
+        });
+        let want = serde_json::json!([
+            {"name": "build", "state": "running", "step": "Run tests"},
+            {"name": "lint", "state": "passed", "step": "lint"},
+            {"name": "test", "state": "failed", "step": "test"},
+            {"name": "ci/legacy", "state": "running", "step": "ci/legacy"},
+            {"name": "deploy", "state": "running", "step": "deploy"},
+        ]);
+        assert_eq!(got, want);
+        // Only running jobs are looked up; a finished one or a commit status costs no call.
+        assert_eq!(*asked.borrow(), ["42", "45"]);
     }
 }
