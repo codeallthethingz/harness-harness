@@ -6992,7 +6992,6 @@ function BriefView({
             Add
           </button>
         )}
-        {item.state === "proposed" && <button onClick={() => call("delete_queue_item", { id: item.id })}>Discard</button>}
         {item.state === "failed" && <button onClick={() => call("retry_queue_item", { id: item.id })}>Retry</button>}
         {(item.state === "work_failed" || item.state === "stopped") && <button onClick={() => call("retry_work", { id: item.id })}>Retry</button>}
         <button className="close" onClick={onDelete}>Delete</button>
