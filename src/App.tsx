@@ -6184,7 +6184,7 @@ type QueueItem = {
   model: string | null;
   model_reason: string | null;
   size: string | null;
-  // Other items that will change some of the same files.
+  // For a queued item: the running items whose briefs change the same part of a file (queue.rs `fill_overlaps`).
   overlaps: number[];
   note: string | null;
   error: string | null;
@@ -6507,15 +6507,10 @@ function QueueColumn({
     if (held !== null && !items.some((i) => i.id === held && i.state === "queued")) setHeld(null);
   }, [items, held]);
 
-  // The items a queued item waits for, as pick-up decides it (queue.rs `to_start`): a working item, or a queued item
-  // above it, that changes some of the same files. Either item may list the other. Empty when nothing blocks it.
+  // The running items a queued item waits for, as pick-up decides it (queue.rs `to_start`): their briefs change the
+  // same part of a file. The back end works this out each time the list is read. Empty when nothing blocks it.
   function blockers(item: QueueItem) {
-    const above = items.slice(0, items.indexOf(item));
-    const by = items.filter(
-      (b) =>
-        (item.overlaps.includes(b.id) || b.overlaps.includes(item.id)) &&
-        (b.state === "working" || (b.state === "queued" && above.includes(b))),
-    );
+    const by = items.filter((b) => item.overlaps.includes(b.id) && b.state === "working");
     return by.length ? `Waiting for ${by.map((b) => `${b.id}: ${itemTitle(b)}`).join("; ")}` : "";
   }
 
@@ -6813,7 +6808,6 @@ function QueueImage({ path, n }: { path: string; n: number }) {
 // An item in the middle pane: Request changes and Delete, then what the user wrote, then the brief.
 function BriefView({
   item,
-  items,
   error,
   personas,
   call,
@@ -6821,7 +6815,6 @@ function BriefView({
   onPr,
 }: {
   item: QueueItem;
-  items: QueueItem[];
   error: string | null;
   personas: Persona[] | null;
   call: QueueCall;
@@ -6836,7 +6829,6 @@ function BriefView({
     invoke<string>("queue_brief", { id: item.id }).then((b) => live && setBrief(b), (e) => live && setBrief(`The brief could not be read: ${String(e)}`));
     return () => void (live = false);
   }, [item.id, item.updated_at]);
-  const overlaps = items.filter((i) => item.overlaps.includes(i.id));
   const send = async () => {
     if (!note.trim() || sending) return;
     setSending(true);
@@ -6929,16 +6921,6 @@ function BriefView({
         <>
           {item.model_reason && <p className="muted">Model: {item.model_reason}</p>}
           {brief ? <Markdown text={brief} /> : <p className="muted">No brief.</p>}
-          {overlaps.length > 0 && (
-            <>
-              <p>Changes some of the same files as:</p>
-              <ul>
-                {overlaps.map((o) => (
-                  <li key={o.id}>{itemTitle(o)}</li>
-                ))}
-              </ul>
-            </>
-          )}
         </>
       )}
       {error && (
@@ -8392,7 +8374,6 @@ export default function App() {
         <BriefView
           key={briefItem.id}
           item={briefItem}
-          items={queueHere}
           error={queueError}
           personas={personas}
           call={queueCall}
