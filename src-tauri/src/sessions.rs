@@ -1406,4 +1406,393 @@ mod tests {
         let got = last_entry("pane-done", &[bash("a", "t1", "sleep 60 && make all"), result("b", "t1")], Some("sleep 60 && ma…"));
         assert_eq!(got["key"], "a:0");
     }
+
+    /// An empty folder for one test, under the system's temp folder.
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("harness-pin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes `records` to `path` as JSON lines, making its folder.
+    fn write_jsonl(path: &Path, records: &[Value]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, records.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    // `list` keeps intents in the process-wide `INTENTS`, so its tests take turns.
+    static LIST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A `claude` folder whose `sessions/` holds four sessions `list` shows and seven it leaves out.
+    fn sessions_folder(name: &str) -> PathBuf {
+        let claude = fresh_dir(name);
+        let me = std::process::id();
+        let sessions = claude.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let session = |file: &str, v: Value| std::fs::write(sessions.join(file), v.to_string()).unwrap();
+        session("live.json", serde_json::json!({"pid": me, "bridgeSessionId": "b1", "name": "live", "cwd": "/w", "sessionId": "S1", "tmux": "proj:@1.%999901"}));
+        session("cloud.json", serde_json::json!({"pid": me, "name": "cloud", "cwd": "/c", "sessionId": "S2", "tmux": "harness-cloud-7:@2.%999902"}));
+        session("plain.json", serde_json::json!({"pid": me, "bridgeSessionId": "b3", "name": "plain", "cwd": "/p", "tmux": "proj:@1"}));
+        session("asker.json", serde_json::json!({"pid": me, "bridgeSessionId": "b4", "name": "asker", "cwd": "/a", "sessionId": "S3"}));
+        // Only the assistant's own tmux session is left out, not one whose name starts the same.
+        session("near.json", serde_json::json!({"pid": me, "bridgeSessionId": "b5", "name": "near", "cwd": "/n", "sessionId": "S4", "tmux": "harness-assistant-2:@1.%999903"}));
+        session("assistant.json", serde_json::json!({"pid": me, "bridgeSessionId": "b6", "name": "assistant", "cwd": "/", "tmux": "harness-assistant:@1.%999904"}));
+        session("dead.json", serde_json::json!({"pid": 99_999_999, "bridgeSessionId": "b7", "name": "dead", "cwd": "/"}));
+        session("local.json", serde_json::json!({"pid": me, "name": "local", "cwd": "/", "tmux": "other:@1.%999905"}));
+        session("named-cloud.json", serde_json::json!({"pid": me, "name": "named-cloud", "cwd": "/", "tmux": "x-harness-cloud-1:@1.%999906"}));
+        session("notes.txt", serde_json::json!({"pid": me, "bridgeSessionId": "b8", "name": "notes", "cwd": "/"}));
+        std::fs::write(sessions.join("broken.json"), "{").unwrap();
+
+        let project = claude.join("projects/-w");
+        let assistant = |model: &str, stop: &str, content: Value| {
+            serde_json::json!({"type": "assistant", "isSidechain": false, "timestamp": "2026-01-02T00:00:00Z",
+                "message": {"model": model, "stop_reason": stop, "content": content}})
+        };
+        let start_helper = assistant("claude-fable-5", "tool_use", serde_json::json!([
+            {"type": "tool_use", "id": "a1", "name": "Agent", "input": {"name": "helper", "description": "Write the tests"}}]));
+        let ask_to_push = assistant("claude-fable-5", "end_turn", serde_json::json!([{"type": "text", "text": "Done.\nShall I push?"}]));
+        write_jsonl(&project.join("S1.jsonl"), &[start_helper, ask_to_push]);
+        let subagents = project.join("S1/subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        std::fs::write(subagents.join("agent-aaa.meta.json"), r#"{"name":"done-one","finished":true,"description":"Old job"}"#).unwrap();
+        std::fs::write(subagents.join("agent-aaa.jsonl"), "").unwrap();
+        std::fs::write(subagents.join("agent-bbb.meta.json"), r#"{"name":"helper","agentType":"coder"}"#).unwrap();
+        write_jsonl(&subagents.join("agent-bbb.jsonl"), &[serde_json::json!({"type": "assistant", "isSidechain": true,
+            "message": {"model": "claude-opus-x", "usage": {"input_tokens": 10}, "content": []}})]);
+
+        let pick = assistant("claude-opus-5", "tool_use", serde_json::json!([{"type": "tool_use", "id": "q1", "name": "AskUserQuestion",
+            "input": {"questions": [{"question": "Pick one?", "header": "Pick", "options": [{"label": "A"}]}]}}]));
+        let mut pick = pick;
+        pick["message"]["usage"] = serde_json::json!({"input_tokens": 150_000});
+        write_jsonl(&project.join("S3.jsonl"), &[pick]);
+        set_age(&project.join("S3.jsonl"), Duration::from_secs(2 * 60 * 60));
+
+        write_jsonl(&project.join("S4.jsonl"), &[assistant("claude-opus-5", "tool_use", serde_json::json!([
+            {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/n/a.rs"}}]))]);
+        claude
+    }
+
+    /// `list`'s sessions by name, as the page receives them, with each one's question.
+    fn listed(claude: &Path) -> BTreeMap<String, (Value, Option<String>)> {
+        list(claude).into_iter().map(|s| (s.name.clone().unwrap(), (serde_json::to_value(&s).unwrap(), s.question))).collect()
+    }
+
+    #[test]
+    fn list_shows_running_project_sessions_with_their_state_and_agents() {
+        let _turn = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let claude = sessions_folder("list");
+        let got = listed(&claude);
+        std::fs::remove_dir_all(&claude).unwrap();
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["asker", "cloud", "live", "near", "plain"]);
+
+        let (live, question) = &got["live"];
+        assert_eq!(question.as_deref(), Some("Shall I push?"));
+        let agent = |a: &Value| (a["name"].clone(), a["working"].clone(), a["closed"].clone(), a["intent"].clone(), a["model"].clone(), a["tokens"].clone(), a["persona"].clone());
+        assert_eq!(
+            live["agents"].as_array().unwrap().iter().map(agent).collect::<Vec<_>>(),
+            [
+                (serde_json::json!("helper"), serde_json::json!(true), serde_json::json!(false), serde_json::json!("Write the tests"), serde_json::json!("claude-opus-x"), serde_json::json!(10), serde_json::json!("coder")),
+                (serde_json::json!("done-one"), serde_json::json!(false), serde_json::json!(true), serde_json::json!("Old job"), Value::Null, Value::Null, Value::Null),
+            ]
+        );
+        let mut live = live.clone();
+        live.as_object_mut().unwrap().remove("agents");
+        assert_eq!(live, serde_json::json!({"pid": std::process::id(), "bridgeSessionId": "b1", "name": "live", "cwd": "/w", "sessionId": "S1",
+            "tmuxSession": "proj", "tmuxPane": "%999901", "working": false, "asking": true, "asked": null, "fable": true, "cold": null}));
+
+        let (asker, question) = &got["asker"];
+        assert_eq!(question.as_deref(), Some("Pick one?"));
+        assert_eq!((&asker["working"], &asker["asking"], &asker["fable"], &asker["tmuxSession"], &asker["tmuxPane"]),
+            (&serde_json::json!(false), &serde_json::json!(true), &serde_json::json!(false), &Value::Null, &Value::Null));
+        assert_eq!(asker["asked"], serde_json::json!({"time": "2026-01-02T00:00:00Z", "screen": false,
+            "questions": [{"question": "Pick one?", "header": "Pick", "options": [{"label": "A", "description": ""}], "multiSelect": false}]}));
+        assert_eq!(asker["cold"], serde_json::json!({"minutes": 120, "tokens": 150_000}));
+
+        let (near, _) = &got["near"];
+        assert_eq!((&near["working"], &near["asking"], &near["tmuxSession"]), (&serde_json::json!(true), &serde_json::json!(false), &serde_json::json!("harness-assistant-2")));
+
+        // A cloud session has no Remote Control id, and this one no transcript yet.
+        let (cloud, question) = &got["cloud"];
+        assert_eq!(question, &None);
+        assert_eq!(cloud, &serde_json::json!({"pid": std::process::id(), "bridgeSessionId": null, "name": "cloud", "cwd": "/c", "sessionId": "S2",
+            "tmuxSession": "harness-cloud-7", "tmuxPane": "%999902", "working": false, "asking": false, "asked": null, "fable": false, "agents": [], "cold": null}));
+
+        // A tmux name with no pane part gives the session but no pane.
+        let (plain, _) = &got["plain"];
+        assert_eq!((&plain["tmuxSession"], &plain["tmuxPane"], &plain["agents"]), (&serde_json::json!("proj"), &Value::Null, &serde_json::json!([])));
+    }
+
+    #[test]
+    fn list_keeps_an_agents_intent_while_its_session_is_listed() {
+        let _turn = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let claude = sessions_folder("list-intents");
+        let helper_intent = |claude: &Path| listed(claude)["live"].0["agents"][0]["intent"].clone();
+        assert_eq!(helper_intent(&claude), "Write the tests");
+        // The call that gave the intent has left the transcript's tail.
+        let transcript = claude.join("projects/-w/S1.jsonl");
+        let text = std::fs::read_to_string(&transcript).unwrap();
+        std::fs::write(&transcript, text.lines().nth(1).unwrap().to_owned() + "\n").unwrap();
+        assert_eq!(helper_intent(&claude), "Write the tests");
+        // Once the session drops out of the list, what was kept for it goes.
+        let record = claude.join("sessions/live.json");
+        let saved = std::fs::read(&record).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        assert!(!listed(&claude).contains_key("live"));
+        std::fs::write(&record, saved).unwrap();
+        let got = helper_intent(&claude);
+        std::fs::remove_dir_all(&claude).unwrap();
+        assert_eq!(got, Value::Null);
+    }
+
+    #[test]
+    fn list_without_a_sessions_folder_is_empty() {
+        let claude = fresh_dir("list-none");
+        let got = list(&claude);
+        std::fs::remove_dir_all(&claude).unwrap();
+        assert!(got.is_empty());
+    }
+
+    const LOG_ID: &str = "794235d1-a93c-4c81-a603-a59a6a9703b4";
+
+    /// The log of transcript `transcript` of session `LOG_ID`, whose records are `records`, as the page receives it.
+    fn log_of(name: &str, transcript: &str, records: &[Value], running: Option<&str>) -> Value {
+        let claude = fresh_dir(name);
+        let project = claude.join("projects/-x");
+        write_jsonl(&project.join(format!("{LOG_ID}.jsonl")), &[]);
+        write_jsonl(&project.join(format!("{transcript}.jsonl")), records);
+        let log = transcript_log(&claude, LOG_ID, transcript, running).unwrap();
+        std::fs::remove_dir_all(&claude).unwrap();
+        serde_json::to_value(log).unwrap()
+    }
+
+    fn prompt(uuid: &str, sidechain: bool, text: &str) -> Value {
+        serde_json::json!({"type": "user", "uuid": uuid, "isSidechain": sidechain, "timestamp": "2026-01-02T00:00:00Z", "message": {"content": text}})
+    }
+
+    fn said(uuid: &str, sidechain: bool, text: &str) -> Value {
+        serde_json::json!({"type": "assistant", "uuid": uuid, "isSidechain": sidechain, "message": {"content": [{"type": "text", "text": text}]}})
+    }
+
+    fn read_call(uuid: &str, id: &str) -> Value {
+        serde_json::json!({"type": "assistant", "uuid": uuid, "isSidechain": false,
+            "message": {"content": [{"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": "/a.rs"}}]}})
+    }
+
+    #[test]
+    fn transcript_log_refuses_names_that_leave_the_projects_folder() {
+        let claude = fresh_dir("log-names");
+        let refused = |id: &str, transcript: &str| transcript_log(&claude, id, transcript, None).err();
+        let not_a_name = Some("Not a transcript name.".to_string());
+        assert_eq!(refused("../x", "x"), not_a_name);
+        assert_eq!(refused("", "x"), not_a_name);
+        assert_eq!(refused("x", "a/../b"), not_a_name);
+        assert_eq!(refused("x", "a//b"), not_a_name);
+        assert_eq!(refused("x", "a.b"), not_a_name);
+        std::fs::remove_dir_all(&claude).unwrap();
+    }
+
+    #[test]
+    fn transcript_log_of_a_missing_transcript_is_an_error() {
+        let claude = fresh_dir("log-missing");
+        write_jsonl(&claude.join(format!("projects/-x/{LOG_ID}.jsonl")), &[]);
+        let got = transcript_log(&claude, LOG_ID, "other", None).err();
+        std::fs::remove_dir_all(&claude).unwrap();
+        assert_eq!(got.as_deref(), Some("The transcript could not be read."));
+    }
+
+    #[test]
+    fn transcript_log_shows_the_task_and_a_gap_once_the_tail_has_lost_them() {
+        // Over the 256 KiB tail, in records that give no log lines.
+        let filler = |uuid: &str| serde_json::json!({"type": "system", "uuid": uuid, "content": "x".repeat(100 * 1024)});
+        let records = [
+            prompt("other", true, "Someone else's task"),
+            prompt("reminder", false, "<system-reminder>Not a task</system-reminder>"),
+            prompt("task", false, "Do the task"),
+            filler("f1"),
+            filler("f2"),
+            filler("f3"),
+            prompt("later", false, "And this"),
+        ];
+        let got = log_of("log-task", LOG_ID, &records, None);
+        assert_eq!(got, serde_json::json!([
+            {"key": "task:0", "time": "2026-01-02T00:00:00Z", "kind": "task", "from": null, "text": "Do the task"},
+            {"key": "gap", "time": null, "kind": "gap"},
+            {"key": "later:0", "time": "2026-01-02T00:00:00Z", "kind": "message", "from": null, "text": "And this"},
+        ]));
+    }
+
+    #[test]
+    fn transcript_log_shows_a_task_still_in_the_tail_once() {
+        let got = log_of("log-task-tail", LOG_ID, &[prompt("task", false, "Do the task"), said("s", false, "On it.")], None);
+        assert_eq!(got, serde_json::json!([
+            {"key": "task:0", "time": "2026-01-02T00:00:00Z", "kind": "message", "from": null, "text": "Do the task"},
+            {"key": "s:0", "time": null, "kind": "text", "text": "On it."},
+        ]));
+    }
+
+    #[test]
+    fn a_sub_agents_log_is_its_sidechain_records_without_the_pane_command() {
+        let transcript = format!("{LOG_ID}/subagents/agent-a1");
+        let records = [prompt("task", true, "Sub task"), said("lead", false, "Not the sub-agent's"), said("s", true, "Sub text")];
+        let got = log_of("log-sub", &transcript, &records, Some("make"));
+        assert_eq!(got, serde_json::json!([
+            {"key": "task:0", "time": "2026-01-02T00:00:00Z", "kind": "message", "from": null, "text": "Sub task"},
+            {"key": "s:0", "time": null, "kind": "text", "text": "Sub text"},
+        ]));
+    }
+
+    #[test]
+    fn a_teammates_log_leaves_out_its_sidechain_records() {
+        let records = [said("side", true, "Someone else"), said("own", false, "Mine")];
+        let got = log_of("log-mate", LOG_ID, &records, None);
+        assert_eq!(got, serde_json::json!([{"key": "own:0", "time": null, "kind": "text", "text": "Mine"}]));
+    }
+
+    #[test]
+    fn only_the_logs_last_call_keeps_its_result() {
+        let records = [read_call("a", "t1"), result("b", "t1"), bash("c", "t2", "ls"), result("d", "t2"), said("e", false, "Done.")];
+        let got = log_of("log-results", LOG_ID, &records, None);
+        assert_eq!(got, serde_json::json!([
+            {"key": "a:0", "time": null, "kind": "tool", "name": "Read", "arg": "/a.rs"},
+            {"key": "c:0", "time": null, "kind": "tool", "name": "Bash", "arg": "ls", "result": "ok"},
+            {"key": "e:0", "time": null, "kind": "text", "text": "Done."},
+        ]));
+    }
+
+    #[test]
+    fn the_pane_command_is_added_after_text_and_after_another_tools_call() {
+        let running = |e: &Value| e["key"] == "running:make";
+        // The last call is a finished Bash with another command; text after it does not count as a call.
+        let got = log_of("log-run-1", LOG_ID, &[bash("a", "t1", "ls"), result("b", "t1"), said("c", false, "Next.")], Some("make"));
+        assert!(running(&got[2]));
+        assert_eq!(got[0]["result"], Value::Null, "the pane's call is now the last");
+        // A finished call to another tool whose argument starts with the command.
+        let read_make = serde_json::json!({"type": "assistant", "uuid": "a", "isSidechain": false,
+            "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "make"}}]}});
+        let got = log_of("log-run-2", LOG_ID, &[read_make, result("b", "t1")], Some("make"));
+        assert!(running(&got[1]));
+        // No calls at all.
+        let got = log_of("log-run-3", LOG_ID, &[said("a", false, "Hello")], Some("make"));
+        assert!(running(&got[1]));
+    }
+
+    #[test]
+    fn the_pane_command_waits_while_another_call_is_open() {
+        let got = log_of("log-run-open", LOG_ID, &[read_call("a", "t1")], Some("make"));
+        assert_eq!(got.as_array().unwrap().len(), 1);
+        assert_eq!(got[0]["key"], "a:0");
+    }
+
+    /// `(title, url, published_at, key)` of each artifact `scan` has found.
+    fn found(scan: &ArtifactScan) -> Vec<(String, String, Option<String>, String)> {
+        scan.found.iter().map(|a| (a.title.clone(), a.url.clone(), a.published_at.clone(), a.key.clone())).collect()
+    }
+
+    fn call(id: Option<&str>, name: &str, input: Value) -> Value {
+        let mut b = serde_json::json!({"type": "tool_use", "name": name, "input": input});
+        if let Some(id) = id {
+            b["id"] = id.into();
+        }
+        serde_json::json!({"type": "assistant", "message": {"content": [b]}})
+    }
+
+    fn mcp_result(id: &str, time: Option<&str>, content: Value, is_error: bool) -> Value {
+        let mut v = serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error}]}});
+        if let Some(time) = time {
+            v["timestamp"] = time.into();
+        }
+        v
+    }
+
+    fn text_block(r: Value) -> Value {
+        serde_json::json!([{"type": "text", "text": r.to_string()}])
+    }
+
+    #[test]
+    fn scan_artifacts_finds_each_publish_from_its_result() {
+        let dir = fresh_dir("artifacts");
+        let path = dir.join("t.jsonl");
+        let report = serde_json::json!({"url": "https://claude.ai/artifact/abc", "title": "Report", "slug": "report"});
+        let mut lines: Vec<String> = [
+            // A result before any call is pending is not read.
+            mcp_result("c1", Some("T0"), text_block(report.clone()), false),
+            call(Some("c1"), "mcp__claude-artifacts__publish_files", serde_json::json!({})),
+            mcp_result("c1", Some("T1"), text_block(report.clone()), false),
+            // The built-in tool publishes when it has no action; its result is on the record.
+            call(Some("c2"), "Artifact", serde_json::json!({"file": "x"})),
+            serde_json::json!({"type": "user", "timestamp": "T2", "toolUseResult": {"url": "https://claude.ai/artifact/def", "artifact_id": "id-def"},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "c2", "content": "done"}]}}),
+            call(Some("c3"), "Artifact", serde_json::json!({"action": "list"})),
+            serde_json::json!({"type": "user", "toolUseResult": {"url": "https://claude.ai/artifact/listed"},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "c3", "content": "listed"}]}}),
+            call(Some("c4"), "mcp__claude-artifacts__guide", serde_json::json!({})),
+            mcp_result("c4", None, text_block(serde_json::json!({"url": "https://claude.ai/artifact/guide"})), false),
+            // A failed call is dropped, and a later result for it ignored.
+            call(Some("c5"), "mcp__claude-artifacts__publish_version", serde_json::json!({})),
+            mcp_result("c5", None, text_block(serde_json::json!({"url": "https://claude.ai/artifact/err"})), true),
+            mcp_result("c5", None, text_block(serde_json::json!({"url": "https://claude.ai/artifact/late"})), false),
+            call(Some("c6"), "mcp__claude-artifacts__edit_version", serde_json::json!({})),
+            mcp_result("c6", None, text_block(serde_json::json!({"url": "https://evil.example/claude.ai/artifact/x"})), false),
+            // An MCP result as a plain string; no title, slug or time.
+            call(Some("c7"), "mcp__claude-artifacts__create_from_type", serde_json::json!({})),
+            mcp_result("c7", None, serde_json::json!({"url": "https://claude.ai/artifact/ghi"}).to_string().into(), false),
+            call(None, "mcp__claude-artifacts__publish_files", serde_json::json!({})),
+            mcp_result("c99", None, text_block(serde_json::json!({"url": "https://claude.ai/artifact/unknown"})), false),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect();
+        lines.insert(3, "{\"name\":\"Artifact\" not json\n".into());
+        let mut bytes: Vec<u8> = lines.concat().into_bytes();
+        bytes.extend(b"\xff\xfe claude.ai/artifact/ \"name\":\"Artifact\"\n");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut scan = ArtifactScan::default();
+        scan_artifacts(&path, &mut scan);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found(&scan), [
+            ("Report".into(), "https://claude.ai/artifact/abc".into(), Some("T1".into()), "report".into()),
+            ("https://claude.ai/artifact/def".into(), "https://claude.ai/artifact/def".into(), Some("T2".into()), "id-def".into()),
+            ("https://claude.ai/artifact/ghi".into(), "https://claude.ai/artifact/ghi".into(), None, "https://claude.ai/artifact/ghi".into()),
+        ]);
+        assert_eq!(scan.offset, bytes.len() as u64);
+        assert!(scan.pending.is_empty());
+    }
+
+    #[test]
+    fn scan_artifacts_leaves_a_line_still_being_written_for_the_next_poll() {
+        let dir = fresh_dir("artifacts-partial");
+        let path = dir.join("t.jsonl");
+        let publish = format!("{}\n", call(Some("c1"), "mcp__claude-artifacts__publish_files", serde_json::json!({})));
+        let done = format!("{}\n", mcp_result("c1", Some("T1"), text_block(serde_json::json!({"url": "https://claude.ai/artifact/abc"})), false));
+        let (head, tail) = done.split_at(done.len() / 2);
+        std::fs::write(&path, format!("{publish}{head}")).unwrap();
+        let mut scan = ArtifactScan::default();
+        scan_artifacts(&path, &mut scan);
+        assert_eq!((scan.offset, scan.found.len()), (publish.len() as u64, 0));
+        std::fs::write(&path, format!("{publish}{done}")).unwrap();
+        scan_artifacts(&path, &mut scan);
+        assert_eq!((scan.offset, found(&scan)[0].1.as_str()), ((publish.len() + done.len()) as u64, "https://claude.ai/artifact/abc"));
+        // Read again with nothing new: nothing is added.
+        scan_artifacts(&path, &mut scan);
+        assert_eq!(scan.found.len(), 1);
+        // A shorter file is a new transcript: read from its start, dropping what was found.
+        std::fs::write(&path, tail).unwrap();
+        scan_artifacts(&path, &mut scan);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((scan.offset, scan.found.len(), scan.pending.len()), (tail.len() as u64, 0, 0));
+    }
+
+    #[test]
+    fn scan_artifacts_of_a_missing_file_changes_nothing() {
+        let mut scan = ArtifactScan { offset: 7, ..Default::default() };
+        scan.pending.insert("c1".into(), "Artifact".into());
+        scan_artifacts(&std::env::temp_dir().join("harness-pin-no-such-transcript.jsonl"), &mut scan);
+        assert_eq!((scan.offset, scan.pending.len()), (7, 1));
+    }
 }
