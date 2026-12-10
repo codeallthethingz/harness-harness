@@ -24,8 +24,6 @@ pub const SIZES: &[&str] = &["paper cut", "small", "large", "x-large"];
 pub const CATEGORIES: &[&str] = &["bug", "feature", "chore"];
 /// How much of the triager's newest step a row shows.
 const STEP_CHARS: usize = 60;
-/// How many of a running worker's newest steps its row under Sub-agents shows as a trail.
-const TRAIL: usize = 4;
 
 const RULES: &str = "You triage one item of work for a software project's queue. You do not do the work and you change \
 no file: you read the item, look at the code just enough to plan it, and return a brief for whoever does it.
@@ -407,7 +405,6 @@ pub fn list_all(app: &AppHandle) -> Result<Vec<QueueItem>, String> {
         let dir = sessions::records_dir(&claude, &main_folder(app, p)?);
         let path = dir.join(format!("{s}.jsonl"));
         item.step = sessions::last_intent(&path, STEP_CHARS);
-        item.steps = sessions::last_steps(&path, TRAIL, STEP_CHARS);
         (item.agent_working, item.agent_asking) = sessions::turn(&dir, s);
     }
     Ok(items)
@@ -1487,7 +1484,6 @@ mod tests {
             overnight: false,
             merged_prs: vec![],
             step: None,
-            steps: Vec::new(),
             agent_working: false,
             agent_asking: false,
             wait: None,
