@@ -7398,8 +7398,9 @@ function focusMessageBox() {
 }
 
 // What a tapped phone notification is about (public/sw.js): "project=…", plus "pr=…&repo=owner/name" for a pull
-// request; in the address of a page it opened, or in a message to a page already open. Kept in this tab's session
-// storage until App applies it, so the reload the phone does on coming back from the background does not lose it.
+// request or "item=…" for the queue worker that asked; in the address of a page it opened, or in a message to a page
+// already open. Kept in this tab's session storage until App applies it, so the reload the phone does on coming back
+// from the background does not lose it.
 // Input from outside the page: App only compares it with what it has loaded.
 const TARGET_KEY = "notification-target";
 // The address agents write a queue item's number as (queue.rs QUEUE_LINK); http(s), since xterm drops other schemes.
@@ -7723,7 +7724,9 @@ export default function App() {
     invoke<Record<string, unknown>>("get_project_state", { id })
       .then((s) => readView(s.view), () => null)
       .then((v) => {
-        if (viewLoading.current === id) viewLoading.current = null;
+        // Not when a tapped notification opened something since (viewLoading cleared).
+        if (viewLoading.current !== id) return;
+        viewLoading.current = null;
         if (selectedNow.current !== id) return;
         if (v) setView((cur) => (over ? v : cur ?? v));
       });
@@ -8166,8 +8169,9 @@ export default function App() {
       clearTimeout(timer);
     };
   }, [projectsLoaded]);
-  // A tapped notification's target, once the projects have loaded: its project's queue, or the pull request
-  // in the project's checkout of its repository; only the project when that is not found, nothing when the project is not.
+  // A tapped notification's target, once the projects have loaded: its project's queue, the pull request in the
+  // project's checkout of its repository, or the queue worker that asked; only the project when that is not found,
+  // nothing when the project is not.
   const [target, setTarget] = useState(readTarget);
   useEffect(() => {
     const changed = () => setTarget(readTarget());
@@ -8181,6 +8185,7 @@ export default function App() {
     const p = active.find((p) => p.id === t.get("project"));
     const pr = Number(t.get("pr"));
     const repo = t.get("repo") ?? "";
+    const item = Number(t.get("item"));
     (async () => {
       if (p) {
         const cwd =
@@ -8188,8 +8193,18 @@ export default function App() {
             ? await invoke<string | null>("checkout_folder", { paths: p.folders.map((f) => f.path), repo }).catch(() => null)
             : null;
         setSelectedId(p.id);
-        setView(cwd ? { session: "project", pr, cwd } : null);
-        restoreView(p.id);
+        if (Number.isSafeInteger(item) && item > 0) {
+          // The worker's own terminal: the project's last view may be a sub-agent with none to answer in. A view
+          // still being restored would close it, so that restore is dropped.
+          viewLoading.current = null;
+          briefNext.current = item;
+          setBriefId(item);
+          setShowBrief(false);
+          setView(null);
+        } else {
+          setView(cwd ? { session: "project", pr, cwd } : null);
+          restoreView(p.id);
+        }
         setAssistantShown(false);
         if (navNow.current) history.back();
       }
