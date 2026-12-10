@@ -139,16 +139,16 @@ function macShown() {
 export function checkConnection(trigger = "other"): Promise<void> {
   return (checking ??= (async () => {
     const start = Date.now();
-    const { up, fail, status } = await probe();
+    const { up, fail, status } = await probeMac();
     // The token was replaced: reloading brings up the pairing page, which says so.
     if (status === 401) return reload("not paired any more (HTTP 401 from a check)");
     if (start < shownAt) return;
     checking = null;
     const now = Date.now();
-    return up ? checkOk(now, start, trigger) : checkFailed(now, start, trigger, fail);
+    return up ? notePassedCheck(now, start, trigger) : noteFailedCheck(now, start, trigger, fail);
   })());
 }
-async function probe(): Promise<{ up: boolean; fail: string; status?: number }> {
+async function probeMac(): Promise<{ up: boolean; fail: string; status?: number }> {
   try {
     const res = await fetch("/sw.js", { cache: "no-store", signal: AbortSignal.timeout(4000) });
     return { up: res.ok, fail: `HTTP ${res.status}`, status: res.status };
@@ -156,7 +156,7 @@ async function probe(): Promise<{ up: boolean; fail: string; status?: number }> 
     return { up: false, fail: e instanceof DOMException && e.name === "TimeoutError" ? "timeout after 4 s" : `network error (${errorText(e)})` };
   }
 }
-function checkOk(now: number, start: number, trigger: string) {
+function notePassedCheck(now: number, start: number, trigger: string) {
   if (lastFailure) record("check ok", `after ${failed} failed checks over ${secs(now - failingSince)}; took ${now - start} ms (${trigger})`);
   lastOk = now;
   goodSinceFailure++;
@@ -165,7 +165,7 @@ function checkOk(now: number, start: number, trigger: string) {
   lastFailure = 0;
   setTrouble(null);
 }
-function checkFailed(now: number, start: number, trigger: string, fail: string) {
+function noteFailedCheck(now: number, start: number, trigger: string, fail: string) {
   // Longer than a retry and a check, or the page was shown since: the phone slept or the page was hidden, so this
   // run starts again.
   if (now - lastFailure > 10_000 || lastFailure < shownAt) (failingSince = now), (failed = 0);
@@ -184,19 +184,19 @@ function checkFailed(now: number, start: number, trigger: string, fail: string) 
   retry = setTimeout(() => document.hidden || checkConnection("retry timer"), 2000);
 }
 
-function onVisibility() {
+function handleVisibilityChange() {
   // A check while hidden can fail because the phone cut a background app's network: hidden time does not count.
-  if (document.hidden) return onHidden();
+  if (document.hidden) return pausePolls();
   record("visible");
   armRed(trouble && reachable);
-  cancelWaiting();
+  cancelWaitingCommands();
   // Only failures from now on count towards "Can't connect".
   shownAt = Date.now();
   pingTerminals();
   checking = null;
   checkConnection("became visible").finally(resumePolls);
 }
-function onHidden() {
+function pausePolls() {
   record("hidden", "polls paused");
   clearTimeout(red);
   hide();
@@ -204,7 +204,7 @@ function onHidden() {
 // A phone's network can die in the background, and a terminal socket closing says it did: commands sent before
 // now may never be answered, and they hold the connections the check needs. The page reloads once the Mac answers,
 // so cancelling them loses nothing; otherwise they may still be answered, a user's action among them.
-function cancelWaiting() {
+function cancelWaitingCommands() {
   if (!(reachable && stale && waiting.size)) return;
   record("commands cancelled", `${waiting.size} still waiting when the page became visible`, { ctx: state() });
   calls.abort();
@@ -222,7 +222,7 @@ if (isRemote) {
   startLog();
   // Not while hidden, so a phone in a pocket does not wake its radio every 5 seconds; checked at once when shown.
   setInterval(() => document.hidden || checkConnection("interval"), 5000);
-  document.addEventListener("visibilitychange", onVisibility);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("online", () => (record("online event"), checkConnection("online event")));
   window.addEventListener("offline", () => record("offline event"));
   window.addEventListener("pageshow", (e) => e.persisted && record("pageshow", "restored from the back-forward cache"));
@@ -241,7 +241,7 @@ async function call<T>(cmd: string, args: Record<string, unknown> | Uint8Array<A
     res = await postCommand(cmd, args, signal);
   } catch (e) {
     waiting.delete(sent);
-    sendFailed(cmd, e, sent, signal);
+    noteFailedCommand(cmd, e, sent, signal);
     throw UNREACHABLE;
   }
   noteCommandStatus(cmd, res, sent);
@@ -256,7 +256,7 @@ function postCommand(cmd: string, args: Record<string, unknown> | Uint8Array<Arr
   const headers = { "Content-Type": raw ? "application/octet-stream" : "application/json" };
   return fetch(`/call/${cmd}`, { method: "POST", headers, body: raw ? args : JSON.stringify(args), signal });
 }
-function sendFailed(cmd: string, e: unknown, sent: { at: number }, signal: AbortSignal) {
+function noteFailedCommand(cmd: string, e: unknown, sent: { at: number }, signal: AbortSignal) {
   // Cancelled all at once, when the Mac is lost or the page becomes visible; their own entry counts them.
   if (!signal.aborted) record("command failed", `${cmd}: ${errorText(e)} after ${Date.now() - sent.at} ms`), setTrouble("a command failed");
   checkConnection("failed command");
@@ -346,10 +346,10 @@ async function reopen(id: string, t: Term) {
     record("terminal socket not answering, reopened", `no answer to a ping within 4 s; ${held.get(id)?.length ?? 0} inputs typed meanwhile sent`);
     flush(id);
   } catch {
-    reopenFailed(id, t);
+    abandonSocket(id, t);
   }
 }
-function reopenFailed(id: string, t: Term) {
+function abandonSocket(id: string, t: Term) {
   if (terms.get(id) !== t) return;
   record("terminal socket not answering, could not reopen", "no answer to a ping within 4 s, and a new socket did not open within 4 s");
   t.ws.onmessage = t.ws.onclose = null;
@@ -377,11 +377,11 @@ function connect(id: string, t: Term): Promise<void> {
     ws.onclose = (e) => {
       // Does nothing once the terminal has opened.
       reject(UNREACHABLE);
-      socketClosed(id, ws, e, opened);
+      noteClosedSocket(id, ws, e, opened);
     };
   });
 }
-function socketClosed(id: string, ws: WebSocket, e: CloseEvent, opened: number) {
+function noteClosedSocket(id: string, ws: WebSocket, e: CloseEvent, opened: number) {
   if (terms.get(id)?.ws !== ws) return; // closed by close_terminal
   const open = opened ? `open for ${secs(Date.now() - opened)}` : "before it opened";
   record("terminal socket closed", `code ${e.code}, ${e.wasClean ? "clean" : "not clean"}, ${open}`);
