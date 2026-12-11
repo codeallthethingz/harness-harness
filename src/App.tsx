@@ -770,6 +770,28 @@ function CopyButton({ text, pos }: { text: string; pos: "top" | "bottom" }) {
   );
 }
 
+// Copies a repository's origin URL, or its folder path when it has no origin; the icon turns to a tick for a second.
+function CopyAddressButton({ path }: { path: string }) {
+  const [done, setDone] = useState(false);
+  const label = done ? "Copied" : "Copy repo address";
+  return (
+    <button
+      className="copy-address"
+      aria-label={label}
+      title={label}
+      onClick={async (ev) => {
+        const inside = ev.currentTarget.parentElement!;
+        const url = await invoke<string | null>("origin_url", { cwd: path }).catch(() => null);
+        if (!(await copyText(url || path, inside))) return;
+        setDone(true);
+        setTimeout(() => setDone(false), 1000);
+      }}
+    >
+      <CopyIcon done={done} />
+    </button>
+  );
+}
+
 // A box at least this tall (px) gets a second copy button at its bottom; a shorter one has them too close together.
 const TALL_BOX_PX = 120;
 
@@ -7535,6 +7557,7 @@ function ProjectRow({
                       focusMessageBox();
                     }}
                   />
+                  {r.old && <CopyAddressButton path={r.old.path} />}
                 </div>
                 {s && (
                   <SessionPanel
