@@ -1997,7 +1997,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
                 </span>
               ))}
               <span>
-                <span className="muted">Branch</span> <code className="pr-branch">{pr.headRefName}</code>
+                <span className="muted">Branch</span> <code className="pr-branch">{pr.baseRefName}</code> <span aria-label="from">←</span> <code className="pr-branch">{pr.headRefName}</code>
               </span>
               <span>
                 {files.length} {files.length === 1 ? "file" : "files"} changed{" "}
