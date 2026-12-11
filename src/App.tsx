@@ -6246,6 +6246,33 @@ function ArtifactView({ url }: { url: string }) {
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
 // `tree`: the file came from a file tree in the session panel; it may be any file in the project's folders or their
 // working trees. Only Markdown is rendered; any other file shows as plain text.
+// Whole-file syntax colouring; memo on text and path so the 2-second poll does not highlight a 256 KB file again.
+function FileText({ text, path }: { text: string; path: string }) {
+  const ext = /\.([^./]+)$/.exec(path)?.[1]?.toLowerCase();
+  const lang = ext && lowlight.registered(ext) ? ext : null;
+  const body = useMemo(() => (lang ? highlight(lang, text) : text), [lang, text]);
+  return <pre className="file-text">{body}</pre>;
+}
+
+// Copies the file's text; the icon turns to a tick for a second.
+function CopyFileButton({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      className="copy-file"
+      aria-label={done ? "Copied" : "Copy"}
+      title={done ? "Copied" : "Copy"}
+      onClick={async (ev) => {
+        if (!(await copyText(text, ev.currentTarget.parentElement!))) return;
+        setDone(true);
+        setTimeout(() => setDone(false), 1000);
+      }}
+    >
+      <CopyIcon done={done} />
+    </button>
+  );
+}
+
 function FileView({ cwd, path, name, project, tree, onSent }: { cwd: string; path: string; name: string; project: string; tree?: boolean; onSent: () => void }) {
   const [file] = usePoll<{ text: string; truncated: boolean }>(tree ? "read_file" : "read_markdown", cwd, true, 2000, undefined, path, 0, project);
   const [asking, setAsking] = useState(false);
@@ -6260,13 +6287,14 @@ function FileView({ cwd, path, name, project, tree, onSent }: { cwd: string; pat
       <header className="diff-head">
         <h2>{name}</h2>
         <div className="actions">
+          <CopyFileButton text={file.text} />
           <button ref={button} className="primary" onClick={() => setAsking(true)}>
             Request changes
           </button>
         </div>
       </header>
       <div className="log" tabIndex={0} aria-label={`Contents of ${name}`}>
-        {/\.(md|markdown)$/i.test(path) ? <Markdown text={file.text} /> : <pre className="file-text">{file.text}</pre>}
+        {/\.(md|markdown)$/i.test(path) ? <Markdown text={file.text} /> : <FileText text={file.text} path={path} />}
         {file.truncated && <p className="muted">This file is longer than 256 KB; the rest is not shown.</p>}
       </div>
       {asking && (
