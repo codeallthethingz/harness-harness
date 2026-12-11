@@ -7642,6 +7642,15 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(saved.project);
   const [creating, setCreating] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  // Close the Archived list on a press anywhere but the list and its toggle. Capture phase: a terminal stops its own events.
+  useEffect(() => {
+    if (!archivedOpen) return;
+    const away = (e: PointerEvent) => {
+      if (!(e.target as Element).closest?.("#archived-list, .archived .disclosure")) setArchivedOpen(false);
+    };
+    document.addEventListener("pointerdown", away, true);
+    return () => document.removeEventListener("pointerdown", away, true);
+  }, [archivedOpen]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const collapsedFailed = useSyncExternalStore(subscribeCollapsed, () => collapsedError);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
