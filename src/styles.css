@@ -2626,6 +2626,18 @@ li.muted,
   font-size: 10px;
 }
 
+/* A group's sums under its first item, and the items it spawned indented below. */
+.queue-archive-group {
+  margin: 0;
+  padding: 0 12px 2px;
+  font-size: 10px;
+}
+
+.queue-archive-spawned {
+  margin-left: 12px;
+  border-left: 1px solid var(--border);
+}
+
 /* Grid: tiles of 88 px in rows of two, read left to right; a row is as tall as its longer title.
    8 + 88 + 4 + 88 + 8 = 196 px inside the 197 px pane, whose 1 px left border takes the rest. */
 .queue.grid {

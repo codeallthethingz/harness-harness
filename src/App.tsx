@@ -6350,6 +6350,12 @@ type QueueItem = {
   deleted: boolean;
   // The project's quality mode when it was archived.
   mode: "production" | "prototype" | null;
+  // The first item of the chain that spawned it (its own id if nothing did), the item that spawned it, whether
+  // that item had opened its pull request then, and how it was spawned (db.rs `set_spawn`).
+  group_id: number | null;
+  parent_id: number | null;
+  spawn_type: "before_pr" | "follow_up" | null;
+  spawn_kind: string | null;
 };
 
 // How far a queue item has come, for its blue dot: 1 once it is briefed, 2 once its pull request is open.
@@ -6970,7 +6976,74 @@ type Times = {
   fixing: number;
   touches: Record<string, number>;
 };
-type ArchivedItem = QueueItem & { times: Times };
+// `spawned`: on a group's first item, how many items the group spawned before its pull request and after it.
+type ArchivedItem = QueueItem & { times: Times; spawned: { before_pr?: number; follow_up?: number } };
+
+// The times of a group's items added together.
+function sumTimes(ts: Times[]): Times {
+  const sum = (k: "total" | "queued" | "working" | "waiting" | "conflict" | "checks" | "checks_runs" | "checks_failed" | "fixing") =>
+    ts.reduce((n, t) => n + t[k], 0);
+  const touches: Record<string, number> = {};
+  for (const t of ts) for (const [k, n] of Object.entries(t.touches)) touches[k] = (touches[k] ?? 0) + n;
+  return {
+    total: sum("total"),
+    queued: sum("queued"),
+    working: sum("working"),
+    waiting: sum("waiting"),
+    conflict: sum("conflict"),
+    questions: ts.flatMap((t) => t.questions),
+    checks: sum("checks"),
+    checks_runs: sum("checks_runs"),
+    checks_failed: sum("checks_failed"),
+    fixing: sum("fixing"),
+    touches,
+  };
+}
+
+// Archived items by group, in the order of each group's newest item; the group's first item leads it.
+function archiveGroups(items: ArchivedItem[]) {
+  const groups = new Map<number, ArchivedItem[]>();
+  for (const i of items) {
+    const g = i.group_id ?? i.id;
+    groups.set(g, [...(groups.get(g) ?? []), i]);
+  }
+  return [...groups.values()].map((g) => g.sort((a, b) => a.id - b.id));
+}
+
+const spawnLabel: Record<string, string> = {
+  proposed: "Proposed",
+  cleanup: "Clean-up",
+  checks: "Failed checks",
+  conflict: "Conflict",
+  change: "Requested change",
+  merged: "After merge",
+};
+
+// One archived item: what it was, how and when it ended, its times, and its report when opened.
+function ArchiveRow({ i }: { i: ArchivedItem }) {
+  return (
+    <details>
+      <summary>
+        <span className="queue-archive-title">
+          #{i.id} {i.kind === "conversation" && <span className="queue-archive-tag">Conversation</span>}
+          {i.deleted && <span className="queue-archive-tag">Discarded</span>}
+          {i.spawn_kind && (
+            <span className="queue-archive-tag">
+              {spawnLabel[i.spawn_kind] ?? i.spawn_kind}, {i.spawn_type === "follow_up" ? "after the pull request" : "before the pull request"}
+            </span>
+          )}{" "}
+          {i.description?.split("\n")[0] || i.text.split("\n")[0]}
+        </span>
+        <span className="muted">
+          Added {at(i.created_at)} · archived {at(i.archived_at)}
+          {i.mode && <> · {i.mode}</>}
+        </span>
+        <span className="muted">{timesLine(i.times)}</span>
+      </summary>
+      {i.worker_report ? <Markdown text={i.worker_report} /> : <p className="muted">No report.</p>}
+    </details>
+  );
+}
 
 // A number of seconds as a short span: 40 s, 12 min, 3 h 5 min, 2 d 3 h.
 function span(s: number) {
@@ -7023,24 +7096,30 @@ function QueueArchive({ project }: { project: string }) {
       )}
       {items?.length === 0 && <p className="muted queue-empty">Nothing archived yet.</p>}
       <ol className="list">
-        {items?.map((i) => (
-          <li key={i.id} className="queue-archive-item">
-            <details>
-              <summary>
-                <span className="queue-archive-title">
-                  #{i.id} {i.kind === "conversation" && <span className="queue-archive-tag">Conversation</span>}
-                  {i.deleted && <span className="queue-archive-tag">Discarded</span>} {i.description?.split("\n")[0] || i.text.split("\n")[0]}
-                </span>
-                <span className="muted">
-                  Added {at(i.created_at)} · archived {at(i.archived_at)}
-                  {i.mode && <> · {i.mode}</>}
-                </span>
-                <span className="muted">{timesLine(i.times)}</span>
-              </summary>
-              {i.worker_report ? <Markdown text={i.worker_report} /> : <p className="muted">No report.</p>}
-            </details>
-          </li>
-        ))}
+        {items &&
+          archiveGroups(items).map(([head, ...rest]) => {
+            const spawned = head.spawned ?? {};
+            return (
+              <li key={head.id} className="queue-archive-item">
+                <ArchiveRow i={head} />
+                {rest.length > 0 && (
+                  <>
+                    <p className="muted queue-archive-group">
+                      Group of {rest.length + 1}: spawned {spawned.before_pr ?? 0} before the pull request and {spawned.follow_up ?? 0} after it ·{" "}
+                      {timesLine(sumTimes([head, ...rest].map((i) => i.times)))}
+                    </p>
+                    <ol className="list queue-archive-spawned">
+                      {rest.map((i) => (
+                        <li key={i.id} className="queue-archive-item">
+                          <ArchiveRow i={i} />
+                        </li>
+                      ))}
+                    </ol>
+                  </>
+                )}
+              </li>
+            );
+          })}
       </ol>
     </section>
   );

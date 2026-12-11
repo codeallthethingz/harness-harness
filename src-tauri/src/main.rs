@@ -1541,7 +1541,15 @@ async fn confirm_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
 fn queue_add(args: &[String]) -> Result<i64, String> {
     let (conn, text) = queue_cli(args, "add")?;
     let (project, ..) = conversation(&conn)?;
-    db::add_proposed_queue_item(&conn, &project, &text)
+    let id = db::add_proposed_queue_item(&conn, &project, &text)?;
+    spawned_by_pane(&conn, id, "proposed")?;
+    Ok(id)
+}
+
+/// Marks item `id` as spawned by the conversation or worker in this tmux pane (`$TMUX_PANE`), as `kind`.
+fn spawned_by_pane(conn: &Connection, id: i64, kind: &str) -> Result<(), String> {
+    let pane = std::env::var("TMUX_PANE").unwrap_or_default();
+    db::pane_item(conn, &pane)?.map_or(Ok(()), |parent| db::set_spawn(conn, id, parent, kind))
 }
 
 /// `harness queue cleanup <file>`, run by a conversation or a queue worker on Fable: adds the file's text to the
@@ -1553,7 +1561,9 @@ fn queue_cleanup(args: &[String]) -> Result<i64, String> {
     let (project, model, first_line) = db::cleanup_caller(&conn, &pane)?
         .ok_or("This pane is not a Harness conversation or a queue worker at work: only those can add a cleanup item.")?;
     cleanup_allowed(model.as_deref())?;
-    db::add_cleanup_item(&conn, &project, &text, &first_line)
+    let id = db::add_cleanup_item(&conn, &project, &text, &first_line)?;
+    spawned_by_pane(&conn, id, "cleanup")?;
+    Ok(id)
 }
 
 /// Only a conversation or a queue worker Harness started on Fable may queue without the user; the model is the one Harness recorded at

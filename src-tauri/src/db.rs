@@ -200,6 +200,17 @@ const MIGRATIONS: &[&str] = &[
         WHEN OLD.archived_at IS NULL AND NEW.archived_at IS NOT NULL BEGIN
         INSERT INTO queue_events VALUES (NEW.id, NEW.archived_at, 'archived', NULL);
     END;",
+    // Items spawned by others (`set_spawn`): `parent_id` is the item that led to it, `group_id` the first item of the
+    // chain (its own id for an item nothing spawned), `spawn_type` `before_pr` or `follow_up` (whether the parent had
+    // opened its pull request yet), and `spawn_kind` proposed, cleanup, checks, conflict, change or merged.
+    "ALTER TABLE queue_items ADD COLUMN group_id INTEGER;
+    ALTER TABLE queue_items ADD COLUMN parent_id INTEGER;
+    ALTER TABLE queue_items ADD COLUMN spawn_type TEXT;
+    ALTER TABLE queue_items ADD COLUMN spawn_kind TEXT;
+    UPDATE queue_items SET group_id = id;
+    CREATE TRIGGER queue_items_group AFTER INSERT ON queue_items WHEN NEW.group_id IS NULL BEGIN
+        UPDATE queue_items SET group_id = NEW.id WHERE id = NEW.id;
+    END;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -612,6 +623,12 @@ pub struct QueueItem {
     pub deleted: bool,
     /// The project's quality mode when it was archived: production or prototype.
     pub mode: Option<String>,
+    /// The first item of the chain that spawned this one (its own id if nothing did), the item that spawned it,
+    /// whether before or after that item's pull request (`before_pr`, `follow_up`), and how (see `set_spawn`).
+    pub group_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub spawn_type: Option<String>,
+    pub spawn_kind: Option<String>,
     /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call's description (`list_all_queue`).
     pub step: Option<String>,
     /// While a worker or conversation runs, whether its agent is mid-turn, and whether its last turn asks the user
@@ -624,7 +641,7 @@ pub struct QueueItem {
     pub wait: Option<u64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -665,6 +682,10 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         archived_at: r.get(33)?,
         deleted: r.get(34)?,
         mode: r.get(35)?,
+        group_id: r.get(36)?,
+        parent_id: r.get(37)?,
+        spawn_type: r.get(38)?,
+        spawn_kind: r.get(39)?,
         step: None,
         agent_working: false,
         agent_asking: false,
@@ -814,6 +835,8 @@ pub struct Archived {
     #[serde(flatten)]
     pub item: QueueItem,
     pub times: Times,
+    /// On a group's first item: how many items the group spawned, by spawn type (`before_pr`, `follow_up`).
+    pub spawned: std::collections::BTreeMap<String, i64>,
 }
 
 /// A project's archived items and conversations, newest first; discarded ones only with `deleted`.
@@ -833,11 +856,13 @@ pub fn archived_queue_items(conn: &Connection, project: &str, deleted: bool) -> 
         )
         .map_err(err)?;
     let now: f64 = conn.query_row("SELECT unixepoch('now', 'subsec')", [], |r| r.get(0)).map_err(err)?;
+    let counts = spawn_counts(conn, project)?;
     items
         .into_iter()
         .map(|item| {
             let list: Vec<Event> = events.query_map([item.id], |r| Ok(Event { kind: r.get(0)?, detail: r.get(1)?, at: r.get(2)?, started: r.get(3)?, finished: r.get(4)? })).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
-            Ok(Archived { times: times(&list, now), item })
+            let spawned = counts.iter().filter(|(g, ..)| Some(*g) == item.group_id && *g == item.id).map(|(_, t, n)| (t.clone(), *n)).collect();
+            Ok(Archived { times: times(&list, now), spawned, item })
         })
         .collect()
 }
@@ -859,10 +884,36 @@ pub fn last_event(conn: &Connection, id: i64, kinds: &[&str]) -> Result<Option<S
     .map_err(err)
 }
 
+/// The live item or conversation running in tmux pane `pane`, if one does.
+pub fn pane_item(conn: &Connection, pane: &str) -> Result<Option<i64>, String> {
+    conn.query_row("SELECT id FROM queue_items WHERE worker_pane = ?1 AND archived_at IS NULL", [pane], |r| r.get(0)).optional().map_err(err)
+}
+
 /// Records what the user did to the live item in tmux pane `pane`, if one runs there.
 pub fn pane_action(conn: &Connection, pane: &str, action: &str) -> Result<(), String> {
-    let id: Option<i64> = conn.query_row("SELECT id FROM queue_items WHERE worker_pane = ?1 AND archived_at IS NULL", [pane], |r| r.get(0)).optional().map_err(err)?;
-    id.map_or(Ok(()), |id| add_event(conn, id, "action", Some(action)))
+    pane_item(conn, pane)?.map_or(Ok(()), |id| add_event(conn, id, "action", Some(action)))
+}
+
+/// Marks item `id` as spawned by item `parent` (`kind`: proposed, cleanup, checks, conflict, change or merged): it
+/// joins the parent's group, as a follow-up if the parent had opened its pull request, else as before it.
+pub fn set_spawn(conn: &Connection, id: i64, parent: i64, kind: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE queue_items SET parent_id = p.id, group_id = p.group_id, spawn_kind = ?3,
+            spawn_type = CASE WHEN p.pr_number IS NULL THEN 'before_pr' ELSE 'follow_up' END
+         FROM (SELECT id, group_id, pr_number FROM queue_items WHERE id = ?2) AS p WHERE queue_items.id = ?1 AND ?1 <> ?2",
+        params![id, parent, kind],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// How many items each of the project's groups spawned, by spawn type: `(group_id, spawn_type, count)`.
+pub fn spawn_counts(conn: &Connection, project: &str) -> Result<Vec<(i64, String, i64)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT group_id, spawn_type, COUNT(*) FROM queue_items WHERE project_id = ?1 AND parent_id IS NOT NULL GROUP BY group_id, spawn_type")
+        .map_err(err)?;
+    let rows = stmt.query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    rows
 }
 
 /// The first item that opened pull request `number` in `folder`, archived or not.
@@ -1199,6 +1250,8 @@ pub struct NewFinishing<'a> {
 /// Inserts the item at `position`, moving the items there and below down one; returns its id.
 pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, String> {
     let tx = conn.unchecked_transaction().map_err(err)?;
+    // Found before the insert, which would match itself; a pull request no item opened starts its own group.
+    let parent = item_for_pr(&tx, n.folder, n.number)?;
     tx.execute("UPDATE queue_items SET position = position + 1 WHERE project_id = ?1 AND position >= ?2", params![n.project, n.position]).map_err(err)?;
     let id = tx
         .query_row(
@@ -1224,6 +1277,9 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
             |r| r.get(0),
         )
         .map_err(err)?;
+    if let Some(parent) = parent {
+        set_spawn(&tx, id, parent, n.kind)?;
+    }
     tx.commit().map_err(err)?;
     Ok(id)
 }
@@ -1541,6 +1597,25 @@ mod tests {
         let kinds: Vec<String> = conn.prepare("SELECT kind FROM queue_events WHERE item_id = ?1 ORDER BY rowid").unwrap().query_map([id], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(kinds, ["created", "triaging", "failed", "archived"]);
         assert_eq!(archived_queue_items(&conn, &p.id, true).unwrap()[0].times.touches.len(), 0);
+    }
+
+    #[test]
+    fn spawned_items_join_their_parents_group() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let root = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        let early = add_queue_item(&conn, &p.id, "b", &[], "s").unwrap().id;
+        set_spawn(&conn, early, root, "proposed").unwrap();
+        conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [root]).unwrap();
+        let n = |number| NewFinishing { project: &p.id, position: 0, kind: "checks", text: "t", model: "m", branch: None, worktree: None, number, folder: "/f", triager: None, merged: None };
+        let late = add_finishing_item(&conn, &n(7)).unwrap();
+        let orphan = add_finishing_item(&conn, &n(8)).unwrap();
+        let get = |id| conn.query_row("SELECT group_id, parent_id, spawn_type, spawn_kind FROM queue_items WHERE id = ?1", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))).unwrap();
+        assert_eq!(get(root), (root, None, None, None));
+        assert_eq!(get(early), (root, Some(root), Some("before_pr".into()), Some("proposed".into())));
+        assert_eq!(get(late), (root, Some(root), Some("follow_up".into()), Some("checks".into())));
+        assert_eq!(get(orphan), (orphan, None, None, None));
+        assert_eq!(spawn_counts(&conn, &p.id).unwrap(), [(root, "before_pr".into(), 1), (root, "follow_up".into(), 1)]);
     }
 
 }
