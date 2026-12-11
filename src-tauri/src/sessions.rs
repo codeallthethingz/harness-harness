@@ -301,7 +301,7 @@ pub struct Usage {
     pub tokens: [u64; 4],
     /// Seconds mid-turn: from each prompt to the last answer before the next.
     pub agent_secs: f64,
-    /// Calls by tool and, for Bash, by program (the command's first word; empty for other tools).
+    /// Calls by tool and, for Bash, by program (the command's first word after any `NAME=value`; empty for other tools).
     pub tools: BTreeMap<(String, String), i64>,
 }
 
@@ -339,7 +339,7 @@ fn add_usage(u: &mut Usage, lines: impl Iterator<Item = Value>, main: bool, seen
                 if !seen.insert(b["id"].as_str().unwrap_or_default().to_string()) {
                     continue;
                 }
-                let program = if b["name"] == "Bash" { b["input"]["command"].as_str().and_then(|c| c.split_whitespace().next()).unwrap_or_default() } else { "" };
+                let program = if b["name"] == "Bash" { b["input"]["command"].as_str().and_then(|c| c.split_whitespace().find(|w| !w.contains('='))).unwrap_or_default() } else { "" };
                 *u.tools.entry((b["name"].as_str().unwrap_or_default().to_string(), program.to_string())).or_default() += 1;
             }
         }
@@ -1844,7 +1844,7 @@ mod tests {
     fn usage_counts_tokens_once_tools_by_program_and_time_mid_turn() {
         let lines = [
             serde_json::json!({"type": "user", "timestamp": "2026-12-06T10:00:00.000Z", "message": {"content": "go"}}),
-            serde_json::json!({"type": "assistant", "timestamp": "2026-12-06T10:00:10.000Z", "requestId": "r", "message": {"id": "a", "model": "m1", "usage": {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 11}, "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo  test"}}]}}),
+            serde_json::json!({"type": "assistant", "timestamp": "2026-12-06T10:00:10.000Z", "requestId": "r", "message": {"id": "a", "model": "m1", "usage": {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 11}, "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "A=1 cargo  test"}}]}}),
             serde_json::json!({"type": "assistant", "timestamp": "2026-12-06T10:00:20.000Z", "requestId": "r", "message": {"id": "a", "model": "m1", "usage": {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 11}, "content": [{"type": "tool_use", "id": "t2", "name": "Read", "input": {}}]}}),
             serde_json::json!({"type": "user", "timestamp": "2026-12-06T10:00:21.000Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2"}]}}),
             serde_json::json!({"type": "assistant", "timestamp": "2026-12-06T10:00:30.000Z", "requestId": "s", "message": {"id": "b", "model": "m2", "usage": {"output_tokens": 1}, "content": [{"type": "text", "text": "ok"}]}}),
