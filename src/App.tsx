@@ -2182,6 +2182,7 @@ function AgentLine({
   expanded,
   onSelect,
   icon,
+  kind,
   mark,
   dot,
 }: Pick<Agent, "name" | "working" | "closed" | "intent"> & {
@@ -2194,6 +2195,8 @@ function AgentLine({
   expanded?: boolean;
   onSelect: () => void;
   icon?: ReactNode;
+  // Before the state mark: what kind of agent the row is.
+  kind?: ReactNode;
   // Replaces the state mark, for a folder with no Claude session.
   mark?: ReactNode;
   dot?: ReactNode;
@@ -2205,6 +2208,7 @@ function AgentLine({
       aria-expanded={expanded}
       onClick={onSelect}
     >
+      {kind}
       {mark ?? (closed ? (
         <span className="ring" role="img" aria-label="Closed" />
       ) : working ? (
@@ -2287,12 +2291,18 @@ const CommentIcon = () => (
   </Icon>
 );
 
-const AgentIcon = () => (
-  <Icon>
+const AgentIcon = ({ label }: { label?: string }) => (
+  <Icon label={label}>
     <rect x="2" y="4" width="8" height="6" rx="1.5" />
     <path d="M6 4V2" />
     <circle cx="4.5" cy="7" r="0.5" />
     <circle cx="7.5" cy="7" r="0.5" />
+  </Icon>
+);
+
+const ConversationIcon = () => (
+  <Icon label="Conversation">
+    <path d="M1.5 2.5h9v5.5H6l-2.5 2v-2h-2z" />
   </Icon>
 );
 
@@ -3399,6 +3409,7 @@ function SessionPanel({
                   name={w.label}
                   intent={w.step ?? undefined}
                   working={w.agent_working}
+                  kind={w.state === "talking" ? <ConversationIcon /> : <AgentIcon label="Worker" />}
                   waiting={!w.agent_working}
                   waitingLabel={
                     w.state === "talking" || w.agent_asking
@@ -3427,6 +3438,7 @@ function SessionPanel({
               <li key={i} className="agent-row">
                 <AgentLine
                   {...a}
+                  kind={a.name.startsWith("research-") ? <ConversationIcon /> : <AgentIcon label="Worker" />}
                   dot={<>{a.asking && !a.closed && <Dot kind="asking" />}{unread.has(unreadKey.agent(rowKey, a.name)) && <Dot kind="unread" />}</>}
                   selected={view?.session === rowKey && view.agent === a.name}
                   onSelect={() => {
