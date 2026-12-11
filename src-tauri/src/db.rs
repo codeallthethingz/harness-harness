@@ -232,6 +232,8 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE queue_items ADD COLUMN agent_folder TEXT;",
     // The triager's short name for the item, which its branch is made from (queue.rs `free_branch`).
     "ALTER TABLE queue_items ADD COLUMN name TEXT;",
+    // An agent, not the user, wrote the item's text: triage keeps its first line as the description (`finish_triage`).
+    "ALTER TABLE queue_items ADD COLUMN agent_written INTEGER NOT NULL DEFAULT 0;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -699,6 +701,9 @@ pub struct QueueItem {
     pub agent_folder: Option<String>,
     /// A name of three or four words from the triager, like "add per-day charts"; its branch is made from it.
     pub name: Option<String>,
+    /// An agent wrote the item's text (a conversation, a worker, the orchestrator, or Harness for a pull request), so
+    /// triage keeps it as the description.
+    pub agent_written: bool,
     /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call's description (`list_all_queue`).
     pub step: Option<String>,
     /// While a worker or conversation runs, whether its agent is mid-turn, and whether its last turn asks the user
@@ -715,7 +720,7 @@ pub struct QueueItem {
     pub deklonk: Option<i64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind, agent_kind, agent_folder, name";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind, agent_kind, agent_folder, name, agent_written";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -763,6 +768,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         agent_kind: r.get(40)?,
         agent_folder: r.get(41)?,
         name: r.get(42)?,
+        agent_written: r.get(43)?,
         step: None,
         agent_working: false,
         agent_asking: false,
@@ -789,14 +795,14 @@ pub fn queue_item(conn: &Connection, id: i64) -> Result<QueueItem, String> {
 }
 
 /// Adds an item at the bottom of the project's queue, triaging under `triager_session_id`.
-pub fn add_queue_item(conn: &Connection, project: &str, text: &str, images: &[String], triager_session_id: &str) -> Result<QueueItem, String> {
+pub fn add_queue_item(conn: &Connection, project: &str, text: &str, images: &[String], triager_session_id: &str, agent_written: bool) -> Result<QueueItem, String> {
     let images = serde_json::to_string(images).map_err(|e| e.to_string())?;
     let sql = format!(
-        "INSERT INTO queue_items (project_id, position, state, text, images, triager_session_id, created_at, updated_at)
-         VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'triaging', ?2, ?3, ?4, {NOW}, {NOW})
+        "INSERT INTO queue_items (project_id, position, state, text, images, triager_session_id, agent_written, created_at, updated_at)
+         VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'triaging', ?2, ?3, ?4, ?5, {NOW}, {NOW})
          RETURNING {QUEUE_COLUMNS}"
     );
-    conn.query_row(&sql, params![project, text, images, triager_session_id], to_queue_item).map_err(err)
+    conn.query_row(&sql, params![project, text, images, triager_session_id, agent_written], to_queue_item).map_err(err)
 }
 
 /// Adds an item a conversation proposed, at the bottom of the project's queue: state `proposed`, which nothing starts
@@ -804,8 +810,8 @@ pub fn add_queue_item(conn: &Connection, project: &str, text: &str, images: &[St
 pub fn add_proposed_queue_item(conn: &Connection, project: &str, text: &str) -> Result<i64, String> {
     conn.query_row(
         &format!(
-            "INSERT INTO queue_items (project_id, position, state, text, images, created_at, updated_at)
-             VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'proposed', ?2, '[]', {NOW}, {NOW})
+            "INSERT INTO queue_items (project_id, position, state, text, images, agent_written, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'proposed', ?2, '[]', 1, {NOW}, {NOW})
              RETURNING id"
         ),
         params![project, text],
@@ -839,8 +845,8 @@ pub fn cleanup_caller(conn: &Connection, pane: &str) -> Result<Option<(String, O
 pub fn add_cleanup_item(conn: &Connection, project: &str, text: &str, added_by: &str) -> Result<i64, String> {
     conn.query_row(
         &format!(
-            "INSERT INTO queue_items (project_id, position, state, text, images, category, added_by, created_at, updated_at)
-             VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'triaging', ?2, '[]', 'chore', ?3, {NOW}, {NOW})
+            "INSERT INTO queue_items (project_id, position, state, text, images, category, added_by, agent_written, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items WHERE project_id = ?1), 'triaging', ?2, '[]', 'chore', ?3, 1, {NOW}, {NOW})
              RETURNING id"
         ),
         params![project, text, added_by],
@@ -1489,7 +1495,8 @@ pub struct Brief<'a> {
 
 pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &Brief) -> Result<bool, String> {
     let sql = format!(
-        "UPDATE queue_items SET state = 'queued', name = NULLIF(?9, ''), description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
+        "UPDATE queue_items SET state = 'queued', name = NULLIF(?9, ''),
+            description = CASE WHEN agent_written THEN trim(substr(text, 1, instr(text || char(10), char(10)) - 1), char(32, 9, 13)) ELSE ?3 END, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
             category = CASE WHEN added_by IS NULL THEN NULLIF(?8, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
@@ -1731,9 +1738,9 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
         .query_row(
             &format!(
                 "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, overlaps,
-                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, merged_prs, created_at, updated_at)
+                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, merged_prs, agent_written, created_at, updated_at)
                  VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, 'coder', ?4, 'small', '[]',
-                    ?5, ?6, ?7, ?8, ?9, ?10, ?11, {NOW}, {NOW}) RETURNING id"
+                    ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, {NOW}, {NOW}) RETURNING id"
             ),
             params![
                 n.project,
@@ -2043,6 +2050,18 @@ mod tests {
         assert!(finish_triage(&conn, mine, "s0", &brief).unwrap());
         assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));
         assert_eq!(queue_item(&conn, mine).unwrap().category.as_deref(), Some("feature"));
+        // An agent wrote both; each keeps its text's first line as the description, not the triager's.
+        assert_eq!(queue_item(&conn, id).unwrap().description.as_deref(), Some("Remove dead code"));
+        assert_eq!(queue_item(&conn, mine).unwrap().description.as_deref(), Some("Mine"));
+        let two = add_cleanup_item(&conn, &p.id, "Survey the code \r\nin depth", "t").unwrap();
+        start_triage(&conn, two, "s2", None).unwrap();
+        assert!(finish_triage(&conn, two, "s2", &brief).unwrap());
+        assert_eq!(queue_item(&conn, two).unwrap().description.as_deref(), Some("Survey the code"));
+        // The user's item takes the triager's description.
+        let user = add_queue_item(&conn, &p.id, "Users wording", &[], "s3", false).unwrap();
+        assert!(!user.agent_written);
+        assert!(finish_triage(&conn, user.id, "s3", &brief).unwrap());
+        assert_eq!(queue_item(&conn, user.id).unwrap().description.as_deref(), Some("d"));
     }
 
     #[test]
@@ -2050,8 +2069,8 @@ mod tests {
         let conn = open(":memory:").unwrap();
         let p = create_project(&conn, "p").unwrap();
         set_setting(&conn, &production_key(&p.id), "1").unwrap();
-        let a = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
-        let b = add_queue_item(&conn, &p.id, "b", &[], "s").unwrap().id;
+        let a = add_queue_item(&conn, &p.id, "a", &[], "s", false).unwrap().id;
+        let b = add_queue_item(&conn, &p.id, "b", &[], "s", false).unwrap().id;
         archive_queue_item(&conn, a, false).unwrap();
         archive_queue_item(&conn, b, true).unwrap();
         assert!(queue_items(&conn, &p.id).unwrap().is_empty() && all_queue_items(&conn).unwrap().is_empty());
@@ -2063,7 +2082,7 @@ mod tests {
         fail_all_triage(&conn).unwrap();
         conn.execute("UPDATE queue_items SET state = 'queued' WHERE id = ?1", [a]).unwrap();
         assert_eq!(conn.query_row("SELECT state FROM queue_items WHERE id = ?1", [a], |r| r.get::<_, String>(0)).unwrap(), "triaging");
-        assert!(add_queue_item(&conn, &p.id, "c", &[], "s").unwrap().id > b);
+        assert!(add_queue_item(&conn, &p.id, "c", &[], "s", false).unwrap().id > b);
     }
 
 
@@ -2109,7 +2128,7 @@ mod tests {
     fn state_changes_and_archiving_are_recorded_as_events() {
         let conn = open(":memory:").unwrap();
         let p = create_project(&conn, "p").unwrap();
-        let id = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        let id = add_queue_item(&conn, &p.id, "a", &[], "s", false).unwrap().id;
         fail_all_triage(&conn).unwrap();
         archive_queue_item(&conn, id, true).unwrap();
         let kinds: Vec<String> = conn.prepare("SELECT kind FROM queue_events WHERE item_id = ?1 ORDER BY rowid").unwrap().query_map([id], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
@@ -2121,7 +2140,7 @@ mod tests {
     fn usage_saved_twice_for_a_session_keeps_one_row_and_counts_tools_by_filter() {
         let conn = open(":memory:").unwrap();
         let p = create_project(&conn, "p").unwrap();
-        let id = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        let id = add_queue_item(&conn, &p.id, "a", &[], "s", false).unwrap().id;
         let mut u = crate::sessions::Usage { model: Some("m".into()), tokens: [1, 2, 3, 4], agent_secs: 5.0, tools: [(("Bash".into(), "git".into()), 2)].into() };
         save_usage(&conn, id, "worker", "s1", &u).unwrap();
         u.tools.insert(("Read".into(), String::new()), 1);
@@ -2140,9 +2159,9 @@ mod tests {
     fn metrics_add_up_two_archived_items_and_narrow_by_filter() {
         let conn = open(":memory:").unwrap();
         let p = create_project(&conn, "p").unwrap();
-        let a = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
-        let b = add_queue_item(&conn, &p.id, "b", &[], "s").unwrap().id;
-        let gone = add_queue_item(&conn, &p.id, "c", &[], "s").unwrap().id;
+        let a = add_queue_item(&conn, &p.id, "a", &[], "s", false).unwrap().id;
+        let b = add_queue_item(&conn, &p.id, "b", &[], "s", false).unwrap().id;
+        let gone = add_queue_item(&conn, &p.id, "c", &[], "s", false).unwrap().id;
         set_spawn(&conn, b, a, "proposed").unwrap();
         let usage = |model: &str, agent_secs: f64| crate::sessions::Usage {
             model: Some(model.into()),
@@ -2175,7 +2194,7 @@ mod tests {
     fn daily_figures_count_finished_items_by_archive_day_with_gaps_as_zeros() {
         let conn = open(":memory:").unwrap();
         let p = create_project(&conn, "p").unwrap();
-        let ids: Vec<i64> = (0..3).map(|i| add_queue_item(&conn, &p.id, &i.to_string(), &[], "s").unwrap().id).collect();
+        let ids: Vec<i64> = (0..3).map(|i| add_queue_item(&conn, &p.id, &i.to_string(), &[], "s", false).unwrap().id).collect();
         for &id in &ids {
             archive_queue_item(&conn, id, false).unwrap();
         }
@@ -2201,8 +2220,8 @@ mod tests {
     fn spawned_items_join_their_parents_group() {
         let conn = open(":memory:").unwrap();
         let p = create_project(&conn, "p").unwrap();
-        let root = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
-        let early = add_queue_item(&conn, &p.id, "b", &[], "s").unwrap().id;
+        let root = add_queue_item(&conn, &p.id, "a", &[], "s", false).unwrap().id;
+        let early = add_queue_item(&conn, &p.id, "b", &[], "s", false).unwrap().id;
         set_spawn(&conn, early, root, "proposed").unwrap();
         conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [root]).unwrap();
         let n = |number| NewFinishing { project: &p.id, position: 0, kind: "checks", text: "t", model: "m", branch: None, worktree: None, number, folder: "/f", triager: None, merged: None };
@@ -2220,7 +2239,7 @@ mod tests {
     fn deklonk_of_finds_the_tickets_deklonk_item_even_after_it_has_its_own_pull_request() {
         let conn = open(":memory:").unwrap();
         let p = create_project(&conn, "p").unwrap();
-        let ticket = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        let ticket = add_queue_item(&conn, &p.id, "a", &[], "s", false).unwrap().id;
         conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [ticket]).unwrap();
         assert_eq!(deklonk_of(&conn, ticket, false).unwrap(), None);
         let n = NewFinishing { project: &p.id, position: 0, kind: "deklonk", text: "t", model: "m", branch: Some("b"), worktree: None, number: 7, folder: "/f", triager: None, merged: None };
