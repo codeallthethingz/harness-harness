@@ -8145,6 +8145,8 @@ function readSelection(): { project: string | null; view: View | null } {
 
 // The phone layout (see styles.css) shows the main area full-screen, with the sidebar as a drawer over it.
 const phoneLayout = matchMedia("(max-width: 700px)");
+// Up to this width (see styles.css) the queue is a drawer from the right, opened from the main area's top bar.
+const queueLayout = matchMedia("(max-width: 1100px)");
 
 // On the desktop, type to the selected agent at once; a phone would open its keyboard.
 function focusMessageBox() {
@@ -8283,7 +8285,7 @@ export default function App() {
   pageNow.current = page;
   const navNow = useRef(navOpen);
   navNow.current = navOpen;
-  // The phone's queue panel, from the right; a history entry like the drawer's, so Back closes it.
+  // The queue drawer of narrow windows, from the right; a history entry like the sidebar drawer's, so Back closes it.
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueAdded, setQueueAdded] = useState(0);
   const queueNow = useRef(queueOpen);
@@ -8363,6 +8365,17 @@ export default function App() {
   };
   useEffect(() => {
     if (queueOpen) document.getElementById("queue")?.focus();
+  }, [queueOpen]);
+  useEffect(() => {
+    if (!queueOpen) return;
+    // The window grown past the drawer's width puts the queue back in the layout: close the drawer and its entry.
+    const grown = () => queueLayout.matches || history.back();
+    // Capture, so an open dialog or menu is still in the page and takes Escape for itself.
+    const escape = (e: globalThis.KeyboardEvent) =>
+      e.key === "Escape" && !document.querySelector('dialog[open], [role="menu"]') && history.back();
+    queueLayout.addEventListener("change", grown);
+    window.addEventListener("keydown", escape, true);
+    return () => (queueLayout.removeEventListener("change", grown), window.removeEventListener("keydown", escape, true));
   }, [queueOpen]);
 
   // The selected project's queue, loaded every 2 seconds, and the item whose brief the middle pane shows.
@@ -9586,8 +9599,8 @@ export default function App() {
             </p>
           </div>
         )}
-        {/* Inert under the phone's open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
-        <div className="panes" inert={(navOpen || queueOpen) && phoneLayout.matches}>
+        {/* Inert under an open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
+        <div className="panes" inert={(queueOpen && queueLayout.matches) || (navOpen && phoneLayout.matches)}>
           {assistant && (
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
@@ -9638,7 +9651,7 @@ export default function App() {
             if (newItemOpen === "talk") return startConversation(context, text, images);
             const ok = await queueCall("add_queue_item", { project: context.id, text, images });
             if (ok) {
-              if (phoneLayout.matches) openQueue();
+              if (queueLayout.matches) openQueue();
               setQueueAdded((n) => n + 1);
             }
             return ok;
