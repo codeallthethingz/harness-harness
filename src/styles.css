@@ -758,6 +758,8 @@ span.name {
 
 .item.pr {
   color: var(--pr);
+  /* A pull request into another's branch sits under it, one step further in per level (App.tsx `nestPrs`). */
+  padding-left: calc(27px + var(--depth, 0) * 14px);
 }
 
 /* A pull request I am involved in shows its whole title, as on the phone; the others stay on one line. */
