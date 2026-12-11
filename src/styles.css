@@ -793,6 +793,11 @@ button.item {
   padding: 0 15px 0 26px;
 }
 
+/* A file under a context name (App.tsx `fileBlocks`), one step in from it. */
+button.item.nested {
+  padding-left: 38px;
+}
+
 .item[aria-current="true"] {
   background: var(--selected);
 }
@@ -2462,7 +2467,7 @@ li.muted,
 
 /* A context's name above its files in Important files. */
 .file-context {
-  padding: 4px 8px 0;
+  padding: 4px 16px 0 27px; /* in line with the heading's text */
   color: var(--muted);
   font-size: 0.8em;
 }
