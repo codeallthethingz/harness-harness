@@ -14,3 +14,13 @@ test("one that may not nest keeps its place, and a loop stays flat", () => {
   const loop = [pr("one", "a", "b"), pr("two", "b", "a")];
   expect(nestPrs(loop, () => true).map((n) => n.pr.name).sort()).toEqual(["one", "two"]);
 });
+
+// The panel's `nests` scans the whole list, and the panel nests on every render: asking it per pair of pull requests
+// took about 500 ms for 107 of them and kept the window's CPU at 100%.
+test("asks nests once per pull request, not once per pair", () => {
+  const prs = Array.from({ length: 107 }, (_, i) => pr(`${i}`, `b${i}`, i % 3 ? `b${i - 1}` : "main"));
+  let asked = 0;
+  const nested = nestPrs(prs, () => (asked++, true));
+  expect(asked).toBeLessThanOrEqual(prs.length);
+  expect(nested.slice(0, 4).map((n) => `${n.depth} ${n.pr.name}`)).toEqual(["0 0", "1 1", "2 2", "0 3"]);
+});
