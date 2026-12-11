@@ -980,6 +980,11 @@ fn report_pr(report: &str) -> Option<i64> {
     report.split(|c: char| c.is_whitespace()).find_map(|w| w.trim_end_matches(['.', ',', ':', ')']).strip_prefix('#')?.parse().ok())
 }
 
+/// The main checkout of the repository that holds the item's working tree: where its pull request is.
+fn repo_folder(item: &QueueItem) -> Option<String> {
+    item.worktree.as_deref().filter(|w| !w.is_empty()).and_then(|w| crate::git::main_checkout(Path::new(w)))
+}
+
 /// Acts on a working item's report: `done` with a pull request number keeps the worker while the checks run
 /// (`check_pr`), `done` without one removes the item, anything else closes the worker and sends the item back to the
 /// triager with the report. With no report, an item whose pane is gone starts again, up to db::WORK_ATTEMPTS times.
@@ -1003,7 +1008,7 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
         with_db(&db, |c| db::save_report(c, item.id, report.trim()))?;
     }
     remove_worker_files(app, item.id);
-    let folder = item.pr_folder.clone().or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
+    let folder = repo_folder(item).or_else(|| item.pr_folder.clone()).or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
     if let (true, Some(number), Some(folder)) = (done, report_pr(&report), folder) {
         with_db(&db, |c| db::await_checks(c, item.id, number, &folder))?;
         return Ok(());
@@ -1037,6 +1042,12 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         checked.insert(item.id, Instant::now());
     }
     let (Some(number), Some(folder)) = (item.pr_number, item.pr_folder.as_deref()) else { return Ok(()) };
+    // Corrects a folder stored before `check_worker` read it from the working tree.
+    let moved = repo_folder(item).filter(|f| f != folder);
+    if let Some(f) = &moved {
+        with_db(&app.state::<Db>(), |c| db::set_pr_folder(c, item.id, f))?;
+    }
+    let folder = moved.as_deref().unwrap_or(folder);
     let n = number.to_string();
     let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefName,headRefOid,statusCheckRollup,mergeable"])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
