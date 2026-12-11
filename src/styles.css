@@ -21,6 +21,11 @@
   --warn: #f59e0b;
   /* Session panel: group headings a touch darker than the sidebar, and one pastel or gray per kind of row. */
   --heading-bg: #1f1f21;
+  /* Chart series, in this order: blue, orange, aqua, yellow; checked for colour-blind separation on --bg. */
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
   --agent: #86e3a0;
   --tree: #f0a8a0;
   --pr: #c9b8f5;
@@ -110,7 +115,7 @@ input[aria-invalid="true"] {
 }
 
 .sidebar {
-  width: 260px;
+  width: var(--sidebar-w, 260px);
   flex: none;
   display: flex;
   flex-direction: column;
@@ -391,7 +396,7 @@ span.name {
   white-space: nowrap;
 }
 
-/* The name's row: the name truncates, a sub-agent's persona, model and tokens after it do not. */
+/* The name's row: the name truncates, an agent's persona, model and tokens after it do not. */
 .line .top {
   display: flex;
   gap: 6px;
@@ -410,7 +415,7 @@ span.name {
   color: var(--muted);
 }
 
-/* A sub-agent's intent, on its own line under the name. */
+/* An agent's intent, on its own line under the name. */
 .line .intent {
   display: block;
   overflow: hidden;
@@ -688,8 +693,7 @@ span.name {
   color: var(--tree);
 }
 
-/* A working tree or context row's + that shows its files, and a folder's + or − in the file tree: in the row's left
-   padding, so the names line up with the rows that have none. */
+/* A folder's + or − in the file tree: in the row's left padding, so the names line up with the rows that have none. */
 .item .expand {
   flex: none;
   width: 10px;
@@ -698,6 +702,16 @@ span.name {
   color: var(--muted);
   line-height: 1;
   text-align: center;
+}
+
+/* A working tree or context row's name: it shows or hides the row's files. */
+.item button.toggle {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
 }
 
 /* A file tree's rows, one step further in per folder (a button row has 1px less, as its border takes it). */
@@ -746,7 +760,7 @@ span.name {
   padding: 0;
 }
 
-/* A sub-agent row: its line, then the button that ends a teammate right after the name, as in an artifact row.
+/* An agent row: its line, then the button that ends an agent right after the name, as in an artifact row.
    The row, not the line, carries the selected band, so it runs to the panel's edge. */
 .agent-row {
   display: flex;
@@ -791,6 +805,11 @@ span.name {
 button.item {
   width: 100%;
   padding: 0 15px 0 26px;
+}
+
+/* A file under a context name (App.tsx `fileBlocks`), one step in from it. */
+button.item.nested {
+  padding-left: 38px;
 }
 
 .item[aria-current="true"] {
@@ -1065,7 +1084,7 @@ li.muted,
   -webkit-user-select: text;
 }
 
-/* Below a sub-agent's log, so the log's last line stays above it. */
+/* Below an agent's log, so the log's last line stays above it. */
 .log-send {
   flex: none;
   margin: 0;
@@ -1380,6 +1399,7 @@ li.muted,
 /* Above the log, so it stays put while the log scrolls. */
 .log-bar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
   gap: 12px;
@@ -1391,6 +1411,7 @@ li.muted,
 
 .log-bar .persona {
   margin-right: auto;
+  white-space: nowrap;
 }
 
 .log-bar label {
@@ -1398,6 +1419,34 @@ li.muted,
   align-items: center;
   gap: 6px;
   white-space: nowrap;
+}
+
+/* Transcript | Terminal | Raw prompt, at the bar's right end; the selected tab in the accent, as .settings-tabs. */
+.log-tabs {
+  display: inline-flex;
+  flex: none;
+  gap: 4px;
+}
+
+.log-tabs [role="tab"] {
+  white-space: nowrap;
+  padding: 2px 8px;
+  font-size: 12px;
+  border-color: var(--border);
+}
+
+.log-tabs [aria-selected="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* The page's tab bar alone, above the agent's terminal. */
+.pane.bar-only {
+  flex: none;
+}
+
+.raw-prompt pre {
+  white-space: pre-wrap;
 }
 
 /* An on/off switch on a checkbox with role="switch", or drawn (aria-hidden) inside a menu item
@@ -1562,7 +1611,7 @@ li.muted,
   margin-left: 8px;
 }
 
-/* A sub-agent or check working on the pull request: its icon, a status glyph, then what it is doing, wrapping. */
+/* An agent or check working on the pull request: its icon, a status glyph, then what it is doing, wrapping. */
 .pr-head .busy-row {
   display: flex;
   align-items: baseline;
@@ -2267,6 +2316,11 @@ li.muted,
   font-size: 14px;
 }
 
+/* 1.5 times the 420px of .connect. The max-width rules still shrink it on narrow windows. */
+.connect.about {
+  width: 630px;
+}
+
 /* While an update installs, a light band sweeps across "Harness <version>". */
 .about-open.busy {
   color: transparent;
@@ -2462,7 +2516,7 @@ li.muted,
 
 /* A context's name above its files in Important files. */
 .file-context {
-  padding: 4px 8px 0;
+  padding: 4px 16px 0 27px; /* in line with the heading's text */
   color: var(--muted);
   font-size: 0.8em;
 }
@@ -2544,7 +2598,7 @@ li.muted,
 /* The selected project's queue, right of the main area. Each item has a strip on its left in its state's colour,
    and its state in words: Triaging grey, Queued blue, Changing amber, Triage failed red. */
 .queue {
-  width: 500px;
+  width: var(--queue-w, 500px);
   flex: none;
   display: flex;
   flex-direction: column;
@@ -2563,6 +2617,11 @@ li.muted,
   justify-content: space-between;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
+}
+
+/* New item, just after the Queue heading. */
+.queue-new {
+  margin: 0 auto 0 8px;
 }
 
 .queue-head h2,
@@ -2776,6 +2835,251 @@ li.muted,
   text-align: right;
 }
 
+/* The Metrics pane fills the main area: a grid of chart cards that scrolls inside it. */
+.metrics {
+  padding: 16px 32px 32px;
+  font-size: 12px;
+}
+
+.metrics-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* Inputs elsewhere in .main fill the width; the filters sit in one row. */
+.metrics .queue-archive-filters input {
+  width: auto;
+}
+
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.metrics-card {
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--heading-bg);
+}
+
+.metrics-card.wide {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 900px) {
+  .metrics {
+    padding: 12px 16px 24px;
+  }
+
+  .metrics-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Label and value on one line, the bar under them; .metrics outranks the wide-window rules further down. */
+  .metrics .metrics-bars button {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 10px;
+  }
+
+  .metrics .metrics-bar-track {
+    grid-column: 1 / -1;
+    order: 1;
+  }
+}
+
+.metrics h3 {
+  margin: 0 0 12px;
+  font-size: 13px;
+}
+
+.metrics-donut {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+.metrics-donut svg {
+  width: 140px;
+  flex: none;
+  overflow: visible;
+}
+
+.metrics-donut.small svg {
+  width: 100px;
+}
+
+.metrics-donut circle {
+  fill: none;
+  stroke-width: 7;
+}
+
+.metrics-donut-track {
+  stroke: var(--border);
+}
+
+.metrics-slice {
+  cursor: pointer;
+}
+
+.metrics-slice:hover,
+.metrics-slice:focus-visible {
+  stroke-width: 9;
+  outline: none;
+}
+
+.metrics-donut-total {
+  fill: var(--fg);
+  font-size: 7px;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+.metrics-legend {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.metrics-legend.row {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-bottom: 8px;
+  color: var(--muted);
+}
+
+.metrics-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.metrics-legend button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  background: none;
+  border: none;
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+.metrics-legend button:hover {
+  background: var(--hover);
+}
+
+.metrics-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex: none;
+}
+
+.metrics-bars {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* A row is one button: label, bar, then its value in text. */
+.metrics-bars button {
+  display: grid;
+  grid-template-columns: minmax(80px, 160px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 3px 4px;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.metrics-bars button:hover {
+  background: var(--hover);
+}
+
+.metrics-bar-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.metrics-bar-track {
+  display: flex;
+  gap: 2px;
+  height: 12px;
+}
+
+.metrics-bar {
+  height: 100%;
+  background: var(--series-1);
+  border-radius: 0 4px 4px 0;
+}
+
+/* A stacked bar rounds only its last segment's end. */
+.metrics-bar:has(+ .metrics-bar) {
+  border-radius: 0;
+}
+
+.metrics-bar-value {
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A day per bar; the SVG stretches to the card, so the axis and top value are HTML around it. */
+.metrics-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.metrics-timeline svg {
+  width: 100%;
+  height: 120px;
+  border-bottom: 1px solid var(--border);
+}
+
+.metrics-timeline g {
+  cursor: pointer;
+  outline: none;
+}
+
+.metrics-timeline-hit {
+  fill: transparent;
+}
+
+.metrics-timeline g:hover .metrics-timeline-hit,
+.metrics-timeline g:focus-visible .metrics-timeline-hit {
+  fill: var(--hover);
+}
+
+.metrics-timeline-max,
+.metrics-timeline-axis {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.metrics-timeline-axis {
+  display: flex;
+  justify-content: space-between;
+}
+
 /* A group's sums under its first item, and the items it spawned indented below. */
 .queue-archive-group {
   margin: 0;
@@ -2799,6 +3103,19 @@ li.muted,
   grid-template-columns: 88px 88px;
   gap: 4px;
   padding: 0 8px;
+}
+
+/* A queue dragged narrow shows the grid at the dragged width: two columns, then one. */
+.queue.grid.fit {
+  width: var(--queue-w);
+}
+
+.queue.grid.fit .list {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.queue.grid.one-col .list {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .queue.grid .queue-item {
@@ -3039,6 +3356,60 @@ li.muted,
   color: var(--accent);
 }
 
+/* The drag handles on the sidebar's right edge and the queue's left edge (App.tsx's ResizeHandle). The negative
+   margins lay them over the panes' borders, taking no width of their own. */
+.resize-handle {
+  flex: none;
+  position: relative;
+  z-index: 12;
+  width: 6px;
+  margin: 0 -3px;
+  cursor: col-resize;
+}
+
+.resize-handle:hover,
+.resize-handle:focus-visible,
+.resize-handle:active {
+  background: var(--accent);
+  outline: none;
+}
+
+body.resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
+/* The chosen grid view keeps its fixed width. */
+.resize-handle:has(+ .queue.grid:not(.fit)) {
+  display: none;
+}
+
+/* Wide windows: the queue dragged closed leaves the main area's top bar with only the button that opens it again. */
+@media (min-width: 1101px) {
+  .app.queue-closed .queue {
+    display: none;
+  }
+
+  .app.queue-closed .main-bar {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .app.queue-closed .main-bar > :not(.queue-open-button) {
+    display: none;
+  }
+
+  .app.queue-closed .queue-open-button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+  }
+}
+
 /* The terminal key bar, the main area's top bar and the drawers' backdrops exist on the phone layout only. */
 .keybar,
 .main-bar,
@@ -3052,6 +3423,10 @@ li.muted,
    button in the main area's top bar (App.tsx's queueLayout). transform: none when open, as a transform
    would make the drawer the containing block of its position: fixed menus. */
 @media (max-width: 1100px) {
+  .resize-handle.right {
+    display: none;
+  }
+
   .queue {
     z-index: 13;
     width: min(500px, 85vw);
@@ -3113,6 +3488,10 @@ li.muted,
    position and is out of the tab order and the accessibility tree. Touch targets at least 44px, text
    at least 14px, and inputs 16px so the browser does not zoom on focus. */
 @media (max-width: 700px) {
+  .resize-handle {
+    display: none;
+  }
+
   .app {
     display: grid;
     grid-template: minmax(0, 1fr) / minmax(0, 1fr);
@@ -3231,7 +3610,7 @@ li.muted,
     text-overflow: ellipsis;
   }
 
-  /* New item and New conversation, at the top bar's right end before the ⋯ menu. */
+  /* New item and New research, at the top bar's right end before the ⋯ menu. */
   .bar-new,
   .bar-talk {
     flex: none;
@@ -3396,7 +3775,7 @@ li.muted,
     display: none;
   }
 
-  /* At the top bar's right end, after New item and New conversation. */
+  /* At the top bar's right end, after New item and New research. */
   .ask-menu-button {
     flex: none;
     min-width: 44px;

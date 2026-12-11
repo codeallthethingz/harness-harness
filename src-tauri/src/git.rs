@@ -64,7 +64,7 @@ pub fn default_branch(cwd: &Path) -> Option<String> {
         .and_then(|r| r.trim().strip_prefix("origin/").map(String::from))
 }
 
-/// Open pull requests as `gh` returns them (number, title, headRefName, headRefOid, baseRefName, url, isDraft, mergeable), with `checks` in
+/// Open pull requests as `gh` returns them (number, title, headRefName, headRefOid, baseRefName, url, isDraft, mergeable, mergeStateStatus), with `checks` in
 /// place of gh's statusCheckRollup, `reviewer`: whether the `gh` user is asked to review it or has reviewed it,
 /// `mine`: whether they wrote it, and `involved`: either (all false if the login can't be read).
 /// At most 30 s old, for the page; see `pull_requests_within`.
@@ -80,7 +80,7 @@ pub fn pull_requests_within(cwd: &Path, max_age: Duration) -> Result<Value, Stri
 }
 
 fn fetch_pull_requests(cwd: &Path) -> Result<Value, String> {
-    let fields = "number,title,headRefName,headRefOid,baseRefName,url,isDraft,mergeable,statusCheckRollup,author,reviewRequests,latestReviews";
+    let fields = "number,title,headRefName,headRefOid,baseRefName,url,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author,reviewRequests,latestReviews";
     // shortcut: at most 200 open pull requests (35 take about 3 s and 120 KB); page if a repository has more.
     let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", fields])?;
     let mut prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
@@ -535,27 +535,6 @@ fn check_head(head: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether pull request `number`'s new head `head` adds nothing since `ready` (the head it had when it was ready to
-/// merge) but the default branch merged in. False when that cannot be read.
-pub fn only_default_merged(cwd: &Path, number: u32, ready: &str, head: &str) -> bool {
-    let Some(default) = default_branch(cwd) else { return false };
-    check_head(ready).is_ok()
-        && check_head(head).is_ok()
-        && run("git", cwd, &["fetch", "--quiet", "origin", &default, &format!("pull/{number}/head")]).is_ok()
-        && adds_only_base(cwd, ready, head, &format!("origin/{default}"))
-}
-
-/// Whether `head`'s files are those of `ready` merged with the newest commit of `base` that `head` contains.
-fn adds_only_base(cwd: &Path, ready: &str, head: &str, base: &str) -> bool {
-    let git = |args: &[&str]| run("git", cwd, args).ok().map(|o| o.lines().next().unwrap_or("").to_string());
-    let Some(merged) = git(&["merge-base", head, base]) else { return false };
-    // Fails on a conflict, which the merge in `head` then resolved by hand: new work.
-    let (Some(tree), Some(want)) = (git(&["merge-tree", "--write-tree", ready, &merged]), git(&["rev-parse", &format!("{head}^{{tree}}")])) else {
-        return false;
-    };
-    !tree.is_empty() && tree == want
-}
-
 /// GitHub's refusal of a merge whose `--match-head-commit` is no longer the branch's tip, in plain words.
 fn moved(e: String) -> String {
     if e.contains("Head branch was modified") {
@@ -937,6 +916,12 @@ fn dirty(path: &Path) -> bool {
     run("git", path, &["status", "--porcelain", "-z", "--untracked-files=all"]).map_or(true, |s| s.split('\0').any(|e| !e.is_empty() && !is_ds_store(e)))
 }
 
+/// The main checkout of the repository that holds `path`, also when `path` is a linked working tree.
+pub fn main_checkout(path: &Path) -> Option<String> {
+    let common = run("git", path, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
+    Some(Path::new(common.trim()).parent()?.to_string_lossy().into_owned())
+}
+
 /// Whether `path` is a slot of the pool (`take_slot`): its folder is named `agent-<n>`.
 pub fn is_slot(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("agent-")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1296,7 +1281,7 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adds_nothing, adds_only_base, origin_is, origin_owner_name, release_slot, remove_worktree, repo_name, runs, sort_open, sweep_repo, take_slot, Checkout,
+        adds_nothing, origin_is, origin_owner_name, release_slot, remove_worktree, repo_name, runs, sort_open, sweep_repo, take_slot, Checkout,
     };
     use serde_json::Value;
     use std::path::{Path, PathBuf};
@@ -1441,6 +1426,15 @@ mod tests {
         commit(&slot, &format!("{branch}.txt"), "work\n");
         git(&slot, &["update-ref", &format!("refs/remotes/origin/{branch}"), "HEAD"]);
         slot
+    }
+
+    #[test]
+    fn main_checkout_of_a_slot_is_its_repository() {
+        let (dir, root) = slot_setup("main-checkout");
+        let slot = take_slot(&dir, &root, FREE, Checkout::Branch("one"), &|_| Ok(())).unwrap();
+        assert_eq!(super::main_checkout(&slot).map(|p| super::real(Path::new(&p))), Some(super::real(&dir)));
+        assert_eq!(super::main_checkout(&dir).map(|p| super::real(Path::new(&p))), Some(super::real(&dir)));
+        assert_eq!(super::main_checkout(&root.join("gone")), None);
     }
 
     #[test]
@@ -1601,40 +1595,6 @@ mod tests {
         assert!(adds_nothing(&dir, "main", "b"));
         commit(&dir, "d.txt", "new work\n");
         assert!(!adds_nothing(&dir, "main", "b"));
-    }
-
-    #[test]
-    fn adds_only_the_base_branch() {
-        let tmp = std::env::temp_dir().join(format!("harness-adds-only-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let d = tmp.as_path();
-        git(d, &["init", "-q", "-b", "main"]);
-        commit(d, "a", "1");
-        git(d, &["checkout", "-qb", "pr"]);
-        let ready = commit(d, "b", "pr");
-        assert!(adds_only_base(d, &ready, &ready, "main"), "unchanged head");
-
-        git(d, &["checkout", "-q", "main"]);
-        commit(d, "c", "main");
-        git(d, &["checkout", "-q", "pr"]);
-        git(d, &["merge", "-q", "--no-edit", "main"]);
-        let merged = git(d, &["rev-parse", "HEAD"]);
-        assert!(adds_only_base(d, &ready, &merged, "main"), "main merged in");
-
-        // The default branch moving on after the merge changes nothing.
-        git(d, &["checkout", "-q", "main"]);
-        commit(d, "e", "later");
-        git(d, &["checkout", "-q", "pr"]);
-        assert!(adds_only_base(d, &ready, &merged, "main"), "main moved on");
-
-        let work = commit(d, "d", "new work");
-        assert!(!adds_only_base(d, &ready, &work, "main"), "a new commit");
-        git(d, &["merge", "-q", "--no-edit", "main"]);
-        let work_merged = git(d, &["rev-parse", "HEAD"]);
-        assert!(!adds_only_base(d, &ready, &work_merged, "main"), "a new commit, then main merged in");
-        assert!(!adds_only_base(d, "0000000000000000000000000000000000000000", &merged, "main"), "unknown ready commit");
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

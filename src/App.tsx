@@ -88,7 +88,7 @@ type Agent = {
   transcript?: string | null;
   // While working: the working tree (or a folder in it) its transcript last named.
   worktree?: string | null;
-  // A teammate's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
+  // The agent's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
   pane?: string | null;
   cold?: Cold | null;
   // What it was last given to do, in a few words.
@@ -118,7 +118,8 @@ type Row = { key: string; project?: true; old?: Folder; cloud?: Folder; session?
 // the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
 // of the folder `cwd`. `file` is an important file's absolute path and `label` its row label.
 // `tree`: `file` was picked in a file tree in the session panel, so it is read with read_file, not read_markdown.
-type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; tree?: boolean; artifact?: string; label?: string };
+// `metrics`: the selected project's Metrics, shown in place of the queue.
+type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; tree?: boolean; artifact?: string; label?: string; metrics?: boolean };
 
 const baseName = (path: string) => path.split("/").pop() || path;
 
@@ -970,7 +971,7 @@ function AskChoice({ choice, multi, pressed, onClick }: { choice: AskQuestion["o
   );
 }
 
-// A sub-agent's or teammate's transcript as a log, newest at the bottom, refreshed every second.
+// An agent's transcript as a log, newest at the bottom, refreshed every second.
 // On a touch screen Return adds a line, as in the Conversation box, and the Send button sends.
 const touch = matchMedia("(pointer: coarse)").matches;
 
@@ -1210,6 +1211,9 @@ function LogView({
   conversation,
   onTerminal,
   handoff,
+  terminal = false,
+  onTranscript,
+  itemId,
   project = null,
 }: {
   sessionId: string;
@@ -1217,11 +1221,16 @@ function LogView({
   agent: Agent;
   assistant?: AssistantParts;
   conversation?: boolean;
-  // Shows the terminal of the agent's tmux pane in place of the transcript.
+  // Shows the terminal of the agent's tmux pane below the bar, in place of the transcript (`terminal` while shown);
+  // `onTranscript` hides it again.
   onTerminal?: (pane: string) => Promise<void>;
   // A queue worker's or conversation's item, how its agent runs now (`json` or `terminal`) and its JSON agent's
   // folder: for moving it into a terminal and back.
   handoff?: { id: number; kind: string | null; folder: string | null };
+  terminal?: boolean;
+  onTranscript?: () => void;
+  // The queue item the agent works on, for the Raw prompt tab; none for other agents.
+  itemId?: number;
   // Where the unsent text is saved; none for the assistant.
   project?: string | null;
 }) {
@@ -1241,6 +1250,19 @@ function LogView({
   // shortcut: same localStorage store as showClosed.
   const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
   const [trail, setTrail] = useTrail(project, `log:${sessionId}`);
+  const [tab, setTab] = useState<"transcript" | "raw">("transcript");
+  const shown = terminal ? "terminal" : tab;
+  const [raw, setRaw] = useState<string | null>(null);
+  const [rawError, setRawError] = useState<string | null>(null);
+  useEffect(() => {
+    if (shown !== "raw" || itemId === undefined) return;
+    setRawError(null);
+    invoke<string>("raw_prompt", { itemId }).then(setRaw, (e) => setRawError(String(e)));
+  }, [shown, itemId]);
+  const pick = (t: "transcript" | "raw") => {
+    setTab(t);
+    onTranscript?.();
+  };
 
   useEffect(() => {
     // The Assistant before its first message: no transcript yet.
@@ -1273,7 +1295,7 @@ function LogView({
   const research = agent.name.startsWith("research-") || !!assistant || !!conversation;
   // A conversation is always passed working: derive it from the log: working until the agent's text arrives.
   const working = conversation ? !!log?.length && log[log.length - 1].kind !== "text" : agent.working;
-  const who = assistant ? "Meta" : "the sub-agent";
+  const who = assistant ? "Meta" : "the agent";
   // Trailing on: each run of tool calls between other rows is one line of boxes; while the agent works, the newest call
   // of the log's last run is also written out under its boxes.
   const items: (Entry | Extract<Entry, { kind: "tool" }>[])[] = [];
@@ -1358,16 +1380,6 @@ function LogView({
         {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
         {agent.tokens != null && <span className="persona">{Math.round(agent.tokens / 1000)}k</span>}
         {assistant?.bar}
-        {onTerminal && (
-          <button
-            className="close"
-            disabled={!agent.pane || agent.pane.startsWith("json:")}
-            title={!agent.pane ? "This agent has no tmux pane" : agent.pane.startsWith("json:") ? "This agent runs without a terminal" : undefined}
-            onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
-          >
-            Show terminal
-          </button>
-        )}
         {handoff && onTerminal && agent.pane?.startsWith("json:") && (
           <button
             className="close"
@@ -1392,6 +1404,7 @@ function LogView({
             onClick={() => {
               setSwitching(true);
               invoke("back_to_json", { id: handoff.id })
+                .then(() => onTranscript?.())
                 .catch((e) => setSendError(String(e)))
                 .finally(() => setSwitching(false));
             }}
@@ -1416,119 +1429,152 @@ function LogView({
           Trail
           <input type="checkbox" role="switch" className="switch" checked={trail} onChange={(e) => setTrail(e.target.checked)} />
         </label>
-      </div>
-      {error && <p className="error">{error}</p>}
-      <div
-        ref={el}
-        className={times ? "log timed" : "log"}
-        tabIndex={0}
-        aria-label="Agent transcript"
-        onScroll={(e) => {
-          const p = e.currentTarget;
-          atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
-        }}
-      >
-        {items.length
-          ? items.map((e, i) => {
-            if (Array.isArray(e))
-              return e.length ? (
-                <div key={e[0].key} className="log-row">
-                  <span className="log-steps">
-                    {e.map((t) => (
-                      <span key={t.key} className={`step ${TOOL_FAMILY[t.name] ?? ""}`} title={`${toolName(t.name)} ${t.arg}`}>
-                        {toolMark(t.name)}
-                      </span>
-                    ))}
-                  </span>
-                </div>
-              ) : null;
-            const copy =
-              e.kind === "gap" ? null
-              : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
-              : e.kind === "answered" ? e.questions.map((q) => `${q.question}\n${q.answer}`).join("\n\n")
-              : e.text;
-            return (
-              <div key={e.key} className="log-row">
-                {times && e.time && <Time iso={e.time} />}
-                <CopyBox text={copy}>
-                  {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} newest={e.key === newestTool} />}
-                </CopyBox>
-              </div>
-            );
-          })
-          : (assistant?.intro ?? "No messages yet.")}
-        {agent.asked && (
-          <div className="log-row">
-            <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
-          </div>
-        )}
-        {working && !agent.asked && (
-          <div className="log-row" aria-live="off">
-            <span className="spinner" role="img" aria-label="Working" />
-          </div>
-        )}
-      </div>
-      {assistant?.notice}
-      {agent.pane || assistant ? (
-        <div className="log-send">
-          {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
-          {sendError && (
-            <p id="log-send-error" className="error" role="alert">
-              {sendError}
-            </p>
-          )}
-          <ImageField state={pictures} disabled={sending} />
-          <div className="log-send-row">
-            <AddImageButton state={pictures} disabled={sending} />
-            <textarea
-              ref={box}
-              rows={1}
-              aria-label={`Message to ${agent.name}`}
-              aria-describedby={sendError ? "log-send-error" : undefined}
-              autoFocus={!!assistant}
-              value={text}
-              readOnly={sending}
-              spellCheck
-              autoCorrect="on"
-              autoCapitalize="sentences"
-              onChange={(e) => {
-                recall.current = null;
-                setText(e.target.value);
-              }}
-              onPaste={pictures.onPaste}
-              onKeyDown={(e) => {
-                const up = e.key === "ArrowUp";
-                if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
-                  const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
-                  const at = recall.current;
-                  const t = e.currentTarget;
-                  const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
-                  const placed = up ? !text.slice(0, t.selectionStart).includes("\n") : !text.slice(t.selectionEnd).includes("\n");
-                  if (next !== null && next >= 0 && placed) {
-                    e.preventDefault();
-                    if (at === null) draft.current = text;
-                    recall.current = next < sent.length ? next : null;
-                    setText(next < sent.length ? sent[next] : draft.current);
-                  }
-                }
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
-            />
-            <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
-              {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
+        {onTerminal && (
+          <span className="log-tabs" role="tablist" aria-label="Agent view">
+            <button role="tab" aria-selected={shown === "transcript"} onClick={() => pick("transcript")}>
+              Transcript
             </button>
-          </div>
+            <button
+              role="tab"
+              aria-selected={shown === "terminal"}
+              disabled={!agent.pane || agent.pane.startsWith("json:")}
+              title={!agent.pane ? "This agent has no tmux pane" : agent.pane.startsWith("json:") ? "This agent runs without a terminal" : undefined}
+              onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
+            >
+              Terminal
+            </button>
+            {itemId !== undefined && (
+              <button role="tab" aria-selected={shown === "raw"} onClick={() => pick("raw")}>
+                Raw prompt
+              </button>
+            )}
+          </span>
+        )}
+      </div>
+      {shown === "raw" && (
+        <div className="log raw-prompt" tabIndex={0} aria-label="Raw prompt">
+          {rawError ? <p className="error">{rawError}</p> : raw === null ? <p className="muted">Loading…</p> : (
+            <CopyBox text={raw}>
+              <pre>{raw}</pre>
+            </CopyBox>
+          )}
         </div>
-      ) : (
-        <p className="log-send muted">
-          {agent.closed
-            ? "This sub-agent has closed, so messages cannot be sent to it."
-            : "This sub-agent has no terminal of its own, so messages cannot be typed to it."}
-        </p>
       )}
+      {/* Hidden, not unmounted, behind the other tabs, so the log keeps its place and the box its text. */}
+      <div className="pane" hidden={shown !== "transcript"}>
+        {error && <p className="error">{error}</p>}
+        <div
+          ref={el}
+          className={times ? "log timed" : "log"}
+          tabIndex={0}
+          aria-label="Agent transcript"
+          onScroll={(e) => {
+            const p = e.currentTarget;
+            atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
+          }}
+        >
+          {items.length
+            ? items.map((e, i) => {
+              if (Array.isArray(e))
+                return e.length ? (
+                  <div key={e[0].key} className="log-row">
+                    <span className="log-steps">
+                      {e.map((t) => (
+                        <span key={t.key} className={`step ${TOOL_FAMILY[t.name] ?? ""}`} title={`${toolName(t.name)} ${t.arg}`}>
+                          {toolMark(t.name)}
+                        </span>
+                      ))}
+                    </span>
+                  </div>
+                ) : null;
+              const copy =
+                e.kind === "gap" ? null
+                : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
+                : e.kind === "answered" ? e.questions.map((q) => `${q.question}\n${q.answer}`).join("\n\n")
+                : e.text;
+              return (
+                <div key={e.key} className="log-row">
+                  {times && e.time && <Time iso={e.time} />}
+                  <CopyBox text={copy}>
+                    {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} newest={e.key === newestTool} />}
+                  </CopyBox>
+                </div>
+              );
+            })
+            : (assistant?.intro ?? "No messages yet.")}
+          {agent.asked && (
+            <div className="log-row">
+              <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
+            </div>
+          )}
+          {working && !agent.asked && (
+            <div className="log-row" aria-live="off">
+              <span className="spinner" role="img" aria-label="Working" />
+            </div>
+          )}
+        </div>
+        {assistant?.notice}
+        {agent.pane || assistant ? (
+          <div className="log-send">
+            {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
+            {sendError && (
+              <p id="log-send-error" className="error" role="alert">
+                {sendError}
+              </p>
+            )}
+            <ImageField state={pictures} disabled={sending} />
+            <div className="log-send-row">
+              <AddImageButton state={pictures} disabled={sending} />
+              <textarea
+                ref={box}
+                rows={1}
+                aria-label={`Message to ${agent.name}`}
+                aria-describedby={sendError ? "log-send-error" : undefined}
+                autoFocus={!!assistant}
+                value={text}
+                readOnly={sending}
+                spellCheck
+                autoCorrect="on"
+                autoCapitalize="sentences"
+                onChange={(e) => {
+                  recall.current = null;
+                  setText(e.target.value);
+                }}
+                onPaste={pictures.onPaste}
+                onKeyDown={(e) => {
+                  const up = e.key === "ArrowUp";
+                  if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
+                    const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
+                    const at = recall.current;
+                    const t = e.currentTarget;
+                    const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
+                    const placed = up ? !text.slice(0, t.selectionStart).includes("\n") : !text.slice(t.selectionEnd).includes("\n");
+                    if (next !== null && next >= 0 && placed) {
+                      e.preventDefault();
+                      if (at === null) draft.current = text;
+                      recall.current = next < sent.length ? next : null;
+                      setText(next < sent.length ? sent[next] : draft.current);
+                    }
+                  }
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    send();
+                  }
+                }}
+              />
+              <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
+                {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p className="log-send muted">
+            {agent.closed
+              ? "This agent has closed, so messages cannot be sent to it."
+              : "This agent has no terminal of its own, so messages cannot be typed to it."}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
@@ -1772,13 +1818,23 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 // `cwd` is its repository's folder; `workers` are the queue's items with a worker, so a change goes to the one kept
 // for this pull request; `multi` names the repository wherever the number is shown, for a project with several folders.
-// `onAgent` opens a sub-agent's pane, `onWorker` a queue worker's agent log, as the Sub-agents list does.
+// `onAgent` opens an agent's pane, `onWorker` a queue worker's agent log, as the Agents list does.
 function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSent, onAgent, onWorker }: { project: string; cwd: string; number: number; workers: QueueItem[]; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void; onAgent: (name: string) => void; onWorker: (id: number) => void }) {
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
   // Bumped to reload the pull request at once.
   const [reload, setReload] = useState(0);
-  const [pr] = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 30000, number, undefined, reload);
+  const [fetched] = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 30000, number, undefined, reload);
+  // The view saved by the last fetch (src-tauri/src/db.rs `pr_views`), shown until this one's first fetch answers.
+  const [saved, setSaved] = useState<PullRequestDiff | null>(null);
+  useEffect(() => {
+    invoke<PullRequestDiff | null>("saved_pull_request_diff", { cwd, number }).then(setSaved, () => {});
+  }, [cwd, number]);
+  // A failed fetch keeps the last good view on screen, with the error above it.
+  const lastGood = useRef<PullRequestDiff | null>(null);
+  if (fetched !== null && typeof fetched === "object") lastGood.current = fetched;
+  const pr = lastGood.current ?? saved ?? fetched;
+  const refreshError = typeof fetched === "string" && pr !== fetched ? fetched : null;
   // Input, output, cache read and cache write tokens of the sessions that worked on the branch (src-tauri/src/usage.rs).
   const branch = pr !== null && typeof pr === "object" ? pr.headRefName : "";
   const [tokens] = usePoll<[number, number, number, number]>("pull_request_tokens", cwd, branch !== "", 30000, undefined, branch);
@@ -1877,7 +1933,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
           () => "Added to the front of the queue.",
         );
   const busy = workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName);
-  const runs = pr.checks.runs ?? [];
+  const runs = (pr.checks.runs ?? []).filter((r) => r.result !== "skipped");
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
   const cancel = () => {
@@ -2093,6 +2149,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
           {mergeError && <p className="error">{mergeError}</p>}
           {approveError && <p className="error">{approveError}</p>}
           {openError && <p className="error">{openError}</p>}
+          {refreshError && <p className="error">Could not refresh this pull request: {refreshError}</p>}
           <div className="pr-meta">
             <div className="pr-facts">
               {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.slice(1).map((repo) => (
@@ -2229,9 +2286,9 @@ const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
   <span className={kind === "unread" ? "dot unread" : "dot"} role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
 );
 
-// Keys of what can turn blue: a session row, a sub-agent, a queue item, a queue worker's row under Sub-agents, a pull
+// Keys of what can turn blue: a session row, an agent, a queue item, a queue worker's row under Agents, a pull
 // request row (`row` is a Row's key).
-// `soleTarget` in App reads the session, sub-agent, item and worker keys back by splitting on the newlines.
+// `soleTarget` in App reads the session, agent, item and worker keys back by splitting on the newlines.
 const unreadKey = {
   session: (row: string) => `s\n${row}`,
   agent: (row: string, name: string) => `a\n${row}\n${name}`,
@@ -2240,7 +2297,7 @@ const unreadKey = {
   pr: (cwd: string, number: number) => `pr\n${cwd}\n${number}`,
 };
 
-// A session or sub-agent line in the sidebar; the name truncates, the marks do not. A sub-agent's persona, model
+// A session or agent line in the sidebar; the name truncates, the marks do not. An agent's persona, model
 // and tokens sit after its name on the top row.
 function AgentLine({
   name,
@@ -2249,7 +2306,7 @@ function AgentLine({
   closed,
   intent,
   waiting,
-  waitingLabel = "Waiting for a sub-agent",
+  waitingLabel = "Waiting for an agent",
   selected,
   expanded,
   onSelect,
@@ -2263,7 +2320,7 @@ function AgentLine({
   // What the hourglass says it waits for.
   waitingLabel?: string;
   selected: boolean;
-  // Whether the panel under a session line is open; left out for sub-agent lines.
+  // Whether the panel under a session line is open; left out for agent lines.
   expanded?: boolean;
   onSelect: () => void;
   icon?: ReactNode;
@@ -2296,7 +2353,7 @@ function AgentLine({
         <span className="top">
           <span className="who">{name}</span>
         </span>
-        {/* An idle or closed sub-agent's intent is stale, so the grey line shows only while it works. */}
+        {/* An idle or closed agent's intent is stale, so the grey line shows only while it works. */}
         {intent && working && !closed && (
           <span className="intent" title={intent}>
             {intent}
@@ -2373,7 +2430,7 @@ const AgentIcon = ({ label }: { label?: string }) => (
 );
 
 const ConversationIcon = () => (
-  <Icon label="Conversation">
+  <Icon label="Research">
     <path d="M1.5 2.5h9v5.5H6l-2.5 2v-2h-2z" />
   </Icon>
 );
@@ -2506,9 +2563,9 @@ const treeLabel = (w: Repo["worktrees"][number]) => (/^agent-\d+$/.test(baseName
 
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
 
-// The sub-agents working in a linked working tree (never the repository's own folder `cwd`) that has
+// The agents working in a linked working tree (never the repository's own folder `cwd`) that has
 // `branch` checked out: the folder their transcript last named is that tree or inside it.
-// shortcut: a slot of the pool can be retaken while a sub-agent that named it for an earlier branch still works (a
+// shortcut: a slot of the pool can be retaken while an agent that named it for an earlier branch still works (a
 // conversation that moved to another slot), and that agent then counts toward the new branch; compare the time it named
 // the slot with the time the slot was taken if that shows up.
 const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
@@ -2518,10 +2575,10 @@ const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], br
 
 // Queue workers are their own Claude sessions, never in a session's agents: those whose item is on `branch`, whatever slot
 // of the pool holds it. "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the
-// Sub-agents list shows.
+// Agents list shows.
 const workersOn = (workers: QueueItem[], branch: string) => workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch);
 
-// One row for each sub-agent and queue worker working on a pull request's branch: who (`agent` names a sub-agent,
+// One row for each agent and queue worker working on a pull request's branch: who (`agent` names an agent,
 // `item` is a queue worker's item id) and `text`, what it is doing.
 type Work = { name: string; text: string; agent?: string; item?: number };
 const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string): Work[] => [
@@ -2563,6 +2620,8 @@ type PullRequest = {
   // Both missing from lists stored by an older version of the app. mergeable: MERGEABLE, CONFLICTING or UNKNOWN.
   isDraft?: boolean;
   mergeable?: string;
+  // BLOCKED once checks pass means a required review or branch rule; missing from older lists.
+  mergeStateStatus?: string;
 };
 
 // The state of a pull request's CI checks, in the agent marks' column; a blank of the same width
@@ -2570,7 +2629,7 @@ type PullRequest = {
 // Pull requests shown before the "N more…" button.
 const PR_ROWS = 5;
 
-function ChecksMark({ checks, conflict, gap }: { checks: PullRequest["checks"]; conflict: boolean; gap: boolean }) {
+function ChecksMark({ checks, conflict, gap, locked = false }: { checks: PullRequest["checks"]; conflict: boolean; gap: boolean; locked?: boolean }) {
   if (conflict) {
     const label = checks.state === "failed" ? `Has conflicts. Checks failed: ${checks.failing.join(", ")}` : "Has conflicts";
     return (
@@ -2585,7 +2644,7 @@ function ChecksMark({ checks, conflict, gap }: { checks: PullRequest["checks"]; 
   if (checks.state === "none") return gap ? <span className="mark" /> : null;
   const passed = checks.state === "passed";
   const label = passed ? "Checks passed" : `Checks failed: ${checks.failing.join(", ")}`;
-  return (
+  const mark = (
     <svg
       className={passed ? "mark passed" : "mark failed"}
       viewBox="0 0 12 12"
@@ -2599,6 +2658,14 @@ function ChecksMark({ checks, conflict, gap }: { checks: PullRequest["checks"]; 
     >
       <title>{label}</title>
       {passed ? <path d="M2 6.5l2.8 2.8L10 3" /> : <path d="M6 1.5L11 10.5H1zM6 5v2.3M6 9h0" />}
+    </svg>
+  );
+  if (!(passed && locked)) return mark;
+  const lockLabel = "Checks passed. Merge blocked by a required review or branch rule";
+  return (
+    <svg className="mark passed" viewBox="0 0 12 12" role="img" aria-label={lockLabel} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+      <title>{lockLabel}</title>
+      <path d="M1.5 5.5h9v5.5h-9zM3.5 5.5V3.5a2.5 2.5 0 0 1 5 0v2M4 8.3l1.4 1.4L8 7" />
     </svg>
   );
 }
@@ -2682,7 +2749,8 @@ function saveCollapsed() {
 }
 const collapsedReady = invoke<string[] | null>("get_collapsed_groups").then(
   (saved) => {
-    if (saved) setCollapsed(saved);
+    // An older version named the Agents group "Sub-agents"; the next save stores the new name.
+    if (saved) setCollapsed(saved.map((n) => n.replace(/(^|\/)Sub-agents$/, "$1Agents")));
     return true;
   },
   (e) => {
@@ -2696,7 +2764,7 @@ async function toggleCollapsed(name: string) {
   setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
   saveCollapsed();
 }
-// A new project shows its Pull requests, Sub-agents and Contexts; its other groups start collapsed.
+// A new project shows its Pull requests, Agents and Contexts; its other groups start collapsed.
 const NEW_PROJECT_SHUT = ["Important files", "Artifacts", "Branches", "Working trees"];
 // Sets up the groups of projects not seen before: the first time, every project keeps the names an older version
 // shared between projects; after that, a project is new and gets NEW_PROJECT_SHUT.
@@ -2837,7 +2905,7 @@ const queueConflicts = (cwd: string, conflicts: Conflict[] | undefined) => {
     void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: c.baseRefName }).catch(() => {});
 };
 
-// The idle sessions and teammates of the last sessions poll, by pane, so every send button can warn without new props.
+// The idle sessions and agents of the last sessions poll, by pane, so every send button can warn without new props.
 let coldPanes = new Map<string, Cold>();
 function noteCold(sessions: Session[]) {
   coldPanes = new Map(
@@ -3000,39 +3068,10 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
 }
 
 
-// Pull requests (`cwd#number`) that have been ready to merge, with the head commit they had then. After a merge the
-// queue's clean-up item merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
-const wasReady = new Map<string, string>();
-// `cwd#number ready head`: whether `head` adds nothing since `ready` but the default branch; undefined while asking.
-const defaultOnly = new Map<string, boolean | undefined>();
-
-// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent or queue worker working on it;
-// or once that held, checks running again on a head that only merged in the default branch. Failed checks, a conflict, a draft,
-// a sub-agent on it or any other new commit end it.
-const readyToMerge = (p: PullRequest, agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"]) => {
-  const key = `${cwd}#${p.number}`;
-  const head = p.headRefOid ?? "";
-  if (p.checks.state === "failed" || p.isDraft || p.mergeable === "CONFLICTING" || workOn(agents, workers, cwd, worktrees, p.headRefName).length > 0) {
-    wasReady.delete(key);
-    return false;
-  }
-  if (p.checks.state !== "pending") wasReady.set(key, head);
-  const ready = wasReady.get(key);
-  if (ready === undefined || ready === head) return ready !== undefined;
-  const asked = `${key} ${ready} ${head}`;
-  if (!defaultOnly.has(asked)) {
-    defaultOnly.set(asked, undefined);
-    invoke<boolean>("only_default_merged", { cwd, number: p.number, ready, head }).then(
-      (yes) => defaultOnly.set(asked, yes),
-      () => defaultOnly.set(asked, false),
-    );
-  }
-  const yes = defaultOnly.get(asked);
-  // Still counted while asking: it was ready a poll ago, and git answers within seconds.
-  if (yes === false) wasReady.delete(key);
-  else if (yes) wasReady.set(key, head);
-  return yes !== false;
-};
+// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no agent or queue worker working on it.
+// Running checks, failed checks, a conflict, a draft or an agent on it end it: there is nothing to act on.
+const readyToMerge = (p: PullRequest, agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"]) =>
+  !(p.checks.state === "failed" || p.checks.state === "pending" || p.isDraft || p.mergeable === "CONFLICTING" || workOn(agents, workers, cwd, worktrees, p.headRefName).length > 0);
 
 // A pull request with the folder of the repository it belongs to; numbers repeat across repositories.
 type FolderPr = PullRequest & { cwd: string };
@@ -3386,12 +3425,12 @@ function SessionPanel({
   );
   // Working tree and context rows whose file tree is shown, by path.
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const expandButton = (path: string) => {
+  const expandLabel = (path: string, name: ReactNode) => {
     const on = expanded.has(path);
     const label = `${on ? "Hide" : "Show"} the files in ${baseName(path)}`;
     return (
       <button
-        className="expand"
+        className="label toggle"
         aria-expanded={on}
         aria-label={label}
         title={label}
@@ -3400,7 +3439,7 @@ function SessionPanel({
           setExpanded(toggled(expanded, path));
         }}
       >
-        {on ? "−" : "+"}
+        {name}
       </button>
     );
   };
@@ -3418,7 +3457,12 @@ function SessionPanel({
     );
   const worktreeCount = repoList.reduce((n, r) => n + r.worktrees.length, 0);
   const treeRows = repoList.flatMap((r) =>
-    r.worktrees.flatMap((w) => [row(w.path, `${pre(r.cwd)}${treeLabel(w)}`, w.path, "item tree", expandButton(w.path)), fileTree(w.path)]),
+    r.worktrees.flatMap((w) => [
+      <li key={w.path} className="item tree" title={w.path}>
+        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w)}`)}
+      </li>,
+      fileTree(w.path),
+    ]),
   );
 
   return (
@@ -3473,7 +3517,7 @@ function SessionPanel({
                       {agentOn(p) && p.checks.state !== "pending" ? (
                         <span className="spinner" role="img" aria-label={spinnerLabel(p)} title={spinnerLabel(p)} />
                       ) : (
-                        <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} />
+                        <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} locked={p.mergeStateStatus === "BLOCKED"} />
                       )}
                       <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
                       {(() => {
@@ -3522,7 +3566,7 @@ function SessionPanel({
         </Group>
         <Group
           project={project}
-          text="Sub-agents"
+          text="Agents"
           icon={<AgentIcon />}
           fetches={sessionsFetches}
           busy={sessionsBusy}
@@ -3555,7 +3599,7 @@ function SessionPanel({
                     className="remove"
                     aria-label={w.state === "talking" ? `End the conversation ${w.label}` : `End the worker on ${w.label}`}
                     title={w.state === "talking" ? "End this conversation" : "End this worker; its item goes to Stopped"}
-                    onClick={() => invoke("end_teammate", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
+                    onClick={() => invoke("end_agent", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
                   >
                     <TrashIcon />
                   </button>
@@ -3574,13 +3618,13 @@ function SessionPanel({
                     focusMessageBox();
                   }}
                 />
-                {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
+                {/* Only an agent in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
                 {a.pane && !a.closed && (
                   <button
                     className="remove"
                     aria-label={`End ${a.name}`}
-                    title="End this sub-agent"
-                    onClick={() => invoke("end_teammate", { pane: a.pane }).catch((e) => console.error("Ending a sub-agent:", e))}
+                    title="End this agent"
+                    onClick={() => invoke("end_agent", { pane: a.pane }).catch((e) => console.error("Ending an agent:", e))}
                   >
                     <TrashIcon />
                   </button>
@@ -3597,8 +3641,7 @@ function SessionPanel({
                 const label = `Remove ${name} from this project's contexts (the folder stays on disk)`;
                 return [
                   <li key={f} className="item tree" title={f}>
-                    {expandButton(f)}
-                    <span className="label">{name}</span>
+                    {expandLabel(f, name)}
                     <button className="remove" aria-label={label} title={label} onClick={() => onRemoveFolder?.(f)}>
                       <TrashIcon />
                     </button>
@@ -3634,7 +3677,7 @@ function SessionPanel({
               ...b.found.map((f) => (
               <li key={f.path} title={f.path}>
                 <button
-                  className="item file"
+                  className={b.heading ? "item file nested" : "item file"}
                   aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
                   onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd })}
                 >
@@ -3645,7 +3688,7 @@ function SessionPanel({
               ...b.added.map((f) => (
               <li key={f.path} className="artifact-row" title={f.path}>
                 <button
-                  className="item file"
+                  className={b.heading ? "item file nested" : "item file"}
                   aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
                   onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd ?? cwds[0] })}
                 >
@@ -3701,6 +3744,48 @@ type Submit = (name: string) => Promise<string | null>;
 
 // Ref callback that focuses its element the next time it mounts after arm(),
 // so focus lands somewhere sensible when an inline field or menu closes.
+// A drag handle on the edge between two panes; side says which side of the handle the resized pane is on.
+// The pane's width is the pointer's distance from the window edge on that side. done runs when a drag or key press ends.
+function ResizeHandle({ label, side, value, min, max, set, done }: {
+  label: string;
+  side: "left" | "right";
+  value: number;
+  min: number;
+  max: number;
+  set: (width: number) => void;
+  done?: () => void;
+}) {
+  const clamp = (w: number) => Math.min(max, Math.max(min, Math.round(w)));
+  return (
+    <div
+      className={`resize-handle ${side}`}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-valuenow={value}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      tabIndex={0}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        document.body.classList.add("resizing");
+      }}
+      onPointerMove={(e) =>
+        e.currentTarget.hasPointerCapture(e.pointerId) && set(clamp(side === "left" ? e.clientX : innerWidth - e.clientX))
+      }
+      onLostPointerCapture={() => (document.body.classList.remove("resizing"), done?.())}
+      onKeyDown={(e) => {
+        const step = { ArrowRight: 10, ArrowLeft: -10 }[e.key];
+        if (!step) return;
+        e.preventDefault();
+        set(clamp(value + (side === "left" ? step : -step)));
+        done?.();
+      }}
+    />
+  );
+}
+
 function useRefocus() {
   const armed = useRef(false);
   return {
@@ -4493,6 +4578,7 @@ function FindBar({ focus, onClose }: { focus: number; onClose: () => void }) {
     let stopped = false;
     const run = () => {
       if (stopped) return;
+      clearMarks();
       const found = findRanges(query, barRef.current!);
       highlight.current = new Highlight(...found);
       CSS.highlights.set("find", highlight.current);
@@ -6540,20 +6626,20 @@ function QualityLabel({ production }: { production: boolean }) {
   );
 }
 
-// onNewItem: opens the New item dialog of the project's queue.
-type AskProps = { onTalk: () => void; onNewItem: () => void; production: boolean; onToggleProduction: () => void };
+// onTalk and onAct: open the New research and New action dialogs.
+type AskProps = { onTalk: () => void; onAct: () => void; production: boolean; onToggleProduction: () => void };
 
-// The selected project's name, its New item and Conversation buttons and the Production switch, over every view of the
+// The selected project's name, its Research and Action buttons and the Production switch, over every view of the
 // project (the phone layout hides all three for AskMenu).
-function AskControls({ name, onTalk, onNewItem, production, onToggleProduction }: AskProps & { name: string }) {
+function AskControls({ name, onTalk, onAct, production, onToggleProduction }: AskProps & { name: string }) {
   return (
-    <div className="ask-bar" role="group" aria-label="New item or conversation">
+    <div className="ask-bar" role="group" aria-label="Research or action">
       <strong className="ask-project">{name}</strong>
-      <button className="ask-open" title="Add an item to the project's queue." onClick={onNewItem}>
-        New item
-      </button>
       <button className="ask-open" title={TALK_HINT} onClick={onTalk}>
-        Conversation
+        Research
+      </button>
+      <button className="ask-open" title={ACT_HINT} onClick={onAct}>
+        Action
       </button>
       <div className="quality-row">
         <button role="switch" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-bar" onClick={onToggleProduction}>
@@ -6737,7 +6823,7 @@ type QueueItem = {
   // "working": a worker (its own Claude Code in tmux pane `worker_pane`) is doing the brief;
   // "work_failed": its worker failed to start or stopped without a report too often, `error` says why;
   // "stopped": the user ended its worker; "checks": its pull request is open and its worker is kept while the checks run;
-  // "talking": a conversation from the Conversation button, never in the queue;
+  // "talking": a conversation from the Research or Action button, never in the queue;
   // "proposed": a conversation proposed it, and nothing happens until the user adds or discards it.
   state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "proposed";
   text: string;
@@ -6838,7 +6924,7 @@ function RobotHead({ title }: { title: string }) {
 
 const CATEGORY_LABEL = { bug: "Bug", feature: "Feature", chore: "Chore" };
 
-// A working queue item as the Sub-agents panel lists it: `label` names its project.
+// A working queue item as the Agents panel lists it: `label` names its project.
 type Worker = QueueItem & { label: string };
 
 const QUEUE_LABEL: Record<QueueItem["state"], string> = {
@@ -6850,9 +6936,12 @@ const QUEUE_LABEL: Record<QueueItem["state"], string> = {
   checks: "Checks running",
   work_failed: "Work failed",
   stopped: "Stopped",
-  talking: "Conversation",
+  talking: "Research",
   proposed: "Proposed",
 };
+
+// An item's state as shown: an Action conversation (persona "actor") says Action, not Research.
+const stateLabel = (i: QueueItem) => (i.state === "talking" && i.persona === "actor" ? "Action" : QUEUE_LABEL[i.state]);
 
 // What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
 // An item whose worker runs: working, or kept while its pull request's checks run.
@@ -6862,13 +6951,16 @@ const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "I
 
 type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean>;
 
-const TALK_HINT = "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it.";
+const TALK_HINT = "A conversation with its own Claude, outside the queue, that reads and searches but changes no files. It is listed under Agents until you end it.";
+const ACT_HINT = "A conversation with its own Claude, outside the queue, that may edit files, run commands, commit and open pull requests. It is listed under Agents until you end it.";
 
-// Adds an item at the bottom of a project's queue, where a triager then writes its brief; with talk, starts a conversation instead.
-function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[], model?: string) => Promise<boolean>; onClose: () => void }) {
+// Adds an item at the bottom of a project's queue, where a triager then writes its brief; with talk, starts a
+// research conversation instead, and with act an action one.
+function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; act?: boolean; error: string | null; onAdd: (text: string, images: string[], model?: string) => Promise<boolean>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
-  const [text, setText] = useDraft(project, talk ? "talk" : "item");
+  talk ||= act;
+  const [text, setText] = useDraft(project, act ? "act" : talk ? "talk" : "item");
   const [sending, setSending] = useState(false);
   // The first model is the one a conversation starts on when none is sent.
   const [model, setModel] = useState(MODELS[0]);
@@ -6890,13 +6982,13 @@ function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project
       aria-labelledby="new-item-title"
       onClose={onClose}
     >
-      <h2 id="new-item-title">{talk ? "New conversation" : "New item"}</h2>
-      <p className="muted">{talk ? `${TALK_HINT} It works in ${name}.` : `Added to the bottom of the queue of ${name}. Harness then reads a little of the code and writes a brief for it.`}</p>
+      <h2 id="new-item-title">{act ? "New action" : talk ? "New research" : "New item"}</h2>
+      <p className="muted">{talk ? `${act ? ACT_HINT : TALK_HINT} It works in ${name}.` : `Added to the bottom of the queue of ${name}. Harness then reads a little of the code and writes a brief for it.`}</p>
       <ImageField state={pictures} disabled={sending} />
       <textarea
         ref={box}
         aria-labelledby="new-item-title"
-        placeholder={talk ? "What do you want to talk through?" : "What should be done?"}
+        placeholder={act ? "What should be done?" : talk ? "What do you want to talk through?" : "What should be done?"}
         value={text}
         readOnly={sending}
         autoFocus
@@ -7027,6 +7119,7 @@ function QueueColumn({
   error,
   personas,
   phone,
+  width,
   open,
   ahead,
   paused,
@@ -7039,6 +7132,7 @@ function QueueColumn({
   unread,
   target,
   onTargetShown,
+  onNewItem,
 }: {
   // An archived item a link was clicked to: the column switches to the archive and opens it there.
   target: ArchiveTarget | null;
@@ -7063,6 +7157,9 @@ function QueueColumn({
   onOpen: (id: number, brief?: boolean) => void;
   onDelete: (item: QueueItem) => void;
   onPr: (number: number, cwd: string) => void;
+  onNewItem: () => void;
+  // The dragged desktop width, or null where the queue is an overlay.
+  width: number | null;
 }) {
   // The item being dragged and where it would land: before the row `before`, or at the bottom of section `to`.
   const [drag, setDrag] = useState<{ id: number; before: number | null; to: string } | null>(null);
@@ -7072,7 +7169,9 @@ function QueueColumn({
   useEffect(() => localStorage.setItem("queueView", gridOn ? "grid" : "list"), [gridOn]);
   const [archive, setArchive] = useState(false);
   useEffect(() => void (target && setArchive(true)), [target]);
-  const grid = gridOn && !archive;
+  // A narrow queue shows the grid without saving it, so the saved view returns when it is widened.
+  const fit = width !== null && width < QUEUE_BREAKS.grid;
+  const grid = (gridOn || fit) && !archive;
   const verdicts = useVerdicts();
   const dragged = useRef(false);
   const listEl = useRef<HTMLElement>(null);
@@ -7162,7 +7261,7 @@ function QueueColumn({
         {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
         #{item.id}{" "}
         {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
-        {item.state === "queued" && held !== item.id && item.wait ? `Paused for analysis for ${item.wait} s` : QUEUE_LABEL[item.state]}
+        {item.state === "queued" && held !== item.id && item.wait ? `Paused for analysis for ${item.wait} s` : stateLabel(item)}
         {item.state === "queued" && held === item.id && ": held while selected"}
         {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
@@ -7179,7 +7278,7 @@ function QueueColumn({
           data-id={item.id}
           data-to={into ? to : undefined}
           data-movable={movable || undefined}
-          title={[`#${item.id}`, unread.has(unreadKey.item(item.id)) && "Unread", QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
+          title={[`#${item.id}`, unread.has(unreadKey.item(item.id)) && "Unread", stateLabel(item), item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
           onClick={() => (hasWorker(item) ? onOpen(item.id, true) : onOpen(item.id))}
         >
           {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
@@ -7304,7 +7403,7 @@ function QueueColumn({
     <aside
       id="queue"
       ref={listEl}
-      className={grid ? "queue grid" : "queue"}
+      className={["queue", grid && "grid", grid && fit && "fit", grid && width !== null && width < QUEUE_BREAKS.oneCol && "one-col"].filter(Boolean).join(" ")}
       aria-label={`Queue of ${name}`}
       tabIndex={-1}
       // Pointer events, not HTML drag and drop: Tauri's window takes drag events for dropped files. Mouse only.
@@ -7346,6 +7445,9 @@ function QueueColumn({
     >
       <div className="queue-head">
         <h2>Queue</h2>
+        <button className="queue-new" title="Add an item to the project's queue." onClick={onNewItem}>
+          New item
+        </button>
         <span className="queue-badges">
           <span className="queue-view">
             <button aria-label="List view" aria-pressed={!gridOn && !archive} onClick={() => (setGridOn(false), setArchive(false))}>
@@ -7578,13 +7680,361 @@ function ToolCounts({ project, models }: { project: string; models: string[] }) 
   );
 }
 
+type Metrics = {
+  items: number;
+  finished: number;
+  discarded: number;
+  conversations: number;
+  times: Record<string, number>;
+  touches: { kind: string; count: number; items: number }[];
+  tokens: { model: string; input: number; output: number; cache_read: number; cache_write: number }[];
+  tools: ToolCount[];
+  spawned: { before_pr?: number; follow_up?: number };
+  models: string[];
+  daily: { day: string; finished: number; queued: number; checks: number }[];
+};
+
+const timeLabels: [string, string][] = [
+  ["queued", "Through the queue"],
+  ["working", "Working"],
+  ["total", "Total to complete"],
+  ["agent", "Agent"],
+  ["waiting", "Waiting for you"],
+  ["questions", "Questions answered"],
+  ["checks", "GitHub Actions"],
+  ["conflict", "Resolving conflicts"],
+];
+
+type Slice = { key: string; label: string; value: number };
+
+// A slice or bar that opens the archived items behind it, by click or by Enter or Space.
+const press = (go: () => void) => ({
+  role: "button",
+  tabIndex: 0,
+  onClick: go,
+  onKeyDown: (e: KeyboardEvent) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), go()),
+});
+
+// A donut of `slices` in series colours, with a legend of buttons naming each slice and its value.
+function Donut({ slices, open, small }: { slices: Slice[]; open: (key: string, label: string) => void; small?: boolean }) {
+  const total = slices.reduce((a, s) => a + s.value, 0);
+  let start = 0;
+  return (
+    <div className={small ? "metrics-donut small" : "metrics-donut"}>
+      {/* r gives a circumference of 100, so a slice's dash length is its percentage. */}
+      <svg viewBox="0 0 42 42" aria-hidden={total === 0}>
+        <circle cx="21" cy="21" r="15.915" className="metrics-donut-track" />
+        {total > 0 &&
+          slices.map((s, i) => {
+            const pct = (s.value / total) * 100;
+            const at = start;
+            start += pct;
+            if (!s.value) return null;
+            // A gap of 0.6 between slices, none when one slice is the whole ring.
+            const len = pct === 100 ? 100 : Math.max(pct - 0.6, 0.1);
+            return (
+              <circle
+                key={s.key}
+                cx="21"
+                cy="21"
+                r="15.915"
+                className="metrics-slice"
+                style={{ stroke: `var(--series-${i + 1})` }}
+                strokeDasharray={`${len} ${100 - len}`}
+                strokeDashoffset={25 - at}
+                aria-label={`${s.label}: ${s.value}`}
+                {...press(() => open(s.key, s.label))}
+              >
+                <title>{`${s.label}: ${s.value}`}</title>
+              </circle>
+            );
+          })}
+        <text x="21" y="21" className="metrics-donut-total">
+          {total.toLocaleString()}
+        </text>
+      </svg>
+      <ul className="metrics-legend">
+        {slices.map((s, i) => (
+          <li key={s.key}>
+            <button type="button" onClick={() => open(s.key, s.label)}>
+              <span className="metrics-swatch" style={{ background: `var(--series-${i + 1})` }} />
+              {s.label} <strong>{s.value.toLocaleString()}</strong>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// Horizontal bars, one button per row; `text` is the value shown beside the bar.
+function Bars({ rows, open }: { rows: (Slice & { text: string })[]; open: (key: string, label: string) => void }) {
+  const max = Math.max(...rows.map((r) => r.value), 0);
+  return (
+    <ul className="metrics-bars">
+      {rows.map((r) => (
+        <li key={r.key}>
+          <button type="button" aria-label={`${r.label}: ${r.text}`} title={`${r.label}: ${r.text}`} onClick={() => open(r.key, r.label)}>
+            <span className="metrics-bar-label">{r.label}</span>
+            <span className="metrics-bar-track">
+              <span className="metrics-bar" style={{ width: `${max ? (r.value / max) * 100 : 0}%` }} />
+            </span>
+            <span className="metrics-bar-value">{r.text}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+// One vertical bar per day, sized to the largest value, with the first and last days under it; a bar opens that day's items.
+function Timeline({ days, value, text, series, open }: { days: Metrics["daily"]; value: (d: Metrics["daily"][number]) => number; text: (n: number) => string; series: number; open: (key: string, label: string) => void }) {
+  const max = Math.max(...days.map(value), 0);
+  return (
+    <div className="metrics-timeline">
+      <span className="metrics-timeline-max">{text(max)}</span>
+      {/* One unit of width per day; the bars stretch to the card. */}
+      <svg viewBox={`0 0 ${days.length} 100`} preserveAspectRatio="none">
+        {days.map((d, i) => {
+          const v = value(d);
+          const label = `${d.day}: ${text(v)}`;
+          return (
+            <g key={d.day} aria-label={label} {...press(() => open(`day:${d.day}`, `Finished ${d.day}`))}>
+              <rect x={i} y={0} width={1} height={100} className="metrics-timeline-hit" />
+              <rect x={i + 0.1} y={100 - (max ? (v / max) * 100 : 0)} width={0.8} height={max ? (v / max) * 100 : 0} style={{ fill: `var(--series-${series})` }} />
+              <title>{label}</title>
+            </g>
+          );
+        })}
+      </svg>
+      <div className="metrics-timeline-axis">
+        <span>{days[0].day}</span>
+        {days.length > 1 && <span>{days[days.length - 1].day}</span>}
+      </div>
+    </div>
+  );
+}
+
+const tokenParts = [
+  ["input", "Input"],
+  ["output", "Output"],
+  ["cache_read", "Cache read"],
+  ["cache_write", "Cache write"],
+] as const;
+
+// A project's archived items as charts, narrowed by filters; each slice or bar lists the archived items behind it.
+function MetricsPane({ project, onClose }: { project: Project; onClose: () => void }) {
+  const [filters, setFilters] = useState({ from: "", to: "", mode: "", model: "", kind: "" });
+  const [m, setM] = useState<Metrics | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [figure, setFigure] = useState<string | null>(null);
+  const [list, setList] = useState<ArchivedItem[] | null>(null);
+  const args = { project: project.id, filters: Object.fromEntries(Object.entries(filters).map(([k, v]) => [k, v || null])) };
+
+  useEffect(() => {
+    let live = true;
+    invoke<Metrics>("project_metrics", args).then(
+      (r) => live && (setM(r), setError(null)),
+      (e) => live && setError(String(e)),
+    );
+    return () => void (live = false);
+  }, [project.id, filters]);
+
+  async function open(key: string, label: string) {
+    setFigure(label);
+    setList(null);
+    try {
+      setList(await invoke<ArchivedItem[]>("metric_items", { ...args, figure: key }));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  const set = (k: keyof typeof filters) => (e: { target: { value: string } }) => setFilters({ ...filters, [k]: e.target.value });
+  const per = (n: number) => (m?.items ? n / m.items : 0);
+  const num = (n: number) => n.toLocaleString();
+  const none = <p className="muted">None recorded.</p>;
+  const tokenMax = Math.max(...(m?.tokens ?? []).map((t) => t.input + t.output + t.cache_read + t.cache_write), 0);
+
+  return (
+    <section className="metrics" aria-labelledby="metrics-title">
+      <div className="metrics-head">
+        <h2 id="metrics-title">{project.name} metrics</h2>
+        <button type="button" className="close" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      <div className="queue-archive-filters">
+        <input type="date" aria-label="Archived from" value={filters.from} onChange={set("from")} />
+        <input type="date" aria-label="Archived until" value={filters.to} onChange={set("to")} />
+        <select aria-label="Mode" value={filters.mode} onChange={set("mode")}>
+          <option value="">Any mode</option>
+          <option value="production">Production</option>
+          <option value="prototype">Prototype</option>
+        </select>
+        <select aria-label="Model" value={filters.model} onChange={set("model")}>
+          <option value="">Any model</option>
+          {m?.models.map((x) => (
+            <option key={x}>{x}</option>
+          ))}
+        </select>
+        <select aria-label="Items or conversations" value={filters.kind} onChange={set("kind")}>
+          <option value="">Items and conversations</option>
+          <option value="items">Items</option>
+          <option value="conversations">Conversations</option>
+        </select>
+      </div>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {figure ? (
+        <>
+          <p>
+            <button type="button" onClick={() => setFigure(null)}>
+              ← Back
+            </button>{" "}
+            {figure}
+            {list && `: ${plural(list.length, "item", "items")}`}
+          </p>
+          {list?.length === 0 && <p className="muted">No archived items.</p>}
+          <ol className="list">
+            {list?.map((i) => (
+              <li key={i.id} className="queue-archive-item">
+                <ArchiveRow i={i} />
+              </li>
+            ))}
+          </ol>
+        </>
+      ) : (
+        m && (
+          <div className="metrics-grid">
+            <div className="metrics-card">
+              <h3>Outcomes</h3>
+              <Donut
+                open={open}
+                slices={[
+                  { key: "finished", label: "Finished", value: m.finished },
+                  { key: "discarded", label: "Discarded", value: m.discarded },
+                  { key: "conversations", label: "Conversations", value: m.conversations },
+                ]}
+              />
+            </div>
+            <div className="metrics-card">
+              <h3>Tickets spawned</h3>
+              <Donut
+                small
+                open={open}
+                slices={[
+                  { key: "spawned:before_pr", label: "Before the pull request", value: m.spawned.before_pr ?? 0 },
+                  { key: "spawned:follow_up", label: "Follow-up", value: m.spawned.follow_up ?? 0 },
+                ]}
+              />
+            </div>
+            <div className="metrics-card wide">
+              <h3>Times</h3>
+              <Bars
+                open={open}
+                rows={timeLabels.map(([k, label]) => {
+                  const t = m.times[k] ?? 0;
+                  return { key: `time:${k}`, label, value: t, text: `${span(t)} · ${span(per(t))} per item` };
+                })}
+              />
+            </div>
+            <div className="metrics-card wide">
+              <h3>Completed per day</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.finished} text={num} series={1} open={open} />}
+            </div>
+            <div className="metrics-card wide">
+              <h3>Time in queue per day</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.queued} text={span} series={2} open={open} />}
+            </div>
+            <div className="metrics-card wide">
+              <h3>GitHub Actions time per pull request</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.checks} text={span} series={3} open={open} />}
+            </div>
+            <div className="metrics-card">
+              <h3>Your touch points</h3>
+              {m.touches.length === 0
+                ? none
+                : (
+                    <Bars
+                      open={open}
+                      rows={m.touches.map((t) => ({
+                        key: `touch:${t.kind}`,
+                        label: t.kind || "other",
+                        value: t.count,
+                        text: `${t.count} · ${per(t.count).toFixed(1)} per item · ${plural(t.items, "item", "items")}`,
+                      }))}
+                    />
+                  )}
+            </div>
+            <div className="metrics-card">
+              <h3>Tool calls</h3>
+              {m.tools.length === 0
+                ? none
+                : (
+                    <Bars
+                      open={open}
+                      rows={m.tools.map((r) => {
+                        const name = r.program ? `${r.tool}: ${r.program}` : r.tool;
+                        return { key: `tool:${r.tool}:${r.program}`, label: name, value: r.calls, text: `${num(r.calls)} · ${plural(r.items, "item", "items")}` };
+                      })}
+                    />
+                  )}
+            </div>
+            <div className="metrics-card wide">
+              <h3>Tokens</h3>
+              {m.tokens.length === 0 ? (
+                none
+              ) : (
+                <>
+                  <ul className="metrics-legend row">
+                    {tokenParts.map(([k, label], i) => (
+                      <li key={k}>
+                        <span className="metrics-swatch" style={{ background: `var(--series-${i + 1})` }} />
+                        {label}
+                      </li>
+                    ))}
+                  </ul>
+                  <ul className="metrics-bars">
+                    {m.tokens.map((t) => {
+                      const model = t.model || "unknown";
+                      const text = tokenParts.map(([k, label]) => `${label} ${num(t[k])}`).join(", ");
+                      const total = tokenParts.reduce((a, [k]) => a + t[k], 0);
+                      return (
+                        <li key={t.model}>
+                          <button type="button" aria-label={`${model}: ${text}`} title={`${model}: ${text}`} onClick={() => open(`model:${t.model}`, `Model: ${model}`)}>
+                            <span className="metrics-bar-label">{model}</span>
+                            <span className="metrics-bar-track">
+                              {tokenParts.map(([k], i) => (
+                                <span key={k} className="metrics-bar" style={{ width: `${tokenMax ? (t[k] / tokenMax) * 100 : 0}%`, background: `var(--series-${i + 1})` }} />
+                              ))}
+                            </span>
+                            <span className="metrics-bar-value">{num(total)}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              )}
+            </div>
+          </div>
+        )
+      )}
+    </section>
+  );
+}
+
 // One archived item: what it was, how and when it ended, its times, and its report when opened.
 function ArchiveRow({ i }: { i: ArchivedItem }) {
   return (
     <details data-id={i.id}>
       <summary>
         <span className="queue-archive-title">
-          #{i.id} {i.kind === "conversation" && <span className="queue-archive-tag">Conversation</span>}
+          #{i.id} {i.kind === "conversation" && <span className="queue-archive-tag">{i.persona === "actor" ? "Action" : "Research"}</span>}
           {i.deleted && <span className="queue-archive-tag">Discarded</span>}
           {i.spawn_kind && (
             <span className="queue-archive-tag">
@@ -7749,7 +8199,7 @@ function BriefView({
       <h2>{itemTitle(item)}</h2>
       <p className={`queue-state ${item.state}`}>
         {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
-        {QUEUE_LABEL[item.state]}
+        {stateLabel(item)}
         {item.state === "triaging" && item.step && `: ${item.step}`}
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
         {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
@@ -7878,6 +8328,7 @@ function ProjectRow({
   onConnect,
   onAddCloud,
   onSettings,
+  onMetrics,
   showClosed,
   worktreePrsOnly,
   sessionsFetches,
@@ -7899,7 +8350,7 @@ function ProjectRow({
   dragClass?: string;
   view: View | null;
   onView: (v: View) => void;
-  // The selected project's queue items being worked on, listed under its sub-agents.
+  // The selected project's queue items being worked on, listed under its agents.
   workers?: Worker[];
   openWorker?: number | null;
   onWorker?: (id: number) => void;
@@ -7924,6 +8375,7 @@ function ProjectRow({
   onConnect: () => void;
   onAddCloud: () => void;
   onSettings: () => void;
+  onMetrics: () => void;
   showClosed: boolean;
   worktreePrsOnly: boolean;
   sessionsFetches: number;
@@ -8171,6 +8623,16 @@ function ProjectRow({
               tabIndex={-1}
               onClick={() => {
                 setMenuOpen(false);
+                onMetrics();
+              }}
+            >
+              Metrics…
+            </button>
+            <button
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => {
+                setMenuOpen(false);
                 onSettings();
               }}
             >
@@ -8355,6 +8817,8 @@ function readSelection(): { project: string | null; view: View | null } {
 const phoneLayout = matchMedia("(max-width: 700px)");
 // Up to this width (see styles.css) the queue is a drawer from the right, opened from the main area's top bar.
 const queueLayout = matchMedia("(max-width: 1100px)");
+// Desktop queue widths below which it shows the grid, then one column, then hides (closing when let go).
+const QUEUE_BREAKS = { grid: 380, oneCol: 260, hide: 160 };
 
 // On the desktop, type to the selected agent at once; a phone would open its keyboard.
 function focusMessageBox() {
@@ -8496,6 +8960,11 @@ export default function App() {
   // The queue drawer of narrow windows, from the right; a history entry like the sidebar drawer's, so Back closes it.
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueAdded, setQueueAdded] = useState(0);
+  // Desktop widths of the sidebar and the queue, dragged by their edges; a queue dragged under QUEUE_BREAKS.hide closes (width 0).
+  const [sidebarWidth, setSidebarWidth] = useState(() => Number(localStorage.getItem("sidebarWidth")) || 260);
+  const [queueWidth, setQueueWidth] = useState(() => Number(localStorage.getItem("queueWidth") ?? 500));
+  useEffect(() => localStorage.setItem("sidebarWidth", String(sidebarWidth)), [sidebarWidth]);
+  useEffect(() => localStorage.setItem("queueWidth", String(queueWidth)), [queueWidth]);
   const queueNow = useRef(queueOpen);
   queueNow.current = queueOpen;
   const entry = useRef(0);
@@ -8594,20 +9063,25 @@ export default function App() {
   const [briefId, setBriefId] = useState<number | null>(null);
   // A working item's Brief button shows its brief instead of its worker's page.
   const [showBrief, setShowBrief] = useState(false);
-  // Every project's queue items; those being worked on (`workers`) are listed in the Sub-agents panel.
+  // Every project's queue items; those being worked on (`workers`) are listed in the Agents panel.
   const [allQueue, setAllQueue] = useState<QueueItem[]>([]);
   const workers = useMemo(() => allQueue.filter((i) => ["working", "checks", "talking"].includes(i.state)), [allQueue]);
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
   const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
   const [queuePaused, setQueuePaused] = useState(false);
   const [queueLimit, setQueueLimit] = useState<[number, number] | null>(null);
-  const [newItemOpen, setNewItemOpen] = useState<"item" | "talk" | null>(null);
+  const [newItemOpen, setNewItemOpen] = useState<"item" | "talk" | "action" | null>(null);
   const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
+  const openAction = () => (setQueueError(null), setNewItemOpen("action"));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<ArchiveTarget | null>(null);
   // The brief a queue item link in a terminal opens once its project is selected; otherwise a project or view change closes the brief.
   const briefNext = useRef<number | null>(null);
+  // The page the Metrics view returns to when closed.
+  const beforeMetrics = useRef<{ project: string | null; view: View | null } | null>(null);
+  // Metrics hide the queue, unless a queue item or worker took the main pane meanwhile.
+  const metricsShown = !!view?.metrics && briefId === null;
   useEffect(() => {
     setBriefId(briefNext.current);
     briefNext.current = null;
@@ -9040,7 +9514,7 @@ export default function App() {
       );
     return [own, ...old, ...cloud, ...linked];
   }
-  // What the project's red count counts: each asking session and sub-agent, as the view that opens it, and each pull
+  // What the project's red count counts: each asking session and agent, as the view that opens it, and each pull
   // request ready to merge.
   const waitingTargets = (p: Project) => {
     const rows = projectRows(p).flatMap((r) => (r.session ? [{ key: r.key, session: r.session }] : []));
@@ -9078,7 +9552,7 @@ export default function App() {
     const [kind, a, b] = blue[0].split("\n");
     return kind === "s" ? { session: a } : kind === "a" ? { session: a, agent: b } : Number(a);
   };
-  // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session, sub-agent or queue
+  // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session, agent or queue
   // worker is 1 once it stops working (it has replied), a queue item `itemRank`.
   const ranks = (p: Project): [string, number][] => [
     ...projectRows(p).flatMap((r) =>
@@ -9091,7 +9565,7 @@ export default function App() {
   ];
   const allRanks = active.flatMap(ranks);
   // The rank the user last saw of each key, stored so what changed while the app was closed is still blue. A key seen
-  // for the first time is taken as seen; a rank that falls (a sub-agent working again) is too, so its next rise shows.
+  // for the first time is taken as seen; a rank that falls (an agent working again) is too, so its next rise shows.
   // shortcut: keys of things gone from the lists stay stored; prune them if the stored list grows large.
   // Kept in the database's settings table, so the Mac's window and the phone agree; null until the first load answers,
   // so nothing is taken as seen for the first time before the stored ranks are known.
@@ -9124,7 +9598,7 @@ export default function App() {
       clearTimeout(timer);
     };
   }, []);
-  // What is open now is seen as it changes: the selected session, sub-agent or pull request, and the open queue item.
+  // What is open now is seen as it changes: the selected session, agent or pull request, and the open queue item.
   const opened = new Set<string>();
   if (briefId !== null) opened.add(unreadKey.item(briefId)).add(unreadKey.worker(briefId));
   if (selectedId && view) {
@@ -9205,7 +9679,7 @@ export default function App() {
             : null;
         setSelectedId(p.id);
         if (Number.isSafeInteger(item) && item > 0) {
-          // The worker's own terminal: the project's last view may be a sub-agent with none to answer in. A view
+          // The worker's own terminal: the project's last view may be an agent with none to answer in. A view
           // still being restored would close it, so that restore is dropped.
           viewLoading.current = null;
           briefNext.current = item;
@@ -9295,10 +9769,10 @@ export default function App() {
     // shortcut: workers already running keep the rules they started with; tell them if a mid-task switch matters.
     if (err) return setLoadError(err);
   }
-  // Starts a conversation agent in its own tmux session, outside the queue, and opens its page.
-  async function startConversation(p: Project, text: string, images: string[], model?: string) {
+  // Starts a conversation agent in its own tmux session, outside the queue, and opens its page; persona "actor" for Action.
+  async function startConversation(p: Project, text: string, images: string[], model?: string, persona?: string) {
     try {
-      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images, model });
+      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images, model, persona });
       setQueueError(null);
       setAllQueue((w) => [...w, item]);
       setBriefId(item.id);
@@ -9309,23 +9783,12 @@ export default function App() {
       return false;
     }
   }
-  // The tmux session shown in place of an agent's transcript (its "Show terminal"); null shows the transcript.
+  // The tmux session shown below an agent's tab bar (its Terminal tab); null shows the transcript.
   const [paneTerminal, setPaneTerminal] = useState<string | null>(null);
   useEffect(() => setPaneTerminal(null), [view, briefId, showBrief, selectedId]);
   const showPane = async (pane: string) => setPaneTerminal(await invoke<string>("show_pane", { pane }));
-  // An agent's page: its transcript, or its terminal (shown in .panes below) with a button back, as AssistantView.
-  const agentPage = (log: ReactNode) => (
-    <>
-      {paneTerminal && (
-        <div className="log-bar">
-          <button className="close" onClick={() => setPaneTerminal(null)}>Back to conversation</button>
-        </div>
-      )}
-      <div className="pane" hidden={!!paneTerminal}>
-        {log}
-      </div>
-    </>
-  );
+  // An agent's page: its transcript, or only its tab bar above its terminal (shown in .panes below).
+  const agentPage = (log: ReactNode) => <div className={paneTerminal ? "pane bar-only" : "pane"}>{log}</div>;
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
   // The project menu's Add items, shared with the buttons shown for an empty project.
   function adds(p: Project) {
@@ -9366,6 +9829,9 @@ export default function App() {
           conversation={openWorker.state === "talking"}
           onTerminal={showPane}
           handoff={{ id: openWorker.id, kind: openWorker.agent_kind, folder: openWorker.agent_folder }}
+          terminal={!!paneTerminal}
+          onTranscript={() => setPaneTerminal(null)}
+          itemId={openWorker.id}
           project={openWorker.project_id}
         />
       );
@@ -9384,6 +9850,19 @@ export default function App() {
         />
       ) : (
         <p className="muted">This item is no longer in the queue.</p>
+      );
+    if (metricsShown && selected)
+      return (
+        <MetricsPane
+          key={selected.id}
+          project={selected}
+          onClose={() => {
+            const b = beforeMetrics.current;
+            beforeMetrics.current = null;
+            if (b) setSelectedId(b.project);
+            setView(b ? b.view : { session: view!.session });
+          }}
+        />
       );
     // Nothing in it: no folder and no session running.
     if (selected && !selected.folders.length && projectRows(selected).every((r) => r.project)) {
@@ -9409,7 +9888,7 @@ export default function App() {
         </div>
       );
     }
-    if (!viewRow) return <p className="muted">Select a session or sub-agent to show it here.</p>;
+    if (!viewRow) return <p className="muted">Select a session or agent to show it here.</p>;
     // Only from the view that asked, so a late reply does not move a user who has gone elsewhere.
     const showTerminal = () =>
       setView((v) => (v && view && v.session === view.session && v.pr === view.pr && v.cwd === view.cwd && v.file === view.file ? { session: v.session } : v));
@@ -9455,11 +9934,11 @@ export default function App() {
         <p className="muted">This session is not running.</p>
       );
     }
-    if (!viewSession) return <p className="muted">This sub-agent is no longer listed.</p>;
+    if (!viewSession) return <p className="muted">This agent is no longer listed.</p>;
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
-    if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
+    if (!viewAgent) return <p className="muted">This agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
-      return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} project={selected?.id} />);
+      return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} terminal={!!paneTerminal} onTranscript={() => setPaneTerminal(null)} project={selected?.id} />);
     return (
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}
@@ -9468,7 +9947,10 @@ export default function App() {
   }
 
   return (
-    <div className={["app", navOpen && "nav-open", queueOpen && "queue-open"].filter(Boolean).join(" ")}>
+    <div
+      className={["app", navOpen && "nav-open", queueOpen && "queue-open", queueWidth < QUEUE_BREAKS.hide && "queue-closed"].filter(Boolean).join(" ")}
+      style={{ "--sidebar-w": `${sidebarWidth}px`, "--queue-w": `${queueWidth}px` } as CSSProperties}
+    >
       <aside
         id="nav"
         className={setupLocked ? "sidebar setup-locked" : "sidebar"}
@@ -9618,6 +10100,12 @@ export default function App() {
                 }
               }}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
+              onMetrics={() => {
+                if (!view?.metrics) beforeMetrics.current = { project: selectedId, view };
+                setSelectedId(p.id);
+                setView({ session: view?.session ?? "project", metrics: true });
+                closeNav();
+              }}
               showClosed={showClosed.includes(p.id)}
               worktreePrsOnly={relevantPrsOnly}
               sessionsFetches={sessionsFetches}
@@ -9689,6 +10177,7 @@ export default function App() {
         {!isRemote && <BreakAlert />}
         <Updates />
       </aside>
+      <ResizeHandle label="Sidebar width" side="left" value={sidebarWidth} min={260} max={520} set={setSidebarWidth} />
       {navOpen && <div className="nav-backdrop" onClick={closeNav} />}
       <main className="main">
         <div className="main-bar">
@@ -9716,14 +10205,14 @@ export default function App() {
               <button className="bar-new" aria-label="New item" title="New item" onClick={openNewItem}>
                 <PlusIcon />
               </button>
-              <button className="bar-talk" aria-label="New conversation" title="New conversation" onClick={openTalk}>
+              <button className="bar-talk" aria-label="New research" title="New research" onClick={openTalk}>
                 <TalkIcon />
               </button>
               <AskMenu production={context.production} onToggleProduction={() => toggleQuality(context)} />
             </>
           )}
-          {context && !setupLocked && (
-            <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
+          {context && !setupLocked && !metricsShown && (
+            <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={() => (queueLayout.matches ? openQueue() : setQueueWidth(500))}>
               <QueueIcon />
               {context.queue > 0 && <span className="queue-count">{context.queue}</span>}
             </button>
@@ -9810,9 +10299,9 @@ export default function App() {
           <AskControls
             name={context.name}
             onTalk={openTalk}
+            onAct={openAction}
             production={context.production}
             onToggleProduction={() => toggleQuality(context)}
-            onNewItem={openNewItem}
           />
         )}
         {setup && !setup.done ? (
@@ -9836,7 +10325,7 @@ export default function App() {
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
           {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={!setup && (paneTerminal ? paneTerminal === t : briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined)} onLink={openTerminalLink} />
+            <SessionTerminal key={t} tmuxSession={t} shown={!setup && (paneTerminal ? paneTerminal === t : briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !view?.metrics)} onLink={openTerminalLink} />
           ))}
           {/* A queue worker or conversation runs in a tmux session of its own, which no row attaches. */}
           {paneTerminal && !terminals.includes(paneTerminal) && (
@@ -9844,9 +10333,13 @@ export default function App() {
           )}
         </div>
       </main>
-      {context && !setup && (
+      {context && !setup && !metricsShown && (
         <>
           {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
+          {/* min 1, not 0: the handle stays mounted while a drag hides the queue, so the drag can widen it again. */}
+          {queueWidth > 0 && (
+            <ResizeHandle label="Queue width" side="right" value={queueWidth} min={1} max={750} set={setQueueWidth} done={() => setQueueWidth((w) => (w < QUEUE_BREAKS.hide ? 0 : w))} />
+          )}
           <QueueColumn
             project={context.id}
             name={context.name}
@@ -9854,6 +10347,7 @@ export default function App() {
             error={queueError ?? queueListError}
             personas={personas}
             phone={phoneLayout.matches}
+            width={queueLayout.matches ? null : queueWidth}
             open={briefId}
             ahead={queueAhead}
             paused={queuePaused}
@@ -9870,6 +10364,7 @@ export default function App() {
             unread={unread(context)}
             target={archiveTarget}
             onTargetShown={() => setArchiveTarget(null)}
+            onNewItem={openNewItem}
           />
         </>
       )}
@@ -9879,9 +10374,11 @@ export default function App() {
           project={context.id}
           name={context.name}
           talk={newItemOpen === "talk"}
+          act={newItemOpen === "action"}
           error={queueError}
           onAdd={async (text, images, model) => {
             if (newItemOpen === "talk") return startConversation(context, text, images, model);
+            if (newItemOpen === "action") return startConversation(context, text, images, model, "actor");
             const ok = await queueCall("add_queue_item", { project: context.id, text, images });
             if (ok) {
               if (queueLayout.matches) openQueue();
