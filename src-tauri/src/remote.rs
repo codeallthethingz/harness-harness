@@ -78,6 +78,7 @@ const REMOTE: &[&str] = &[
     "teleport_repo",
     "repo_folder",
     "checkout_folder",
+    "folder_repos",
     "get_settings",
     "save_settings",
     "update_status",
