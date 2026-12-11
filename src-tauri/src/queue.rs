@@ -1489,12 +1489,16 @@ static STARTING_TALKS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLoc
 
 /// Starts a conversation in project `project` whose first message is `text` with `images`: a row in state `talking`
 /// and a `claude` in its own tmux session, outside the queue and its limit. Returns the row.
-pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String]) -> Result<QueueItem, String> {
+pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String], model: Option<&str>) -> Result<QueueItem, String> {
+    let m = match model {
+        None => 0,
+        Some(name) => tmux::MODELS.iter().position(|x| *x == name).ok_or_else(|| format!("There is no model called {name}."))?,
+    };
     let db = app.state::<Db>();
     let item = with_db(&db, |c| db::add_conversation(c, project, text, images, CONVERSATION_PERSONA))?;
     with_db(&db, |c| db::add_event(c, item.id, "action", Some("add")))?;
     STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).insert(item.id);
-    if let Err(e) = talk(app, item.id, 0) {
+    if let Err(e) = talk(app, item.id, m) {
         STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
         remove_worker_files(app, item.id);
         with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;

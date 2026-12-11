@@ -3246,11 +3246,18 @@ function SessionPanel({
   const files = cwds
     .flatMap((cwd) => {
       const f = filesBy[cwd];
-      return Array.isArray(f) ? f.map((e) => ({ ...e, cwd, label: e.path.startsWith(cwd + "/") ? `${pre(cwd)}${e.label}` : e.label })) : [];
+      return Array.isArray(f) ? f.map((e) => ({ ...e, cwd, })) : [];
     })
     .filter((f, i, all) => all.findIndex((g) => g.path === f.path) === i);
   // A file the folders already list (the global CLAUDE.md, a top-level .md) shows once, as theirs.
-  const addedRows = (addedFiles ?? []).filter((path) => !files.some((f) => f.path === path)).map((path) => ({ path, label: baseName(path) }));
+  const addedRows = (addedFiles ?? []).filter((path) => !files.some((f) => f.path === path)).map((path) => ({ path, label: baseName(path), cwd: cwds.find((c) => path.startsWith(c + "/")) }));
+  // With several contexts the files sit under a heading per context; the rest (the global CLAUDE.md) go last, unheaded.
+  const fileBlocks = multi
+    ? [
+        ...cwds.map((c) => ({ heading: baseName(c), found: files.filter((f) => f.cwd === c && f.path.startsWith(c + "/")), added: addedRows.filter((f) => f.cwd === c) })),
+        { heading: "", found: files.filter((f) => !f.path.startsWith(f.cwd + "/")), added: addedRows.filter((f) => !f.cwd) },
+      ].filter((b) => b.found.length + b.added.length > 0)
+    : [{ heading: "", found: files, added: addedRows }];
   // Relaxed: a first scan reads the whole transcript, and artifacts are published rarely.
   const [artifactsResult, artifactsFetches, artifactsBusy] = usePoll<{ title: string; url: string }[]>(
     "session_artifacts",
@@ -3581,7 +3588,13 @@ function SessionPanel({
           }
         >
           <ul>
-            {files.map((f) => (
+            {fileBlocks.flatMap((b) => [
+              b.heading && (
+                <li key={`h${b.heading}`} className="file-context">
+                  {b.heading}
+                </li>
+              ),
+              ...b.found.map((f) => (
               <li key={f.path} title={f.path}>
                 <button
                   className="item file"
@@ -3591,13 +3604,13 @@ function SessionPanel({
                   <span className="label">{f.label}</span>
                 </button>
               </li>
-            ))}
-            {addedRows.map((f) => (
+              )),
+              ...b.added.map((f) => (
               <li key={f.path} className="artifact-row" title={f.path}>
                 <button
                   className="item file"
                   aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
-                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: cwds[0] })}
+                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd ?? cwds[0] })}
                 >
                   <span className="label">{f.label}</span>
                 </button>
@@ -3610,7 +3623,8 @@ function SessionPanel({
                   <TrashIcon />
                 </button>
               </li>
-            ))}
+              )),
+            ])}
           </ul>
         </Group>
         <Group project={project} text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy} count={Array.isArray(artifactsResult) ? artifacts.length : undefined}>
@@ -6787,11 +6801,13 @@ type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean
 const TALK_HINT = "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it.";
 
 // Adds an item at the bottom of a project's queue, where a triager then writes its brief; with talk, starts a conversation instead.
-function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
+function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[], model?: string) => Promise<boolean>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useDraft(project, talk ? "talk" : "item");
   const [sending, setSending] = useState(false);
+  // The first model is the one a conversation starts on when none is sent.
+  const [model, setModel] = useState(MODELS[0]);
   const pictures = useImages(box);
   const canAdd = (!!text.trim() || pictures.ready) && !pictures.uploading && !sending;
   useEffect(() => dialog.current?.showModal(), []);
@@ -6799,7 +6815,7 @@ function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project
   async function add() {
     if (!canAdd) return;
     setSending(true);
-    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])))) (setText(""), dialog.current?.close());
+    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])), talk && model !== MODELS[0] ? model : undefined)) (setText(""), dialog.current?.close());
     else setSending(false);
   }
 
@@ -6824,7 +6840,16 @@ function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project
         onChange={(e) => setText(e.target.value)}
         onPaste={pictures.onPaste}
       />
-      <AddImageButton state={pictures} disabled={sending} />
+      <div className="add-image-row">
+        <AddImageButton state={pictures} disabled={sending} />
+        {talk && (
+          <select aria-label="Model" value={model} disabled={sending} onChange={(e) => setModel(e.target.value)}>
+            {MODELS.map((m) => (
+              <option key={m}>{m}</option>
+            ))}
+          </select>
+        )}
+      </div>
       {error && !sending && (
         <p className="error" role="alert">
           Not added: {error} Your text is kept.
@@ -8264,6 +8289,8 @@ function readSelection(): { project: string | null; view: View | null } {
 
 // The phone layout (see styles.css) shows the main area full-screen, with the sidebar as a drawer over it.
 const phoneLayout = matchMedia("(max-width: 700px)");
+// Up to this width (see styles.css) the queue is a drawer from the right, opened from the main area's top bar.
+const queueLayout = matchMedia("(max-width: 1100px)");
 
 // On the desktop, type to the selected agent at once; a phone would open its keyboard.
 function focusMessageBox() {
@@ -8402,7 +8429,7 @@ export default function App() {
   pageNow.current = page;
   const navNow = useRef(navOpen);
   navNow.current = navOpen;
-  // The phone's queue panel, from the right; a history entry like the drawer's, so Back closes it.
+  // The queue drawer of narrow windows, from the right; a history entry like the sidebar drawer's, so Back closes it.
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueAdded, setQueueAdded] = useState(0);
   const queueNow = useRef(queueOpen);
@@ -8482,6 +8509,17 @@ export default function App() {
   };
   useEffect(() => {
     if (queueOpen) document.getElementById("queue")?.focus();
+  }, [queueOpen]);
+  useEffect(() => {
+    if (!queueOpen) return;
+    // The window grown past the drawer's width puts the queue back in the layout: close the drawer and its entry.
+    const grown = () => queueLayout.matches || history.back();
+    // Capture, so an open dialog or menu is still in the page and takes Escape for itself.
+    const escape = (e: globalThis.KeyboardEvent) =>
+      e.key === "Escape" && !document.querySelector('dialog[open], [role="menu"]') && history.back();
+    queueLayout.addEventListener("change", grown);
+    window.addEventListener("keydown", escape, true);
+    return () => (queueLayout.removeEventListener("change", grown), window.removeEventListener("keydown", escape, true));
   }, [queueOpen]);
 
   // The selected project's queue, loaded every 2 seconds, and the item whose brief the middle pane shows.
@@ -9194,9 +9232,9 @@ export default function App() {
     if (err) return setLoadError(err);
   }
   // Starts a conversation agent in its own tmux session, outside the queue, and opens its page.
-  async function startConversation(p: Project, text: string, images: string[]) {
+  async function startConversation(p: Project, text: string, images: string[], model?: string) {
     try {
-      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
+      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images, model });
       setQueueError(null);
       setAllQueue((w) => [...w, item]);
       setBriefId(item.id);
@@ -9727,8 +9765,8 @@ export default function App() {
             </p>
           </div>
         )}
-        {/* Inert under the phone's open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
-        <div className="panes" inert={(navOpen || queueOpen) && phoneLayout.matches}>
+        {/* Inert under an open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
+        <div className="panes" inert={(queueOpen && queueLayout.matches) || (navOpen && phoneLayout.matches)}>
           {assistant && (
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
@@ -9777,11 +9815,11 @@ export default function App() {
           name={context.name}
           talk={newItemOpen === "talk"}
           error={queueError}
-          onAdd={async (text, images) => {
-            if (newItemOpen === "talk") return startConversation(context, text, images);
+          onAdd={async (text, images, model) => {
+            if (newItemOpen === "talk") return startConversation(context, text, images, model);
             const ok = await queueCall("add_queue_item", { project: context.id, text, images });
             if (ok) {
-              if (phoneLayout.matches) openQueue();
+              if (queueLayout.matches) openQueue();
               setQueueAdded((n) => n + 1);
             }
             return ok;
