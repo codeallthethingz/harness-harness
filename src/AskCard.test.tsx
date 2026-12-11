@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { expect, test, vi } from "vitest";
-import { AskCard } from "./App";
+import { AskCard } from "./ask";
 
 type Question = { question: string; header: string; options: { label: string; description: string }[]; multiSelect: boolean };
 
