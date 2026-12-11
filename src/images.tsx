@@ -41,6 +41,22 @@ async function sendableImage(file: File): Promise<Blob> {
   }
 }
 
+// Null when every file fits in the room left; otherwise what was left out.
+const describeOverLimit = (count: number, room: number) =>
+  count > room ? `A message can carry at most ${MAX_IMAGES} images${room > 0 ? `; only the first ${room} were added` : ""}.` : null;
+
+// Shows the image as soon as it can be drawn, then reports its saved path, or why it could not be added.
+function uploadImage(file: File, patchImage: (change: Partial<Image>) => void) {
+  sendableImage(file)
+    .then(async (blob) => {
+      patchImage({ url: URL.createObjectURL(blob) });
+      patchImage({ path: await saveImage(blob) });
+    })
+    .catch((e) => patchImage({ error: String(e) }));
+}
+
+const revokePreviews = (images: Image[]) => images.forEach((i) => i.url && URL.revokeObjectURL(i.url));
+
 function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   const [images, setImages] = useState<Image[]>([]);
   const [note, setNote] = useState<string | null>(null);
@@ -48,16 +64,11 @@ function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   function add(files: File[]) {
     box.current?.focus();
     const room = MAX_IMAGES - images.length;
-    setNote(files.length > room ? `A message can carry at most ${MAX_IMAGES} images${room > 0 ? `; only the first ${room} were added` : ""}.` : null);
+    setNote(describeOverLimit(files.length, room));
     for (const file of files.slice(0, Math.max(room, 0))) {
       const id = ++imageIds;
       setImages((list) => [...list, { id, name: file.name || "Pasted image" }]);
-      sendableImage(file)
-        .then(async (blob) => {
-          update(id, { url: URL.createObjectURL(blob) });
-          update(id, { path: await saveImage(blob) });
-        })
-        .catch((e) => update(id, { error: String(e) }));
+      uploadImage(file, (change) => update(id, change));
     }
   }
   function remove(id: number) {
@@ -81,7 +92,7 @@ function useImages(box: RefObject<HTMLTextAreaElement | null>) {
     onPaste,
     uploading: images.some((i) => !i.path && !i.error),
     ready: images.some((i) => i.path),
-    clear: () => (images.forEach((i) => i.url && URL.revokeObjectURL(i.url)), setImages([]), setNote(null)),
+    clear: () => (revokePreviews(images), setImages([]), setNote(null)),
   };
 }
 
