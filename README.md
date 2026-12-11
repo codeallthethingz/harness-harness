@@ -204,7 +204,7 @@ with "Add repository…" are cloned into the project folder.
 
 **Session panel** (opens under the selected session)
 - The session's live terminal in the main area; you can type into it.
-- Agents and teammates, each showing its transcript. A teammate running in its own tmux pane has a message
+- Agents, each showing its transcript. An agent running in its own tmux pane has a message
   field under its transcript, and a research agent's page (its name starts with `research-`) shows only its question,
   its answers and your messages, as a conversation.
 - New item and Conversation buttons above every page of the project. New item opens the same box as the queue

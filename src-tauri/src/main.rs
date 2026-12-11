@@ -1291,10 +1291,10 @@ fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
     tmux::send(pane, &images, &text)
 }
 
-/// Ends the queue worker, conversation or teammate in tmux pane `pane` by closing the pane: no message is sent, so it
+/// Ends the queue worker, conversation or agent in tmux pane `pane` by closing the pane: no message is sent, so it
 /// spends no tokens. Any other pane is refused.
 #[tauri::command]
-async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
+async fn end_agent(app: AppHandle, pane: String) -> Result<(), String> {
     let claude = home(&app)?.join(".claude");
     tauri::async_runtime::spawn_blocking(move || {
         // A queue worker's item goes to Stopped, so it does not start again until the user says; a worker kept while
@@ -1316,7 +1316,7 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
             queue::remove_worker_files(&app, item.id);
             return tmux::kill_pane(&pane);
         }
-        if !sessions::is_teammate_pane(&claude, &pane) {
+        if !sessions::is_agent_pane(&claude, &pane) {
             return Err("That pane is not an agent's.".into());
         }
         tmux::kill_pane(&pane)
@@ -1332,7 +1332,7 @@ async fn show_pane(pane: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || tmux::show_pane(&pane)).await.map_err(|e| e.to_string())?
 }
 
-/// Answers the AskUserQuestion showing in a teammate's own tmux pane (`%<number>`); see `tmux::answer`.
+/// Answers the AskUserQuestion showing in an agent's own tmux pane (`%<number>`); see `tmux::answer`.
 #[tauri::command]
 async fn answer_question(app: AppHandle, pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -2082,7 +2082,7 @@ fn main() {
             pane_prompting,
             pane_dialog,
             answer_question,
-            end_teammate,
+            end_agent,
             show_pane,
             open_terminal,
             write_terminal,

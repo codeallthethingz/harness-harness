@@ -88,7 +88,7 @@ type Agent = {
   transcript?: string | null;
   // While working: the working tree (or a folder in it) its transcript last named.
   worktree?: string | null;
-  // A teammate's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
+  // The agent's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
   pane?: string | null;
   cold?: Cold | null;
   // What it was last given to do, in a few words.
@@ -970,7 +970,7 @@ function AskChoice({ choice, multi, pressed, onClick }: { choice: AskQuestion["o
   );
 }
 
-// An agent's or teammate's transcript as a log, newest at the bottom, refreshed every second.
+// An agent's transcript as a log, newest at the bottom, refreshed every second.
 // On a touch screen Return adds a line, as in the Conversation box, and the Send button sends.
 const touch = matchMedia("(pointer: coarse)").matches;
 
@@ -2780,7 +2780,7 @@ const queueConflicts = (cwd: string, conflicts: Conflict[] | undefined) => {
     void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: c.baseRefName }).catch(() => {});
 };
 
-// The idle sessions and teammates of the last sessions poll, by pane, so every send button can warn without new props.
+// The idle sessions and agents of the last sessions poll, by pane, so every send button can warn without new props.
 let coldPanes = new Map<string, Cold>();
 function noteCold(sessions: Session[]) {
   coldPanes = new Map(
@@ -3491,7 +3491,7 @@ function SessionPanel({
                     className="remove"
                     aria-label={w.state === "talking" ? `End the conversation ${w.label}` : `End the worker on ${w.label}`}
                     title={w.state === "talking" ? "End this conversation" : "End this worker; its item goes to Stopped"}
-                    onClick={() => invoke("end_teammate", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
+                    onClick={() => invoke("end_agent", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
                   >
                     <TrashIcon />
                   </button>
@@ -3510,13 +3510,13 @@ function SessionPanel({
                     focusMessageBox();
                   }}
                 />
-                {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
+                {/* Only an agent in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
                 {a.pane && !a.closed && (
                   <button
                     className="remove"
                     aria-label={`End ${a.name}`}
                     title="End this agent"
-                    onClick={() => invoke("end_teammate", { pane: a.pane }).catch((e) => console.error("Ending an agent:", e))}
+                    onClick={() => invoke("end_agent", { pane: a.pane }).catch((e) => console.error("Ending an agent:", e))}
                   >
                     <TrashIcon />
                   </button>

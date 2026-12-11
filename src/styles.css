@@ -746,7 +746,7 @@ span.name {
   padding: 0;
 }
 
-/* An agent row: its line, then the button that ends a teammate right after the name, as in an artifact row.
+/* An agent row: its line, then the button that ends an agent right after the name, as in an artifact row.
    The row, not the line, carries the selected band, so it runs to the panel's edge. */
 .agent-row {
   display: flex;
