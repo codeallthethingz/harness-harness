@@ -1226,6 +1226,9 @@ function LogView({
   const [text, setText] = useDraft(project, `log:${sessionId}`);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  // Position in the sent messages while Up/Down recalls them (null = not recalling) and the draft to return to.
+  const recall = useRef<number | null>(null);
+  const draft = useRef("");
   const pictures = useImages(box);
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1311,6 +1314,7 @@ function LogView({
       else if (await confirmCold(pane)) {
         await invoke("send_to_pane", { pane, text: withImages(text, pictures.images) });
         setText("");
+        recall.current = null;
         pictures.clear();
         atBottom.current = true;
         if (el.current) el.current.scrollTop = el.current.scrollHeight;
@@ -1450,9 +1454,26 @@ function LogView({
               spellCheck
               autoCorrect="on"
               autoCapitalize="sentences"
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                recall.current = null;
+                setText(e.target.value);
+              }}
               onPaste={pictures.onPaste}
               onKeyDown={(e) => {
+                const up = e.key === "ArrowUp";
+                if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
+                  const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
+                  const at = recall.current;
+                  const t = e.currentTarget;
+                  const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
+                  const placed = up ? !text.slice(0, t.selectionStart).includes("\n") : !text.slice(t.selectionEnd).includes("\n");
+                  if (next !== null && next >= 0 && placed) {
+                    e.preventDefault();
+                    if (at === null) draft.current = text;
+                    recall.current = next < sent.length ? next : null;
+                    setText(next < sent.length ? sent[next] : draft.current);
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
                   send();
@@ -5054,12 +5075,14 @@ function PhoneNotifications() {
 // the Take a break dialog. Closing that dialog starts the run again from there.
 const HANDS_ON_KEY = "handsOnMinutes";
 const BREAK_KEY = "breakTaken";
+const BREAK_ANSWERS_KEY = "breakAnswers"; // { took, skipped }: how the dialog was answered; Esc counts as neither
 const BREAK_GAP = 5;
 const BREAK_AFTER = 120;
 const handsOn = (() => {
   const minute = () => Math.floor(Date.now() / 60_000);
   let minutes: number[] = JSON.parse(localStorage.getItem(HANDS_ON_KEY) || "[]");
   let breakTaken = Number(localStorage.getItem(BREAK_KEY)) || 0;
+  let answers: { took: number; skipped: number } = { took: 0, skipped: 0, ...JSON.parse(localStorage.getItem(BREAK_ANSWERS_KEY) || "{}") };
   const listeners = new Set<() => void>();
   return {
     subscribe: (l: () => void) => (listeners.add(l), () => void listeners.delete(l)),
@@ -5082,6 +5105,13 @@ const handsOn = (() => {
       breakTaken = minute();
       localStorage.setItem(BREAK_KEY, String(breakTaken));
     },
+    answers: () => answers,
+    answer(took: boolean) {
+      const key = took ? "took" : "skipped";
+      answers = { ...answers, [key]: answers[key] + 1 };
+      localStorage.setItem(BREAK_ANSWERS_KEY, JSON.stringify(answers));
+      listeners.forEach((l) => l());
+    },
   };
 })();
 
@@ -5090,6 +5120,8 @@ const handsOn = (() => {
 function HandsOnTime() {
   const minutes = useSyncExternalStore(handsOn.subscribe, handsOn.get);
   const n = minutes.filter((m) => m > Date.now() / 60_000 - 600).length;
+  const answers = handsOn.answers();
+  const answered = answers.took + answers.skipped;
   const text = n >= 60 ? `${Math.floor(n / 60)} h ${n % 60} min` : `${n} min`;
   // One bar per clock hour, the current one last. shortcut: the store keeps 600 minutes, so the oldest bar can be short.
   const thisHour = Math.floor(Date.now() / 3_600_000);
@@ -5110,6 +5142,11 @@ function HandsOnTime() {
           </div>
         ))}
       </div>
+      {answered > 0 && (
+        <div>
+          Break reminders: took {answers.took} of {answered}
+        </div>
+      )}
     </div>
   );
 }
@@ -5127,8 +5164,26 @@ function BreakAlert() {
       <h2 id="break-title">Take a break</h2>
       <p>You have been using Harness for {BREAK_AFTER / 60} hours without a pause of more than {BREAK_GAP} minutes.</p>
       <div className="settings-row settings-actions">
-        <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
-          OK
+        <button
+          type="button"
+          className="close"
+          onClick={() => {
+            handsOn.answer(false);
+            dialog.current?.close();
+          }}
+        >
+          Not now, I'm in the zone!
+        </button>
+        <button
+          type="button"
+          className="close"
+          data-primary
+          onClick={() => {
+            handsOn.answer(true);
+            dialog.current?.close();
+          }}
+        >
+          I took a break, thank you!
         </button>
       </div>
     </dialog>
@@ -6246,6 +6301,33 @@ function ArtifactView({ url }: { url: string }) {
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
 // `tree`: the file came from a file tree in the session panel; it may be any file in the project's folders or their
 // working trees. Only Markdown is rendered; any other file shows as plain text.
+// Whole-file syntax colouring; memo on text and path so the 2-second poll does not highlight a 256 KB file again.
+function FileText({ text, path }: { text: string; path: string }) {
+  const ext = /\.([^./]+)$/.exec(path)?.[1]?.toLowerCase();
+  const lang = ext && lowlight.registered(ext) ? ext : null;
+  const body = useMemo(() => (lang ? highlight(lang, text) : text), [lang, text]);
+  return <pre className="file-text">{body}</pre>;
+}
+
+// Copies the file's text; the icon turns to a tick for a second.
+function CopyFileButton({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      className="copy-file"
+      aria-label={done ? "Copied" : "Copy"}
+      title={done ? "Copied" : "Copy"}
+      onClick={async (ev) => {
+        if (!(await copyText(text, ev.currentTarget.parentElement!))) return;
+        setDone(true);
+        setTimeout(() => setDone(false), 1000);
+      }}
+    >
+      <CopyIcon done={done} />
+    </button>
+  );
+}
+
 function FileView({ cwd, path, name, project, tree, onSent }: { cwd: string; path: string; name: string; project: string; tree?: boolean; onSent: () => void }) {
   const [file] = usePoll<{ text: string; truncated: boolean }>(tree ? "read_file" : "read_markdown", cwd, true, 2000, undefined, path, 0, project);
   const [asking, setAsking] = useState(false);
@@ -6260,13 +6342,14 @@ function FileView({ cwd, path, name, project, tree, onSent }: { cwd: string; pat
       <header className="diff-head">
         <h2>{name}</h2>
         <div className="actions">
+          <CopyFileButton text={file.text} />
           <button ref={button} className="primary" onClick={() => setAsking(true)}>
             Request changes
           </button>
         </div>
       </header>
       <div className="log" tabIndex={0} aria-label={`Contents of ${name}`}>
-        {/\.(md|markdown)$/i.test(path) ? <Markdown text={file.text} /> : <pre className="file-text">{file.text}</pre>}
+        {/\.(md|markdown)$/i.test(path) ? <Markdown text={file.text} /> : <FileText text={file.text} path={path} />}
         {file.truncated && <p className="muted">This file is longer than 256 KB; the rest is not shown.</p>}
       </div>
       {asking && (
