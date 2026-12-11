@@ -391,7 +391,7 @@ span.name {
   white-space: nowrap;
 }
 
-/* The name's row: the name truncates, a sub-agent's persona, model and tokens after it do not. */
+/* The name's row: the name truncates, an agent's persona, model and tokens after it do not. */
 .line .top {
   display: flex;
   gap: 6px;
@@ -410,7 +410,7 @@ span.name {
   color: var(--muted);
 }
 
-/* A sub-agent's intent, on its own line under the name. */
+/* An agent's intent, on its own line under the name. */
 .line .intent {
   display: block;
   overflow: hidden;
@@ -688,8 +688,7 @@ span.name {
   color: var(--tree);
 }
 
-/* A working tree or context row's + that shows its files, and a folder's + or − in the file tree: in the row's left
-   padding, so the names line up with the rows that have none. */
+/* A folder's + or − in the file tree: in the row's left padding, so the names line up with the rows that have none. */
 .item .expand {
   flex: none;
   width: 10px;
@@ -698,6 +697,16 @@ span.name {
   color: var(--muted);
   line-height: 1;
   text-align: center;
+}
+
+/* A working tree or context row's name: it shows or hides the row's files. */
+.item button.toggle {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
 }
 
 /* A file tree's rows, one step further in per folder (a button row has 1px less, as its border takes it). */
@@ -746,7 +755,7 @@ span.name {
   padding: 0;
 }
 
-/* A sub-agent row: its line, then the button that ends a teammate right after the name, as in an artifact row.
+/* An agent row: its line, then the button that ends an agent right after the name, as in an artifact row.
    The row, not the line, carries the selected band, so it runs to the panel's edge. */
 .agent-row {
   display: flex;
@@ -1065,7 +1074,7 @@ li.muted,
   -webkit-user-select: text;
 }
 
-/* Below a sub-agent's log, so the log's last line stays above it. */
+/* Below an agent's log, so the log's last line stays above it. */
 .log-send {
   flex: none;
   margin: 0;
@@ -1180,6 +1189,21 @@ li.muted,
 
 .ask .add-image {
   margin-top: 6px;
+}
+
+/* NewItemDialog: the image button at the left, a conversation's model picker at the right, centred on one line. */
+.add-image-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ask .add-image-row {
+  margin-top: 6px;
+}
+
+.ask .add-image-row > .add-image {
+  margin-top: 0;
 }
 
 /* A pull request's description sits outside .log, so its code is listed beside the log's. */
@@ -1547,7 +1571,7 @@ li.muted,
   margin-left: 8px;
 }
 
-/* A sub-agent or check working on the pull request: its icon, a status glyph, then what it is doing, wrapping. */
+/* An agent or check working on the pull request: its icon, a status glyph, then what it is doing, wrapping. */
 .pr-head .busy-row {
   display: flex;
   align-items: baseline;
@@ -2252,6 +2276,11 @@ li.muted,
   font-size: 14px;
 }
 
+/* 1.5 times the 420px of .connect. The max-width rules still shrink it on narrow windows. */
+.connect.about {
+  width: 630px;
+}
+
 /* While an update installs, a light band sweeps across "Harness <version>". */
 .about-open.busy {
   color: transparent;
@@ -2443,6 +2472,13 @@ li.muted,
 
 .repo-note {
   margin: 4px 0 0;
+}
+
+/* A context's name above its files in Important files. */
+.file-context {
+  padding: 4px 8px 0;
+  color: var(--muted);
+  font-size: 0.8em;
 }
 
 /* Add an important file's rows are buttons, so the keyboard can step into folders. */
@@ -3066,6 +3102,66 @@ li.muted,
   display: none;
 }
 
+/* Narrow windows: the queue is a drawer from the right, built like the phone's sidebar, opened by the
+   button in the main area's top bar (App.tsx's queueLayout). transform: none when open, as a transform
+   would make the drawer the containing block of its position: fixed menus. */
+@media (max-width: 1100px) {
+  .queue {
+    z-index: 13;
+    width: min(500px, 85vw);
+    box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
+    transition: transform 200ms ease;
+  }
+
+  .app:not(.queue-open) .queue {
+    visibility: hidden;
+    transform: translateX(100%);
+    transition: transform 200ms ease, visibility 0s 200ms;
+  }
+
+  .queue-backdrop {
+    z-index: 12;
+    display: block;
+    background: rgb(0 0 0 / 0.3);
+  }
+
+  .queue-open-button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    margin-left: auto;
+  }
+}
+
+/* Between the phone layout and 1100px the sidebar stays in place: the drawer sits over the window's right
+   edge, and the top bar holds only the queue's button. */
+@media (min-width: 701px) and (max-width: 1100px) {
+  .queue {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+  }
+
+  .queue-backdrop {
+    position: fixed;
+    inset: 0;
+  }
+
+  .main-bar {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .main-bar > :not(.queue-open-button) {
+    display: none;
+  }
+}
+
 /* Phone layout: the main area full-screen, and the sidebar (.nav-open) a drawer over it from the left,
    all in one grid cell. visibility, not display, hides the closed drawer, so it keeps its scroll
    position and is out of the tab order and the accessibility tree. Touch targets at least 44px, text
@@ -3134,33 +3230,10 @@ li.muted,
     background: rgb(0 0 0 / 0.3);
   }
 
-  /* The queue: a drawer from the right, built like the sidebar's. */
+  /* The queue drawer (see the 1100px block), narrower on the phone. */
   .queue {
-    z-index: 13;
     justify-self: end;
     width: min(320px, 85vw);
-    box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
-    transition: transform 200ms ease;
-  }
-
-  .app:not(.queue-open) .queue {
-    visibility: hidden;
-    transform: translateX(100%);
-    transition: transform 200ms ease, visibility 0s 200ms;
-  }
-
-  .queue-backdrop {
-    z-index: 12;
-    display: block;
-    background: rgb(0 0 0 / 0.3);
-  }
-
-  .queue-open-button {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 44px;
-    margin-left: auto;
   }
 
   .queue-lead,
@@ -3695,4 +3768,9 @@ dialog.zoom.full img {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.diff-head .copy-file {
+  padding: 4px 6px;
+  line-height: 0;
 }
