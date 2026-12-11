@@ -2581,13 +2581,10 @@ function ChecksMark({ checks, conflict, gap, locked = false }: { checks: PullReq
   if (!(passed && locked)) return mark;
   const lockLabel = "Checks passed. Merge blocked by a required review or branch rule";
   return (
-    <>
-      {mark}
-      <svg className="mark passed" viewBox="0 0 12 12" role="img" aria-label={lockLabel} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-        <title>{lockLabel}</title>
-        <path d="M3 5.5h6v5H3zM4.5 5.5V4a1.5 1.5 0 0 1 3 0v1.5" />
-      </svg>
-    </>
+    <svg className="mark passed" viewBox="0 0 12 12" role="img" aria-label={lockLabel} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+      <title>{lockLabel}</title>
+      <path d="M1.5 5.5h9v5.5h-9zM3.5 5.5V3.5a2.5 2.5 0 0 1 5 0v2M4 8.3l1.4 1.4L8 7" />
+    </svg>
   );
 }
 
