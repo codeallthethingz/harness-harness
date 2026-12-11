@@ -1497,9 +1497,9 @@ async fn list_all_queue(app: AppHandle) -> Result<Vec<db::QueueItem>, String> {
 }
 
 /// Starts a conversation in the project, outside the queue, whose first message is `text` with `images` (paths
-/// `save_attachment` returned); returns its row, which list_all_queue lists.
+/// `save_attachment` returned), as `persona` (the researcher when None); returns its row, which list_all_queue lists.
 #[tauri::command]
-async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>, model: Option<String>) -> Result<db::QueueItem, String> {
+async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>, model: Option<String>, persona: Option<String>) -> Result<db::QueueItem, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if text.trim().is_empty() && images.is_empty() {
             return Err("Write what you want to talk about, or add an image.".to_string());
@@ -1507,7 +1507,7 @@ async fn start_conversation(app: AppHandle, project: String, text: String, image
         if !images.iter().all(|i| attachments::is_saved(&app, i)) {
             return Err("An image is no longer on the Mac. Remove it and add it again.".into());
         }
-        queue::start_conversation(&app, &project, text.trim(), &images, model.as_deref())
+        queue::start_conversation(&app, &project, text.trim(), &images, model.as_deref(), persona.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?

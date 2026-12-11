@@ -2584,6 +2584,11 @@ li.muted,
   border-bottom: 1px solid var(--border);
 }
 
+/* New item, just after the Queue heading. */
+.queue-new {
+  margin: 0 auto 0 8px;
+}
+
 .queue-head h2,
 .queue-section h3 {
   margin: 0;
@@ -3290,7 +3295,7 @@ li.muted,
     text-overflow: ellipsis;
   }
 
-  /* New item and New conversation, at the top bar's right end before the ⋯ menu. */
+  /* New item and New research, at the top bar's right end before the ⋯ menu. */
   .bar-new,
   .bar-talk {
     flex: none;
@@ -3455,7 +3460,7 @@ li.muted,
     display: none;
   }
 
-  /* At the top bar's right end, after New item and New conversation. */
+  /* At the top bar's right end, after New item and New research. */
   .ask-menu-button {
     flex: none;
     min-width: 44px;
