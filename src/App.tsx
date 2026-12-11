@@ -5565,7 +5565,24 @@ type UpdateReport = {
 };
 
 // published: an ISO date, only in the About dialog's list. items is empty for releases before 0.4.0, which the dialog leaves out.
-type ReleaseNotes = { version: string; items: string[]; published?: string };
+// latest: only on a group made by byMinor, the newest real version in it (the group's own version is the .0 tag, which may never have been published).
+type ReleaseNotes = { version: string; items: string[]; published?: string; latest?: string };
+
+// One entry per major.minor, newest first in and out; items are newest patch first.
+export function byMinor(notes: ReleaseNotes[]): ReleaseNotes[] {
+  const groups = new Map<string, ReleaseNotes>();
+  for (const n of notes) {
+    const key = n.version.split(".").slice(0, 2).join(".");
+    const g = groups.get(key);
+    if (!g) groups.set(key, { version: `${key}.0`, items: [...n.items], published: n.published, latest: n.version });
+    else {
+      g.items.push(...n.items);
+      // Oldest release in the group, or the .0 release, which is the oldest.
+      g.published = n.published ?? g.published;
+    }
+  }
+  return [...groups.values()];
+}
 
 // Each item is a pull request title; its Conventional Commit prefix picks the icon. No prefix: no icon.
 const KIND_ICONS = {
@@ -5600,7 +5617,7 @@ function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
             <span className="whats-new-meta muted">
               {n.published && <> · {new Date(n.published).toLocaleDateString()}</>} ·{" "}
               <a
-                href={`https://github.com/codeallthethingz/harness-harness/releases/tag/v${n.version}`}
+                href={`https://github.com/codeallthethingz/harness-harness/releases/tag/v${n.latest ?? n.version}`}
                 onClick={(e) => (e.preventDefault(), invoke("open_url", { url: e.currentTarget.href }).catch(() => {}))}
               >
                 Release notes on GitHub
@@ -5642,7 +5659,7 @@ function AboutDialog({ version, updating, onClose }: { version: string; updating
     setCopied("Copied");
     setTimeout(() => setCopied(null), 2000);
   }
-  const shown = notes?.filter((n) => n.items.length > 0);
+  const shown = notes && byMinor(notes.filter((n) => n.items.length > 0));
   return (
     <dialog ref={dialog} className="connect about" aria-labelledby="about-title" onClose={onClose}>
       <h2 id="about-title">Harness {version}</h2>
