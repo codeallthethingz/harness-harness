@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { nestPrs } from "./App";
+import { nestPrs } from "./project";
 
 const pr = (name: string, head: string, base: string, cwd = "/a") => ({ name, cwd, headRefName: head, baseRefName: base });
 
