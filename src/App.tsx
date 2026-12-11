@@ -1914,11 +1914,22 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
   const context = `In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`;
   // To the worker kept for this pull request while its checks run, else a new item at the front of the queue.
   const holder = workers.find((w) => w.state === "checks" && w.branch === pr.headRefName && w.worker_pane);
-  const request = (instruction: string) =>
+  const request = (instruction: string, kind = "change") =>
     holder
       ? invoke("send_to_pane", { pane: holder.worker_pane, text: `${context}: ${instruction}` }).then(() => "Sent to the agent working on it.")
-      : invoke("add_finishing_item", { cwd, kind: "change", number, title: pr.title, branch: pr.headRefName, note: instruction }).then(
-          () => "Added to the front of the queue.",
+      : invoke<string>("add_finishing_item", {
+          cwd,
+          kind,
+          number,
+          title: pr.title,
+          branch: pr.headRefName,
+          note: kind === "change" ? instruction : "",
+        }).then((r) =>
+          r === "started"
+            ? "Started the existing conflict item."
+            : r === "skipped"
+              ? "An agent is already resolving its conflicts."
+              : "Added to the front of the queue.",
         );
   const busy = workOn(workers, pr.headRefName);
   const runs = (pr.checks.runs ?? []).filter((r) => r.result !== "skipped");
@@ -2064,7 +2075,7 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
                     onClick={() => {
                       setResolveAsked(pr.headRefOid);
                       setMergeError(null);
-                      request("Resolve conflicts.")
+                      request("Resolve conflicts.", "conflict")
                         .then(setResolveSent)
                         .catch((e) => {
                           setMergeError(String(e));
@@ -2882,7 +2893,7 @@ type Conflict = { number: number; title: string; headRefName: string; baseRefNam
 // An item at the front of the queue for each conflicting pull request, to merge the base branch in and resolve it.
 const queueConflicts = (cwd: string, conflicts: Conflict[] | undefined) => {
   for (const c of conflicts ?? [])
-    void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: c.baseRefName }).catch(() => {});
+    void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: "" }).catch(() => {});
 };
 
 // The idle sessions of the last sessions poll, by pane, so every send button can warn without new props.
