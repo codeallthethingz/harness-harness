@@ -866,8 +866,6 @@ pub fn nudge() {
 /// project list and a worker's pane closing: reads workers' reports, then starts what `to_start` says.
 pub fn watch(app: AppHandle) {
     std::thread::spawn(move || {
-        // First, so no step takes an agent that ended while the app was closed for a worker that stopped.
-        restart_agents(&app);
         loop {
             if let Err(e) = step(&app) {
                 eprintln!("queue: {e}");
@@ -880,6 +878,8 @@ pub fn watch(app: AppHandle) {
 }
 
 fn step(app: &AppHandle) -> Result<(), String> {
+    // First, so no check below takes an agent that died (a Mac sleep, a crash, a quit) for a worker that stopped.
+    restart_agents(app);
     // Without tmux's list, every worker would look gone.
     let Some(mut live) = sessions::live_panes() else { return Ok(()) };
     live.extend(crate::agent::live());
@@ -895,6 +895,10 @@ fn step(app: &AppHandle) -> Result<(), String> {
     for item in with_db(&db, db::all_queue_items)? {
         if let Err(e) = note_question(app, &claude, &projects, &item) {
             eprintln!("queue: item {}: {e}", item.id);
+        }
+        // Mid-switch between a terminal and JSON, its pane is neither.
+        if switching(item.id) {
+            continue;
         }
         match item.state.as_str() {
             "working" => check_worker(app, &projects, &item, &live)?,
@@ -1396,7 +1400,7 @@ pub fn move_off_limits(app: &AppHandle) -> Result<(), String> {
         let (Some(pane), Some(session_id)) = (item.worker_pane.as_deref(), item.worker_session_id.as_deref()) else { continue };
         let on_auto = projects.iter().any(|p| p.id == item.project_id && p.automatic);
         // A conversation's first seconds belong to `watch_start`.
-        let starting = STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id);
+        let starting = STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id) || switching(item.id);
         if !on_auto || starting || !matches!(item.state.as_str(), "working" | "checks" | "talking") {
             continue;
         }
@@ -1425,17 +1429,12 @@ pub fn move_off_limits(app: &AppHandle) -> Result<(), String> {
 /// agent. A worker cut off mid-work is told to go on; `note`, given only for an agent without a terminal, is said instead.
 fn resume(app: &AppHandle, projects: &[db::Project], item: &QueueItem, pane: &str, session_id: &str, account: &str, note: Option<Option<&str>>) -> Result<(), String> {
     let token = accounts::token_for(account)?;
-    let rules = data_dir(app)?.join(format!("worker-rules-{}.md", item.id));
-    let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
-    let mut command = claude_command(app, session_id, &rules, item.persona.as_deref(), model, item.state == "talking")?.replacen("--session-id", "--resume", 1);
+    let mut command = resume_command(app, item, session_id)?;
     // Only a worker cut off mid-work is told to go on; one waiting for its checks or for the user waits on.
     let go_on = item.state == "working" && !report_path(app, item.id)?.exists();
     let json = crate::agent::is_json(pane);
     if go_on && !json {
         command += &format!(" {}", tmux::shell_quote(CONTINUE));
-    }
-    if let Some(w) = item.worktree.as_deref().filter(|w| !w.is_empty()) {
-        command += &format!(" --add-dir {}", tmux::shell_quote(w));
     }
     if !json {
         let session = tmux::pane_session(pane).ok_or("Its tmux pane is gone.")?;
@@ -1449,22 +1448,132 @@ fn resume(app: &AppHandle, projects: &[db::Project], item: &QueueItem, pane: &st
     crate::agent::start(name, &main_folder(app, project)?, account, token.as_deref(), &command, first).map(drop)
 }
 
-/// Starts again each worker and conversation whose agent without a terminal ended while the app was closed (a Mac
-/// sleep, a crash, a quit), resuming its session on the account it ran on; one cut off mid-turn is told so.
+/// The `claude --resume` command that goes on with `item`'s session `session_id`, before any first message.
+fn resume_command(app: &AppHandle, item: &QueueItem, session_id: &str) -> Result<String, String> {
+    let rules = data_dir(app)?.join(format!("worker-rules-{}.md", item.id));
+    let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
+    let mut command = claude_command(app, session_id, &rules, item.persona.as_deref(), model, item.state == "talking")?.replacen("--session-id", "--resume", 1);
+    if let Some(w) = item.worktree.as_deref().filter(|w| !w.is_empty()) {
+        command += &format!(" --add-dir {}", tmux::shell_quote(w));
+    }
+    Ok(command)
+}
+
+/// When each item's JSON agent was last started again by `restart_agents`.
+static RESTARTED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Default::default);
+
+/// How long after a restart an agent that dies again is left dead, so the usual checks end it (`check_worker`,
+/// `step`'s ended conversation) rather than it restarting every few seconds.
+const RESTART_AGAIN: Duration = Duration::from_secs(60);
+
+/// Starts again each worker and conversation whose agent without a terminal has died (a Mac sleep, a crash, a quit),
+/// resuming its session on the account it ran on; one cut off mid-turn is told so. Called on every `step`.
 fn restart_agents(app: &AppHandle) {
     let db = app.state::<Db>();
     let (Ok(projects), Ok(items)) = (with_db(&db, |c| db::list_projects(c, false)), with_db(&db, db::all_queue_items)) else { return };
+    let now = Instant::now();
     for item in items.iter().filter(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")) {
         let (Some(pane), Some(session_id)) = (item.worker_pane.as_deref(), item.worker_session_id.as_deref()) else { continue };
-        if !crate::agent::is_json(pane) || crate::agent::alive(pane) {
+        if !crate::agent::is_json(pane) || crate::agent::alive(pane) || switching(item.id) {
             continue;
         }
+        // A conversation's first seconds belong to `watch_start`; a worker that wrote its report is done.
+        let starting = STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id);
+        if starting || item.state == "working" && report_path(app, item.id).is_ok_and(|p| p.exists()) {
+            continue;
+        }
+        let mut restarted = RESTARTED.lock().unwrap_or_else(|e| e.into_inner());
+        if restarted.get(&item.id).is_some_and(|t| now.duration_since(*t) < RESTART_AGAIN) {
+            continue;
+        }
+        // Read again: the user may have ended it since the list was read.
+        if with_db(&db, |c| db::queue_item(c, item.id)).ok().and_then(|i| i.worker_pane).as_deref() != Some(pane) {
+            continue;
+        }
+        restarted.insert(item.id, now);
         let account = crate::agent::account(pane).unwrap_or_else(|| accounts::MAIN.into());
         let note = (!crate::agent::ended(pane)).then_some(CUT_OFF);
         if let Err(e) = resume(app, &projects, item, pane, session_id, &account, Some(note)) {
             eprintln!("queue: item {}: could not start its agent again: {e}", item.id);
         }
     }
+}
+
+/// Items switching between a JSON agent and a terminal (`open_in_terminal`, `back_to_json`), and until when: the
+/// queue leaves them alone meanwhile, and a second switch waits.
+static SWITCHING: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Default::default);
+
+/// How long after a switch the queue leaves the item alone, while its new pane or process starts.
+const SWITCH_SETTLE: Duration = Duration::from_secs(10);
+
+fn switching(id: i64) -> bool {
+    SWITCHING.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|t| *t > Instant::now())
+}
+
+/// Runs `switch` for item `id` unless a switch of it is running or just ran; see `SWITCHING`.
+fn guard_switch(id: i64, switch: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    {
+        let mut map = SWITCHING.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if map.get(&id).is_some_and(|t| *t > now) {
+            return Err("It is already switching; try again in a few seconds.".into());
+        }
+        // Until the switch ends: no step, restart or account move touches it.
+        map.insert(id, now + Duration::from_secs(3600));
+    }
+    let result = switch();
+    SWITCHING.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Instant::now() + SWITCH_SETTLE);
+    nudge();
+    result
+}
+
+/// Stops item `id`'s JSON agent and resumes its session in a tmux session of the same name, so the user can work
+/// in it directly, and returns its pane. Its agent folder stays, for `back_to_json`.
+pub fn open_in_terminal(app: &AppHandle, id: i64) -> Result<String, String> {
+    let mut opened = String::new();
+    guard_switch(id, || {
+        let db = app.state::<Db>();
+        let item = with_db(&db, |c| db::queue_item(c, id))?;
+        let (Some(pane), Some(session_id)) = (item.worker_pane.as_deref(), item.worker_session_id.as_deref()) else { return Err("Nothing runs for this item.".into()) };
+        if !crate::agent::is_json(pane) {
+            return Err("It already runs in a terminal.".into());
+        }
+        let projects = with_db(&db, |c| db::list_projects(c, false))?;
+        let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This item's project no longer exists.")?;
+        let account = crate::agent::account(pane).unwrap_or_else(|| accounts::MAIN.into());
+        let command = resume_command(app, &item, session_id)?;
+        crate::agent::stop(pane)?;
+        if crate::agent::alive(pane) {
+            return Err("Its agent did not stop.".into());
+        }
+        let name = pane.strip_prefix(crate::agent::PREFIX).unwrap_or(pane);
+        let token = accounts::token_for(&account)?;
+        let terminal = tmux::start_worker(name, &main_folder(app, project)?, &account, token.as_deref(), &command)?;
+        with_db(&db, |c| db::set_agent_pane(c, id, &terminal, "terminal"))?;
+        opened = terminal;
+        Ok(())
+    })?;
+    Ok(opened)
+}
+
+/// Closes item `id`'s terminal from `open_in_terminal` and resumes its session as its JSON agent again.
+pub fn back_to_json(app: &AppHandle, id: i64) -> Result<(), String> {
+    guard_switch(id, || {
+        let db = app.state::<Db>();
+        let item = with_db(&db, |c| db::queue_item(c, id))?;
+        let (Some(pane), Some(session_id), Some(folder)) = (item.worker_pane.as_deref(), item.worker_session_id.as_deref(), item.agent_folder.as_deref()) else {
+            return Err("This item has no agent to go back to.".into());
+        };
+        if crate::agent::is_json(pane) {
+            return Err("It already runs without a terminal.".into());
+        }
+        let account = tmux::pane_session(pane).and_then(|s| tmux::account(&s)).unwrap_or_else(|| accounts::MAIN.into());
+        let _ = tmux::kill_pane(pane);
+        let handle = format!("{}{folder}", crate::agent::PREFIX);
+        let projects = with_db(&db, |c| db::list_projects(c, false))?;
+        resume(app, &projects, &item, &handle, session_id, &account, Some(None))?;
+        with_db(&db, |c| db::set_agent_pane(c, id, &handle, "json")).map(drop)
+    })
 }
 
 /// What an agent started again after its process ended mid-turn is told first.
@@ -1888,6 +1997,8 @@ mod tests {
             parent_id: None,
             spawn_type: None,
             spawn_kind: None,
+            agent_kind: None,
+            agent_folder: None,
             step: None,
             agent_working: false,
             agent_asking: false,

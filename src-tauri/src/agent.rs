@@ -9,12 +9,13 @@ use claude_codes::{
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 
 pub const PREFIX: &str = "json:";
 /// The flags that make `claude` talk stream-json on stdin and stdout and ask Harness for permissions.
@@ -73,6 +74,9 @@ pub fn start(name: &str, folder: &str, account: &str, token: Option<&str>, comma
         .stderr(Stdio::null())
         .process_group(0)
         .env("HARNESS_ACCOUNT", account)
+        // How `harness queue add` and the other commands find the item they run for (main.rs `caller_pane`).
+        .env("HARNESS_PANE", &handle)
+        .env_remove("TMUX_PANE")
         .env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", crate::tmux::AUTO_COMPACT_WINDOW)
         .env("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", crate::tmux::IDLE_COMPACT_MIN_TOKENS);
     match token {
@@ -267,12 +271,70 @@ pub fn read(bytes: &[u8], base: u64, answered: &HashSet<String>) -> Outbox {
     out
 }
 
-/// The outbox messages of agent `handle` the crate does not know, as raw JSON, for the session log; the transcript
-/// Claude Code writes holds the rest.
-// shortcut: reads the whole outbox on each log refresh; keep an offset per handle if outboxes grow large.
+/// What the reader thread (`watch`) has read of an agent's outbox: how far, each message Harness does not know, kept
+/// raw for the session log, and the session id the newest message gives.
+#[derive(Default)]
+struct Tail {
+    offset: u64,
+    unknown: Vec<Value>,
+    session: Option<String>,
+}
+
+static TAILS: LazyLock<Mutex<HashMap<String, Tail>>> = LazyLock::new(Default::default);
+
+/// Starts the thread that reads every agent's outbox as it grows, twice a second. Each message is taken on its own:
+/// a turn nobody asked for, or several results for one message sent, reads like any other.
+pub fn watch() {
+    std::thread::spawn(|| loop {
+        let names = ROOT.get().and_then(|r| std::fs::read_dir(r).ok()).into_iter().flatten().flatten();
+        for name in names.filter_map(|e| e.file_name().into_string().ok()) {
+            tail(&format!("{PREFIX}{name}"));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    });
+}
+
+/// Reads what agent `handle`'s outbox gained since the last call, up to its last whole line.
+fn tail(handle: &str) {
+    let Ok(path) = outbox(handle) else { return };
+    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let mut tails = TAILS.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tails.entry(handle.to_string()).or_default();
+    if len < t.offset {
+        // The folder was made afresh.
+        *t = Tail::default();
+    }
+    if len == t.offset {
+        return;
+    }
+    let mut bytes = vec![];
+    let Ok(mut f) = std::fs::File::open(&path) else { return };
+    if f.seek(SeekFrom::Start(t.offset)).and_then(|_| f.read_to_end(&mut bytes)).is_err() {
+        return;
+    }
+    let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else { return };
+    for m in read(&bytes[..=end], t.offset, &HashSet::new()).messages {
+        match m {
+            Message::Known(m) => {
+                if let Some(id) = m.session_id() {
+                    t.session = Some(id.to_string());
+                }
+            }
+            Message::Unknown(v) => t.unknown.push(v),
+        }
+    }
+    t.offset += end as u64 + 1;
+}
+
+/// The messages of agent `handle`'s outbox that Harness does not know, raw, for the session log.
 pub fn unknown(handle: &str) -> Vec<Value> {
-    let Ok(bytes) = outbox(handle).and_then(|p| std::fs::read(p).map_err(|e| e.to_string())) else { return vec![] };
-    read(&bytes, 0, &HashSet::new()).messages.into_iter().filter_map(|m| if let Message::Unknown(v) = m { Some(v) } else { None }).collect()
+    TAILS.lock().unwrap_or_else(|e| e.into_inner()).get(handle).map(|t| t.unknown.clone()).unwrap_or_default()
+}
+
+/// The session agent `handle` runs, from its outbox.
+pub fn session_id(handle: &str) -> Option<String> {
+    tail(handle);
+    TAILS.lock().unwrap_or_else(|e| e.into_inner()).get(handle).and_then(|t| t.session.clone())
 }
 
 /// The open requests of agent `handle`, reading its outbox from the saved offset and saving the new one.

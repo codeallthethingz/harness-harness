@@ -227,6 +227,13 @@ pub struct Assistant {
     working: bool,
 }
 
+impl Assistant {
+    /// An assistant in `pane` that has no session yet.
+    pub fn starting(pane: &str) -> Self {
+        Assistant { pane: Some(pane.into()), transcript: None, working: false }
+    }
+}
+
 /// The running assistant session, read from `claude` as `list` reads others; None while Claude Code is starting.
 pub fn assistant(claude: &Path) -> Option<Assistant> {
     let entries = std::fs::read_dir(claude.join("sessions")).ok()?;
@@ -235,10 +242,14 @@ pub fn assistant(claude: &Path) -> Option<Assistant> {
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
         .find(|s| s.tmux.as_deref().is_some_and(|t| t.split(':').next() == Some(crate::tmux::ASSISTANT)) && is_running(s.pid))?;
     let pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
-    let id = s.session_id?;
+    Some(assistant_in(claude, pane, s.session_id?))
+}
+
+/// The assistant running in `pane` (a tmux pane or an agent.rs handle) as session `id`.
+pub fn assistant_in(claude: &Path, pane: Option<String>, id: String) -> Assistant {
     let dir = project_dir(claude, &id);
     let working = dir.as_deref().and_then(|d| read_transcript(d, &id)).is_some_and(|(_, working, ..)| working);
-    Some(Assistant { pane, transcript: dir.map(|_| id), working })
+    Assistant { pane, transcript: dir.map(|_| id), working }
 }
 
 /// Whether `pane` is a teammate's own tmux pane in a team under `claude` (never a team lead's).
