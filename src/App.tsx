@@ -1334,7 +1334,15 @@ function LogView({
   }
 
   return (
-    <div className="pane" onKeyDown={interrupt}>
+    <div
+      className="pane"
+      onKeyDown={interrupt}
+      onClick={(e) => {
+        // Not on a control, and not while text is selected, so copying log text still works.
+        if (isRemote || phoneLayout.matches || !getSelection()?.isCollapsed) return;
+        if (!(e.target as HTMLElement).closest("button, a, input, textarea, select, summary, [role=button], [tabindex]")) box.current?.focus();
+      }}
+    >
       <div className="log-bar">
         {agent.persona && <span className="persona">Persona: {agent.persona}</span>}
         {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
