@@ -279,17 +279,29 @@ fn project_dir(claude: &Path, id: &str) -> Option<PathBuf> {
         .find(|p| p.join(format!("{id}.jsonl")).is_file())
 }
 
-/// The JSON lines in the last 256 KiB of a transcript, oldest first.
-/// Transcripts run to megabytes and are polled, so only the tail is read.
+/// The JSON lines at the end of a transcript, oldest first: enough for 256 KiB of lines under 64 KiB each.
+/// Transcripts run to megabytes and are polled, so only the tail is read. Lines of 64 KiB or more (a pasted
+/// image is saved as base64 in its record) do not count toward the 256 KiB, so they cannot push the records
+/// before them out; the window doubles until it holds enough, up to 16 MiB.
 fn read_tail(path: &Path) -> Option<Vec<Value>> {
-    const TAIL: u64 = 256 * 1024;
+    const TAIL: usize = 256 * 1024;
+    const BIG: usize = 64 * 1024;
+    const MAX: u64 = 16 * 1024 * 1024;
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail).ok()?;
-    // The first line is usually cut off and fails to parse.
-    Some(String::from_utf8_lossy(&tail).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+    let mut window = TAIL as u64;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).ok()?;
+        let big: usize = tail.split(|&b| b == b'\n').map(<[u8]>::len).filter(|&n| n >= BIG).sum();
+        if start == 0 || tail.len() - big >= TAIL || window >= MAX {
+            // The first line is usually cut off and fails to parse.
+            return Some(String::from_utf8_lossy(&tail).lines().filter_map(|l| serde_json::from_str(l).ok()).collect());
+        }
+        window *= 2;
+    }
 }
 
 /// What a session used, from its transcript and its sub-agents' (`usage`).
@@ -1276,6 +1288,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_image_record_does_not_push_earlier_records_out_of_the_tail() {
+        let dir = std::env::temp_dir().join(format!("harness-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = |n: usize| serde_json::json!({"type": "user", "n": n}).to_string();
+        let image = serde_json::json!({"type": "user", "n": 3, "data": "A".repeat(1024 * 1024)}).to_string();
+        let text = [small(0), small(1), small(2), image, small(4)].join("\n") + "\n";
+        let path = dir.join("t.jsonl");
+        std::fs::write(&path, text).unwrap();
+        let got = read_tail(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got.iter().map(|v| v["n"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
     fn a_subagent_transcript_gives_its_model_and_tokens() {
         let dir = std::env::temp_dir().join(format!("harness-tokens-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1681,8 +1707,8 @@ mod tests {
 
     #[test]
     fn transcript_log_shows_the_task_and_a_gap_once_the_tail_has_lost_them() {
-        // Over the 256 KiB tail, in records that give no log lines.
-        let filler = |uuid: &str| serde_json::json!({"type": "system", "uuid": uuid, "content": "x".repeat(100 * 1024)});
+        // Over the 256 KiB tail, in records that give no log lines and are small enough to count toward it.
+        let filler = |uuid: &str| serde_json::json!({"type": "system", "uuid": uuid, "content": "x".repeat(60 * 1024)});
         let records = [
             prompt("other", true, "Someone else's task"),
             prompt("reminder", false, "<system-reminder>Not a task</system-reminder>"),
@@ -1690,6 +1716,8 @@ mod tests {
             filler("f1"),
             filler("f2"),
             filler("f3"),
+            filler("f4"),
+            filler("f5"),
             prompt("later", false, "And this"),
         ];
         let got = log_of("log-task", LOG_ID, &records, None);
