@@ -17,8 +17,6 @@ jobs:
     name: Type-check
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # No Rust compile here: on Linux Tauri needs the WebKitGTK system packages and takes several minutes. release.yml compiles
-    # the Rust code on macOS for pull requests that change it.
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -29,3 +27,46 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm test
+
+  rust:
+    # The Rust tests on Linux, where a runner is free at once; release.yml compiles and tests the same code on macOS.
+    # The macOS-only code is not compiled here.
+    name: Rust tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: package-lock.json
+      # Tauri's Linux build needs the WebKitGTK packages; the tmux tests need tmux.
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev tmux
+      - run: npm ci
+      # Tauri reads ../dist while the Rust code compiles.
+      - run: npm run build
+      - id: rust
+        run: echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      # Same rules as the cache in release.yml: every run reads, only a push to main saves.
+      - name: Rust build cache
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: rust-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: rust-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
+      - run: cargo test
+        working-directory: src-tauri
+      - name: Save the Rust build cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
