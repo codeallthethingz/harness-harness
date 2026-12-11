@@ -1078,7 +1078,10 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                 // A stopped sub-agent never gets `finished`; its transcript goes quiet instead.
                 let log = p.with_file_name(format!("{stem}.jsonl"));
                 let last = if log.exists() { &log } else { p };
-                let closed = m["finished"] == true || !is_recent(last, STALE) || was_interrupted(&log);
+                // A finished sub-agent resumed with SendMessage writes its transcript again, not its meta file.
+                let resumed = modified(&log).zip(modified(p)).is_some_and(|(l, m)| l > m + RESUMED);
+                let finished = m["finished"] == true && !resumed;
+                let closed = finished || !is_recent(last, STALE) || was_interrupted(&log);
                 if closed && !is_recent(p, RECENT) && !is_recent(&log, RECENT) {
                     return None;
                 }
@@ -1150,6 +1153,14 @@ pub fn worktree_paths(t: &str) -> impl Iterator<Item = String> + '_ {
         };
         (path.starts_with('/') && !path.ends_with("/worktrees")).then_some(path)
     })
+}
+
+/// How much later than its meta file a finished sub-agent's transcript must be written to count as resumed; Claude
+/// Code writes both within the same second when the agent finishes.
+const RESUMED: Duration = Duration::from_secs(5);
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Whether the transcript's last record is Claude Code's marker for a stopped agent.
@@ -1493,6 +1504,24 @@ mod tests {
         // A tmux name with no pane part gives the session but no pane.
         let (plain, _) = &got["plain"];
         assert_eq!((&plain["tmuxSession"], &plain["tmuxPane"], &plain["agents"]), (&serde_json::json!("proj"), &Value::Null, &serde_json::json!([])));
+    }
+
+    #[test]
+    fn a_finished_sub_agent_resumed_later_shows_as_working_again() {
+        let dir = fresh_dir("resumed");
+        let agents = dir.join("S/subagents");
+        let record = serde_json::json!({"type": "assistant", "isSidechain": true, "message": {"content": []}});
+        // Finished three hours ago, then resumed: its transcript is written again, its meta file is not.
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("agent-old.meta.json"), r#"{"name":"old","finished":true}"#).unwrap();
+        set_age(&agents.join("agent-old.meta.json"), Duration::from_secs(3 * 60 * 60));
+        write_jsonl(&agents.join("agent-old.jsonl"), &[record.clone()]);
+        // Finished just now: meta and transcript written together.
+        std::fs::write(agents.join("agent-new.meta.json"), r#"{"name":"new","finished":true}"#).unwrap();
+        write_jsonl(&agents.join("agent-new.jsonl"), &[record]);
+        let got: Vec<_> = subagents(&dir, "S").unwrap().into_iter().map(|a| (a.name, a.working, a.closed)).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [("new".to_string(), false, true), ("old".to_string(), true, false)]);
     }
 
     #[test]
