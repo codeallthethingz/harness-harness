@@ -75,7 +75,7 @@ This includes the number `queue add` prints. In Harness the link opens the item.
 
 /// Every worker's instructions after the project's own; the same on every start, so the prompt cache holds.
 const WORKER_RULES: &str = "## Your job
-You are a worker: you do one item of a project's work queue, alone, with nobody watching. Your message gives the \
+You are a worker: you do one item of a project's work queue, on your own; the user sees your questions in Harness and can answer them. Your message gives the \
 brief, the branch and working tree to use, and the file to write your report to.
 
 - Harness has made your working tree, with the branch checked out (or, for a pull request that is open already, \
@@ -89,8 +89,9 @@ Conventional Commit (`feat: …`, `fix: …`). Do not merge it. Its description 
 contains.
 - If your message says the item has no branch, skip the branch, working tree and pull request: do the brief in \
 the main checkout, as it says, and report `done` with no number.
-- Do not start other agents (with the Agent tool or as an agent team), and do not start Remote Control. Do not \
-ask questions: there is nobody to answer. Decide, and say what you decided in the pull request.
+- Do not start other agents (with the Agent tool or as an agent team), and do not start Remote Control.
+- Ask the user (AskUserQuestion) when a decision is theirs and the brief does not settle it; otherwise decide, and \
+say what you decided in the pull request.
 - Last of all, write your report to the report file, then stop. Its first line is one of these words alone:
   - `done`: the pull request is open. The second line is its number alone, as `#123`; the rest says what was \
 checked. Harness keeps you open while the pull request's checks run and sends you any that fail: fix them on the \
