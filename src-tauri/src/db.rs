@@ -230,6 +230,8 @@ const MIGRATIONS: &[&str] = &[
     // `agents/`, kept while it runs in a terminal so "Back to JSON" resumes the same agent.
     "ALTER TABLE queue_items ADD COLUMN agent_kind TEXT;
     ALTER TABLE queue_items ADD COLUMN agent_folder TEXT;",
+    // The triager's short name for the item, which its branch is made from (queue.rs `free_branch`).
+    "ALTER TABLE queue_items ADD COLUMN name TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -700,6 +702,8 @@ pub struct QueueItem {
     pub agent_kind: Option<String>,
     /// Its JSON agent's folder name, also while it was handed to a terminal ("Back to JSON" resumes it).
     pub agent_folder: Option<String>,
+    /// A name of three or four words from the triager, like "add per-day charts"; its branch is made from it.
+    pub name: Option<String>,
     /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call's description (`list_all_queue`).
     pub step: Option<String>,
     /// While a worker or conversation runs, whether its agent is mid-turn, and whether its last turn asks the user
@@ -714,7 +718,7 @@ pub struct QueueItem {
     pub wait: Option<u64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind, agent_kind, agent_folder";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind, agent_kind, agent_folder, name";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -761,6 +765,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         spawn_kind: r.get(39)?,
         agent_kind: r.get(40)?,
         agent_folder: r.get(41)?,
+        name: r.get(42)?,
         step: None,
         agent_working: false,
         agent_asking: false,
@@ -1454,6 +1459,7 @@ pub fn start_triage(conn: &Connection, id: i64, triager_session_id: &str, note: 
 /// A brief rewritten at the user's request goes to the bottom of the queue; one rewritten from a worker's report
 /// keeps its place. Either way the worker's attempts start again from 0.
 pub struct Brief<'a> {
+    pub name: &'a str,
     pub description: &'a str,
     pub persona: &'a str,
     pub model: &'a str,
@@ -1464,7 +1470,7 @@ pub struct Brief<'a> {
 
 pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &Brief) -> Result<bool, String> {
     let sql = format!(
-        "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
+        "UPDATE queue_items SET state = 'queued', name = NULLIF(?9, ''), description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
             category = CASE WHEN added_by IS NULL THEN NULLIF(?8, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
@@ -1472,7 +1478,7 @@ pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &B
          WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"
     );
     let n = conn
-        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.category])
+        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.category, b.name])
         .map_err(err)?;
     Ok(n > 0)
 }
@@ -2009,7 +2015,7 @@ mod tests {
         start_triage(&conn, id, "s1", None).unwrap();
         assert!(untriaged(&conn).unwrap().is_empty());
         // The triager cannot make it anything but a chore; the user's items keep the triager's category.
-        let brief = Brief { description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature" };
+        let brief = Brief { name: "n", description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature" };
         assert!(finish_triage(&conn, id, "s1", &brief).unwrap());
         assert!(finish_triage(&conn, mine, "s0", &brief).unwrap());
         assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));

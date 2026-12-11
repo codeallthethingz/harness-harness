@@ -386,6 +386,7 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
     let schema = json!({
         "type": "object",
         "properties": {
+            "name": { "type": "string" },
             "description": { "type": "string" },
             "files": { "type": "array", "items": { "type": "string" } },
             "approach": { "type": "string" },
@@ -395,7 +396,7 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
             "size": { "enum": SIZES },
             "category": { "enum": CATEGORIES },
         },
-        "required": ["description", "files", "approach", "persona", "model", "model_reason", "size", "category"],
+        "required": ["name", "description", "files", "approach", "persona", "model", "model_reason", "size", "category"],
         "additionalProperties": false,
     });
 
@@ -551,6 +552,7 @@ fn finish(app: &AppHandle, id: i64, triager_session_id: &str, stdout: &[u8], std
     let tmp = dir.join(format!("{id}-{triager_session_id}.md"));
     std::fs::write(&tmp, md).map_err(|e| format!("Could not save the brief: {e}"))?;
     let brief = db::Brief {
+        name: &text("name"),
         description: &text("description"),
         persona: &text("persona"),
         model: &text("model"),
@@ -1169,10 +1171,10 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         _ if merged => String::new(),
         Some(b) => b,
         None => {
-            let title = item.description.as_deref().unwrap_or(&item.text);
-            let mut branch = format!("q{id}-{}", tmux::slug(title));
+            let name = [item.name.as_deref(), item.description.as_deref()].into_iter().flatten().find(|n| !n.trim().is_empty());
+            let mut branch = tmux::slug(name.unwrap_or(&item.text));
             branch.truncate(branch.char_indices().nth(48).map_or(branch.len(), |(i, _)| i));
-            branch.trim_end_matches('-').to_string()
+            free_branch(Path::new(item.pr_folder.as_deref().unwrap_or(&folder)), branch.trim_end_matches('-'))
         }
     };
     // An item started before slots keeps the branch-named working tree it has until it finishes.
@@ -1243,6 +1245,18 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     Ok(())
 }
 
+/// `base`, or else `base-2`, `base-3` and so on: the first name that is no branch in the repository at `folder` nor on
+/// its GitHub remote, so a new item never picks up another item's branch.
+// shortcut: a remote that cannot be reached counts as having no such branch; the push then fails and the worker reports it.
+fn free_branch(folder: &Path, base: &str) -> String {
+    let git = |args: &[&str]| crate::git::run("git", folder, args);
+    let taken = |b: &str| {
+        let r = format!("refs/heads/{b}");
+        git(&["rev-parse", "--verify", "--quiet", &r]).is_ok() || git(&["ls-remote", "--heads", "origin", &r]).is_ok_and(|o| !o.trim().is_empty())
+    };
+    std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base}-{n}"))).find(|b| !taken(b)).unwrap_or_default()
+}
+
 /// Whether Settings say new workers and conversations run without a terminal (agent.rs).
 fn json_agents(app: &AppHandle) -> Result<bool, String> {
     Ok(with_db(&app.state::<Db>(), crate::read_settings)?.agent_mode == "json")
@@ -1291,6 +1305,17 @@ pub fn take_slot_for(
     let in_use = |p: &Path| if held_by_another(&items()?, id, p) { Ok(true) } else { processes.as_ref().map(|f| crate::git::runs_in(f, p)).map_err(Clone::clone) };
     let root = home.join("harness-harness/worktrees").join(Path::new(folder).file_name().unwrap_or_default());
     crate::git::take_slot(Path::new(folder), &root, &in_use, checkout, &|p| hold(&p.to_string_lossy())).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Renames the free `agent-<n>` slots (the pool's old name) of every repository in `folders` to `wt-<m>` (git.rs
+/// `rename_old_slots`); a slot is in use as in `take_slot_for`.
+pub fn rename_old_slots(home: &Path, folders: &[String], items: &[QueueItem]) {
+    let processes = crate::git::process_folders();
+    let in_use = |p: &Path| if held_by_another(items, 0, p) { Ok(true) } else { processes.as_ref().map(|f| crate::git::runs_in(f, p)).map_err(Clone::clone) };
+    for folder in folders {
+        let root = home.join("harness-harness/worktrees").join(Path::new(folder).file_name().unwrap_or_default());
+        crate::git::rename_old_slots(Path::new(folder), &root, &in_use);
+    }
 }
 
 /// Whether an item other than `id` that is queued, at work, waiting on its checks or talking holds the working tree `path`.
@@ -1897,7 +1922,7 @@ fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, first_message, prompt_sections, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, first_message, free_branch, prompt_sections, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
@@ -1940,6 +1965,37 @@ mod tests {
     fn first_message_takes_a_plain_or_a_block_message() {
         assert_eq!(first_message("{\"type\":\"summary\"}\n{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}").as_deref(), Some("hi"));
         assert_eq!(first_message("{\"type\":\"assistant\"}"), None);
+    }
+
+    #[test]
+    fn free_branch_adds_a_number_past_local_and_remote_branches() {
+        let root = std::env::temp_dir().join(format!("harness-queue-test-{}-free-branch", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, origin) = (root.join("repo"), root.join("origin.git"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |d: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(d)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        assert_eq!(free_branch(&dir, "add-charts"), "add-charts");
+        git(&root, &["init", "-q", "--bare", "origin.git"]);
+        git(&dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git(&dir, &["branch", "add-charts"]);
+        // Only on GitHub: pushed, then deleted here.
+        git(&dir, &["branch", "add-charts-2"]);
+        git(&dir, &["push", "-q", "origin", "add-charts-2"]);
+        git(&dir, &["branch", "-D", "add-charts-2"]);
+        // A longer branch that ends the same does not count.
+        git(&dir, &["push", "-q", "origin", "main:x/add-charts-3"]);
+        assert_eq!(free_branch(&dir, "add-charts"), "add-charts-3");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn item(id: i64, project: &str, state: &str) -> QueueItem {
@@ -1986,6 +2042,7 @@ mod tests {
             spawn_kind: None,
             agent_kind: None,
             agent_folder: None,
+            name: None,
             step: None,
             agent_working: false,
             agent_asking: false,
