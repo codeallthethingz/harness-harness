@@ -2304,7 +2304,7 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
 }
 
 // A small dot on the row that needs the user: red where something waits on them, blue where something changed that they have not opened.
-const DOT_LABELS = { asking: "Waiting for your answer", ready: "Ready to merge", unread: "Unread" };
+const DOT_LABELS = { asking: "Waiting for you", ready: "Ready to merge", unread: "Unread" };
 const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
   <span className={kind === "unread" ? "dot unread" : "dot"} role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
 );
@@ -3627,7 +3627,7 @@ function SessionPanel({
                         ? "Waiting for checks"
                         : "Waiting"
                   }
-                  dot={unread.has(unreadKey.worker(w.id)) && <Dot kind="unread" />}
+                  dot={<>{w.agent_asking && <Dot kind="asking" />}{unread.has(unreadKey.worker(w.id)) && <Dot kind="unread" />}</>}
                   selected={openWorker === w.id}
                   onSelect={() => onWorker?.(w.id)}
                 />
@@ -7295,6 +7295,7 @@ function QueueColumn({
     };
     const state = (
       <div className="queue-state">
+        {item.agent_asking && <Dot kind="asking" />}
         {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
         #{item.id}{" "}
         {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
@@ -7315,9 +7316,10 @@ function QueueColumn({
           data-id={item.id}
           data-to={into ? to : undefined}
           data-movable={movable || undefined}
-          title={[`#${item.id}`, unread.has(unreadKey.item(item.id)) && "Unread", QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
+          title={[`#${item.id}`, item.agent_asking && DOT_LABELS.asking, unread.has(unreadKey.item(item.id)) && "Unread", QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
           onClick={() => (hasWorker(item) ? onOpen(item.id, true) : onOpen(item.id))}
         >
+          {item.agent_asking && <Dot kind="asking" />}
           {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
           {itemTitle(item)}
         </li>
@@ -9518,10 +9520,14 @@ export default function App() {
       );
     return [own, ...old, ...cloud, ...linked];
   }
-  // What the project's red count counts: each asking session, as the view that opens it, and each pull
-  // request ready to merge.
+  // What the project's red count counts: each session and each queue worker waiting on the user (a question, a
+  // permission prompt, a secret request), as the view or item id that opens it, and each pull request ready to merge.
   const waitingTargets = (p: Project) => {
-    const rows = projectRows(p).flatMap((r) => (r.session ? [{ key: r.key, session: r.session }] : []));
+    const asking = workers.filter((w) => w.project_id === p.id && w.agent_asking);
+    // A worker's session listed as a row too counts once, as the worker.
+    const rows = projectRows(p).flatMap((r) =>
+      r.session && !asking.some((w) => w.worker_session_id && w.worker_session_id === r.session!.sessionId) ? [{ key: r.key, session: r.session }] : [],
+    );
     const cwds = [...new Set(projectRows(p).flatMap((r) => r.cwds))];
     const prs = cwds.flatMap((c) => {
       const list = (p.id === selectedId ? prCache.get(c) : undefined) ?? swept[c]?.prs ?? prCache.get(c) ?? [];
@@ -9533,7 +9539,7 @@ export default function App() {
         .map((pr): View => ({ session: "project", pr: pr.number, cwd: c }));
     });
     return {
-      questions: rows.flatMap((r): View[] => (r.session.asking ? [{ session: r.key }] : [])),
+      questions: [...rows.flatMap((r): View[] => (r.session.asking ? [{ session: r.key }] : [])), ...asking.map((w) => w.id)],
       prs,
     };
   };

@@ -379,6 +379,16 @@ pub fn list_all(app: &AppHandle) -> Result<Vec<QueueItem>, String> {
         let path = dir.join(format!("{s}.jsonl"));
         item.step = sessions::last_intent(&path, STEP_CHARS);
         (item.agent_working, item.agent_asking, item.agent_asked, item.agent_tokens) = sessions::turn(&dir, s);
+        // A permission prompt is never in the transcript: read it from the pane, as notify.rs `check_sessions` does.
+        if !item.agent_asking {
+            if let Some(pane) = &item.worker_pane {
+                item.agent_asking = if crate::agent::is_json(pane) {
+                    with_db(&db, |c| crate::agent::pending(c, pane)).is_ok_and(|r| !r.is_empty())
+                } else {
+                    crate::tmux::prompting(pane).unwrap_or(false)
+                };
+            }
+        }
     }
     Ok(items)
 }

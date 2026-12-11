@@ -848,15 +848,17 @@ fn read_transcript(
             !texts.any(|t| t.starts_with("[Request interrupted"))
         });
     // Each content block is its own record, and an answered or declined question writes a user
-    // tool_result record, so a last turn holding the AskUserQuestion means it is unanswered.
+    // tool_result record, so a last turn holding the AskUserQuestion (or a secret request) means it is unanswered.
     let asking = last_turn.is_some_and(|v| {
         let mut blocks = v["message"]["content"].as_array().into_iter().flatten();
         let ends_in_question = |t: &str| {
             t.trim_end_matches(|c: char| c.is_whitespace() || "*_)\"'”’".contains(c)).ends_with('?')
         };
         let last_text = blocks.clone().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).last();
+        // A Bash call still running `harness secret request` waits for the user to paste the secret.
+        let secret = |b: &Value| b["name"] == "Bash" && b["input"]["command"].as_str().is_some_and(|c| c.contains("harness") && c.contains(" secret request "));
         v["type"] == "assistant"
-            && (blocks.any(|b| b["type"] == "tool_use" && b["name"] == "AskUserQuestion")
+            && (blocks.any(|b| b["type"] == "tool_use" && (b["name"] == "AskUserQuestion" || secret(b)))
                 || !working && last_text.is_some_and(ends_in_question))
     });
     let question = last_turn.filter(|_| asking).and_then(|v| {
@@ -972,6 +974,19 @@ mod tests {
         assert_eq!((q.len(), q[0].header.as_str(), q[0].multi_select, q[1].multi_select), (2, "Colour", false, true));
         assert_eq!((q[0].options[1].label.as_str(), q[0].options[1].description.as_str()), ("Blue", "cool"));
         assert_eq!((q[1].options[0].label.as_str(), q[1].options[0].description.as_str()), ("Apple", ""));
+    }
+
+    #[test]
+    fn a_pending_secret_request_is_asking() {
+        let dir = std::env::temp_dir().join(format!("harness-secret-asked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = serde_json::json!({"type": "assistant", "message": {"model": "claude-opus", "stop_reason": "tool_use", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "'/Applications/Harness.app/Contents/MacOS/harness' secret request KEY \"for the API\""}}]}});
+        std::fs::write(dir.join("s.jsonl"), format!("{record}\n")).unwrap();
+        let (_, asking, asked, _) = turn(&dir, "s");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(asking);
+        assert!(asked.is_none());
     }
 
     #[test]
