@@ -391,7 +391,7 @@ span.name {
   white-space: nowrap;
 }
 
-/* The name's row: the name truncates, a sub-agent's persona, model and tokens after it do not. */
+/* The name's row: the name truncates, an agent's persona, model and tokens after it do not. */
 .line .top {
   display: flex;
   gap: 6px;
@@ -410,7 +410,7 @@ span.name {
   color: var(--muted);
 }
 
-/* A sub-agent's intent, on its own line under the name. */
+/* An agent's intent, on its own line under the name. */
 .line .intent {
   display: block;
   overflow: hidden;
@@ -688,8 +688,7 @@ span.name {
   color: var(--tree);
 }
 
-/* A working tree or context row's + that shows its files, and a folder's + or − in the file tree: in the row's left
-   padding, so the names line up with the rows that have none. */
+/* A folder's + or − in the file tree: in the row's left padding, so the names line up with the rows that have none. */
 .item .expand {
   flex: none;
   width: 10px;
@@ -698,6 +697,16 @@ span.name {
   color: var(--muted);
   line-height: 1;
   text-align: center;
+}
+
+/* A working tree or context row's name: it shows or hides the row's files. */
+.item button.toggle {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
 }
 
 /* A file tree's rows, one step further in per folder (a button row has 1px less, as its border takes it). */
@@ -746,7 +755,7 @@ span.name {
   padding: 0;
 }
 
-/* A sub-agent row: its line, then the button that ends a teammate right after the name, as in an artifact row.
+/* An agent row: its line, then the button that ends an agent right after the name, as in an artifact row.
    The row, not the line, carries the selected band, so it runs to the panel's edge. */
 .agent-row {
   display: flex;
@@ -1070,7 +1079,7 @@ li.muted,
   -webkit-user-select: text;
 }
 
-/* Below a sub-agent's log, so the log's last line stays above it. */
+/* Below an agent's log, so the log's last line stays above it. */
 .log-send {
   flex: none;
   margin: 0;
@@ -1567,7 +1576,7 @@ li.muted,
   margin-left: 8px;
 }
 
-/* A sub-agent or check working on the pull request: its icon, a status glyph, then what it is doing, wrapping. */
+/* An agent or check working on the pull request: its icon, a status glyph, then what it is doing, wrapping. */
 .pr-head .busy-row {
   display: flex;
   align-items: baseline;

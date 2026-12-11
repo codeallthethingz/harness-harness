@@ -89,8 +89,8 @@ Conventional Commit (`feat: …`, `fix: …`). Do not merge it. Its description 
 contains.
 - If your message says the item has no branch, skip the branch, working tree and pull request: do the brief in \
 the main checkout, as it says, and report `done` with no number.
-- Do not start sub-agents, teammates or Remote Control. Do not ask questions: there is nobody to answer. Decide, \
-and say what you decided in the pull request.
+- Do not start other agents (with the Agent tool or as an agent team), and do not start Remote Control. Do not \
+ask questions: there is nobody to answer. Decide, and say what you decided in the pull request.
 - Last of all, write your report to the report file, then stop. Its first line is one of these words alone:
   - `done`: the pull request is open. The second line is its number alone, as `#123`; the rest says what was \
 checked. Harness keeps you open while the pull request's checks run and sends you any that fail: fix them on the \
@@ -1449,13 +1449,13 @@ file in your scratchpad, then run `{exe} queue add <file>`. It prints the item's
 ## Working trees
 - To change a repository's files on a branch, first run `{exe} worktree <branch>` in the repository's folder. It \
 checks the branch out in a working tree of Harness's pool, made from the default branch if the branch is new, and \
-prints its path. Work there, and tell a sub-agent you give the work to that path. Never run `git worktree add` or \
+prints its path. Work there, and tell an agent you give the work to that path. Never run `git worktree add` or \
 `git worktree remove`: Harness reuses the folder once the branch's pull request is open and pushed.
 - If it fails with \"Could not open\", run it again with the Bash sandbox turned off.
 
-## Sub-agents
-- To resume a sub-agent you started earlier, after it finished or stopped, send it a message with SendMessage to its \
-agent id. Harness shows it again under Sub-agents while it works."
+## Agents
+- To resume an agent you started earlier, after it finished or stopped, send it a message with SendMessage to its \
+agent id. Harness shows it again under Agents while it works."
     );
     let operate = format!(
         "
