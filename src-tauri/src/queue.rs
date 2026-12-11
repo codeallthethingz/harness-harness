@@ -50,6 +50,7 @@ fn front_position(items: &[(i64, bool)]) -> i64 {
 const DETACHED: &str = prompts::text(include_str!("../../prompts/briefs/detached.md"));
 const CHECKS: &str = prompts::text(include_str!("../../prompts/briefs/checks.md"));
 const CONFLICT: &str = prompts::text(include_str!("../../prompts/briefs/conflict.md"));
+const CONFLICTS: &str = prompts::text(include_str!("../../prompts/briefs/conflicts.md"));
 const CHANGE: &str = prompts::text(include_str!("../../prompts/briefs/change.md"));
 const CHANGE_SAME_PR: &str = prompts::text(include_str!("../../prompts/briefs/change-same-pr.md"));
 const DEKLONK: &str = prompts::text(include_str!("../../prompts/briefs/deklonk.md"));
@@ -65,9 +66,27 @@ fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String
     prompts::fill(CHECKS, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("failing", failing), ("detached", &detached(branch))])
 }
 
-/// What the item's worker does to resolve the conflicts of pull request `number`.
-fn conflict_brief(number: i64) -> String {
-    prompts::fill(CONFLICT, &[("number", &number.to_string())])
+/// What a `conflict` item's worker does to resolve the conflicts of the pull requests `prs` with their base branches
+/// (each one's `note`, when known), one after another, each in its own working tree (`worktree`) or, with none, in the
+/// worker's, which has the first such one's branch checked out detached. One pull request with no tree of its own gets
+/// a one-line brief: the worker's message names its branch and tree.
+fn conflict_brief(prs: &[db::MergedPr]) -> String {
+    if let [pr] = prs {
+        if pr.worktree.is_none() {
+            return prompts::fill(CONFLICT, &[("number", &pr.number.to_string())]);
+        }
+    }
+    let list: String = prs
+        .iter()
+        .map(|pr| {
+            let tree = pr.worktree.as_ref().map_or("your working tree".to_string(), |w| format!("its own working tree `{w}`"));
+            let base = if pr.note.is_empty() { String::new() } else { format!(", base branch `{}`", pr.note) };
+            format!("- #{} ({}): branch `{}`{base}, in {tree}\n", pr.number, pr.title, pr.branch)
+        })
+        .collect();
+    let number = prs.first().map_or(String::new(), |pr| pr.number.to_string());
+    let shared = prs.iter().find(|pr| pr.worktree.is_none()).map_or(String::new(), |pr| detached(&pr.branch));
+    prompts::fill(CONFLICTS, &[("list", &list), ("number", &number), ("detached", &shared)])
 }
 
 /// What the item's worker does to make the change `instruction` on pull request `number`: it goes on the same pull request.
@@ -96,17 +115,44 @@ fn unchecked_boxes(brief: &str) -> Vec<&str> {
 /// project's, when an item for the same pull request and event exists, or, for checks, when any item has the pull
 /// request or its branch (a worker kept for it gets a checks failure from `check_pr`). Every `change` is added. A
 /// conflict item that exists already and has no worker is started at once instead, whatever the project's pause.
-/// Returns `added`, `started` or `skipped`.
+/// A conflict also finds the rest: every other open pull request of the user's that conflicts joins the same item.
+/// Returns `added`, `started` or `skipped`, for pull request `number`.
 pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<&'static str, String> {
+    // Read before the first add, which wakes the queue, so the rest join before its worker can start. A few seconds old
+    // will do: the conflicts a merge finds come in one after another, right after `update_open` read them.
+    let rest = if kind == "conflict" { crate::git::conflicting_open(Path::new(folder), Duration::from_secs(10)) } else { Vec::new() };
+    let s = |pr: &Value, k: &str| pr[k].as_str().unwrap_or_default().to_string();
+    // The Resolve conflicts button sends no base branch; the list has it.
+    let base = rest.iter().find(|pr| pr["number"].as_i64() == Some(number)).map(|pr| s(pr, "baseRefName")).filter(|b| note.is_empty() && !b.is_empty());
+    let done = add_one(app, folder, kind, number, title, branch, base.as_deref().unwrap_or(note), true)?;
+    for pr in &rest {
+        match pr["number"].as_i64() {
+            Some(n) if n != number => {
+                add_one(app, folder, kind, n, &s(pr, "title"), &s(pr, "headRefName"), &s(pr, "baseRefName"), false)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(done)
+}
+
+/// `add_finishing` for the one pull request `number`; a conflict item that has it already is started only when `start`.
+#[allow(clippy::too_many_arguments)]
+fn add_one(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str, start: bool) -> Result<&'static str, String> {
     let db = app.state::<Db>();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok("skipped") };
     // The working tree is a slot taken when the worker starts (`start_worker`).
+    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string(), into_branch: None, worktree: None };
     let (text, md, model) = match kind {
+        "conflict" => (
+            prs_text(std::slice::from_ref(&pr)),
+            conflict_brief(std::slice::from_ref(&pr)),
+            // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
+            "opus",
+        ),
         // Opus, not sonnet: the cause of a failed check is not known yet.
         "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus"),
-        // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
-        "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number), "opus"),
         "change" => {
             (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus")
         }
@@ -119,7 +165,7 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     let added = with_db(&db, |c| {
         let items = db::queue_items(c, &project.id)?;
         let taken = taken_by(&items, kind, folder, number, branch);
-        if let Some(i) = taken.filter(|i| kind == "conflict" && i.state == "queued" && i.worker_pane.is_none()) {
+        if let Some(i) = taken.filter(|i| start && kind == "conflict" && i.state == "queued" && i.worker_pane.is_none()) {
             return Ok(Err(i.id));
         }
         // Its item reports with its own pull request's number, so it no longer covers this one: found by its parent.
@@ -131,6 +177,13 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
         };
         if taken.is_some() || kind == "deklonk" && deklonked()? {
             return Ok(Ok(None));
+        }
+        if let Some(waiting) = waiting(&items, kind, folder) {
+            let prs = [waiting.merged_prs.as_slice(), std::slice::from_ref(&pr)].concat();
+            // False when its worker started in between: then the pull request gets an item of its own below.
+            if db::update_merged_item(c, waiting.id, &prs_text(&prs), &prs)? {
+                return Ok(Ok(Some((waiting.id, conflict_brief(&prs)))));
+            }
         }
         let at = front_position(&items.iter().map(|i| (i.position, i.kind.is_some())).collect::<Vec<_>>());
         let item = db::NewFinishing {
@@ -144,6 +197,7 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             number,
             folder,
             triager: triager.as_deref(),
+            merged: (kind == "conflict").then_some(&pr),
         };
         db::add_finishing_item(c, &item).map(|id| Ok(Some((id, md.clone()))))
     })?;
@@ -172,6 +226,31 @@ fn taken_by<'a>(items: &'a [QueueItem], kind: &str, folder: &str, number: i64, b
     let same_pr = |i: &&QueueItem| covers(i, folder, number);
     items.iter().filter(same_pr).find(|i| i.kind.as_deref() == Some(kind) || kind == "checks")
         .or_else(|| items.iter().find(|i| kind == "checks" && i.branch.as_deref() == Some(branch)))
+}
+
+/// One `conflict` item per repository while it waits: a conflicting pull request joins the queued one in `folder`
+/// whose worker has not started.
+fn waiting<'a>(items: &'a [QueueItem], kind: &str, folder: &str) -> Option<&'a QueueItem> {
+    items.iter().find(|i| {
+        kind == "conflict"
+            && i.kind.as_deref() == Some(kind)
+            && i.pr_folder.as_deref() == Some(folder)
+            && i.state == "queued"
+            && i.worker_pane.is_none()
+            && !i.merged_prs.is_empty()
+    })
+}
+
+/// The text of a `conflict` item resolving the conflicts of `prs`.
+fn prs_text(prs: &[db::MergedPr]) -> String {
+    match prs {
+        [pr] => format!("Resolve the conflicts of pull request #{}: {}", pr.number, pr.title),
+        _ => format!(
+            "Resolve the conflicts of pull requests {}: {}",
+            prs.iter().map(|p| format!("#{}", p.number)).collect::<Vec<_>>().join(", "),
+            prs.iter().map(|p| p.title.as_str()).collect::<Vec<_>>().join("; ")
+        ),
+    }
 }
 
 /// Whether item `i` is about pull request `number` in `folder`: its own, or one of those a combined clean-up covers.
@@ -1131,12 +1210,17 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
             free_branch(Path::new(item.pr_folder.as_deref().unwrap_or(&folder)), branch.trim_end_matches('-'))
         }
     };
+    let repo = item.pr_folder.as_deref().unwrap_or(&folder);
+    // A conflict is resolved in the working tree its pull request was built in; a slot is taken only for those with none.
+    let prs = if item.kind.as_deref() == Some("conflict") && !item.merged_prs.is_empty() { own_trees(app, &item, repo)? } else { Vec::new() };
+    let shared = prs.iter().find(|pr| pr.worktree.is_none()).map_or(&branch, |pr| &pr.branch);
     // An item started before slots keeps the branch-named working tree it has until it finishes.
     let legacy = item.worktree.clone().filter(|w| !crate::git::is_slot(Path::new(w)) && Path::new(w).join(".git").exists());
     let resumed = legacy.is_some();
-    let worktree = match legacy {
-        Some(w) => w,
-        None => take_slot(app, item.pr_folder.as_deref().unwrap_or(&folder), &item, &branch)?,
+    let worktree = match (legacy, prs.first().and_then(|pr| pr.worktree.clone())) {
+        (Some(w), _) => w,
+        (None, Some(own)) if prs.iter().all(|pr| pr.worktree.is_some()) => own,
+        _ => take_slot(app, repo, &item, shared)?,
     };
     let report = report_path(app, id)?;
     std::fs::create_dir_all(report.parent().unwrap_or(&data)).map_err(|e| e.to_string())?;
@@ -1186,6 +1270,9 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
     }
     command += &format!(" --add-dir {}", tmux::shell_quote(&worktree));
+    for w in prs.iter().filter_map(|pr| pr.worktree.as_deref()).filter(|w| *w != worktree) {
+        command += &format!(" {}", tmux::shell_quote(w));
+    }
 
     save_launch(&data, id, &command)?;
     let pane = start_session(app, json, &format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command, &prompt)?;
@@ -1195,6 +1282,21 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         remove_worker_files(app, id);
     }
     Ok(())
+}
+
+/// The pull requests of `conflict` item `item` in the repository at `folder`, each with the working tree an earlier item
+/// built it in (`worktree`) when that tree still has its branch checked out and nothing uncommitted. Saves them on the
+/// item, so no other item takes those trees while it lives (`held_by_another`), and its brief, which names them.
+fn own_trees(app: &AppHandle, item: &QueueItem, folder: &str) -> Result<Vec<db::MergedPr>, String> {
+    let db = app.state::<Db>();
+    let mut prs = item.merged_prs.clone();
+    for pr in &mut prs {
+        let trees = with_db(&db, |c| db::pr_worktrees(c, folder, pr.number, &pr.branch, item.id))?;
+        pr.worktree = trees.into_iter().find(|w| crate::git::on_branch(Path::new(w), &pr.branch));
+    }
+    with_db(&db, |c| db::update_merged_item(c, item.id, &item.text, &prs))?;
+    std::fs::write(brief_path(app, item.id)?, conflict_brief(&prs)).map_err(|e| format!("Could not save the brief: {e}"))?;
+    Ok(prs)
 }
 
 /// `base`, or else `base-2`, `base-3` and so on: the first name that is no branch in the repository at `folder` nor on
@@ -1270,11 +1372,15 @@ pub fn rename_old_slots(home: &Path, folders: &[String], items: &[QueueItem]) {
     }
 }
 
-/// Whether an item other than `id` that is queued, at work, waiting on its checks or talking holds the working tree `path`.
+/// Whether an item other than `id` that is queued, at work, waiting on its checks or talking holds the working tree `path`:
+/// its own, or one a `conflict` item resolves a pull request's conflicts in.
 fn held_by_another(items: &[QueueItem], id: i64, path: &Path) -> bool {
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let held = |w: &str| real(Path::new(w)) == real(path);
     items.iter().any(|i| {
-        i.id != id && matches!(i.state.as_str(), "queued" | "working" | "checks" | "talking") && i.worktree.as_deref().is_some_and(|w| real(Path::new(w)) == real(path))
+        i.id != id
+            && matches!(i.state.as_str(), "queued" | "working" | "checks" | "talking")
+            && (i.worktree.as_deref().is_some_and(held) || i.merged_prs.iter().filter_map(|pr| pr.worktree.as_deref()).any(held))
     })
 }
 
@@ -1417,8 +1523,10 @@ fn resume_command(app: &AppHandle, item: &QueueItem, session_id: &str) -> Result
     let rules = data_dir(app)?.join(format!("worker-rules-{}.md", item.id));
     let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
     let mut command = claude_command(app, session_id, &rules, item.persona.as_deref(), model, item.state == "talking")?.replacen("--session-id", "--resume", 1);
-    if let Some(w) = item.worktree.as_deref().filter(|w| !w.is_empty()) {
-        command += &format!(" --add-dir {}", tmux::shell_quote(w));
+    let own = item.merged_prs.iter().filter_map(|pr| pr.worktree.as_deref());
+    let trees: Vec<&str> = item.worktree.as_deref().into_iter().chain(own).filter(|w| !w.is_empty()).collect();
+    if !trees.is_empty() {
+        command += &format!(" --add-dir {}", trees.iter().map(|w| tmux::shell_quote(w)).collect::<Vec<_>>().join(" "));
     }
     Ok(command)
 }
@@ -1857,7 +1965,7 @@ fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, conflict_brief, prs_text, waiting, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
@@ -2174,6 +2282,11 @@ mod tests {
         // A finished item holds nothing.
         assert!(!held_by_another(&items, 9, Path::new("/nowhere/agent-2")));
         assert!(held_by_another(&items, 9, Path::new("/nowhere/agent-3")));
+        // A conflict item holds each pull request's own working tree it resolves in.
+        let own = db::MergedPr { worktree: Some("/nowhere/agent-4".into()), ..merged(5, "b") };
+        let conflict = [QueueItem { merged_prs: vec![own], ..item(4, "p", "working") }];
+        assert!(held_by_another(&conflict, 9, Path::new("/nowhere/agent-4")));
+        assert!(!held_by_another(&conflict, 4, Path::new("/nowhere/agent-4")));
     }
 
     fn overnight(id: i64, project: &str, state: &str) -> QueueItem {
@@ -2225,7 +2338,56 @@ mod tests {
     }
 
     fn merged(number: i64, branch: &str) -> db::MergedPr {
-        db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new(), into_branch: None }
+        db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new(), into_branch: None, worktree: None }
+    }
+
+    fn conflicting(number: i64, branch: &str) -> db::MergedPr {
+        db::MergedPr { note: "main".into(), ..merged(number, branch) }
+    }
+
+    #[test]
+    fn one_conflict_item_waits_per_repository() {
+        let waiting_item = |id, kind: &str, state, folder: &str, pane: Option<&str>| QueueItem {
+            kind: Some(kind.into()),
+            pr_folder: Some(folder.into()),
+            worker_pane: pane.map(Into::into),
+            merged_prs: vec![conflicting(id, "b")],
+            ..item(id, "a", state)
+        };
+        let items = vec![
+            waiting_item(1, "conflict", "working", "/r", Some("%1")),
+            waiting_item(2, "merged", "queued", "/r", None),
+            waiting_item(3, "conflict", "queued", "/other", None),
+            waiting_item(4, "conflict", "queued", "/r", None),
+        ];
+        assert_eq!(waiting(&items, "conflict", "/r").map(|i| i.id), Some(4));
+        // Once its worker started, a new conflict gets an item of its own; old merged items and checks are never joined.
+        assert_eq!(waiting(&items, "merged", "/r").map(|i| i.id), None);
+        assert_eq!(waiting(&items[..3], "conflict", "/r").map(|i| i.id), None);
+        assert_eq!(waiting(&items, "checks", "/r").map(|i| i.id), None);
+    }
+
+    #[test]
+    fn a_combined_conflict_item_names_each_pull_request() {
+        let prs = [conflicting(328, "fix-a"), db::MergedPr { note: "fix-a".into(), ..conflicting(329, "feat-b") }];
+        let brief = conflict_brief(&prs);
+        assert!(brief.contains("- #328 (Title 328): branch `fix-a`, base branch `main`, in your working tree"));
+        assert!(brief.contains("- #329 (Title 329): branch `feat-b`, base branch `fix-a`, in your working tree"));
+        assert!(brief.contains("`origin/fix-a` checked out") && brief.contains("report `done` with #328"));
+        // One with a working tree of its own is resolved there; the shared tree has the first without one checked out.
+        let own = [db::MergedPr { worktree: Some("/wt/wt-3".into()), ..prs[0].clone() }, prs[1].clone()];
+        let brief = conflict_brief(&own);
+        assert!(brief.contains("- #328 (Title 328): branch `fix-a`, base branch `main`, in its own working tree `/wt/wt-3`"));
+        assert!(brief.contains("`origin/feat-b` checked out") && !brief.contains("`origin/fix-a` checked out"));
+        let all = [own[0].clone(), db::MergedPr { worktree: Some("/wt/wt-4".into()), ..prs[1].clone() }];
+        assert!(!conflict_brief(&all).contains("checked out, detached"));
+        // The Resolve conflicts button sends no base branch when GitHub's list lacks it.
+        let unknown = [prs[0].clone(), db::MergedPr { note: String::new(), ..prs[1].clone() }];
+        assert!(conflict_brief(&unknown).contains("- #329 (Title 329): branch `feat-b`, in your working tree"));
+        assert_eq!(prs_text(&prs), "Resolve the conflicts of pull requests #328, #329: Title 328; Title 329");
+        assert_eq!(prs_text(&prs[..1]), "Resolve the conflicts of pull request #328: Title 328");
+        let combined = QueueItem { kind: Some("conflict".into()), pr_number: Some(328), pr_folder: Some("/repo".into()), merged_prs: prs.to_vec(), ..item(1, "p", "queued") };
+        assert!(covers(&combined, "/repo", 329));
     }
 
     #[test]
@@ -2260,7 +2422,7 @@ mod tests {
         assert_eq!(super::taken_by(&both, "conflict", "/repo", 7, "feat-a").map(|i| i.id), Some(2));
         assert!(super::taken_by(&both, "conflict", "/repo", 8, "feat-b").is_none());
         assert!(super::taken_by(&both, "change", "/repo", 7, "feat-a").is_none());
-        assert!(super::conflict_brief(7).trim_end().ends_with("## Approach\nResolve the conflicts in pull request #7."));
+        assert!(super::conflict_brief(&[conflicting(7, "feat-a")]).trim_end().ends_with("## Approach\nResolve the conflicts in pull request #7."));
     }
 
     #[test]
