@@ -688,6 +688,13 @@ fn sort_open<'a>(prs: &'a [Value], base: &str) -> (Vec<&'a Value>, Vec<&'a Value
     sorted
 }
 
+/// The open pull requests the `gh` user wrote that conflict with their base branch, whatever it is, as `pull_requests`
+/// gives them (an answer up to `max_age` old will do); none when `gh` cannot say. Updates nothing.
+pub fn conflicting_open(cwd: &Path, max_age: Duration) -> Vec<Value> {
+    let prs = pull_requests_within(cwd, max_age).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    prs.into_iter().filter(|p| p["mine"] == true && p["mergeable"] == "CONFLICTING").collect()
+}
+
 /// After a merge into `base`: merges `base` into each other open pull request on it that the `gh` user wrote, on GitHub
 /// (`update_pull_request_branch`), then fast-forwards a clean local working tree that has its branch checked out. One
 /// GitHub has not worked out yet is read again once after a few seconds, then left for the next merge. Returns the
@@ -915,6 +922,11 @@ fn is_ds_store(entry: &str) -> bool {
 /// cannot tell.
 fn dirty(path: &Path) -> bool {
     run("git", path, &["status", "--porcelain", "-z", "--untracked-files=all"]).map_or(true, |s| s.split('\0').any(|e| !e.is_empty() && !is_ds_store(e)))
+}
+
+/// Whether the working tree `path` exists, has `branch` checked out and nothing uncommitted.
+pub fn on_branch(path: &Path, branch: &str) -> bool {
+    path.is_dir() && run("git", path, &["branch", "--show-current"]).is_ok_and(|b| b.trim() == branch) && !dirty(path)
 }
 
 /// The main checkout of the repository that holds `path`, also when `path` is a linked working tree.
@@ -1473,6 +1485,17 @@ mod tests {
         commit(&slot, &format!("{branch}.txt"), "work\n");
         git(&slot, &["update-ref", &format!("refs/remotes/origin/{branch}"), "HEAD"]);
         slot
+    }
+
+    #[test]
+    fn on_branch_needs_the_branch_checked_out_and_nothing_uncommitted() {
+        let (dir, root) = slot_setup("on-branch");
+        let slot = pushed_slot(&dir, &root, "one");
+        assert!(super::on_branch(&slot, "one"));
+        assert!(!super::on_branch(&slot, "two"));
+        std::fs::write(slot.join("loose.txt"), "x").unwrap();
+        assert!(!super::on_branch(&slot, "one"));
+        assert!(!super::on_branch(&root.join("gone"), "one"));
     }
 
     #[test]

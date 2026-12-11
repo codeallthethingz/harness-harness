@@ -1317,6 +1317,16 @@ pub fn item_for_pr(conn: &Connection, folder: &str, number: i64) -> Result<Optio
     conn.query_row("SELECT MIN(id) FROM queue_items WHERE pr_folder = ?1 AND pr_number = ?2", params![folder, number], |r| r.get(0)).map_err(err)
 }
 
+/// The working trees items other than `id` recorded for pull request `number` in `folder` or its branch `branch`,
+/// archived ones too, newest first.
+pub fn pr_worktrees(conn: &Connection, folder: &str, number: i64, branch: &str, id: i64) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT worktree FROM queue_items WHERE pr_folder = ?1 AND (pr_number = ?2 OR branch = ?3) AND id <> ?4 AND worktree IS NOT NULL ORDER BY id DESC")
+        .map_err(err)?;
+    let trees = stmt.query_map(params![folder, number, branch, id], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    trees
+}
+
 /// The `deklonk` item spawned by item `id` (queue.rs `add_finishing`), only a live one when `live`: while there is a
 /// live one, `id`'s pull request waits for it.
 pub fn deklonk_of(conn: &Connection, id: i64, live: bool) -> Result<Option<i64>, String> {
@@ -1677,7 +1687,8 @@ pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> 
     .map_err(err)
 }
 
-/// A merged pull request a `merged` item cleaned up after; Harness no longer adds these items, but old saved ones load.
+/// A pull request a `conflict` item resolves the conflicts of (`note`: its base branch), or one an old `merged` item
+/// cleaned up after; Harness no longer adds `merged` items, but old saved ones load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MergedPr {
     pub number: i64,
@@ -1687,6 +1698,10 @@ pub struct MergedPr {
     /// The branch it merged into when that is another pull request's, not the default branch: the main checkout is not updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub into_branch: Option<String>,
+    /// For a `conflict` item's pull request, the working tree its conflicts are resolved in, once its worker starts: the
+    /// one the pull request's branch is checked out in (queue.rs `own_trees`); None when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// An item Harness adds for a pull request: failed checks, conflicts or a change asked for (queue.rs `add_finishing`).
@@ -1702,6 +1717,8 @@ pub struct NewFinishing<'a> {
     pub folder: &'a str,
     /// Set for an item that goes through triage first, as its triager's session; None queues it as written.
     pub triager: Option<&'a str>,
+    /// For a `conflict` item, its pull request.
+    pub merged: Option<&'a MergedPr>,
 }
 
 /// Inserts the item at `position`, moving the items there and below down one; returns its id.
@@ -1714,9 +1731,9 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
         .query_row(
             &format!(
                 "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, overlaps,
-                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, created_at, updated_at)
+                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, merged_prs, created_at, updated_at)
                  VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, 'coder', ?4, 'small', '[]',
-                    ?5, ?6, ?7, ?8, ?9, ?10, {NOW}, {NOW}) RETURNING id"
+                    ?5, ?6, ?7, ?8, ?9, ?10, ?11, {NOW}, {NOW}) RETURNING id"
             ),
             params![
                 n.project,
@@ -1728,7 +1745,8 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
                 n.kind,
                 n.number,
                 n.folder,
-                n.triager
+                n.triager,
+                n.merged.map(|m| serde_json::to_string(&[m]).unwrap_or_default())
             ],
             |r| r.get(0),
         )
@@ -1738,6 +1756,19 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
     }
     tx.commit().map_err(err)?;
     Ok(id)
+}
+
+/// Sets the text, brief text and pull requests of a `conflict` item that has not started; false when it has (or is gone),
+/// so a worker that started in between keeps the item it was given.
+pub fn update_merged_item(conn: &Connection, id: i64, text: &str, prs: &[MergedPr]) -> Result<bool, String> {
+    let prs = serde_json::to_string(prs).map_err(|e| e.to_string())?;
+    let n = conn
+        .execute(
+            &format!("UPDATE queue_items SET text = ?2, description = ?2, merged_prs = ?3, updated_at = {NOW} WHERE id = ?1 AND state = 'queued' AND worker_pane IS NULL"),
+            params![id, text, prs],
+        )
+        .map_err(err)?;
+    Ok(n > 0)
 }
 
 /// Moves an item before `before` (an item of the same project), or to the bottom when None.
@@ -2174,7 +2205,7 @@ mod tests {
         let early = add_queue_item(&conn, &p.id, "b", &[], "s").unwrap().id;
         set_spawn(&conn, early, root, "proposed").unwrap();
         conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [root]).unwrap();
-        let n = |number| NewFinishing { project: &p.id, position: 0, kind: "checks", text: "t", model: "m", branch: None, worktree: None, number, folder: "/f", triager: None };
+        let n = |number| NewFinishing { project: &p.id, position: 0, kind: "checks", text: "t", model: "m", branch: None, worktree: None, number, folder: "/f", triager: None, merged: None };
         let late = add_finishing_item(&conn, &n(7)).unwrap();
         let orphan = add_finishing_item(&conn, &n(8)).unwrap();
         let get = |id| conn.query_row("SELECT group_id, parent_id, spawn_type, spawn_kind FROM queue_items WHERE id = ?1", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))).unwrap();
@@ -2192,7 +2223,7 @@ mod tests {
         let ticket = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
         conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [ticket]).unwrap();
         assert_eq!(deklonk_of(&conn, ticket, false).unwrap(), None);
-        let n = NewFinishing { project: &p.id, position: 0, kind: "deklonk", text: "t", model: "m", branch: Some("b"), worktree: None, number: 7, folder: "/f", triager: None };
+        let n = NewFinishing { project: &p.id, position: 0, kind: "deklonk", text: "t", model: "m", branch: Some("b"), worktree: None, number: 7, folder: "/f", triager: None, merged: None };
         let d = add_finishing_item(&conn, &n).unwrap();
         conn.execute("UPDATE queue_items SET pr_number = 8 WHERE id = ?1", [d]).unwrap();
         assert_eq!((deklonk_of(&conn, ticket, true).unwrap(), deklonk_of(&conn, d, true).unwrap()), (Some(d), None));
