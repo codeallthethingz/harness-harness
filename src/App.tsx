@@ -6865,7 +6865,12 @@ function QueueColumn({
   onDelete,
   onPr,
   unread,
+  target,
+  onTargetShown,
 }: {
+  // An archived item a link was clicked to: the column switches to the archive and opens it there.
+  target: ArchiveTarget | null;
+  onTargetShown: () => void;
   // Keys (`unreadKey`) of the items the user has not opened, for the blue dots.
   unread: Set<string>;
   // The id of the project whose queue this is.
@@ -6894,6 +6899,7 @@ function QueueColumn({
   const [gridOn, setGridOn] = useState(() => (localStorage.getItem("queueView") ?? (phone ? "grid" : "list")) === "grid");
   useEffect(() => localStorage.setItem("queueView", gridOn ? "grid" : "list"), [gridOn]);
   const [archive, setArchive] = useState(false);
+  useEffect(() => void (target && setArchive(true)), [target]);
   const grid = gridOn && !archive;
   const verdicts = useVerdicts();
   const dragged = useRef(false);
@@ -7203,7 +7209,7 @@ function QueueColumn({
         </p>
       )}
       {archive ? (
-        <QueueArchive project={project} />
+        <QueueArchive project={project} target={target} onTargetShown={onTargetShown} />
       ) : (
         <>
       <section className={drag?.to === "working" ? "queue-section drop" : "queue-section"} data-to="working">
@@ -7259,6 +7265,9 @@ type Times = {
 // `spawned`: on a group's first item, how many items the group spawned before its pull request and after it.
 // `usage`: tokens and time mid-turn summed over its triager, worker and conversation sessions (db.rs `item_usage`).
 type Usage = { models: string[]; input: number; output: number; cache_read: number; cache_write: number; agent_secs: number; sessions: number };
+// An archived item a queue item link points at, and whether it was discarded.
+type ArchiveTarget = { id: number; deleted: boolean };
+
 type ArchivedItem = QueueItem & { times: Times; spawned: { before_pr?: number; follow_up?: number }; usage: Usage };
 
 // A count of tokens as a short number: 950, 12k, 3.4M.
@@ -7400,7 +7409,7 @@ function ToolCounts({ project, models }: { project: string; models: string[] }) 
 // One archived item: what it was, how and when it ended, its times, and its report when opened.
 function ArchiveRow({ i }: { i: ArchivedItem }) {
   return (
-    <details>
+    <details data-id={i.id}>
       <summary>
         <span className="queue-archive-title">
           #{i.id} {i.kind === "conversation" && <span className="queue-archive-tag">Conversation</span>}
@@ -7450,10 +7459,20 @@ function timesLine(t: Times) {
 }
 
 // The project's archived items and conversations, newest first: what each was, how it ended, and its report.
-function QueueArchive({ project }: { project: string }) {
-  const [deleted, setDeleted] = useState(false);
+function QueueArchive({ project, target, onTargetShown }: { project: string; target: ArchiveTarget | null; onTargetShown: () => void }) {
+  const [deleted, setDeleted] = useState(!!target?.deleted);
   const [items, setItems] = useState<ArchivedItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const list = useRef<HTMLOListElement>(null);
+  // A discarded target is listed only with discarded items shown.
+  useEffect(() => void (target?.deleted && setDeleted(true)), [target]);
+  useEffect(() => {
+    const row = target && list.current?.querySelector<HTMLDetailsElement>(`details[data-id="${target.id}"]`);
+    if (!row) return;
+    row.open = true;
+    row.scrollIntoView({ block: "center" });
+    onTargetShown();
+  }, [items, target]);
   useEffect(() => {
     let live = true;
     invoke<ArchivedItem[]>("list_archived_queue", { project, deleted }).then(
@@ -7475,7 +7494,7 @@ function QueueArchive({ project }: { project: string }) {
       )}
       {items?.length === 0 && <p className="muted queue-empty">Nothing archived yet.</p>}
       {!!items?.length && <ToolCounts project={project} models={[...new Set(items.flatMap((i) => i.usage.models))].sort()} />}
-      <ol className="list">
+      <ol className="list" ref={list}>
         {items &&
           archiveGroups(items).map(([head, ...rest]) => {
             const spawned = head.spawned ?? {};
@@ -8401,6 +8420,7 @@ export default function App() {
   const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<ArchiveTarget | null>(null);
   // The brief a queue item link in a terminal opens once its project is selected; otherwise a project or view change closes the brief.
   const briefNext = useRef<number | null>(null);
   useEffect(() => {
@@ -9029,8 +9049,12 @@ export default function App() {
   // in its project, nothing when the item is gone; anything else opens in the browser.
   function openQueueLink(url: string) {
     if (!url.startsWith(QUEUE_LINK)) return false;
-    const item = allQueue.find((i) => String(i.id) === url.slice(QUEUE_LINK.length).replace(/[/?#].*/, ""));
-    if (!item) return true;
+    const id = url.slice(QUEUE_LINK.length).replace(/[/?#].*/, "");
+    const item = allQueue.find((i) => String(i.id) === id);
+    if (!item) {
+      void openArchived(Number(id));
+      return true;
+    }
     setShowBrief(true);
     if (item.project_id === selectedId) setBriefId(item.id);
     else {
@@ -9039,6 +9063,23 @@ export default function App() {
       setView(null);
     }
     return true;
+  }
+  // An item not in any live queue: its project's archive, opened on it; nothing when no project has it. The selected
+  // project is searched first, since the page does not know which project an archived item belongs to.
+  async function openArchived(id: number) {
+    if (!Number.isSafeInteger(id)) return;
+    const order = [...active].sort((a, b) => Number(b.id === selectedId) - Number(a.id === selectedId));
+    for (const p of order) {
+      const found = (await invoke<ArchivedItem[]>("list_archived_queue", { project: p.id, deleted: true }).catch(() => [])).find((i) => i.id === id);
+      if (!found) continue;
+      setArchiveTarget({ id, deleted: !!found.deleted });
+      if (p.id !== selectedId) {
+        setSelectedId(p.id);
+        setView(null);
+      }
+      if (phoneLayout.matches) openQueue();
+      return;
+    }
   }
   // Queue item links clicked outside App (markdown, the setup terminal), through openLink.
   const queueLink = useRef(openQueueLink);
@@ -9641,6 +9682,8 @@ export default function App() {
             onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
             onPr={(pr, cwd) => (setSelectedId(context.id), setView({ session: "project", pr, cwd }), closeQueue())}
             unread={unread(context)}
+            target={archiveTarget}
+            onTargetShown={() => setArchiveTarget(null)}
           />
         </>
       )}
