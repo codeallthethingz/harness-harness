@@ -9,6 +9,7 @@ mod files;
 mod git;
 mod notify;
 mod personas;
+mod prompts;
 mod push;
 mod queue;
 mod remote;
@@ -920,6 +921,12 @@ fn transcript_log(app: AppHandle, session_id: String, transcript: String, pane: 
         log.extend(sessions::raw_entries(&agent::unknown(&p)));
     }
     Ok(log)
+}
+
+/// What queue item `item_id`'s agent was started with, for its Raw prompt tab (queue.rs `raw_prompt`).
+#[tauri::command]
+fn raw_prompt(app: AppHandle, item_id: i64) -> Result<String, String> {
+    queue::raw_prompt(&app, item_id)
 }
 
 // usePoll names its one argument `cwd`; here it is the session id. On a blocking thread, as a first scan reads megabytes.
@@ -2123,6 +2130,7 @@ fn main() {
             tmux_sessions,
             list_remote_sessions,
             transcript_log,
+            raw_prompt,
             assistant_state,
             session_artifacts,
             git_repo,
