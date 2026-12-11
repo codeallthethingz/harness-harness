@@ -2232,7 +2232,11 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
                 >
                   <AgentIcon />
                 </button>
-                <span className="spinner" role="img" aria-label="Working" />
+                {w.working ? (
+                  <span className="spinner" role="img" aria-label="Working" />
+                ) : (
+                  <span className="hourglass" role="img" aria-label="Waiting">⏳</span>
+                )}
                 {w.text && <span>{w.text}</span>}
               </div>
             ))}
@@ -2601,9 +2605,9 @@ const workersOn = (workers: QueueItem[], branch: string) =>
 const deklonkOn = (workers: QueueItem[], branch: string) => workersOn(workers, branch).find((i) => i.deklonk)?.deklonk ?? null;
 
 // One row for each queue worker working on a pull request's branch: who (`item` is its item id) and `text`, what it is doing.
-type Work = { name: string; text: string; item: number };
+type Work = { name: string; text: string; item: number; working: boolean };
 const workOn = (workers: QueueItem[], branch: string): Work[] =>
-  workersOn(workers, branch).filter((i) => i.worker_pane).map((i) => ({ name: itemTitle(i), text: i.step ?? "", item: i.id }));
+  workersOn(workers, branch).filter((i) => i.worker_pane).map((i) => ({ name: itemTitle(i), text: i.step ?? "", item: i.id, working: !!i.agent_working }));
 
 // Each repository's working trees as the open session panel last polled them, so the project's ready count can tell
 // which pull requests are on a working tree without polling git a second time.
@@ -3548,7 +3552,11 @@ function SessionPanel({
                       onClick={() => onView({ session: rowKey, pr: p.number, cwd: p.cwd })}
                     >
                       {agentOn(p) && p.checks.state !== "pending" ? (
-                        <span className="spinner" role="img" aria-label={spinnerLabel(p)} title={spinnerLabel(p)} />
+                        agentsOnPr(p).some((w) => w.working) ? (
+                          <span className="spinner" role="img" aria-label={spinnerLabel(p)} title={spinnerLabel(p)} />
+                        ) : (
+                          <span className="hourglass" role="img" aria-label="Waiting" title="Waiting">⏳</span>
+                        )
                       ) : (
                         <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} locked={p.mergeStateStatus === "BLOCKED"} />
                       )}
