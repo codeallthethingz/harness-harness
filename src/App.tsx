@@ -5264,14 +5264,14 @@ function PhoneNotifications() {
 // the Take a break dialog. Closing that dialog starts the run again from there.
 const HANDS_ON_KEY = "handsOnMinutes";
 const BREAK_KEY = "breakTaken";
-const BREAK_ANSWERS_KEY = "breakAnswers"; // { took, skipped }: how the dialog was answered; Esc counts as neither
+const BREAK_MINUTES_KEY = "breakMinutes"; // minutes in which "I took a break" was answered, kept 10 hours
 const BREAK_GAP = 5;
 const BREAK_AFTER = 120;
 const handsOn = (() => {
   const minute = () => Math.floor(Date.now() / 60_000);
   let minutes: number[] = JSON.parse(localStorage.getItem(HANDS_ON_KEY) || "[]");
   let breakTaken = Number(localStorage.getItem(BREAK_KEY)) || 0;
-  let answers: { took: number; skipped: number } = { took: 0, skipped: 0, ...JSON.parse(localStorage.getItem(BREAK_ANSWERS_KEY) || "{}") };
+  let breaks: number[] = JSON.parse(localStorage.getItem(BREAK_MINUTES_KEY) || "[]");
   const listeners = new Set<() => void>();
   return {
     subscribe: (l: () => void) => (listeners.add(l), () => void listeners.delete(l)),
@@ -5294,11 +5294,11 @@ const handsOn = (() => {
       breakTaken = minute();
       localStorage.setItem(BREAK_KEY, String(breakTaken));
     },
-    answers: () => answers,
+    breaks: () => breaks,
     answer(took: boolean) {
-      const key = took ? "took" : "skipped";
-      answers = { ...answers, [key]: answers[key] + 1 };
-      localStorage.setItem(BREAK_ANSWERS_KEY, JSON.stringify(answers));
+      if (!took) return;
+      breaks = [...breaks.filter((b) => b > minute() - 600), minute()];
+      localStorage.setItem(BREAK_MINUTES_KEY, JSON.stringify(breaks));
       listeners.forEach((l) => l());
     },
   };
@@ -5309,33 +5309,33 @@ const handsOn = (() => {
 function HandsOnTime() {
   const minutes = useSyncExternalStore(handsOn.subscribe, handsOn.get);
   const n = minutes.filter((m) => m > Date.now() / 60_000 - 600).length;
-  const answers = handsOn.answers();
-  const answered = answers.took + answers.skipped;
+  const breaks = handsOn.breaks();
   const text = n >= 60 ? `${Math.floor(n / 60)} h ${n % 60} min` : `${n} min`;
   // One bar per clock hour, the current one last. shortcut: the store keeps 600 minutes, so the oldest bar can be short.
   const thisHour = Math.floor(Date.now() / 3_600_000);
   const hours = Array.from({ length: 10 }, (_, i) => thisHour - 9 + i).map((h) => ({
     h,
     count: minutes.filter((m) => Math.floor(m / 60) === h).length,
+    breaks: breaks.filter((b) => Math.floor(b / 60) === h),
   }));
+  const clock = (m: number) => new Date(m * 60_000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   return (
     <div className="muted account-usage" title="Minutes in the last 10 hours with any mouse or keyboard input in Harness">
       Hands-on time, last 10 hours: {text}
       <div className="hands-on-bars" role="img" aria-label="Share of each of the last 10 hours with input in Harness">
-        {hours.map(({ h, count }) => (
+        {hours.map(({ h, count, breaks }) => (
           <div
             key={h}
-            title={`${new Date(h * 3_600_000).toLocaleTimeString([], { hour: "numeric" })}: ${Math.round((count / 60) * 100)}% (${count} min)`}
+            title={`${new Date(h * 3_600_000).toLocaleTimeString([], { hour: "numeric" })}: ${Math.round((count / 60) * 100)}% (${count} min)${breaks.map((b) => `, break at ${clock(b)}`).join("")}`}
           >
             <span style={{ height: `${(count / 60) * 100}%` }} />
+            {breaks.map((b) => (
+              <i key={b} className="break-line" style={{ left: `${((b % 60) / 60) * 100}%` }} />
+            ))}
+            <b className="hour-label">{String(new Date(h * 3_600_000).getHours()).padStart(2, "0")}</b>
           </div>
         ))}
       </div>
-      {answered > 0 && (
-        <div>
-          Break reminders: took {answers.took} of {answered}
-        </div>
-      )}
     </div>
   );
 }
