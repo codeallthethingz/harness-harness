@@ -629,7 +629,7 @@ pub struct QueueItem {
     pub attempts: i64,
     /// The report of a worker that stopped without finishing, while the triager rewrites the brief from it.
     pub worker_report: Option<String>,
-    /// `merged`, `checks`, `conflict` or `change` for an item Harness added for a pull request; None for the user's.
+    /// `merged`, `checks`, `conflict`, `change` or `deklonk` for an item Harness added for a pull request; None for the user's.
     pub kind: Option<String>,
     /// The item's pull request, from its worker's `done` report or the event that added it, and the folder `gh` reads
     /// it in.
@@ -673,6 +673,8 @@ pub struct QueueItem {
     pub agent_tokens: Option<u64>,
     /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
     pub wait: Option<u64>,
+    /// The live deklonk item this item's pull request waits for before it may merge (`list_all_queue`).
+    pub deklonk: Option<i64>,
 }
 
 const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind";
@@ -726,6 +728,7 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         agent_asked: None,
         agent_tokens: None,
         wait: None,
+        deklonk: None,
     })
 }
 
@@ -1270,6 +1273,17 @@ pub fn spawn_counts(conn: &Connection, project: &str) -> Result<Vec<(i64, String
 /// The first item that opened pull request `number` in `folder`, archived or not.
 pub fn item_for_pr(conn: &Connection, folder: &str, number: i64) -> Result<Option<i64>, String> {
     conn.query_row("SELECT MIN(id) FROM queue_items WHERE pr_folder = ?1 AND pr_number = ?2", params![folder, number], |r| r.get(0)).map_err(err)
+}
+
+/// The `deklonk` item spawned by item `id` (queue.rs `add_finishing`), only a live one when `live`: while there is a
+/// live one, `id`'s pull request waits for it.
+pub fn deklonk_of(conn: &Connection, id: i64, live: bool) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT MIN(id) FROM queue_items WHERE kind = 'deklonk' AND parent_id = ?1 AND (?2 = 0 OR archived_at IS NULL)",
+        params![id, live],
+        |r| r.get(0),
+    )
+    .map_err(err)
 }
 
 /// Whether item `id` has recorded the checks run on head commit `head`.
@@ -2097,6 +2111,21 @@ mod tests {
         assert_eq!(get(late), (root, Some(root), Some("follow_up".into()), Some("checks".into())));
         assert_eq!(get(orphan), (orphan, None, None, None));
         assert_eq!(spawn_counts(&conn, &p.id).unwrap(), [(root, "before_pr".into(), 1), (root, "follow_up".into(), 1)]);
+    }
+
+    #[test]
+    fn deklonk_of_finds_the_tickets_deklonk_item_even_after_it_has_its_own_pull_request() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let ticket = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [ticket]).unwrap();
+        assert_eq!(deklonk_of(&conn, ticket, false).unwrap(), None);
+        let n = NewFinishing { project: &p.id, position: 0, kind: "deklonk", text: "t", model: "m", branch: Some("b"), worktree: None, number: 7, folder: "/f", triager: None, merged: None };
+        let d = add_finishing_item(&conn, &n).unwrap();
+        conn.execute("UPDATE queue_items SET pr_number = 8 WHERE id = ?1", [d]).unwrap();
+        assert_eq!((deklonk_of(&conn, ticket, true).unwrap(), deklonk_of(&conn, d, true).unwrap()), (Some(d), None));
+        archive_queue_item(&conn, d, false).unwrap();
+        assert_eq!((deklonk_of(&conn, ticket, true).unwrap(), deklonk_of(&conn, ticket, false).unwrap()), (None, Some(d)));
     }
 
 }

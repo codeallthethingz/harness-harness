@@ -137,6 +137,8 @@ fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, 
                 let busy: Vec<&str> = items
                     .iter()
                     .filter(|i| i.project_id == project.id && matches!(i.state.as_str(), "working" | "checks"))
+                    // As App.tsx's `workersOn`: a deklonk item whose worker closed waits for its pull request to merge.
+                    .filter(|i| !(i.kind.as_deref() == Some("deklonk") && i.state == "checks" && i.worker_pane.is_none()))
                     .filter_map(|i| i.branch.as_deref())
                     .collect();
                 let checked_out = |pr: &serde_json::Value| trees.iter().any(|w| w.branch.is_some() && w.branch.as_deref() == pr["headRefName"].as_str());
