@@ -492,7 +492,7 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
     let transcript = sessions::records_dir(&home(app)?.join(".claude"), &folder).join(format!("{triager_session_id}.jsonl"));
     let schema = schema.to_string();
     let session = triager_session_id.to_string();
-    // Starts the triager on tmux::MODELS[m]; --fallback-model covers a busy model, and the models below it in order.
+    // Starts the triager on Opus, or on tmux::MODELS[m] after a retry; --fallback-model covers a busy model, and the models below it in order.
     let spawn = move |m: usize| {
         let mut cmd = Command::new("claude");
         cmd.current_dir(&folder)
@@ -514,12 +514,13 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
         }
         cmd.spawn().map_err(|e| format!("Could not start Claude Code: {e}"))
     };
-    let mut child = spawn(0)?;
+    let first = tmux::MODELS.iter().position(|m| *m == "opus").unwrap_or(0);
+    let mut child = spawn(first)?;
     let app = app.clone();
     let triager_session_id = triager_session_id.to_string();
     // shortcut: a triager runs to its end even if its item is deleted meanwhile; its result is then dropped.
     std::thread::spawn(move || {
-        let mut m = 0;
+        let mut m = first;
         let result = loop {
             if let Some(mut stdin) = child.stdin.take() {
                 use std::io::Write;
