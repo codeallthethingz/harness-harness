@@ -33,11 +33,7 @@ const QUEUE_LINK: &str = "https://harness.invalid/queue/";
 
 /// The rule every queue worker and conversation gets: queue item numbers are links that open the item in Harness.
 fn queue_link_rules() -> String {
-    format!(
-        "## Queue item numbers
-- Write every mention of a queue item as a markdown link to it, `[#207]({QUEUE_LINK}207)`, never a bare number. \
-This includes the number `queue add` prints. In Harness the link opens the item."
-    )
+    prompts::fill(prompts::text(include_str!("../../prompts/queue-links.md")), &[("queue", QUEUE_LINK)])
 }
 
 /// Every worker's instructions after the project's own; the same on every start, so the prompt cache holds.
@@ -1323,25 +1319,12 @@ fn worker_cleanup_rules(model: Option<&str>) -> String {
     if model != Some("fable") {
         return String::new();
     }
-    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
-    format!(
-        "## Adding items to the queue
-- Only when your item asks for items to be added to the queue: write each item's text to its own file in your \
-scratchpad, then run `{exe} queue cleanup <file>`. It prints the new item's number.
-- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
-    )
+    prompts::fill(prompts::text(include_str!("../../prompts/worker-cleanup.md")), &[("harness", &prompts::harness())])
 }
 
 /// The rule every worker gets after its own: how to tick a box of its item's checklist (main.rs `item_tick`).
 fn worker_tick_rules() -> String {
-    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
-    format!(
-        "## Ticking the brief's boxes
-- If the brief lists pieces of work as `- [ ]` boxes, tick each box once that piece is pushed: \
-`{exe} item tick <item number> \"<box text>\"`, with the item number your message gives. It ticks the one box whose text \
-matches and fails when none or several match. Never tick a box whose piece is not pushed.
-- If it fails with \"Could not\", run it again with the Bash sandbox turned off."
-    )
+    prompts::fill(prompts::text(include_str!("../../prompts/worker-tick.md")), &[("harness", &prompts::harness())])
 }
 
 /// The box lines (`- [ ] …`, `- [x] …`) of a brief: each one's line index, whether it is ticked, and its text.
