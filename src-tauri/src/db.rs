@@ -1290,6 +1290,17 @@ pub fn save_report(conn: &Connection, id: i64, report: &str) -> Result<(), Strin
     conn.execute("UPDATE queue_items SET worker_report = ?2 WHERE id = ?1", params![id, report]).map(|_| ()).map_err(err)
 }
 
+/// The checks of item `id`'s pull request passed with boxes of its brief still unticked: its worker is closed, and the
+/// item stays, waiting on its checks.
+pub fn close_checks_worker(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(&format!("UPDATE queue_items SET worker_pane = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'checks'"), [id]).map(|_| ()).map_err(err)
+}
+
+/// Item `id`'s branch is now `branch`: the head of the pull request its worker opened.
+pub fn set_branch(conn: &Connection, id: i64, branch: &str) -> Result<(), String> {
+    conn.execute("UPDATE queue_items SET branch = ?2 WHERE id = ?1", params![id, branch]).map(|_| ()).map_err(err)
+}
+
 pub fn await_checks(conn: &Connection, id: i64, number: i64, folder: &str) -> Result<(), String> {
     conn.execute(
         &format!(
