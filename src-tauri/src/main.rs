@@ -743,7 +743,7 @@ fn save_seen(db: State<Db>, changed: std::collections::BTreeMap<String, u8>) -> 
     })
 }
 
-/// A key holds a session id, a tmux session or a sub-agent name; ranks run 0 to 2 (itemRank in App.tsx).
+/// A key holds a session id, a tmux session or an agent name; ranks run 0 to 2 (itemRank in App.tsx).
 fn check_seen(changed: &std::collections::BTreeMap<String, u8>) -> Result<(), String> {
     if changed.iter().any(|(k, &r)| k.is_empty() || k.len() > 1000 || r > 2) {
         return Err("Each seen key must be 1 to 1000 bytes, and each rank 0 to 2.".into());
@@ -1317,7 +1317,7 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
             return tmux::kill_pane(&pane);
         }
         if !sessions::is_teammate_pane(&claude, &pane) {
-            return Err("That pane is not a sub-agent's.".into());
+            return Err("That pane is not an agent's.".into());
         }
         tmux::kill_pane(&pane)
     })
@@ -1657,11 +1657,11 @@ fn app_db() -> Result<Connection, String> {
     db::open_existing(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))
 }
 
-/// `harness worktree <branch>`, run by a conversation or its sub-agents in a repository's folder: takes a slot of that
+/// `harness worktree <branch>`, run by a conversation or its agents in a repository's folder: takes a slot of that
 /// repository's pool (queue.rs `take_slot_for`) with `<branch>` checked out, made from the default branch if it does
 /// not exist, records it on the conversation found from `$TMUX_PANE`, and returns its path.
 // shortcut: a conversation holds one slot; a second `harness worktree` moves its hold to the new one, so the first can
-// be taken while its sub-agent still works there. Store several per item if conversations run parallel sub-agents.
+// be taken while its agent still works there. Store several per item if conversations run parallel agents.
 fn worktree_cli(args: &[String]) -> Result<String, String> {
     let [branch] = args else { return Err("Usage: harness worktree <branch>".into()) };
     let pane = std::env::var("TMUX_PANE").map_err(|_| "Not in a tmux pane: only a Harness conversation can take a working tree.".to_string())?;
@@ -2155,7 +2155,7 @@ mod tests {
     #[test]
     fn collapsed_groups_have_no_count_limit() {
         // The panel stores `<project id>/` plus `<project id>/<group>` for each of its 8 groups, and "/".
-        let groups = ["", "Workers", "Pull requests", "Sub-agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
+        let groups = ["", "Workers", "Pull requests", "Agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
         let mut all = vec!["/".to_string()];
         for p in 0..200 {
             let id = format!("{p:08}-0000-0000-0000-000000000000");

@@ -2,7 +2,7 @@
 //!
 //! shortcut: reads Claude Code's own `~/.claude/sessions/<pid>.json` records, an
 //! undocumented format; replace when Claude Code offers a supported way to list them.
-//! shortcut: sub-agents come from Claude Code's private `teams/` and `projects/` files too;
+//! shortcut: agents come from Claude Code's private `teams/` and `projects/` files too;
 //! replace together with the session records.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,7 +45,7 @@ pub struct Session {
     pub asked: Option<Asked>,
     #[serde(skip_deserializing)]
     fable: bool,
-    /// Live teammates, then unfinished in-process sub-agents, then those closed within the hour.
+    /// Live teammates, then unfinished in-process agents, then those closed within the hour.
     #[serde(skip_deserializing)]
     agents: Vec<Agent>,
     #[serde(skip_deserializing)]
@@ -100,7 +100,7 @@ pub struct Agent {
     pub name: String,
     pub working: bool,
     closed: bool,
-    /// Waiting on the user, as `Session::asking`; only a teammate can be, as an in-process sub-agent answers its session.
+    /// Waiting on the user, as `Session::asking`; only a teammate can be, as an in-process agent answers its session.
     asking: bool,
     /// While `asking` on an AskUserQuestion; see `Asked`.
     asked: Option<Asked>,
@@ -114,7 +114,7 @@ pub struct Agent {
     /// While working: the folder under a `worktrees` folder it last named, from `worktree_in`.
     worktree: Option<String>,
     /// A teammate's own tmux pane (`%<number>`), only while tmux lists it; None for an in-process
-    /// sub-agent, a closed teammate, or when tmux could not be asked.
+    /// agent, a closed teammate, or when tmux could not be asked.
     pane: Option<String>,
     /// For a live teammate; see `Cold`.
     cold: Option<Cold>,
@@ -125,7 +125,7 @@ pub struct Agent {
 }
 
 impl Session {
-    /// The folders its working, unclosed sub-agents last named (`Agent::worktree`).
+    /// The folders its working, unclosed agents last named (`Agent::worktree`).
     pub fn agent_worktrees(&self) -> impl Iterator<Item = &str> {
         self.agents.iter().filter(|a| a.working && !a.closed).filter_map(|a| a.worktree.as_deref())
     }
@@ -136,12 +136,12 @@ impl Session {
 const RECENT: Duration = Duration::from_secs(60 * 60);
 
 /// How long a transcript can go unwritten before its session shows as idle, or its unfinished
-/// sub-agent as closed.
+/// agent as closed.
 // shortcut: a tool running longer than this with no transcript writes shows as idle or closed
 // until the transcript is written again; upgrade if Claude Code ever records a stop or heartbeat.
 const STALE: Duration = Duration::from_secs(15 * 60);
 
-/// Each listed session's sub-agent intents seen so far, by session id, so a label outlives the
+/// Each listed session's agent intents seen so far, by session id, so a label outlives the
 /// transcript tail it was read from.
 static INTENTS: Mutex<BTreeMap<String, HashMap<String, String>>> = Mutex::new(BTreeMap::new());
 
@@ -192,8 +192,8 @@ fn fill_session(s: &mut Session, claude: &Path, panes: Option<&HashSet<String>>,
         s.asked = asked;
         s.fable = is_fable(model.as_deref());
         s.agents = teammates(claude, dir.as_deref(), id, s.pid, panes).unwrap_or_default();
-        let subagents = dir.and_then(|d| subagents(&d, id));
-        s.agents.extend(subagents.unwrap_or_default());
+        let in_session = dir.and_then(|d| session_agents(&d, id));
+        s.agents.extend(in_session.unwrap_or_default());
         let intents = known.entry(id.clone()).or_default();
         intents.extend(intents_in);
         merge_intents(&mut s.agents, intents);
@@ -292,7 +292,7 @@ fn read_tail(path: &Path) -> Option<Vec<Value>> {
     Some(String::from_utf8_lossy(&tail).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
 }
 
-/// What a session used, from its transcript and its sub-agents' (`usage`).
+/// What a session used, from its transcript and its agents' (`usage`).
 #[derive(Default, Debug, PartialEq)]
 pub struct Usage {
     /// The session's newest model.
@@ -305,10 +305,11 @@ pub struct Usage {
     pub tools: BTreeMap<(String, String), i64>,
 }
 
-/// What session `id` in `dir` used, with its sub-agents' tokens and tool calls; their time falls inside its turns.
+/// What session `id` in `dir` used, with its agents' tokens and tool calls; their time falls inside its turns.
 pub fn usage(dir: &Path, id: &str) -> Usage {
     let mut u = Usage::default();
     let mut seen = HashSet::new();
+    // `subagents` is Claude Code's own name for the folder of a session's agents.
     let agents = std::fs::read_dir(dir.join(id).join("subagents")).into_iter().flatten().flatten().map(|e| e.path());
     let logs = std::iter::once(dir.join(format!("{id}.jsonl"))).chain(agents.filter(|p| p.extension().is_some_and(|e| e == "jsonl")));
     for (n, log) in logs.enumerate() {
@@ -481,7 +482,7 @@ pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str, running
     };
     let path = dir.join(format!("{transcript}.jsonl"));
     let lines = read_tail(&path).ok_or("The transcript could not be read.")?;
-    // A sub-agent's own file is all sidechain; in a teammate's, sidechain lines are someone else's.
+    // An agent's own file is all sidechain; in a teammate's, sidechain lines are someone else's.
     let sidechain = transcript.contains('/');
     let ours = |v: &Value| v["isSidechain"] == sidechain;
     let mut out = restore_lost_task(&path, &lines, &ours);
@@ -579,7 +580,7 @@ const PUBLISH_TOOLS: [&str; 4] = [
     "mcp__claude-artifacts__create_from_type",
 ];
 
-/// The artifacts session `session_id` and its in-process sub-agents published, newest first, one per artifact
+/// The artifacts session `session_id` and its in-process agents published, newest first, one per artifact
 /// with its latest title. Addresses come only from publish results, never from text that mentions one.
 // shortcut: teammates' transcripts are left out, as finding them needs the team config and goes stale an hour
 // after they close; add them if teammates publish.
@@ -591,6 +592,7 @@ pub fn session_artifacts(claude: &Path, scans: &ArtifactScans, session_id: &str)
         return Ok(Vec::new());
     };
     let mut paths = vec![dir.join(format!("{session_id}.jsonl"))];
+    // `subagents` is Claude Code's own name for the folder of a session's agents.
     if let Ok(entries) = std::fs::read_dir(dir.join(session_id).join("subagents")) {
         paths.extend(entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")));
     }
@@ -852,7 +854,7 @@ fn unwrap_pastes(text: &str) -> String {
 }
 
 /// Model of the last assistant turn, whether the session is mid-task, whether it is asking, the question's text
-/// (see `Session::question`), its unanswered AskUserQuestion (`Asked`), whether it is `Cold`, its sub-agents' `intents` and the tokens its context holds, from the transcript. The session record's own
+/// (see `Session::question`), its unanswered AskUserQuestion (`Asked`), whether it is `Cold`, its agents' `intents` and the tokens its context holds, from the transcript. The session record's own
 /// `status` goes stale, so it is not used.
 #[allow(clippy::type_complexity)]
 fn read_transcript(
@@ -915,7 +917,7 @@ fn read_transcript(
     });
     let asked = last_turn.filter(|_| asking).and_then(asked_in);
     // What the next message re-sends: the newest request's whole context, or the summary of a newer compaction.
-    // An in-process sub-agent's own transcript is all sidechain records; skip them only in a session's.
+    // An in-process agent's own transcript is all sidechain records; skip them only in a session's.
     let main = lines.iter().any(|v| v["type"] == "assistant" && v["isSidechain"] != true);
     let context = lines.iter().filter(|v| !main || v["isSidechain"] != true).find_map(|v| {
         if v["subtype"] == "compact_boundary" {
@@ -953,7 +955,7 @@ fn asked_in(v: &Value) -> Option<Asked> {
     Some(Asked { time: v["timestamp"].as_str()?.to_string(), questions, screen: false }).filter(|a| !a.questions.is_empty())
 }
 
-/// What the session last gave each sub-agent to do, by its name: the `summary` of the newest
+/// What the session last gave each agent to do, by its name: the `summary` of the newest
 /// `SendMessage` to it with a written message, or else the `description` of the `Agent` call that
 /// started it. `lines` are newest first.
 // shortcut: only the transcript's tail is read and `INTENTS` lives in memory, so after Harness restarts
@@ -983,8 +985,8 @@ fn intents(lines: &[Value]) -> HashMap<String, String> {
     out
 }
 
-/// Sets each agent's intent from `intents`, by its name, or for a sub-agent started without a name by
-/// its agent id, which SendMessage then uses. An in-process sub-agent starts with its meta's
+/// Sets each agent's intent from `intents`, by its name, or for an agent started without a name by
+/// its agent id, which SendMessage then uses. An in-process agent starts with its meta's
 /// description, kept when the transcript tail no longer has its start.
 fn merge_intents(agents: &mut [Agent], intents: &HashMap<String, String>) {
     for a in agents {
@@ -1015,7 +1017,7 @@ pub fn team(claude: &Path, id: &str, pid: u32) -> Option<(String, Value)> {
 }
 
 /// Teammates whose pane is alive, plus those whose pane is gone and who closed within the hour.
-/// A member's or sub-agent's persona: its `agentType`, unless that is missing or one Claude Code gives every agent.
+/// A member's or agent's persona: its `agentType`, unless that is missing or one Claude Code gives every agent.
 fn persona(m: &Value) -> Option<String> {
     m["agentType"].as_str().filter(|t| !["", "general-purpose", "team-lead"].contains(t)).map(String::from)
 }
@@ -1133,8 +1135,9 @@ fn teammate_transcripts(dir: &Path, team: &str, since: SystemTime) -> HashMap<St
         .collect()
 }
 
-/// In-process sub-agents of session `id`, whose project directory is `dir`.
-fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
+/// In-process agents of session `id`, whose project directory is `dir`.
+fn session_agents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
+    // `subagents` is Claude Code's own name for the folder of a session's agents.
     let mut paths: Vec<_> = std::fs::read_dir(dir.join(id).join("subagents"))
         .ok()?
         .flatten()
@@ -1152,10 +1155,10 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
             .filter_map(|p| {
                 let m = read_json(p)?;
                 let stem = p.file_name()?.to_str()?.strip_suffix(".meta.json")?;
-                // A stopped sub-agent never gets `finished`; its transcript goes quiet instead.
+                // A stopped agent never gets `finished`; its transcript goes quiet instead.
                 let log = p.with_file_name(format!("{stem}.jsonl"));
                 let last = if log.exists() { &log } else { p };
-                // A finished sub-agent resumed with SendMessage writes its transcript again, not its meta file.
+                // A finished agent resumed with SendMessage writes its transcript again, not its meta file.
                 let resumed = modified(&log).zip(modified(p)).is_some_and(|(l, m)| l > m + RESUMED);
                 let finished = m["finished"] == true && !resumed;
                 let closed = finished || !is_recent(last, STALE) || was_interrupted(&log);
@@ -1167,6 +1170,7 @@ fn subagents(dir: &Path, id: &str) -> Option<Vec<Agent>> {
                 let named = m["name"].as_str().filter(|n| !n.is_empty()).map(String::from);
                 let name = named.unwrap_or_else(|| format!("{} {}", m["agentType"].as_str().unwrap_or("agent"), stem.trim_start_matches("agent-").chars().take(7).collect::<String>()));
                 let intent = m["description"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+                // `subagents` is Claude Code's own name for the folder of a session's agents.
                 let transcript = format!("{id}/subagents/{stem}");
                 let (model, tokens) = model_tokens(dir, &transcript);
                 Some(Agent {
@@ -1232,7 +1236,7 @@ pub fn worktree_paths(t: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// How much later than its meta file a finished sub-agent's transcript must be written to count as resumed; Claude
+/// How much later than its meta file a finished agent's transcript must be written to count as resumed; Claude
 /// Code writes both within the same second when the agent finishes.
 const RESUMED: Duration = Duration::from_secs(5);
 
@@ -1276,7 +1280,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_subagent_transcript_gives_its_model_and_tokens() {
+    fn an_agent_transcript_gives_its_model_and_tokens() {
         let dir = std::env::temp_dir().join(format!("harness-tokens-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let record = serde_json::json!({
@@ -1384,7 +1388,7 @@ mod tests {
         let id = "794235d1-a93c-4c81-a603-a59a6a9703b4";
         // A worker started with `--session-id` before Claude Code writes its first line.
         assert!(transcript_log(&claude, id, id, None).unwrap().is_empty());
-        // A sub-agent of a session that cannot be found is still an error.
+        // An agent of a session that cannot be found is still an error.
         assert!(transcript_log(&claude, id, "other", None).is_err());
         std::fs::remove_dir_all(&claude).unwrap();
     }
@@ -1402,14 +1406,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unnamed_background_sub_agent_has_an_intent() {
-        let dir = std::env::temp_dir().join(format!("harness-subagents-{}", std::process::id()));
+    fn an_unnamed_background_agent_has_an_intent() {
+        let dir = std::env::temp_dir().join(format!("harness-session-agents-{}", std::process::id()));
+        // `subagents` is Claude Code's own name for the folder of a session's agents.
         let subs = dir.join("s").join("subagents");
         std::fs::create_dir_all(&subs).unwrap();
         let meta = r#"{"agentType":"general-purpose","description":"Build queue and sorter","toolUseId":"toolu_1","requestShape":"background"}"#;
         std::fs::write(subs.join("agent-a9b41bd058b4211dc.meta.json"), meta).unwrap();
         std::fs::write(subs.join("agent-a9b41bd058b4211dc.jsonl"), "").unwrap();
-        let mut agents = subagents(&dir, "s").unwrap();
+        let mut agents = session_agents(&dir, "s").unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(agents[0].name, "general-purpose a9b41bd");
         assert_eq!(agents[0].intent.as_deref(), Some("Build queue and sorter"));
@@ -1513,12 +1518,13 @@ mod tests {
             {"type": "tool_use", "id": "a1", "name": "Agent", "input": {"name": "helper", "description": "Write the tests"}}]));
         let ask_to_push = assistant("claude-fable-5", "end_turn", serde_json::json!([{"type": "text", "text": "Done.\nShall I push?"}]));
         write_jsonl(&project.join("S1.jsonl"), &[start_helper, ask_to_push]);
-        let subagents = project.join("S1/subagents");
-        std::fs::create_dir_all(&subagents).unwrap();
-        std::fs::write(subagents.join("agent-aaa.meta.json"), r#"{"name":"done-one","finished":true,"description":"Old job"}"#).unwrap();
-        std::fs::write(subagents.join("agent-aaa.jsonl"), "").unwrap();
-        std::fs::write(subagents.join("agent-bbb.meta.json"), r#"{"name":"helper","agentType":"coder"}"#).unwrap();
-        write_jsonl(&subagents.join("agent-bbb.jsonl"), &[serde_json::json!({"type": "assistant", "isSidechain": true,
+        // `subagents` is Claude Code's own name for the folder of a session's agents.
+        let folder = project.join("S1/subagents");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("agent-aaa.meta.json"), r#"{"name":"done-one","finished":true,"description":"Old job"}"#).unwrap();
+        std::fs::write(folder.join("agent-aaa.jsonl"), "").unwrap();
+        std::fs::write(folder.join("agent-bbb.meta.json"), r#"{"name":"helper","agentType":"coder"}"#).unwrap();
+        write_jsonl(&folder.join("agent-bbb.jsonl"), &[serde_json::json!({"type": "assistant", "isSidechain": true,
             "message": {"model": "claude-opus-x", "usage": {"input_tokens": 10}, "content": []}})]);
 
         let pick = assistant("claude-opus-5", "tool_use", serde_json::json!([{"type": "tool_use", "id": "q1", "name": "AskUserQuestion",
@@ -1584,8 +1590,9 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_sub_agent_resumed_later_shows_as_working_again() {
+    fn a_finished_agent_resumed_later_shows_as_working_again() {
         let dir = fresh_dir("resumed");
+        // `subagents` is Claude Code's own name for the folder of a session's agents.
         let agents = dir.join("S/subagents");
         let record = serde_json::json!({"type": "assistant", "isSidechain": true, "message": {"content": []}});
         // Finished three hours ago, then resumed: its transcript is written again, its meta file is not.
@@ -1596,7 +1603,7 @@ mod tests {
         // Finished just now: meta and transcript written together.
         std::fs::write(agents.join("agent-new.meta.json"), r#"{"name":"new","finished":true}"#).unwrap();
         write_jsonl(&agents.join("agent-new.jsonl"), &[record]);
-        let got: Vec<_> = subagents(&dir, "S").unwrap().into_iter().map(|a| (a.name, a.working, a.closed)).collect();
+        let got: Vec<_> = session_agents(&dir, "S").unwrap().into_iter().map(|a| (a.name, a.working, a.closed)).collect();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got, [("new".to_string(), false, true), ("old".to_string(), true, false)]);
     }
@@ -1710,9 +1717,10 @@ mod tests {
     }
 
     #[test]
-    fn a_sub_agents_log_is_its_sidechain_records_without_the_pane_command() {
+    fn an_agents_log_is_its_sidechain_records_without_the_pane_command() {
+        // `subagents` is Claude Code's own name for the folder of a session's agents.
         let transcript = format!("{LOG_ID}/subagents/agent-a1");
-        let records = [prompt("task", true, "Sub task"), said("lead", false, "Not the sub-agent's"), said("s", true, "Sub text")];
+        let records = [prompt("task", true, "Sub task"), said("lead", false, "Not the agent's"), said("s", true, "Sub text")];
         let got = log_of("log-sub", &transcript, &records, Some("make"));
         assert_eq!(got, serde_json::json!([
             {"key": "task:0", "time": "2026-01-02T00:00:00Z", "kind": "message", "from": null, "text": "Sub task"},

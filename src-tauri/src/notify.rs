@@ -73,8 +73,8 @@ fn one_line(text: &str) -> String {
 }
 
 /// As App.tsx's `readyToMerge`: checks passed (or the repository has none), not a draft, no conflict with the default
-/// branch, and no sub-agent working in a linked working tree (`trees`) that has its branch checked out. `busy` is the
-/// folders working sub-agents last named, as App.tsx's `agentsOn` reads them.
+/// branch, and no agent working in a linked working tree (`trees`) that has its branch checked out. `busy` is the
+/// folders working agents last named, as App.tsx's `agentsOn` reads them.
 fn ready_to_merge(pr: &serde_json::Value, trees: &[git::Worktree], busy: &[String]) -> bool {
     let branch = pr["headRefName"].as_str();
     matches!(pr["checks"]["state"].as_str(), Some("passed" | "none"))
