@@ -546,11 +546,6 @@ pub fn save_verdict(conn: &Connection, folder: &str, number: i64, head: &str, ye
     .map_err(err)
 }
 
-/// A verdict that said yes is now no, for `why`, keeping its time.
-pub fn refuse_verdict(conn: &Connection, folder: &str, number: i64, why: &str) -> Result<(), String> {
-    conn.execute("UPDATE pr_verdicts SET yes = 0, reason = ?3 WHERE folder = ?1 AND number = ?2", params![folder, number, why]).map(drop).map_err(err)
-}
-
 pub fn delete_verdict(conn: &Connection, folder: &str, number: i64) -> Result<(), String> {
     conn.execute("DELETE FROM pr_verdicts WHERE folder = ?1 AND number = ?2", params![folder, number]).map(drop).map_err(err)
 }
@@ -1682,7 +1677,7 @@ pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> 
     .map_err(err)
 }
 
-/// A merged pull request a `merged` item cleans up after; `note` is what Harness's own clean-up left undone.
+/// A merged pull request a `merged` item cleaned up after; Harness no longer adds these items, but old saved ones load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MergedPr {
     pub number: i64,
@@ -1694,7 +1689,7 @@ pub struct MergedPr {
     pub into_branch: Option<String>,
 }
 
-/// An item Harness adds for a pull request: merged, failed checks or a change asked for (queue.rs `add_finishing`).
+/// An item Harness adds for a pull request: failed checks, conflicts or a change asked for (queue.rs `add_finishing`).
 pub struct NewFinishing<'a> {
     pub project: &'a str,
     pub position: i64,
@@ -1707,8 +1702,6 @@ pub struct NewFinishing<'a> {
     pub folder: &'a str,
     /// Set for an item that goes through triage first, as its triager's session; None queues it as written.
     pub triager: Option<&'a str>,
-    /// For a `merged` item, the pull request it cleans up after.
-    pub merged: Option<&'a MergedPr>,
 }
 
 /// Inserts the item at `position`, moving the items there and below down one; returns its id.
@@ -1721,9 +1714,9 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
         .query_row(
             &format!(
                 "INSERT INTO queue_items (project_id, position, state, text, images, description, persona, model, size, overlaps,
-                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, merged_prs, created_at, updated_at)
+                    branch, worktree, kind, pr_number, pr_folder, triager_session_id, created_at, updated_at)
                  VALUES (?1, ?2, CASE WHEN ?10 IS NULL THEN 'queued' ELSE 'triaging' END, ?3, '[]', ?3, 'coder', ?4, 'small', '[]',
-                    ?5, ?6, ?7, ?8, ?9, ?10, ?11, {NOW}, {NOW}) RETURNING id"
+                    ?5, ?6, ?7, ?8, ?9, ?10, {NOW}, {NOW}) RETURNING id"
             ),
             params![
                 n.project,
@@ -1735,8 +1728,7 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
                 n.kind,
                 n.number,
                 n.folder,
-                n.triager,
-                n.merged.map(|m| serde_json::to_string(&[m]).unwrap_or_default())
+                n.triager
             ],
             |r| r.get(0),
         )
@@ -1746,19 +1738,6 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
     }
     tx.commit().map_err(err)?;
     Ok(id)
-}
-
-/// Sets the text, brief text and pull requests of a `merged` item that has not started; false when it has (or is gone),
-/// so a worker that started in between keeps the item it was given.
-pub fn update_merged_item(conn: &Connection, id: i64, text: &str, prs: &[MergedPr]) -> Result<bool, String> {
-    let prs = serde_json::to_string(prs).map_err(|e| e.to_string())?;
-    let n = conn
-        .execute(
-            &format!("UPDATE queue_items SET text = ?2, description = ?2, merged_prs = ?3, updated_at = {NOW} WHERE id = ?1 AND state = 'queued' AND worker_pane IS NULL"),
-            params![id, text, prs],
-        )
-        .map_err(err)?;
-    Ok(n > 0)
 }
 
 /// Moves an item before `before` (an item of the same project), or to the bottom when None.
@@ -1897,16 +1876,15 @@ mod tests {
     }
 
     #[test]
-    fn a_new_head_replaces_the_verdict_and_a_refusal_keeps_its_head() {
+    fn a_new_head_replaces_the_verdict() {
         let conn = open(":memory:").unwrap();
         save_verdict(&conn, "/r", 7, "aaa", true, "Small.").unwrap();
         save_verdict(&conn, "/r", 7, "bbb", false, "Schema.").unwrap();
         save_verdict(&conn, "/r", 8, "ccc", true, "Small.").unwrap();
-        refuse_verdict(&conn, "/r", 8, "Its checks failed.").unwrap();
         let mut v = verdicts(&conn).unwrap();
         v.sort_by_key(|v| v.number);
         let got: Vec<_> = v.iter().map(|v| (v.number, v.head.as_str(), v.yes, v.reason.as_str(), v.age < 5)).collect();
-        assert_eq!(got, [(7, "bbb", false, "Schema.", true), (8, "ccc", false, "Its checks failed.", true)]);
+        assert_eq!(got, [(7, "bbb", false, "Schema.", true), (8, "ccc", true, "Small.", true)]);
         delete_verdict(&conn, "/r", 7).unwrap();
         assert_eq!(verdicts(&conn).unwrap().len(), 1);
     }
@@ -2196,7 +2174,7 @@ mod tests {
         let early = add_queue_item(&conn, &p.id, "b", &[], "s").unwrap().id;
         set_spawn(&conn, early, root, "proposed").unwrap();
         conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [root]).unwrap();
-        let n = |number| NewFinishing { project: &p.id, position: 0, kind: "checks", text: "t", model: "m", branch: None, worktree: None, number, folder: "/f", triager: None, merged: None };
+        let n = |number| NewFinishing { project: &p.id, position: 0, kind: "checks", text: "t", model: "m", branch: None, worktree: None, number, folder: "/f", triager: None };
         let late = add_finishing_item(&conn, &n(7)).unwrap();
         let orphan = add_finishing_item(&conn, &n(8)).unwrap();
         let get = |id| conn.query_row("SELECT group_id, parent_id, spawn_type, spawn_kind FROM queue_items WHERE id = ?1", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))).unwrap();
@@ -2214,7 +2192,7 @@ mod tests {
         let ticket = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
         conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [ticket]).unwrap();
         assert_eq!(deklonk_of(&conn, ticket, false).unwrap(), None);
-        let n = NewFinishing { project: &p.id, position: 0, kind: "deklonk", text: "t", model: "m", branch: Some("b"), worktree: None, number: 7, folder: "/f", triager: None, merged: None };
+        let n = NewFinishing { project: &p.id, position: 0, kind: "deklonk", text: "t", model: "m", branch: Some("b"), worktree: None, number: 7, folder: "/f", triager: None };
         let d = add_finishing_item(&conn, &n).unwrap();
         conn.execute("UPDATE queue_items SET pr_number = 8 WHERE id = ?1", [d]).unwrap();
         assert_eq!((deklonk_of(&conn, ticket, true).unwrap(), deklonk_of(&conn, d, true).unwrap()), (Some(d), None));

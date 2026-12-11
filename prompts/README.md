@@ -18,8 +18,8 @@ The system prompt files are joined in this order, with a blank line between them
 | --- | --- | --- |
 | Worker | Persona the triager picked (`personas/*.md`, as `--agent`); then appended: the rules from Settings (`default-rules.md` until the user saves their own), the project's instructions and, in Production, `production.md`, then `secrets.md`, `queue-links.md`, `worker.md`, `worker-tick.md`, `worker-cleanup.md` (Fable only) | Written in queue.rs `start_worker`: the folders, the brief (the triager's, or one of `briefs/*.md` for follow-up work on a pull request) and the item. While its pull request is open: `messages/checks-failed.md` when the checks fail. After a usage limit: `messages/continue.md` |
 | Triager | `triager.md`, then the list of personas | The item, then one of `messages/triage-report.md`, `messages/triage-note.md` or `messages/triage-follow-up.md` |
-| Judge | `judge.md` | The pull request's title, description and diff |
-| Conversation | Persona (`personas/researcher.md`, or `personas/actor.md`); then appended: the rules from Settings, the project's instructions and `production.md` as for a worker, then `secrets.md`, `queue-links.md`, `conversation.md`, `conversation-harness.md` (when the Harness tools are running), `conversation-cleanup.md` (Fable only) | The user's text |
+| Judge | `judge.md` | The pull request's title, description and diff, and the description of the deklonk pull request merged into its branch |
+| Conversation | Persona (`personas/chat.md`); then appended: the rules from Settings, the project's instructions and `production.md` as for a worker, then `secrets.md`, `queue-links.md`, `conversation.md`, `conversation-harness.md` (when the Harness tools are running), `conversation-cleanup.md` (Fable only) | The user's text |
 | Assistant | `assistant.md`, appended to Claude Code's own | The user's instruction |
 
 ## Briefs for follow-up work
