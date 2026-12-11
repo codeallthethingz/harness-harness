@@ -1086,9 +1086,12 @@ function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   };
 }
 
-// An image that opens full-window on click; a click outside it, the X or Escape closes it.
+// An image that opens full-window on click, fit to the window; a click on it switches to its original size and back
+// when it is larger than shown. A click outside it, the X or Escape closes it.
 function ZoomImage({ src, alt, className, loading }: { src: string; alt?: string; className?: string; loading?: "lazy" }) {
   const [open, setOpen] = useState(false);
+  const [full, setFull] = useState(false);
+  const [canZoom, setCanZoom] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (open) dialog.current?.showModal();
@@ -1099,8 +1102,14 @@ function ZoomImage({ src, alt, className, loading }: { src: string; alt?: string
         <img className={className} src={src} alt={alt} loading={loading} />
       </button>
       {open && (
-        <dialog ref={dialog} className="zoom" aria-label={alt} onClose={() => setOpen(false)} onClick={(e) => e.target === e.currentTarget && dialog.current?.close()}>
-          <img src={src} alt={alt} onClick={(e) => e.stopPropagation()} />
+        <dialog ref={dialog} className={full ? "zoom full" : "zoom"} aria-label={alt} onClose={() => (setOpen(false), setFull(false))} onClick={(e) => e.target === e.currentTarget && dialog.current?.close()}>
+          <img
+            src={src}
+            alt={alt}
+            className={canZoom ? "can-zoom" : undefined}
+            onLoad={(e) => setCanZoom(e.currentTarget.naturalWidth > e.currentTarget.width || e.currentTarget.naturalHeight > e.currentTarget.height)}
+            onClick={(e) => (e.stopPropagation(), canZoom && setFull((f) => !f))}
+          />
           <button type="button" className="zoom-close" aria-label="Close" onClick={() => dialog.current?.close()}>
             ×
           </button>
@@ -1997,7 +2006,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
                 </span>
               ))}
               <span>
-                <span className="muted">Branch</span> <code className="pr-branch">{pr.headRefName}</code>
+                <span className="muted">Branch</span> <code className="pr-branch">{pr.baseRefName}</code> <span aria-label="from">←</span> <code className="pr-branch">{pr.headRefName}</code>
               </span>
               <span>
                 {files.length} {files.length === 1 ? "file" : "files"} changed{" "}
@@ -7065,7 +7074,7 @@ function BriefView({
       )}
       <h3>{item.added_by ? "What a conversation added" : "What you asked for"}</h3>
       {item.added_by && <p className="muted">Added without asking you, by the conversation “{item.added_by}”.</p>}
-      {item.text && <p className="brief-text">{item.text}</p>}
+      {item.text && <Markdown text={item.text} />}
       {item.images.length > 0 && (
         <div className="brief-images">
           {item.images.map((p, n) => (
@@ -7643,6 +7652,15 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(saved.project);
   const [creating, setCreating] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  // Close the Archived list on a press anywhere but the list and its toggle. Capture phase: a terminal stops its own events.
+  useEffect(() => {
+    if (!archivedOpen) return;
+    const away = (e: PointerEvent) => {
+      if (!(e.target as Element).closest?.("#archived-list, .archived .disclosure")) setArchivedOpen(false);
+    };
+    document.addEventListener("pointerdown", away, true);
+    return () => document.removeEventListener("pointerdown", away, true);
+  }, [archivedOpen]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const collapsedFailed = useSyncExternalStore(subscribeCollapsed, () => collapsedError);
   const [unarchiveError, setUnarchiveError] = useState<{ id: string; message: string } | null>(null);
