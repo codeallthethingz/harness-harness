@@ -822,6 +822,12 @@ button.item {
   box-sizing: content-box;
 }
 
+/* The kind icon leads the row, next to the state mark, instead of sitting at the far end. */
+.line > .icon:first-child {
+  margin-left: 0;
+  padding: 0 6px 0 0;
+}
+
 /* A second icon sits beside the first instead of sharing the free space with it. */
 .icon + .icon {
   margin-left: 0;
