@@ -3602,7 +3602,7 @@ function SessionPanel({
               ...b.found.map((f) => (
               <li key={f.path} title={f.path}>
                 <button
-                  className="item file"
+                  className={b.heading ? "item file nested" : "item file"}
                   aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
                   onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd })}
                 >
@@ -3613,7 +3613,7 @@ function SessionPanel({
               ...b.added.map((f) => (
               <li key={f.path} className="artifact-row" title={f.path}>
                 <button
-                  className="item file"
+                  className={b.heading ? "item file nested" : "item file"}
                   aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
                   onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd ?? cwds[0] })}
                 >
