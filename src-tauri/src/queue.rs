@@ -1496,21 +1496,28 @@ add it to the queue without asking: write what to clean up and where to a file i
     if fable { rules + &cleanup } else { rules }
 }
 
-/// The persona a conversation runs as.
+/// The persona a conversation runs as, and the other one the user may start it as instead.
 const CONVERSATION_PERSONA: &str = "researcher";
+const ACTION_PERSONA: &str = "actor";
 
 /// Conversations still in their first seconds, which `step` leaves alone while `watch_start` may move them to another model.
 static STARTING_TALKS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLock::new(Mutex::default);
 
 /// Starts a conversation in project `project` whose first message is `text` with `images`: a row in state `talking`
-/// and a `claude` in its own tmux session, outside the queue and its limit. Returns the row.
-pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String], model: Option<&str>) -> Result<QueueItem, String> {
+/// and a `claude` in its own tmux session, outside the queue and its limit, as `persona` (CONVERSATION_PERSONA when
+/// empty or None, else only ACTION_PERSONA). Returns the row.
+pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String], model: Option<&str>, persona: Option<&str>) -> Result<QueueItem, String> {
+    let persona = match persona.unwrap_or("") {
+        "" | CONVERSATION_PERSONA => CONVERSATION_PERSONA,
+        ACTION_PERSONA => ACTION_PERSONA,
+        other => return Err(format!("A conversation cannot run as {other}.")),
+    };
     let m = match model {
         None => 0,
         Some(name) => tmux::MODELS.iter().position(|x| *x == name).ok_or_else(|| format!("There is no model called {name}."))?,
     };
     let db = app.state::<Db>();
-    let item = with_db(&db, |c| db::add_conversation(c, project, text, images, CONVERSATION_PERSONA))?;
+    let item = with_db(&db, |c| db::add_conversation(c, project, text, images, persona))?;
     with_db(&db, |c| db::add_event(c, item.id, "action", Some("add")))?;
     STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).insert(item.id);
     if let Err(e) = talk(app, item.id, m) {
