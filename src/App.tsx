@@ -1850,7 +1850,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
           () => "Added to the front of the queue.",
         );
   const busy = workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName);
-  const runs = pr.checks.runs ?? [];
+  const runs = (pr.checks.runs ?? []).filter((r) => r.result !== "skipped");
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
   const cancel = () => {
