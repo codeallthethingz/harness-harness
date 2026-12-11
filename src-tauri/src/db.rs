@@ -219,6 +219,9 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE queue_tool_calls (item_id INTEGER NOT NULL, role TEXT NOT NULL, attempt INTEGER NOT NULL, tool TEXT NOT NULL,
         program TEXT NOT NULL, calls INTEGER NOT NULL);
     CREATE INDEX queue_tool_calls_item ON queue_tool_calls (item_id);",
+    // The last pull request view fetched (`git::pull_request_diff`'s JSON as text), shown at once when the view opens.
+    "CREATE TABLE pr_views (folder TEXT NOT NULL, number INTEGER NOT NULL, data TEXT NOT NULL, fetched_at TEXT NOT NULL,
+        PRIMARY KEY (folder, number));",
     // Agents run as `claude -p` (agent.rs), by handle: where reading their outbox resumes, and the permission and
     // question requests already answered, so none shows twice.
     "CREATE TABLE agent_outboxes (handle TEXT PRIMARY KEY, offset INTEGER NOT NULL);
@@ -498,6 +501,7 @@ pub fn reset_agent(conn: &Connection, handle: &str, offset: u64) -> Result<(), S
 }
 
 /// Deletes saved rules written for the Orchestrator older versions started, so `tmux::DEFAULT_RULES` applies.
+// Kept: the releases before v0.95.0 are still downloadable, and one can update straight to the newest.
 pub fn forget_orchestrator_rules(conn: &Connection) -> Result<(), String> {
     conn.execute("DELETE FROM settings WHERE key = 'rules' AND instr(value, 'You are the Orchestrator') > 0", [])
         .map(drop)
@@ -543,6 +547,24 @@ pub fn refuse_verdict(conn: &Connection, folder: &str, number: i64, why: &str) -
 
 pub fn delete_verdict(conn: &Connection, folder: &str, number: i64) -> Result<(), String> {
     conn.execute("DELETE FROM pr_verdicts WHERE folder = ?1 AND number = ?2", params![folder, number]).map(drop).map_err(err)
+}
+
+/// Saves a pull request view, replacing the last one saved for it.
+pub fn save_pr_view(conn: &Connection, folder: &str, number: i64, data: &str) -> Result<(), String> {
+    conn.execute(
+        &format!("INSERT OR REPLACE INTO pr_views (folder, number, data, fetched_at) VALUES (?1, ?2, ?3, {NOW})"),
+        params![folder, number, data],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
+pub fn pr_view(conn: &Connection, folder: &str, number: i64) -> Result<Option<String>, String> {
+    conn.query_row("SELECT data FROM pr_views WHERE folder = ?1 AND number = ?2", params![folder, number], |r| r.get(0)).optional().map_err(err)
+}
+
+pub fn delete_pr_view(conn: &Connection, folder: &str, number: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM pr_views WHERE folder = ?1 AND number = ?2", params![folder, number]).map(drop).map_err(err)
 }
 
 /// A phone that turned on notifications, as the Pair phone dialog lists it: no endpoint or keys.
@@ -1018,6 +1040,189 @@ pub fn tool_counts(conn: &Connection, project: &str, mode: Option<&str>, model: 
     rows
 }
 
+/// What the Metrics pane narrows a project's archive by; each is ignored when None. `from` and `to` are archive dates
+/// (`YYYY-MM-DD`, inclusive), `mode` production or prototype, `model` a model one of the item's sessions ran on, and
+/// `kind` `items` or `conversations`.
+#[derive(Deserialize, Default)]
+pub struct MetricFilters {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub mode: Option<String>,
+    pub model: Option<String>,
+    pub kind: Option<String>,
+}
+
+/// The archived items the filters keep (`sel`), and of those the ones not discarded (`kept`), which the figures cover.
+const METRIC_SEL: &str = "WITH sel AS (SELECT i.id, i.deleted, i.kind FROM queue_items i
+        WHERE i.project_id = :project AND i.archived_at IS NOT NULL
+          AND (:from IS NULL OR date(i.archived_at) >= :from) AND (:to IS NULL OR date(i.archived_at) <= :to)
+          AND (:mode IS NULL OR i.mode = :mode)
+          AND (:model IS NULL OR EXISTS (SELECT 1 FROM queue_usage u WHERE u.item_id = i.id AND u.model = :model))
+          AND (:kind IS NULL OR (i.kind IS 'conversation') = (:kind = 'conversations'))),
+    kept AS (SELECT id FROM sel WHERE deleted = 0) ";
+
+/// Runs `sql` after `METRIC_SEL` with the filters bound, and `:arg` when given.
+fn metric_rows<T>(conn: &Connection, project: &str, f: &MetricFilters, sql: &str, arg: Option<&str>, map: impl FnMut(&Row) -> rusqlite::Result<T>) -> Result<Vec<T>, String> {
+    let mut stmt = conn.prepare(&format!("{METRIC_SEL}{sql}")).map_err(err)?;
+    let mut p: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":project", &project), (":from", &f.from), (":to", &f.to), (":mode", &f.mode), (":model", &f.model), (":kind", &f.kind)];
+    if let Some(a) = &arg {
+        p.push((":arg", a));
+    }
+    let rows = stmt.query_map(p.as_slice(), map).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    rows
+}
+
+/// One model's tokens over the figures' items.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ModelTokens {
+    pub model: String,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+}
+
+/// A user action on the items, by kind: how many times, and on how many items.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct TouchCount {
+    pub kind: String,
+    pub count: i64,
+    pub items: i64,
+}
+
+/// A project's archive in figures (`project_metrics`). Every figure but `discarded` covers the `items` items and
+/// conversations kept by the filters and not discarded; averages are a figure over `items`.
+#[derive(Serialize, Default, Debug)]
+pub struct Metrics {
+    pub items: i64,
+    pub finished: i64,
+    pub discarded: i64,
+    pub conversations: i64,
+    /// Seconds summed over the items, by figure (`time_figures`).
+    pub times: std::collections::BTreeMap<String, f64>,
+    pub touches: Vec<TouchCount>,
+    pub tokens: Vec<ModelTokens>,
+    pub tools: Vec<ToolCount>,
+    /// Items spawned, by spawn type (`before_pr`, `follow_up`).
+    pub spawned: std::collections::BTreeMap<String, i64>,
+    /// Every model the project's archived sessions ran on, for the model filter.
+    pub models: Vec<String>,
+}
+
+/// An archived item's times by figure: through the queue, working, total, agent, waiting for the user, questions
+/// answered, GitHub Actions, resolving conflicts.
+fn time_figures(a: &Archived) -> [(&'static str, f64); 8] {
+    let t = &a.times;
+    [
+        ("queued", t.queued),
+        ("working", t.working),
+        ("total", t.total),
+        ("agent", a.usage.agent_secs),
+        ("waiting", t.waiting),
+        ("questions", t.questions.iter().sum()),
+        ("checks", t.checks),
+        ("conflict", t.conflict),
+    ]
+}
+
+/// The archived items the filters keep and not discarded, with their times.
+fn kept_items(conn: &Connection, project: &str, f: &MetricFilters) -> Result<Vec<Archived>, String> {
+    let ids: std::collections::HashSet<i64> = metric_rows(conn, project, f, "SELECT id FROM kept", None, |r| r.get(0))?.into_iter().collect();
+    Ok(archived_queue_items(conn, project, false)?.into_iter().filter(|a| ids.contains(&a.item.id)).collect())
+}
+
+/// The project's archived items in figures, narrowed by `f`. Times come from each item's events (`times`), which SQL
+/// cannot add up; the rest is counted in SQL.
+pub fn project_metrics(conn: &Connection, project: &str, f: &MetricFilters) -> Result<Metrics, String> {
+    let mut m = Metrics::default();
+    let kept = kept_items(conn, project, f)?;
+    m.items = kept.len() as i64;
+    for a in &kept {
+        for (k, v) in time_figures(a) {
+            *m.times.entry(k.into()).or_default() += v;
+        }
+    }
+    (m.finished, m.discarded, m.conversations) = metric_rows(
+        conn,
+        project,
+        f,
+        "SELECT COALESCE(SUM(deleted = 0 AND kind IS NOT 'conversation'), 0), COALESCE(SUM(deleted = 1), 0),
+            COALESCE(SUM(deleted = 0 AND kind IS 'conversation'), 0) FROM sel",
+        None,
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?[0];
+    m.touches = metric_rows(
+        conn,
+        project,
+        f,
+        "SELECT COALESCE(detail, ''), COUNT(*), COUNT(DISTINCT item_id) FROM queue_events JOIN kept ON kept.id = item_id
+         WHERE kind = 'action' GROUP BY detail ORDER BY COUNT(*) DESC, detail",
+        None,
+        |r| Ok(TouchCount { kind: r.get(0)?, count: r.get(1)?, items: r.get(2)? }),
+    )?;
+    m.tokens = metric_rows(
+        conn,
+        project,
+        f,
+        "SELECT COALESCE(model, ''), SUM(input), SUM(output), SUM(cache_read), SUM(cache_write) FROM queue_usage JOIN kept ON kept.id = item_id
+         WHERE :model IS NULL OR model = :model GROUP BY model ORDER BY SUM(output) DESC, model",
+        None,
+        |r| Ok(ModelTokens { model: r.get(0)?, input: r.get(1)?, output: r.get(2)?, cache_read: r.get(3)?, cache_write: r.get(4)? }),
+    )?;
+    m.tools = metric_rows(
+        conn,
+        project,
+        f,
+        "SELECT t.tool, t.program, SUM(t.calls), COUNT(DISTINCT t.item_id) FROM queue_tool_calls t JOIN kept ON kept.id = t.item_id
+         LEFT JOIN queue_usage u ON u.item_id = t.item_id AND u.role = t.role AND u.attempt = t.attempt
+         WHERE :model IS NULL OR u.model = :model
+         GROUP BY t.tool, t.program ORDER BY SUM(t.calls) DESC, t.tool, t.program",
+        None,
+        |r| Ok(ToolCount { tool: r.get(0)?, program: r.get(1)?, calls: r.get(2)?, items: r.get(3)? }),
+    )?;
+    m.spawned = metric_rows(
+        conn,
+        project,
+        f,
+        "SELECT spawn_type, COUNT(*) FROM queue_items JOIN kept USING (id) WHERE parent_id IS NOT NULL AND spawn_type IS NOT NULL GROUP BY spawn_type",
+        None,
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?
+    .into_iter()
+    .collect();
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT u.model FROM queue_usage u JOIN queue_items i ON i.id = u.item_id WHERE i.project_id = ?1 AND i.archived_at IS NOT NULL AND u.model IS NOT NULL ORDER BY u.model")
+        .map_err(err)?;
+    m.models = stmt.query_map([project], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    Ok(m)
+}
+
+/// The archived items behind one figure of `project_metrics`, newest first: `finished`, `discarded`, `conversations`,
+/// `time:<figure>` (the items it is not zero for), `touch:<kind>`, `model:<model>`, `tool:<tool>:<program>` or
+/// `spawned:<spawn type>`.
+pub fn metric_items(conn: &Connection, project: &str, f: &MetricFilters, figure: &str) -> Result<Vec<Archived>, String> {
+    let (kind, arg) = figure.split_once(':').unwrap_or((figure, ""));
+    if kind == "time" {
+        return Ok(kept_items(conn, project, f)?.into_iter().filter(|a| time_figures(a).iter().any(|(k, v)| *k == arg && *v > 0.0)).collect());
+    }
+    let sql = match kind {
+        "finished" => "SELECT id FROM sel WHERE deleted = 0 AND kind IS NOT 'conversation'",
+        "discarded" => "SELECT id FROM sel WHERE deleted = 1",
+        "conversations" => "SELECT id FROM sel WHERE deleted = 0 AND kind IS 'conversation'",
+        "touch" => "SELECT item_id FROM queue_events JOIN kept ON kept.id = item_id WHERE kind = 'action' AND COALESCE(detail, '') = :arg",
+        "model" => "SELECT item_id FROM queue_usage JOIN kept ON kept.id = item_id WHERE COALESCE(model, '') = :arg",
+        "tool" => {
+            "SELECT t.item_id FROM queue_tool_calls t JOIN kept ON kept.id = t.item_id
+             LEFT JOIN queue_usage u ON u.item_id = t.item_id AND u.role = t.role AND u.attempt = t.attempt
+             WHERE t.tool || ':' || t.program = :arg AND (:model IS NULL OR u.model = :model)"
+        }
+        "spawned" => "SELECT id FROM queue_items JOIN kept USING (id) WHERE spawn_type = :arg",
+        _ => return Err(format!("No such figure: {figure}")),
+    };
+    let ids: std::collections::HashSet<i64> = metric_rows(conn, project, f, sql, sql.contains(":arg").then_some(arg), |r| r.get(0))?.into_iter().collect();
+    Ok(archived_queue_items(conn, project, true)?.into_iter().filter(|a| ids.contains(&a.item.id)).collect())
+}
+
 /// The live item or conversation running in tmux pane `pane`, if one does.
 pub fn pane_item(conn: &Connection, pane: &str) -> Result<Option<i64>, String> {
     conn.query_row("SELECT id FROM queue_items WHERE worker_pane = ?1 AND archived_at IS NULL", [pane], |r| r.get(0)).optional().map_err(err)
@@ -1335,6 +1540,11 @@ pub fn set_branch(conn: &Connection, id: i64, branch: &str) -> Result<(), String
     conn.execute("UPDATE queue_items SET branch = ?2 WHERE id = ?1", params![id, branch]).map(|_| ()).map_err(err)
 }
 
+/// Item `id`'s pull request is in the repository at `folder`.
+pub fn set_pr_folder(conn: &Connection, id: i64, folder: &str) -> Result<(), String> {
+    conn.execute("UPDATE queue_items SET pr_folder = ?2 WHERE id = ?1", params![id, folder]).map(|_| ()).map_err(err)
+}
+
 pub fn await_checks(conn: &Connection, id: i64, number: i64, folder: &str) -> Result<(), String> {
     conn.execute(
         &format!(
@@ -1614,6 +1824,19 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_pr_view_is_replaced_by_the_next_and_deleted() {
+        let conn = open(":memory:").unwrap();
+        assert_eq!(pr_view(&conn, "/r", 7).unwrap(), None);
+        save_pr_view(&conn, "/r", 7, "{\"a\":1}").unwrap();
+        save_pr_view(&conn, "/r", 7, "{\"a\":2}").unwrap();
+        save_pr_view(&conn, "/s", 7, "{\"a\":3}").unwrap();
+        assert_eq!(pr_view(&conn, "/r", 7).unwrap().as_deref(), Some("{\"a\":2}"));
+        delete_pr_view(&conn, "/r", 7).unwrap();
+        assert_eq!(pr_view(&conn, "/r", 7).unwrap(), None);
+        assert!(pr_view(&conn, "/s", 7).unwrap().is_some());
+    }
+
+    #[test]
     fn a_moved_item_goes_on_hold_at_the_bottom_and_a_working_one_stays() {
         let conn = open(":memory:").unwrap();
         let a = create_project(&conn, "a").unwrap();
@@ -1782,6 +2005,41 @@ mod tests {
         assert_eq!(tool_counts(&conn, &p.id, Some("prototype"), Some("m"), None, None).unwrap()[0], git);
         assert_eq!(tool_counts(&conn, &p.id, None, Some("other"), None, None).unwrap(), []);
         assert_eq!(tool_counts(&conn, &p.id, None, None, None, Some("2000-01-01")).unwrap(), []);
+    }
+
+    #[test]
+    fn metrics_add_up_two_archived_items_and_narrow_by_filter() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let a = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        let b = add_queue_item(&conn, &p.id, "b", &[], "s").unwrap().id;
+        let gone = add_queue_item(&conn, &p.id, "c", &[], "s").unwrap().id;
+        set_spawn(&conn, b, a, "proposed").unwrap();
+        let usage = |model: &str, agent_secs: f64| crate::sessions::Usage {
+            model: Some(model.into()),
+            tokens: [1, 2, 3, 4],
+            agent_secs,
+            tools: [(("Bash".into(), "git".into()), 2)].into(),
+        };
+        save_usage(&conn, a, "worker", "s1", &usage("m1", 10.0)).unwrap();
+        save_usage(&conn, b, "worker", "s2", &usage("m2", 30.0)).unwrap();
+        add_event(&conn, a, "action", Some("answer")).unwrap();
+        for (id, deleted) in [(a, false), (b, false), (gone, true)] {
+            archive_queue_item(&conn, id, deleted).unwrap();
+        }
+        let all = project_metrics(&conn, &p.id, &MetricFilters::default()).unwrap();
+        assert_eq!((all.items, all.finished, all.discarded, all.conversations), (2, 2, 1, 0));
+        assert_eq!(all.times["agent"] / all.items as f64, 20.0);
+        assert_eq!(all.tools, [ToolCount { tool: "Bash".into(), program: "git".into(), calls: 4, items: 2 }]);
+        assert_eq!(all.tokens.iter().map(|t| (t.model.as_str(), t.output)).collect::<Vec<_>>(), [("m1", 2), ("m2", 2)]);
+        assert_eq!((all.touches[0].count, all.spawned["before_pr"], all.models.len()), (1, 1, 2));
+        let m2 = MetricFilters { model: Some("m2".into()), ..Default::default() };
+        let one = project_metrics(&conn, &p.id, &m2).unwrap();
+        assert_eq!((one.items, one.discarded, one.times["agent"], one.tools[0].calls), (1, 0, 30.0, 2));
+        let ids = |figure: &str| metric_items(&conn, &p.id, &MetricFilters::default(), figure).unwrap().iter().map(|a| a.item.id).collect::<Vec<_>>();
+        assert_eq!((ids("discarded"), ids("touch:answer"), ids("spawned:before_pr")), (vec![gone], vec![a], vec![b]));
+        assert_eq!(ids("tool:Bash:git").len(), 2);
+        assert_eq!(ids("time:agent").len(), 2);
     }
 
     #[test]

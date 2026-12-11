@@ -89,8 +89,8 @@ Conventional Commit (`feat: …`, `fix: …`). Do not merge it. Its description 
 contains.
 - If your message says the item has no branch, skip the branch, working tree and pull request: do the brief in \
 the main checkout, as it says, and report `done` with no number.
-- Do not start sub-agents, teammates or Remote Control. Do not ask questions: there is nobody to answer. Decide, \
-and say what you decided in the pull request.
+- Do not start other agents (with the Agent tool or as an agent team), and do not start Remote Control. Do not \
+ask questions: there is nobody to answer. Decide, and say what you decided in the pull request.
 - Last of all, write your report to the report file, then stop. Its first line is one of these words alone:
   - `done`: the pull request is open. The second line is its number alone, as `#123`; the rest says what was \
 checked. Harness keeps you open while the pull request's checks run and sends you any that fail: fix them on the \
@@ -985,6 +985,11 @@ fn report_pr(report: &str) -> Option<i64> {
     report.split(|c: char| c.is_whitespace()).find_map(|w| w.trim_end_matches(['.', ',', ':', ')']).strip_prefix('#')?.parse().ok())
 }
 
+/// The main checkout of the repository that holds the item's working tree: where its pull request is.
+fn repo_folder(item: &QueueItem) -> Option<String> {
+    item.worktree.as_deref().filter(|w| !w.is_empty()).and_then(|w| crate::git::main_checkout(Path::new(w)))
+}
+
 /// Acts on a working item's report: `done` with a pull request number keeps the worker while the checks run
 /// (`check_pr`), `done` without one removes the item, anything else closes the worker and sends the item back to the
 /// triager with the report. With no report, an item whose pane is gone starts again, up to db::WORK_ATTEMPTS times.
@@ -1008,7 +1013,7 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
         with_db(&db, |c| db::save_report(c, item.id, report.trim()))?;
     }
     remove_worker_files(app, item.id);
-    let folder = item.pr_folder.clone().or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
+    let folder = repo_folder(item).or_else(|| item.pr_folder.clone()).or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
     if let (true, Some(number), Some(folder)) = (done, report_pr(&report), folder) {
         with_db(&db, |c| db::await_checks(c, item.id, number, &folder))?;
         return Ok(());
@@ -1042,6 +1047,12 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         checked.insert(item.id, Instant::now());
     }
     let (Some(number), Some(folder)) = (item.pr_number, item.pr_folder.as_deref()) else { return Ok(()) };
+    // Corrects a folder stored before `check_worker` read it from the working tree.
+    let moved = repo_folder(item).filter(|f| f != folder);
+    if let Some(f) = &moved {
+        with_db(&app.state::<Db>(), |c| db::set_pr_folder(c, item.id, f))?;
+    }
+    let folder = moved.as_deref().unwrap_or(folder);
     let n = number.to_string();
     let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefName,headRefOid,statusCheckRollup,mergeable"])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
@@ -1083,6 +1094,10 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         remove_brief(app, item.id);
         CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
         return Ok(());
+    }
+    // A pull request just opened: save its view now, so it opens at once when clicked.
+    if item.pr_url.is_none() {
+        crate::prefetch_pr_view(app, folder, number as u32);
     }
     if checks["state"] != "failed" || item.checks_head.as_deref() == Some(head) {
         if item.pr_url.as_deref() != Some(url) {
@@ -1521,13 +1536,13 @@ file in your scratchpad, then run `{exe} queue add <file>`. It prints the item's
 ## Working trees
 - To change a repository's files on a branch, first run `{exe} worktree <branch>` in the repository's folder. It \
 checks the branch out in a working tree of Harness's pool, made from the default branch if the branch is new, and \
-prints its path. Work there, and tell a sub-agent you give the work to that path. Never run `git worktree add` or \
+prints its path. Work there, and tell an agent you give the work to that path. Never run `git worktree add` or \
 `git worktree remove`: Harness reuses the folder once the branch's pull request is open and pushed.
 - If it fails with \"Could not open\", run it again with the Bash sandbox turned off.
 
-## Sub-agents
-- To resume a sub-agent you started earlier, after it finished or stopped, send it a message with SendMessage to its \
-agent id. Harness shows it again under Sub-agents while it works."
+## Agents
+- To resume an agent you started earlier, after it finished or stopped, send it a message with SendMessage to its \
+agent id. Harness shows it again under Agents while it works."
     );
     let operate = format!(
         "
@@ -1553,21 +1568,28 @@ add it to the queue without asking: write what to clean up and where to a file i
     if fable { rules + &cleanup } else { rules }
 }
 
-/// The persona a conversation runs as.
+/// The persona a conversation runs as, and the other one the user may start it as instead.
 const CONVERSATION_PERSONA: &str = "researcher";
+const ACTION_PERSONA: &str = "actor";
 
 /// Conversations still in their first seconds, which `step` leaves alone while `watch_start` may move them to another model.
 static STARTING_TALKS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLock::new(Mutex::default);
 
 /// Starts a conversation in project `project` whose first message is `text` with `images`: a row in state `talking`
-/// and a `claude` in its own tmux session, outside the queue and its limit. Returns the row.
-pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String], model: Option<&str>) -> Result<QueueItem, String> {
+/// and a `claude` in its own tmux session, outside the queue and its limit, as `persona` (CONVERSATION_PERSONA when
+/// empty or None, else only ACTION_PERSONA). Returns the row.
+pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String], model: Option<&str>, persona: Option<&str>) -> Result<QueueItem, String> {
+    let persona = match persona.unwrap_or("") {
+        "" | CONVERSATION_PERSONA => CONVERSATION_PERSONA,
+        ACTION_PERSONA => ACTION_PERSONA,
+        other => return Err(format!("A conversation cannot run as {other}.")),
+    };
     let m = match model {
         None => 0,
         Some(name) => tmux::MODELS.iter().position(|x| *x == name).ok_or_else(|| format!("There is no model called {name}."))?,
     };
     let db = app.state::<Db>();
-    let item = with_db(&db, |c| db::add_conversation(c, project, text, images, CONVERSATION_PERSONA))?;
+    let item = with_db(&db, |c| db::add_conversation(c, project, text, images, persona))?;
     with_db(&db, |c| db::add_event(c, item.id, "action", Some("add")))?;
     STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).insert(item.id);
     if let Err(e) = talk(app, item.id, m) {
