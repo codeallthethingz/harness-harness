@@ -2158,6 +2158,7 @@ const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
 
 // Keys of what can turn blue: a session row, a sub-agent, a queue item, a queue worker's row under Sub-agents, a pull
 // request row (`row` is a Row's key).
+// `soleTarget` in App reads the session, sub-agent, item and worker keys back by splitting on the newlines.
 const unreadKey = {
   session: (row: string) => `s\n${row}`,
   agent: (row: string, name: string) => `a\n${row}\n${name}`,
@@ -8323,18 +8324,43 @@ export default function App() {
       );
     return [own, ...old, ...cloud, ...linked];
   }
-  const waiting = (p: Project) => {
-    const sessions = projectRows(p).flatMap((r) => (r.session ? [r.session] : []));
-    const agents = sessions.flatMap((s) => s.agents);
+  // What the project's red count counts: each asking session and sub-agent, as the view that opens it, and each pull
+  // request ready to merge.
+  const waitingTargets = (p: Project) => {
+    const rows = projectRows(p).flatMap((r) => (r.session ? [{ key: r.key, session: r.session }] : []));
+    const agents = rows.flatMap((r) => r.session.agents);
     const cwds = [...new Set(projectRows(p).flatMap((r) => r.cwds))];
     const prs = cwds.flatMap((c) => {
       const list = (p.id === selectedId ? prCache.get(c) : undefined) ?? swept[c]?.prs ?? prCache.get(c) ?? [];
       const trees = worktreesOf[c] ?? swept[c]?.worktrees ?? [];
       // As SessionPanel's `relevant`, less "commented on", which the sweep does not fetch.
       const involved = (pr: PullRequest) => pr.involved !== false || trees.some((w) => w.branch === pr.headRefName);
-      return list.filter((pr) => involved(pr) && readyToMerge(pr, agents, workers.filter((w) => w.project_id === p.id), c, trees));
+      return list
+        .filter((pr) => involved(pr) && readyToMerge(pr, agents, workers.filter((w) => w.project_id === p.id), c, trees))
+        .map((pr): View => ({ session: "project", pr: pr.number, cwd: c }));
     });
-    return { questions: sessions.filter((s) => s.asking).length + agents.filter((a) => a.asking && !a.closed).length, prs: prs.length };
+    return {
+      questions: rows.flatMap((r): View[] => [
+        ...(r.session.asking ? [{ session: r.key }] : []),
+        ...r.session.agents.filter((a) => a.asking && !a.closed).map((a) => ({ session: r.key, agent: a.name })),
+      ]),
+      prs,
+    };
+  };
+  const waiting = (p: Project) => {
+    const t = waitingTargets(p);
+    return { questions: t.questions.length, prs: t.prs.length };
+  };
+  // The one thing a click on project `p` opens: its only red item when nothing is blue, or its only blue item (pull
+  // request rows aside, as the blue count) when nothing is red; a view, or a queue item's id. Null for anything else.
+  const soleTarget = (p: Project): View | number | null => {
+    const t = waitingTargets(p);
+    const red = [...t.questions, ...t.prs];
+    const blue = [...unread(p)].filter((k) => !k.startsWith("pr\n"));
+    if (red.length === 1 && !blue.length) return red[0];
+    if (blue.length !== 1 || red.length) return null;
+    const [kind, a, b] = blue[0].split("\n");
+    return kind === "s" ? { session: a } : kind === "a" ? { session: a, agent: b } : Number(a);
   };
   // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session, sub-agent or queue
   // worker is 1 once it stops working (it has replied), a queue item `itemRank`.
@@ -8798,9 +8824,26 @@ export default function App() {
               onSelect={() => {
                 // Selecting another project replaces the old one's page, brief and terminal with its own last view.
                 if (p.id === selectedId) return;
+                const target = soleTarget(p);
                 setSelectedId(p.id);
-                setView(null);
-                restoreView(p.id);
+                if (target === null) {
+                  setView(null);
+                  restoreView(p.id);
+                  return;
+                }
+                // Not the project's last view: a restore still loading would replace the target.
+                viewLoading.current = null;
+                if (typeof target === "number") {
+                  // The selection change closes the brief unless it is the next one.
+                  briefNext.current = target;
+                  setBriefId(target);
+                  setShowBrief(false);
+                  setView(null);
+                } else {
+                  setView(target);
+                  if (target.pr === undefined) focusMessageBox();
+                }
+                closeNav();
               }}
               view={p.id === selectedId ? view : null}
               onPrs={onPrs}
