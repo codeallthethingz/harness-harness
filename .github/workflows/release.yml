@@ -33,8 +33,8 @@ concurrency:
 
 jobs:
   build:
-    # A push bundles the .dmg; a pull request only compiles. A push whose commit is already released also only compiles,
-    # but the job name cannot read a step's output.
+    # A push bundles the .dmg; a pull request only compiles. A push whose commit is already released skips every step after
+    # Version and ends in seconds, but the job name cannot read a step's output, so it still reads "Build .dmg".
     name: ${{ github.event_name == 'push' && 'Build .dmg' || 'Compile' }}
     # macos-15 is an Apple Silicon (arm64) image; named instead of macos-latest so the image only changes when we change it.
     runs-on: macos-15
@@ -98,13 +98,18 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      # npm ci (seconds, from the npm cache) before the Rust cache download, so a broken package-lock.json fails first.
       - uses: actions/setup-node@v7
+        if: steps.version.outputs.skip != 'true'
         with:
           node-version: 26
           cache: npm
           cache-dependency-path: package-lock.json
+      - run: npm ci
+        if: steps.version.outputs.skip != 'true'
       - name: Rust stable for Apple Silicon
         id: rust
+        if: steps.version.outputs.skip != 'true'
         run: |
           test "$(uname -m)" = arm64
           rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
@@ -114,12 +119,15 @@ jobs:
       # The key holds the toolchain version, so a new stable never reuses objects built by the old one. A Cargo.lock change
       # restores the closest older cache and saves a new one; an unchanged key is never overwritten.
       # GitHub deletes caches unused for 7 days or past 10 GB per repository; the next run then builds from scratch.
-      # Safety: a tag or main run reads only caches saved on main or on that tag. A pull request's run saves under the pull
-      # request's own ref, which no tag or main run can read, so no release is built from objects a pull request wrote.
+      # Only a push to main saves (the step at the end of the job). Every run reads main's caches: a pull request, a tag and
+      # main itself. So no release is built from objects a pull request wrote, and a pull request that changes Cargo.lock
+      # leaves no copy of its own counting toward the 10 GB.
       # shortcut: objects of dependencies dropped from Cargo.lock carry over into each new cache; if the cache nears a few GB,
       # add a cargo-sweep step or bump the key prefix to start over.
       - name: Rust build cache
-        uses: actions/cache@v6
+        id: cache
+        if: steps.version.outputs.skip != 'true'
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry
@@ -130,11 +138,11 @@ jobs:
       # A restored bundle folder holds the .dmg of the run that saved the cache, under that run's version; the check and upload
       # steps below expect exactly one .dmg.
       - run: rm -rf src-tauri/target/aarch64-apple-darwin/release/bundle
-      - run: npm ci
+        if: steps.version.outputs.skip != 'true'
 
       - name: Compile the app
-        if: github.event_name != 'push' || steps.version.outputs.skip == 'true'
-        # The same release compile as the .dmg build below, so it reads and writes the same cached objects.
+        if: github.event_name != 'push'
+        # The same release compile as the .dmg build below, so it reads the same cached objects.
         run: npx tauri build --target aarch64-apple-darwin --no-bundle --ci
 
       - name: Build the app and .dmg
@@ -166,6 +174,22 @@ jobs:
           path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 7
+
+      # The app crate's own objects are rebuilt every run (the release profile compiles it whole, and the version changes
+      # each release), and the bundle folder is deleted after every restore: keep only the dependencies' objects.
+      - name: Drop the app's own files from the Rust build cache
+        if: github.ref == 'refs/heads/main' && steps.version.outputs.skip != 'true' && steps.cache.outputs.cache-hit != 'true'
+        working-directory: src-tauri/target/aarch64-apple-darwin/release
+        run: rm -rf bundle incremental harness harness.d deps/harness-* deps/libharness* .fingerprint/harness-* build/harness-*
+      - name: Save the Rust build cache
+        if: github.ref == 'refs/heads/main' && steps.version.outputs.skip != 'true' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   release:
     name: Publish release
