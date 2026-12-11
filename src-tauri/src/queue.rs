@@ -62,6 +62,7 @@ const CONFLICT: &str = prompts::text(include_str!("../../prompts/briefs/conflict
 const CHANGE: &str = prompts::text(include_str!("../../prompts/briefs/change.md"));
 const CHANGE_SAME_PR: &str = prompts::text(include_str!("../../prompts/briefs/change-same-pr.md"));
 const CHANGE_TICKET: &str = prompts::text(include_str!("../../prompts/briefs/change-ticket.md"));
+const DEKLONK: &str = prompts::text(include_str!("../../prompts/briefs/deklonk.md"));
 
 /// What Harness's own clean-up of pull request `pr` did, for its brief.
 fn merged_note(pr: &db::MergedPr) -> String {
@@ -140,6 +141,12 @@ fn change_brief(number: i64, title: &str, branch: &str, instruction: &str, ticke
     prompts::fill(CHANGE, &[("number", &number), ("title", title), ("instruction", instruction), ("detached", &detached(branch)), ("how", &how)])
 }
 
+/// What the item's worker does to run `/deklonk` on the files pull request `number` changed, in a pull request into its
+/// branch `branch` (Production: `check_pr` adds it when the pull request opens).
+fn deklonk_brief(number: i64, title: &str, branch: &str) -> String {
+    prompts::fill(DEKLONK, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("detached", &detached(branch))])
+}
+
 /// The texts of the unticked boxes (`- [ ] …` lines) of a ticket's brief.
 fn unchecked_boxes(brief: &str) -> Vec<&str> {
     boxes(brief).filter(|b| !b.1).map(|b| b.2).collect()
@@ -149,7 +156,8 @@ fn unchecked_boxes(brief: &str) -> Vec<&str> {
 /// `change` goes through triage there first, which holds back the items below it: see `to_start`):
 /// `kind` is `merged` (clean up), `checks` (fix its failed checks, `note` naming them), `conflict` (merge
 /// its base branch `note` in and resolve the conflicts), `change` (make the
-/// change `note` asks for); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
+/// change `note` asks for), `deklonk` (run `/deklonk` on it, in a pull request into its branch; one per pull request
+/// ever, archived or not); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
 /// project's, when an item for the same pull request and event exists, or, for checks and conflicts, when any item has the pull
 /// request or its branch (a worker kept for it gets a checks failure from `check_pr`). Every `change` is added.
 pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
@@ -171,18 +179,26 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             let ticket = ticket.as_ref().map(|(id, b)| (*id, unchecked_boxes(b)));
             (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note, ticket.as_ref().map(|(id, b)| (*id, b.as_slice()))), "opus")
         }
+        "deklonk" => (format!("Run /deklonk on pull request #{number}: {title}"), deklonk_brief(number, title, branch), "opus"),
         _ => return Err(format!("No item is added for {kind}.")),
     };
-    // A change is follow-up work in the user's words, so a triager briefs it, starting from `change_brief`; merged and
-    // checks items follow Harness's own fixed steps and are queued as written.
-    let triager = (kind == "change").then(|| uuid::Uuid::new_v4().to_string());
+    // A change is follow-up work in the user's words, and a deklonk item needs a model picked for the code it cleans, so a
+    // triager briefs them, starting from Harness's brief; merged and checks items follow fixed steps and are queued as written.
+    let triager = matches!(kind, "change" | "deklonk").then(|| uuid::Uuid::new_v4().to_string());
     let added = with_db(&db, |c| {
         let items = db::queue_items(c, &project.id)?;
         let same_pr = |i: &&QueueItem| covers(i, folder, number);
         let taken = kind != "change"
             && (items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || matches!(kind, "checks" | "conflict"))
                 || (matches!(kind, "checks" | "conflict") && items.iter().any(|i| i.branch.as_deref() == Some(branch))));
-        if taken {
+        // Its item reports with its own pull request's number, so it no longer covers this one: found by its parent.
+        let deklonked = || -> Result<bool, String> {
+            Ok(match db::item_for_pr(c, folder, number)? {
+                Some(ticket) => db::deklonk_of(c, ticket, false)?.is_some(),
+                None => false,
+            })
+        };
+        if taken || kind == "deklonk" && deklonked()? {
             return Ok(None);
         }
         // One clean-up per repository while it waits: a merge joins the queued one instead of adding another. Items
@@ -347,6 +363,10 @@ pub fn list_all(app: &AppHandle) -> Result<Vec<QueueItem>, String> {
     let db = app.state::<Db>();
     let mut items = with_db(&db, db::all_queue_items)?;
     fill_overlaps(app, &mut items);
+    let deklonks: Vec<(i64, i64)> = items.iter().filter(|i| i.kind.as_deref() == Some("deklonk")).filter_map(|i| Some((i.parent_id?, i.id))).collect();
+    for item in &mut items {
+        item.deklonk = deklonks.iter().find(|(parent, _)| *parent == item.id).map(|(_, id)| *id);
+    }
     if !items.iter().any(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")) {
         return Ok(items);
     }
@@ -386,6 +406,7 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
     let schema = json!({
         "type": "object",
         "properties": {
+            "name": { "type": "string" },
             "description": { "type": "string" },
             "files": { "type": "array", "items": { "type": "string" } },
             "approach": { "type": "string" },
@@ -395,7 +416,7 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
             "size": { "enum": SIZES },
             "category": { "enum": CATEGORIES },
         },
-        "required": ["description", "files", "approach", "persona", "model", "model_reason", "size", "category"],
+        "required": ["name", "description", "files", "approach", "persona", "model", "model_reason", "size", "category"],
         "additionalProperties": false,
     });
 
@@ -551,6 +572,7 @@ fn finish(app: &AppHandle, id: i64, triager_session_id: &str, stdout: &[u8], std
     let tmp = dir.join(format!("{id}-{triager_session_id}.md"));
     std::fs::write(&tmp, md).map_err(|e| format!("Could not save the brief: {e}"))?;
     let brief = db::Brief {
+        name: &text("name"),
         description: &text("description"),
         persona: &text("persona"),
         model: &text("model"),
@@ -1024,9 +1046,10 @@ const CHECKS_EVERY: Duration = Duration::from_secs(30);
 static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::default);
 
 /// Reads a kept worker's pull request: merged, closed, or its checks passed (or there are none) closes the worker and
-/// archives the item, except that passed checks with boxes of its brief still unticked close the worker and keep the
-/// item. Failed checks on a head not yet seen go to the worker as a message, or, if its pane is gone, back
-/// to the queue for a new worker. Still running: wait.
+/// archives the item, except that passed checks close the worker and keep the item while boxes of its brief are
+/// unticked, while its deklonk item is live, or, for a deklonk item, until its pull request merges. Failed checks on a
+/// head not yet seen go to the worker as a message, or, if its pane is gone, back to the queue for a new worker. Still
+/// running: wait.
 /// What a worker kept for its pull request is told when the checks fail (`check_pr`).
 const CHECKS_FAILED: &str = prompts::text(include_str!("../../prompts/messages/checks-failed.md"));
 
@@ -1046,7 +1069,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     }
     let folder = moved.as_deref().unwrap_or(folder);
     let n = number.to_string();
-    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefName,headRefOid,statusCheckRollup,mergeable"])?;
+    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,title,headRefName,headRefOid,statusCheckRollup,mergeable"])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let head = pr["headRefOid"].as_str().unwrap_or_default();
     let url = pr["url"].as_str().unwrap_or_default();
@@ -1068,16 +1091,26 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     if let Some(head_branch) = pr["headRefName"].as_str().filter(|b| !b.is_empty() && item.branch.as_deref() != Some(b)) {
         with_db(&db, |c| db::set_branch(c, item.id, head_branch))?;
     }
+    // Production: a user's ticket whose pull request just opened gets a deklonk item, before its checks can archive it.
+    let production = || with_db(&db, |c| db::get_setting(c, &db::production_key(&item.project_id)));
+    if item.kind.is_none() && item.pr_url.is_none() && pr["state"] == "OPEN" && production()?.as_deref() == Some("1") {
+        let s = |k: &str| pr[k].as_str().unwrap_or_default();
+        add_finishing(app, folder, "deklonk", number, s("title"), s("headRefName"), "")?;
+    }
     let pane = item.worker_pane.clone().unwrap_or_default();
     let passed = matches!(checks["state"].as_str(), Some("passed" | "none"));
-    // Later boxes get pull requests of their own (`change_brief`); the ticket waits for them in the working section.
-    let boxes_left = pr["state"] == "OPEN" && passed && !unchecked_boxes(&brief(app, item.id)).is_empty();
-    if boxes_left && !pane.is_empty() {
+    // Later boxes get pull requests of their own (`change_brief`); the ticket waits for them in the working section. So
+    // does a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
+    let waits = || -> Result<bool, String> {
+        Ok(item.kind.as_deref() == Some("deklonk") || with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_some() || !unchecked_boxes(&brief(app, item.id)).is_empty())
+    };
+    let kept = pr["state"] == "OPEN" && passed && waits()?;
+    if kept && !pane.is_empty() {
         let _ = tmux::kill_pane(&pane);
         record_usage(app, item);
         with_db(&db, |c| db::close_checks_worker(c, item.id))?;
     }
-    if pr["state"] != "OPEN" || passed && !boxes_left {
+    if pr["state"] != "OPEN" || passed && !kept {
         if !pane.is_empty() {
             let _ = tmux::kill_pane(&pane);
         }
@@ -1169,10 +1202,10 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         _ if merged => String::new(),
         Some(b) => b,
         None => {
-            let title = item.description.as_deref().unwrap_or(&item.text);
-            let mut branch = format!("q{id}-{}", tmux::slug(title));
+            let name = [item.name.as_deref(), item.description.as_deref()].into_iter().flatten().find(|n| !n.trim().is_empty());
+            let mut branch = tmux::slug(name.unwrap_or(&item.text));
             branch.truncate(branch.char_indices().nth(48).map_or(branch.len(), |(i, _)| i));
-            branch.trim_end_matches('-').to_string()
+            free_branch(Path::new(item.pr_folder.as_deref().unwrap_or(&folder)), branch.trim_end_matches('-'))
         }
     };
     // An item started before slots keeps the branch-named working tree it has until it finishes.
@@ -1243,6 +1276,18 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     Ok(())
 }
 
+/// `base`, or else `base-2`, `base-3` and so on: the first name that is no branch in the repository at `folder` nor on
+/// its GitHub remote, so a new item never picks up another item's branch.
+// shortcut: a remote that cannot be reached counts as having no such branch; the push then fails and the worker reports it.
+fn free_branch(folder: &Path, base: &str) -> String {
+    let git = |args: &[&str]| crate::git::run("git", folder, args);
+    let taken = |b: &str| {
+        let r = format!("refs/heads/{b}");
+        git(&["rev-parse", "--verify", "--quiet", &r]).is_ok() || git(&["ls-remote", "--heads", "origin", &r]).is_ok_and(|o| !o.trim().is_empty())
+    };
+    std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base}-{n}"))).find(|b| !taken(b)).unwrap_or_default()
+}
+
 /// Whether Settings say new workers and conversations run without a terminal (agent.rs).
 fn json_agents(app: &AppHandle) -> Result<bool, String> {
     Ok(with_db(&app.state::<Db>(), crate::read_settings)?.agent_mode == "json")
@@ -1267,7 +1312,7 @@ fn start_session(app: &AppHandle, json: bool, name: &str, folder: &str, account:
 /// the item before the pool lets go. Call it holding `STARTING`.
 fn take_slot(app: &AppHandle, folder: &str, item: &QueueItem, branch: &str) -> Result<String, String> {
     let db = app.state::<Db>();
-    let checkout = if matches!(item.kind.as_deref(), Some("checks" | "conflict" | "change")) {
+    let checkout = if matches!(item.kind.as_deref(), Some("checks" | "conflict" | "change" | "deklonk")) {
         crate::git::Checkout::Detached(branch)
     } else {
         crate::git::Checkout::Branch(branch)
@@ -1291,6 +1336,17 @@ pub fn take_slot_for(
     let in_use = |p: &Path| if held_by_another(&items()?, id, p) { Ok(true) } else { processes.as_ref().map(|f| crate::git::runs_in(f, p)).map_err(Clone::clone) };
     let root = home.join("harness-harness/worktrees").join(Path::new(folder).file_name().unwrap_or_default());
     crate::git::take_slot(Path::new(folder), &root, &in_use, checkout, &|p| hold(&p.to_string_lossy())).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Renames the free `agent-<n>` slots (the pool's old name) of every repository in `folders` to `wt-<m>` (git.rs
+/// `rename_old_slots`); a slot is in use as in `take_slot_for`.
+pub fn rename_old_slots(home: &Path, folders: &[String], items: &[QueueItem]) {
+    let processes = crate::git::process_folders();
+    let in_use = |p: &Path| if held_by_another(items, 0, p) { Ok(true) } else { processes.as_ref().map(|f| crate::git::runs_in(f, p)).map_err(Clone::clone) };
+    for folder in folders {
+        let root = home.join("harness-harness/worktrees").join(Path::new(folder).file_name().unwrap_or_default());
+        crate::git::rename_old_slots(Path::new(folder), &root, &in_use);
+    }
 }
 
 /// Whether an item other than `id` that is queued, at work, waiting on its checks or talking holds the working tree `path`.
@@ -1880,7 +1936,7 @@ fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, deklonk_pr, first_message, prompt_sections, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
@@ -1938,6 +1994,37 @@ mod tests {
         assert_eq!(first_message("{\"type\":\"assistant\"}"), None);
     }
 
+    #[test]
+    fn free_branch_adds_a_number_past_local_and_remote_branches() {
+        let root = std::env::temp_dir().join(format!("harness-queue-test-{}-free-branch", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, origin) = (root.join("repo"), root.join("origin.git"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |d: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(d)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        assert_eq!(free_branch(&dir, "add-charts"), "add-charts");
+        git(&root, &["init", "-q", "--bare", "origin.git"]);
+        git(&dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git(&dir, &["branch", "add-charts"]);
+        // Only on GitHub: pushed, then deleted here.
+        git(&dir, &["branch", "add-charts-2"]);
+        git(&dir, &["push", "-q", "origin", "add-charts-2"]);
+        git(&dir, &["branch", "-D", "add-charts-2"]);
+        // A longer branch that ends the same does not count.
+        git(&dir, &["push", "-q", "origin", "main:x/add-charts-3"]);
+        assert_eq!(free_branch(&dir, "add-charts"), "add-charts-3");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn item(id: i64, project: &str, state: &str) -> QueueItem {
         QueueItem {
             id,
@@ -1982,12 +2069,14 @@ mod tests {
             spawn_kind: None,
             agent_kind: None,
             agent_folder: None,
+            name: None,
             step: None,
             agent_working: false,
             agent_asking: false,
             agent_asked: None,
             agent_tokens: None,
             wait: None,
+            deklonk: None,
         }
     }
 

@@ -230,6 +230,8 @@ const MIGRATIONS: &[&str] = &[
     // `agents/`, kept while it runs in a terminal so "Back to JSON" resumes the same agent.
     "ALTER TABLE queue_items ADD COLUMN agent_kind TEXT;
     ALTER TABLE queue_items ADD COLUMN agent_folder TEXT;",
+    // The triager's short name for the item, which its branch is made from (queue.rs `free_branch`).
+    "ALTER TABLE queue_items ADD COLUMN name TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -659,7 +661,7 @@ pub struct QueueItem {
     pub attempts: i64,
     /// The report of a worker that stopped without finishing, while the triager rewrites the brief from it.
     pub worker_report: Option<String>,
-    /// `merged`, `checks`, `conflict` or `change` for an item Harness added for a pull request; None for the user's.
+    /// `merged`, `checks`, `conflict`, `change` or `deklonk` for an item Harness added for a pull request; None for the user's.
     pub kind: Option<String>,
     /// The item's pull request, from its worker's `done` report or the event that added it, and the folder `gh` reads
     /// it in.
@@ -695,6 +697,8 @@ pub struct QueueItem {
     pub agent_kind: Option<String>,
     /// Its JSON agent's folder name, also while it was handed to a terminal ("Back to JSON" resumes it).
     pub agent_folder: Option<String>,
+    /// A name of three or four words from the triager, like "add per-day charts"; its branch is made from it.
+    pub name: Option<String>,
     /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call's description (`list_all_queue`).
     pub step: Option<String>,
     /// While a worker or conversation runs, whether its agent is mid-turn, and whether its last turn asks the user
@@ -707,9 +711,11 @@ pub struct QueueItem {
     pub agent_tokens: Option<u64>,
     /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
     pub wait: Option<u64>,
+    /// The live deklonk item this item's pull request waits for before it may merge (`list_all_queue`).
+    pub deklonk: Option<i64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind, agent_kind, agent_folder";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind, agent_kind, agent_folder, name";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -756,12 +762,14 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         spawn_kind: r.get(39)?,
         agent_kind: r.get(40)?,
         agent_folder: r.get(41)?,
+        name: r.get(42)?,
         step: None,
         agent_working: false,
         agent_asking: false,
         agent_asked: None,
         agent_tokens: None,
         wait: None,
+        deklonk: None,
     })
 }
 
@@ -1309,6 +1317,17 @@ pub fn item_for_pr(conn: &Connection, folder: &str, number: i64) -> Result<Optio
     conn.query_row("SELECT MIN(id) FROM queue_items WHERE pr_folder = ?1 AND pr_number = ?2", params![folder, number], |r| r.get(0)).map_err(err)
 }
 
+/// The `deklonk` item spawned by item `id` (queue.rs `add_finishing`), only a live one when `live`: while there is a
+/// live one, `id`'s pull request waits for it.
+pub fn deklonk_of(conn: &Connection, id: i64, live: bool) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT MIN(id) FROM queue_items WHERE kind = 'deklonk' AND parent_id = ?1 AND (?2 = 0 OR archived_at IS NULL)",
+        params![id, live],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
 /// Whether item `id` has recorded the checks run on head commit `head`.
 pub fn has_checks_run(conn: &Connection, id: i64, head: &str) -> Result<bool, String> {
     conn.query_row(
@@ -1449,6 +1468,7 @@ pub fn start_triage(conn: &Connection, id: i64, triager_session_id: &str, note: 
 /// A brief rewritten at the user's request goes to the bottom of the queue; one rewritten from a worker's report
 /// keeps its place. Either way the worker's attempts start again from 0.
 pub struct Brief<'a> {
+    pub name: &'a str,
     pub description: &'a str,
     pub persona: &'a str,
     pub model: &'a str,
@@ -1459,7 +1479,7 @@ pub struct Brief<'a> {
 
 pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &Brief) -> Result<bool, String> {
     let sql = format!(
-        "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
+        "UPDATE queue_items SET state = 'queued', name = NULLIF(?9, ''), description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
             category = CASE WHEN added_by IS NULL THEN NULLIF(?8, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
@@ -1467,7 +1487,7 @@ pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &B
          WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"
     );
     let n = conn
-        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.category])
+        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.category, b.name])
         .map_err(err)?;
     Ok(n > 0)
 }
@@ -2003,7 +2023,7 @@ mod tests {
         start_triage(&conn, id, "s1", None).unwrap();
         assert!(untriaged(&conn).unwrap().is_empty());
         // The triager cannot make it anything but a chore; the user's items keep the triager's category.
-        let brief = Brief { description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature" };
+        let brief = Brief { name: "n", description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature" };
         assert!(finish_triage(&conn, id, "s1", &brief).unwrap());
         assert!(finish_triage(&conn, mine, "s0", &brief).unwrap());
         assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));
@@ -2179,6 +2199,21 @@ mod tests {
         assert_eq!(get(late), (root, Some(root), Some("follow_up".into()), Some("checks".into())));
         assert_eq!(get(orphan), (orphan, None, None, None));
         assert_eq!(spawn_counts(&conn, &p.id).unwrap(), [(root, "before_pr".into(), 1), (root, "follow_up".into(), 1)]);
+    }
+
+    #[test]
+    fn deklonk_of_finds_the_tickets_deklonk_item_even_after_it_has_its_own_pull_request() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let ticket = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [ticket]).unwrap();
+        assert_eq!(deklonk_of(&conn, ticket, false).unwrap(), None);
+        let n = NewFinishing { project: &p.id, position: 0, kind: "deklonk", text: "t", model: "m", branch: Some("b"), worktree: None, number: 7, folder: "/f", triager: None, merged: None };
+        let d = add_finishing_item(&conn, &n).unwrap();
+        conn.execute("UPDATE queue_items SET pr_number = 8 WHERE id = ?1", [d]).unwrap();
+        assert_eq!((deklonk_of(&conn, ticket, true).unwrap(), deklonk_of(&conn, d, true).unwrap()), (Some(d), None));
+        archive_queue_item(&conn, d, false).unwrap();
+        assert_eq!((deklonk_of(&conn, ticket, true).unwrap(), deklonk_of(&conn, ticket, false).unwrap()), (None, Some(d)));
     }
 
 }
