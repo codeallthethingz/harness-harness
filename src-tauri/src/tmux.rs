@@ -365,40 +365,16 @@ pub fn sessions() -> Vec<String> {
 pub const MODELS: &[&str] = &["fable", "opus", "sonnet", "haiku"];
 
 /// Added after the rules (and any project instructions) when a project's toggle is on Production.
-pub const PRODUCTION_RULES: &str = r#"## Production quality
-This project is in Production mode. These rules apply to everything new you build, on top of the rules above.
-- After building something new, run the `/deklonk` skill on the folder that holds the new code. It opens its own pull request; tell the user its number.
-- Keep pull request descriptions terse but informative: what changed and why, what was checked and how, and what was not checked. No filler, no restating the diff.
-- A pull request that changes the user interface includes screenshots of the change, with a before and an after when the screen existed before. If you cannot take or attach a screenshot, say so in the description and say why.
-"#;
+pub const PRODUCTION_RULES: &str = crate::prompts::text(include_str!("../../prompts/production.md"));
 
 /// The rules a fresh install gives every queue worker and conversation, until the user saves their own. queue.rs adds
 /// its own rules for each (branch, pull request, report), so these hold only what the user may want to change.
-pub const DEFAULT_RULES: &str = r#"# How to work in this project
-
-## Branches and pull requests
-- Never commit directly to the default branch, and never push to it.
-- Keep pull request descriptions short: what changed and why, what was checked and how, and what was not checked.
-
-## Working trees
-- Work on a branch in a working tree that Harness gives you. A queue worker gets one when it starts. In a conversation, run `harness worktree <branch>` in the repository's folder: it prints the path. Never run `git worktree add` or `git worktree remove`.
-- Never remove a main checkout, and never use `--force` to remove a working tree with uncommitted changes.
-
-## Reporting
-- Say what was changed, what was checked and how, and what was not checked.
-"#;
+pub const DEFAULT_RULES: &str = crate::prompts::text(include_str!("../../prompts/default-rules.md"));
 
 /// How to get a secret from the user (see secrets.rs), with this app's own path as the command. Added to every queue
 /// worker's and conversation's rules, also when the user saved rules of their own.
 pub fn secrets_rules() -> String {
-    let exe = std::env::current_exe().map(|e| shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
-    format!(
-        r#"## Secrets
-- Never ask the user to paste a secret (an API key, token or password) into the chat. Request it instead: `{exe} secret request <name> "<why it is needed>"`, run with a Bash timeout of 10 minutes. The user pastes it in Harness, and the command prints only the path of a file that holds it.
-- Use only the path inside commands, for example `--file <path>` or `"$(cat <path>)"` as an argument. Never print the value: no `cat`, `echo` or anything else that would show it in output.
-- If the request fails with "not answering" or "could not reach the Harness app", run the same command again with the Bash sandbox turned off. If it still fails, ask the user to quit Harness and open it again, then run it once more.
-- When done, run `{exe} secret done <path>` to delete the file. Harness deletes it after 10 minutes anyway."#
-    )
+    crate::prompts::fill(crate::prompts::text(include_str!("../../prompts/secrets.md")), &[("harness", &crate::prompts::harness())])
 }
 
 /// Writes `rules` to `file` in `dir`, replacing it, and returns its path; None when `rules` is

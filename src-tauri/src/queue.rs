@@ -18,47 +18,14 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::db::{self, QueueItem};
-use crate::{accounts, data_dir, home, personas, sessions, tmux, with_db, workspace, Db};
+use crate::{accounts, data_dir, home, personas, prompts, sessions, tmux, with_db, workspace, Db};
 
 pub const SIZES: &[&str] = &["paper cut", "small", "large", "x-large"];
 pub const CATEGORIES: &[&str] = &["bug", "feature", "chore"];
 /// How much of the triager's newest step a row shows.
 const STEP_CHARS: usize = 60;
 
-const RULES: &str = "You triage one item of work for a software project's queue. You do not do the work and you change \
-no file: you read the item, look at the code just enough to plan it, and return a brief for whoever does it.
-
-Keep the look short: at most five searches or file reads in all (Grep, Glob or Read), then answer. Read every image \
-the item lists first; those reads do not count.
-
-The brief:
-- description: one line, under 80 characters, naming what the work does, like a title.
-- files: the files the work will change, as paths from the project's folder, each followed by the part of it that \
-changes in brackets: the functions, components or blocks of styles, like `src/App.tsx (QueueRow, blockers)`. Empty \
-if you could not tell.
-- approach: how to do it, in short markdown: what to change in each file, and how to check it works. For a large or \
-x-large item, list its pieces of work as task lines, `- [ ] <piece>`, each one a piece that can be pushed on its own, \
-each text different from the others; the worker ticks each box once it is pushed. Group the boxes under headings \
-(`### Phase 1: …`) only when the work has phases, each building on the one before. A paper cut or small item gets no \
-boxes.
-- persona: the persona that should do the work, from the list below, or an empty string for none.
-- model: the model to run it on, strongest first: fable, opus, sonnet, haiku. Start from the persona's own model, \
-then move it:
-  - Opus is the ceiling for ordinary coding work, including work whose cause is unknown, that crosses the back end \
-and the user interface (Rust and the UI, say), or that touches tmux.
-  - Up to fable only for a rare, very hard problem: an earlier attempt on opus failed, or the cause is still unknown \
-after investigation and involves timing or concurrency. Most queues should have no fable items.
-  - Down toward sonnet or haiku when the exact file and change are known and nothing needs diagnosing.
-- model_reason: one line saying why that model.
-- size: paper cut (a line or two), small (one file or a short change), large (several files), x-large (big enough \
-to split).
-- category: bug (something that worked, or should work, does not) or feature (something new, or a change in how \
-something works) or chore (upkeep that is neither: clean up after a merge, resolve conflicts, bump dependencies, \
-roll a release).
-- The brief never mentions other queue items or what blocks this one.
-
-When the message asks for changes to a brief, start from the current brief, change what the note asks and keep the \
-rest.";
+const RULES: &str = prompts::text(include_str!("../../prompts/triager.md"));
 
 /// The address a queue item's number is linked to, followed by its id; App.tsx `openTerminalLink` opens the item on a
 /// click. It stays http(s) because the terminal drops links in other schemes.
@@ -66,40 +33,11 @@ const QUEUE_LINK: &str = "https://harness.invalid/queue/";
 
 /// The rule every queue worker and conversation gets: queue item numbers are links that open the item in Harness.
 fn queue_link_rules() -> String {
-    format!(
-        "## Queue item numbers
-- Write every mention of a queue item as a markdown link to it, `[#207]({QUEUE_LINK}207)`, never a bare number. \
-This includes the number `queue add` prints. In Harness the link opens the item."
-    )
+    prompts::fill(prompts::text(include_str!("../../prompts/queue-links.md")), &[("queue", QUEUE_LINK)])
 }
 
 /// Every worker's instructions after the project's own; the same on every start, so the prompt cache holds.
-const WORKER_RULES: &str = "## Your job
-You are a worker: you do one item of a project's work queue, on your own; the user sees your questions in Harness and can answer them. Your message gives the \
-brief, the branch and working tree to use, and the file to write your report to.
-
-- Harness has made your working tree, with the branch checked out (or, for a pull request that is open already, \
-its commit, detached). Work only there; never change the main checkout, and never run `git worktree add` or \
-`git worktree remove`: Harness reuses the folder once your pull request is open and pushed. If the branch already \
-has commits, an earlier worker on this item made them: read them with `git log` and keep what fits the brief. Work \
-an earlier worker left uncommitted is in `git stash list`, under a message that names the branch.
-- Install the dependencies there (for example `npm ci`) before running checks.
-- Do what the brief says, check it works, commit, push the branch and open a pull request with `gh`. Title it as a \
-Conventional Commit (`feat: …`, `fix: …`). Do not merge it. Its description covers only what that pull request \
-contains.
-- If your message says the item has no branch, skip the branch, working tree and pull request: do the brief in \
-the main checkout, as it says, and report `done` with no number.
-- Do not start other agents (with the Agent tool or as an agent team), and do not start Remote Control.
-- Ask the user (AskUserQuestion) when a decision is theirs and the brief does not settle it; otherwise decide, and \
-say what you decided in the pull request.
-- Last of all, write your report to the report file, then stop. Its first line is one of these words alone:
-  - `done`: the pull request is open. The second line is its number alone, as `#123`; the rest says what was \
-checked. Harness keeps you open while the pull request's checks run and sends you any that fail: fix them on the \
-same branch and push. Do not write the report again.
-  - `brief wrong`: the brief cannot be done as written (wrong files, wrong cause, a missing step). The rest says \
-what is wrong and what you found, for whoever rewrites it.
-  - `failed`: you could not finish for another reason. The rest says why and how far you got.
-- Write the report file once, as your last step: Harness reads it as soon as it appears.";
+const WORKER_RULES: &str = prompts::text(include_str!("../../prompts/worker.md"));
 
 /// Where an item Harness adds for a merged pull request or failed checks goes in its project's queue (in position
 /// order, each item's position and whether it is such an item): below the run of them at the top, above everything
@@ -108,13 +46,30 @@ fn front_position(items: &[(i64, bool)]) -> i64 {
     items.iter().find(|(_, front)| !front).or(items.last()).map_or(1, |&(p, front)| if front { p + 1 } else { p })
 }
 
+/// The briefs Harness writes itself, for follow-up work on a pull request (`add_finishing`).
+const MERGED: &str = prompts::text(include_str!("../../prompts/briefs/merged.md"));
+const MERGED_ONE: &str = prompts::text(include_str!("../../prompts/briefs/merged-one.md"));
+const MERGED_MANY: &str = prompts::text(include_str!("../../prompts/briefs/merged-many.md"));
+const MERGED_STEPS: &str = prompts::text(include_str!("../../prompts/briefs/merged-steps.md"));
+const MERGED_UPDATE: &str = prompts::text(include_str!("../../prompts/briefs/merged-update.md"));
+const MERGED_NO_UPDATE: &str = prompts::text(include_str!("../../prompts/briefs/merged-no-update.md"));
+const MERGED_INTO: &str = prompts::text(include_str!("../../prompts/briefs/merged-into.md"));
+const MERGED_CLEANED: &str = prompts::text(include_str!("../../prompts/briefs/merged-cleaned.md"));
+const MERGED_REPORTED: &str = prompts::text(include_str!("../../prompts/briefs/merged-reported.md"));
+const DETACHED: &str = prompts::text(include_str!("../../prompts/briefs/detached.md"));
+const CHECKS: &str = prompts::text(include_str!("../../prompts/briefs/checks.md"));
+const CONFLICT: &str = prompts::text(include_str!("../../prompts/briefs/conflict.md"));
+const CHANGE: &str = prompts::text(include_str!("../../prompts/briefs/change.md"));
+const CHANGE_SAME_PR: &str = prompts::text(include_str!("../../prompts/briefs/change-same-pr.md"));
+const CHANGE_TICKET: &str = prompts::text(include_str!("../../prompts/briefs/change-ticket.md"));
+
 /// What Harness's own clean-up of pull request `pr` did, for its brief.
 fn merged_note(pr: &db::MergedPr) -> String {
-    let side = pr.into_branch.as_ref().map(|b| format!("It merged into `{b}`, another pull request's branch, not the default branch. ")).unwrap_or_default();
+    let side = pr.into_branch.as_ref().map(|b| format!("{} ", prompts::fill(MERGED_INTO, &[("base", b)]))).unwrap_or_default();
     if pr.note.is_empty() {
-        format!("{side}Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.")
+        format!("{side}{MERGED_CLEANED}")
     } else {
-        format!("{side}Harness's own clean-up reported: {}", pr.note)
+        format!("{side}{}", prompts::fill(MERGED_REPORTED, &[("note", &pr.note)]))
     }
 }
 
@@ -122,44 +77,26 @@ fn merged_note(pr: &db::MergedPr) -> String {
 /// pull request, then one update of the main checkout, if any of them merged into the default branch.
 fn merged_brief(folder: &str, prs: &[db::MergedPr]) -> String {
     let steps = |pr: &db::MergedPr, first: usize| {
-        let (number, branch) = (pr.number, &pr.branch);
-        format!(
-            "{first}. Confirm the merge: `gh pr view {number} --json state,headRefOid` must say MERGED. If it does not, change nothing for it and report `failed`.\n\
-{}. Remove its working tree if `git worktree list` still shows one for `{branch}` in a folder not named `agent-<n>` (Harness reuses those; leave them): \
-`git worktree remove <path>`, only if it has no uncommitted changes and no commits that are not in the pull request. Never use `--force` on a working tree \
-with changes; leave it and say so.\n\
-{}. Delete the branch locally (`git branch -D {branch}`) and on the remote (`git push origin --delete {branch}`) if they still exist. First \
-compare the branch tip with the pull request's `headRefOid`; if the branch has commits that are not in the pull request, leave it and say so.\n",
-            first + 1,
-            first + 2
-        )
+        let n = |i: usize| (first + i).to_string();
+        prompts::fill(MERGED_STEPS, &[("first", &n(0)), ("second", &n(1)), ("third", &n(2)), ("number", &pr.number.to_string()), ("branch", &pr.branch)])
     };
     // A merge into another pull request's branch changes nothing on the default branch, so the main checkout stays as it is.
     let to_default = prs.iter().any(|pr| pr.into_branch.is_none());
     let then = if to_default { ", then update the main checkout once" } else { "" };
     let (intro, clean, last) = match prs {
         [pr] => (
-            format!("Pull request #{} ({}, branch `{}`) in `{folder}` was merged. {}", pr.number, pr.title, pr.branch, merged_note(pr)),
+            prompts::fill(MERGED_ONE, &[("number", &pr.number.to_string()), ("title", &pr.title), ("branch", &pr.branch), ("folder", folder), ("note", &merged_note(pr))]),
             steps(pr, 1),
             4,
         ),
         _ => {
             let list: String = prs.iter().map(|pr| format!("- #{} ({}, branch `{}`). {}\n", pr.number, pr.title, pr.branch, merged_note(pr))).collect();
             let each: String = prs.iter().enumerate().map(|(i, pr)| format!("Pull request #{}:\n{}", pr.number, steps(pr, i * 3 + 1))).collect::<Vec<_>>().join("\n");
-            (format!("These pull requests in `{folder}` were merged:\n{list}\nDo the first three steps for each of them{then}."), each, prs.len() * 3 + 1)
+            (prompts::fill(MERGED_MANY, &[("folder", folder), ("list", &list), ("then", then)]), each, prs.len() * 3 + 1)
         }
     };
-    if !to_default {
-        return format!(
-            "## Files\n\n## Approach\n{intro}\n\n{clean}\nNothing merged into the default branch: do not update the main checkout.\n\n\
-Report `done` with no number, listing what each step did.\n"
-        );
-    }
-    format!(
-        "## Files\n\n## Approach\n{intro}\n\n{clean}\
-{last}. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\n\
-Report `done` with no number, listing what each step did.\n"
-    )
+    let update = if to_default { prompts::fill(MERGED_UPDATE, &[("step", &last.to_string()), ("folder", folder)]) } else { format!("\n{MERGED_NO_UPDATE}") };
+    prompts::fill(MERGED, &[("intro", &intro), ("steps", &clean), ("update", &update)])
 }
 
 /// The branch pull request `number` in `folder` merged into, when that is not the default branch (another pull
@@ -175,59 +112,32 @@ fn side_base(folder: &str, number: i64) -> Option<String> {
 /// What a worker on an open pull request's branch is told of the working tree Harness took for it: detached, because git
 /// checks a branch out in only one tree and another tree (the user's, running the app) may have it.
 fn detached(branch: &str) -> String {
-    format!(
-        "The branch `{branch}` is on GitHub already: your working tree has `origin/{branch}` checked out, detached. Work only in \
-that working tree, never in another one that has the branch checked out."
-    )
+    prompts::fill(DETACHED, &[("branch", branch)])
 }
 
 /// What the item's worker does to fix the failed checks `failing` on pull request `number`.
 fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String {
-    format!(
-        "## Files\n\n## Approach\nThe checks of pull request #{number} ({title}) failed: {failing}. {}\n\n\
-Read the failed runs with `gh pr checks {number}`, then `gh run view <run id> --log-failed`, find the cause, fix it, run the \
-check locally, commit, and push with `git push origin HEAD:{branch}`. If the pull request did not cause the failure (a flaky run, an outage, or a failure also on the default branch), \
-change no code: re-run it once with `gh run rerun <run id> --failed` and say so in the report. Never weaken or skip a check. Open no new \
-pull request; report `done` with #{number}.\n",
-        detached(branch)
-    )
+    prompts::fill(CHECKS, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("failing", failing), ("detached", &detached(branch))])
 }
 
 /// What the item's worker does to resolve the conflicts of pull request `number` with its base branch `base`.
 fn conflict_brief(number: i64, title: &str, branch: &str, base: &str) -> String {
-    format!(
-        "## Files\n\n## Approach\nPull request #{number} ({title}) conflicts with its base branch `{base}`. {}\n\n\
-`git fetch origin`, then `git merge origin/{base}`. Resolve each conflict keeping the behaviour of both sides, run the \
-project's checks, commit the merge and push with `git push origin HEAD:{branch}`. Merge only: never rebase, never force push. Open no new pull request; report `done` with \
-#{number}.\n",
-        detached(branch)
-    )
+    prompts::fill(CONFLICT, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("base", base), ("detached", &detached(branch))])
 }
 
 /// What the item's worker does to make the change `instruction` on pull request `number`. When the pull request's
 /// ticket still has unticked boxes (`ticket`: its number and those boxes' texts), the change is later work on it, so it
 /// gets a new pull request into `branch`; otherwise it goes on the same pull request.
 fn change_brief(number: i64, title: &str, branch: &str, instruction: &str, ticket: Option<(i64, &[&str])>) -> String {
+    let number = number.to_string();
     let how = match ticket {
         Some((id, boxes)) if !boxes.is_empty() => {
             let list: String = boxes.iter().map(|b| format!("- {b}\n")).collect();
-            format!(
-                "Its ticket [#{id}]({QUEUE_LINK}{id}) still has these boxes unticked:\n{list}\n\
-This is later work on that ticket, so it gets a pull request of its own. In your working tree, make a new branch from \
-there (`git switch -c <new branch>`), do the change, run the project's checks, commit, push the new branch, and open a \
-new pull request into `{branch}` (`gh pr create --base {branch}`). Once it is pushed, tick on ticket #{id} each of those \
-boxes your pull request completes (`item tick {id} \"<box text>\"`, as your rules say). Never rebase or force push. \
-Report `done` with the new pull request's number.\n"
-            )
+            prompts::fill(CHANGE_TICKET, &[("ticket", &id.to_string()), ("queue", QUEUE_LINK), ("boxes", &list), ("branch", branch)])
         }
-        _ => format!(
-            "To resolve conflicts, merge its base branch in (`gh pr view {number} --json baseRefName`); never rebase or force push. \
-Run the project's checks, commit, and push with `git push origin HEAD:{branch}`. If the change makes the pull request's \
-description wrong, correct it with `gh pr edit {number} --body-file <file>` before you report. Open no new pull request; \
-report `done` with #{number}.\n"
-        ),
+        _ => prompts::fill(CHANGE_SAME_PR, &[("number", &number), ("branch", branch)]),
     };
-    format!("## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\n{} {how}", detached(branch))
+    prompts::fill(CHANGE, &[("number", &number), ("title", title), ("instruction", instruction), ("detached", &detached(branch)), ("how", &how)])
 }
 
 /// The texts of the unticked boxes (`- [ ] …` lines) of a ticket's brief.
@@ -581,6 +491,12 @@ fn model_unavailable(error: &str) -> bool {
         .any(|p| e.contains(p))
 }
 
+/// What a triager's message adds after the item: a worker's report on the current brief, the user's note on it, or
+/// that Harness wrote it for follow-up work on an open pull request.
+const TRIAGE_REPORT: &str = prompts::text(include_str!("../../prompts/messages/triage-report.md"));
+const TRIAGE_NOTE: &str = prompts::text(include_str!("../../prompts/messages/triage-note.md"));
+const TRIAGE_FOLLOW_UP: &str = prompts::text(include_str!("../../prompts/messages/triage-follow-up.md"));
+
 /// What varies from run to run, after the fixed opening: the item, its images, and on a revision the note and the
 /// current brief. The rest of the queue is left out, so no brief copies what blocks it; `to_start` works that out.
 fn message(app: &AppHandle, item: &QueueItem) -> String {
@@ -602,21 +518,14 @@ fn message(app: &AppHandle, item: &QueueItem) -> String {
         )
     };
     if let Some(report) = &item.worker_report {
-        m.push_str(&format!(
-            "\nA worker tried the current brief and stopped without finishing. Its report starts with `brief wrong` (the \
-brief cannot be done as written) or `failed` (it could not finish for another reason). Rewrite the brief using the \
-report:\n\n{}\n\n{}",
-            report.trim(),
-            current()
-        ));
+        m.push('\n');
+        m.push_str(&prompts::fill(TRIAGE_REPORT, &[("report", report.trim()), ("current", &current())]));
     } else if let Some(note) = &item.note {
-        m.push_str(&format!("\nThe user asked for changes to the brief:\n\n{}\n\n{}", note.trim(), current()));
+        m.push('\n');
+        m.push_str(&prompts::fill(TRIAGE_NOTE, &[("note", note.trim()), ("current", &current())]));
     } else if item.kind.is_some() {
-        m.push_str(&format!(
-            "\nThis is follow-up work on a pull request that is already open. Harness wrote a first brief for it; keep its \
-steps on the branch and the pull request, and fill in the rest:\n\n{}",
-            current()
-        ));
+        m.push('\n');
+        m.push_str(&prompts::fill(TRIAGE_FOLLOW_UP, &[("current", &current())]));
     }
     m
 }
@@ -1109,6 +1018,9 @@ static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::de
 /// archives the item, except that passed checks with boxes of its brief still unticked close the worker and keep the
 /// item. Failed checks on a head not yet seen go to the worker as a message, or, if its pane is gone, back
 /// to the queue for a new worker. Still running: wait.
+/// What a worker kept for its pull request is told when the checks fail (`check_pr`).
+const CHECKS_FAILED: &str = prompts::text(include_str!("../../prompts/messages/checks-failed.md"));
+
 fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
     {
         let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1177,12 +1089,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         return Ok(());
     }
     let failing: Vec<&str> = checks["failing"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
-    let failure = format!(
-        "Pull request #{number} has failed checks: {}. Read them with `gh pr checks {number}`, then `gh run view <run id> --log-failed`. \
-         Fix the cause on this branch and push; if the pull request did not cause it, re-run the failed jobs once with \
-         `gh run rerun <run id> --failed`. Never weaken or skip a check.",
-        failing.join(", ")
-    );
+    let failure = prompts::fill(CHECKS_FAILED, &[("number", &n), ("failing", &failing.join(", "))]);
     if live.contains(&pane) {
         // A worker that gave its slot back takes one again, with its branch checked out, before it hears of the failure.
         let fresh = with_db(&db, |c| db::queue_item(c, item.id))?;
@@ -1381,25 +1288,12 @@ fn worker_cleanup_rules(model: Option<&str>) -> String {
     if model != Some("fable") {
         return String::new();
     }
-    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
-    format!(
-        "## Adding items to the queue
-- Only when your item asks for items to be added to the queue: write each item's text to its own file in your \
-scratchpad, then run `{exe} queue cleanup <file>`. It prints the new item's number.
-- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
-    )
+    prompts::fill(prompts::text(include_str!("../../prompts/worker-cleanup.md")), &[("harness", &prompts::harness())])
 }
 
 /// The rule every worker gets after its own: how to tick a box of its item's checklist (main.rs `item_tick`).
 fn worker_tick_rules() -> String {
-    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
-    format!(
-        "## Ticking the brief's boxes
-- If the brief lists pieces of work as `- [ ]` boxes, tick each box once that piece is pushed: \
-`{exe} item tick <item number> \"<box text>\"`, with the item number your message gives. It ticks the one box whose text \
-matches and fails when none or several match. Never tick a box whose piece is not pushed.
-- If it fails with \"Could not\", run it again with the Bash sandbox turned off."
-    )
+    prompts::fill(prompts::text(include_str!("../../prompts/worker-tick.md")), &[("harness", &prompts::harness())])
 }
 
 /// The box lines (`- [ ] …`, `- [x] …`) of a brief: each one's line index, whether it is ticked, and its text.
@@ -1444,7 +1338,7 @@ pub fn tick(brief: &str, text: &str) -> Result<String, String> {
 }
 
 /// The first message a worker restarted mid-work by `move_off_limits` gets.
-const CONTINUE: &str = "Your Claude account reached its usage limit, so Harness restarted you on another account. Continue the work where you stopped.";
+const CONTINUE: &str = prompts::text(include_str!("../../prompts/messages/continue.md"));
 
 /// Moves each running worker and conversation of a project on Automatic off an account at its usage limit, to the one
 /// `accounts::pick` gives: restarts its Claude in the same pane, resuming the same session. Run every minute (main.rs
@@ -1527,50 +1421,17 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
 /// the user (`harness queue cleanup`, main.rs `queue_cleanup`). With `tools`, how to operate Harness for project
 /// `project` through the Harness tools (tools.rs).
 fn conversation_rules(fable: bool, tools: bool, project: &str) -> String {
-    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
-    let rules = format!(
-        "You are in a conversation with the user, started from Harness outside the work queue. \
-Talk the question through with them; change files only when they ask you to.
-
-## Proposing a queue item
-- Only when the user asks for something to go in the queue: write the item's text, as the user would write it, to a \
-file in your scratchpad, then run `{exe} queue add <file>`. It prints the item's number.
-- Then tell the user the item is proposed and waits for them in the project's queue, where they add or discard it.
-- If it fails with \"Could not open\", run it again with the Bash sandbox turned off.
-
-## Working trees
-- To change a repository's files on a branch, first run `{exe} worktree <branch>` in the repository's folder. It \
-checks the branch out in a working tree of Harness's pool, made from the default branch if the branch is new, and \
-prints its path. Work there, and tell an agent you give the work to that path. Never run `git worktree add` or \
-`git worktree remove`: Harness reuses the folder once the branch's pull request is open and pushed.
-- If it fails with \"Could not open\", run it again with the Bash sandbox turned off.
-
-## Agents
-- To resume an agent you started earlier, after it finished or stopped, send it a message with SendMessage to its \
-agent id. Harness shows it again under Agents while it works."
-    );
-    let operate = format!(
-        "
-
-## Operating Harness
-- The harness tools (mcp__harness__*) operate the Harness app: list projects and their queues, move a task to \
-another project, put a task on hold or back in the queue, pause or resume a project's queue, set a project to \
-production quality, add tasks and folders. Use them only when the user asks.
-- This conversation's project has the id {project}; \"the queue\" means its queue unless the user names another.
-- A tool that fails gives its reason; tell the user, with that reason."
-    );
-    let rules = if tools { rules + &operate } else { rules };
-    let cleanup = format!(
-        "
-
-## Adding a cleanup item
-- When you notice small cleanup work (dead code, a stale comment, a misleading name, a small inconsistency), you may \
-add it to the queue without asking: write what to clean up and where to a file in your scratchpad, then run \
-`{exe} queue cleanup <file>`. It goes in as a chore, through triage like any other item. Tell the user you added it.
-- Anything larger than small cleanup, or anything the user should decide, goes through `queue add` instead.
-- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
-    );
-    if fable { rules + &cleanup } else { rules }
+    let harness = prompts::harness();
+    let mut rules = prompts::fill(prompts::text(include_str!("../../prompts/conversation.md")), &[("harness", &harness)]);
+    if tools {
+        rules += "\n\n";
+        rules += &prompts::fill(prompts::text(include_str!("../../prompts/conversation-harness.md")), &[("project", project)]);
+    }
+    if fable {
+        rules += "\n\n";
+        rules += &prompts::fill(prompts::text(include_str!("../../prompts/conversation-cleanup.md")), &[("harness", &harness)]);
+    }
+    rules
 }
 
 /// The persona a conversation runs as, and the other one the user may start it as instead.
@@ -1685,21 +1546,7 @@ fn watch_start(app: &AppHandle, id: i64, pane: &str, m: usize) {
 }
 
 /// The judge's instructions. The criteria are a first set, for the owner to tune.
-const JUDGE_RULES: &str = "You judge whether Harness may merge a pull request without the user once all its checks \
-pass. Change nothing: no file, no branch, no comment, no review, no merge. The message gives the pull request's title, \
-description and diff. You may read the project's instructions (CLAUDE.md, AGENTS.md) for what a merge sets off.
-
-Say yes only if every one of these holds:
-- The diff is small: about 200 changed lines or fewer, outside lock files and generated files.
-- It does what its description says and nothing more.
-- A check (a test, a type check, a build) would fail if the change were wrong, or the change is wording or styling only.
-- It changes no saved data or its format (database schema, migrations, files the app reads back), no phone or device \
-pairing, and no sign-in, tokens, secrets, permissions or other security code.
-- It changes no release, build, signing or workflow file (`.github/`, release scripts, version numbers).
-- It deletes no user data and removes no feature.
-When in doubt, say no.
-
-Answer with `yes` (true or false) and `reason`: one line under 120 characters.";
+const JUDGE_RULES: &str = prompts::text(include_str!("../../prompts/judge.md"));
 
 /// The judge's model.
 const JUDGE_MODEL: &str = "claude-fable-5-2";

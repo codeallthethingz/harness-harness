@@ -8,6 +8,7 @@ mod files;
 mod git;
 mod notify;
 mod personas;
+mod prompts;
 mod push;
 mod queue;
 mod remote;

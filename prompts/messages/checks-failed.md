@@ -1,0 +1,1 @@
+Pull request #{{number}} has failed checks: {{failing}}. Read them with `gh pr checks {{number}}`, then `gh run view <run id> --log-failed`. Fix the cause on this branch and push; if the pull request did not cause it, re-run the failed jobs once with `gh run rerun <run id> --failed`. Never weaken or skip a check.
