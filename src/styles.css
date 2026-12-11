@@ -3355,7 +3355,7 @@ li.muted,
   bottom: 2px;
 }
 
-/* shortcut: a one-line entry (no line break in its text) hides the bottom button, which would sit on the top one; a long wrapped line still hides it. */
+/* `tall` is set by the box height in CopyBox (src/App.tsx). */
 .copy-box:not(.tall) > .log-copy.bottom {
   display: none;
 }
