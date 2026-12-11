@@ -2795,6 +2795,46 @@ li.muted,
   text-align: right;
 }
 
+/* The Metrics pane: wider than other dialogs for its tables, scrolling inside a short window. */
+.connect.metrics {
+  width: 640px;
+  max-height: 85vh;
+  overflow-y: auto;
+  font-size: 12px;
+}
+
+.metrics h3 {
+  margin: 12px 0 4px;
+  font-size: 13px;
+}
+
+.metrics table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.metrics th,
+.metrics td {
+  padding: 1px 4px;
+  text-align: left;
+}
+
+.metrics td + td,
+.metrics th + th {
+  text-align: right;
+}
+
+/* A figure opens the items behind it, so it reads as a link. */
+.metrics-figure {
+  padding: 0;
+  color: var(--accent);
+  background: none;
+  border: none;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+
 /* A group's sums under its first item, and the items it spawned indented below. */
 .queue-archive-group {
   margin: 0;
