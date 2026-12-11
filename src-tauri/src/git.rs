@@ -1043,8 +1043,14 @@ pub fn repo_name(repo: &str) -> Result<&str, String> {
 /// Whether the `origin` remote of the repository at `cwd` is GitHub's `repo` (`owner/name`, any case),
 /// in https, git@ or ssh form, with or without `.git`.
 pub fn origin_is(cwd: &Path, repo: &str) -> bool {
-    let Ok(url) = run("git", cwd, &["remote", "get-url", "origin"]) else { return false };
-    owner_name(&url).eq_ignore_ascii_case(repo)
+    origin_owner_name(cwd).is_some_and(|o| o.eq_ignore_ascii_case(repo))
+}
+
+/// `owner/name` of the `origin` remote of the repository at `cwd`; `None` when there is no such remote.
+pub fn origin_owner_name(cwd: &Path) -> Option<String> {
+    let url = run("git", cwd, &["remote", "get-url", "origin"]).ok()?;
+    let o = owner_name(&url);
+    o.split_once('/').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty()).then_some(o)
 }
 
 /// `owner/name` of a GitHub remote URL in https, git@ or ssh form, with or without `.git`.
@@ -1083,7 +1089,7 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_nothing, adds_only_base, remove_worktree, repo_name, runs, sort_open, sweep_repo};
+    use super::{adds_nothing, adds_only_base, origin_is, origin_owner_name, remove_worktree, repo_name, runs, sort_open, sweep_repo};
     use serde_json::Value;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1111,6 +1117,16 @@ mod tests {
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "a"]);
         dir
+    }
+
+    #[test]
+    fn origin_owner_name_reads_the_remote() {
+        let dir = repo("origin-owner-name");
+        assert_eq!(origin_owner_name(&dir), None);
+        git(&dir, &["remote", "add", "origin", "git@github.com:Acme/widgets.git"]);
+        assert_eq!(origin_owner_name(&dir).as_deref(), Some("Acme/widgets"));
+        assert!(origin_is(&dir, "acme/WIDGETS"));
+        assert_eq!(origin_owner_name(&dir.join("..")), None);
     }
 
     fn commit(dir: &Path, file: &str, text: &str) -> String {
