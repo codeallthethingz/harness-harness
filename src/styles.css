@@ -1552,6 +1552,29 @@ li.muted,
   margin: 0;
 }
 
+/* Every check on one line, each its mark then its name or running step, wrapping when they do not fit. */
+.pr-head .checks-row {
+  flex-wrap: wrap;
+  column-gap: 12px;
+  row-gap: 2px;
+}
+
+.pr-head .check-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pr-head .check-run > .spinner,
+.pr-head .check-run > .mark {
+  flex: none;
+  margin: 0;
+}
+
+.mark.cancelled {
+  color: var(--warn);
+}
+
 .diff-head .open {
   border-color: var(--border);
 }

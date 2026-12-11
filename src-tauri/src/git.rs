@@ -141,18 +141,22 @@ fn check_name(c: &Value) -> String {
     c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string()
 }
 
-/// A check run's or commit status's state: running, passed or failed.
-fn run_state(c: &Value) -> &'static str {
+/// A check run's or commit status's state as GitHub gives it: a commit status has a state; a check run has a
+/// status, then a conclusion once completed.
+fn raw_state(c: &Value) -> &str {
     let s = |k: &str| c[k].as_str().unwrap_or("");
-    // A commit status has a state; a check run has a status, then a conclusion once completed.
-    let state = if c["__typename"] == "StatusContext" {
+    if c["__typename"] == "StatusContext" {
         s("state")
     } else if s("status") != "COMPLETED" {
         "PENDING"
     } else {
         s("conclusion")
-    };
-    match state {
+    }
+}
+
+/// A check run's or commit status's state: running, passed or failed.
+fn run_state(c: &Value) -> &'static str {
+    match raw_state(c) {
         "PENDING" | "EXPECTED" => "running",
         // Neutral, skipped and stale (abandoned by GitHub) checks neither pass nor fail.
         "SUCCESS" | "NEUTRAL" | "SKIPPED" | "STALE" => "passed",
@@ -162,8 +166,9 @@ fn run_state(c: &Value) -> &'static str {
     }
 }
 
-/// One `{name, state, step}` per check run and commit status: state is running, passed or failed, and step the
-/// step a running GitHub Actions job is on, which `step` reads from the job id in its `detailsUrl`; else the name.
+/// One `{name, state, result, step}` per check run and commit status: state is running, passed or failed; result,
+/// for display, also tells skipped (skipped, neutral or stale) and cancelled apart; and step the step a running
+/// GitHub Actions job is on, which `step` reads from the job id in its `detailsUrl`; else the name.
 pub(crate) fn runs(rollup: &[Value], step: impl Fn(&str) -> Option<String>) -> Value {
     rollup
         .iter()
@@ -171,7 +176,12 @@ pub(crate) fn runs(rollup: &[Value], step: impl Fn(&str) -> Option<String>) -> V
             let (name, state) = (check_name(c), run_state(c));
             let job = c["detailsUrl"].as_str().and_then(|u| u.split("/job/").nth(1)).and_then(|j| j.split(['/', '?', '#']).next());
             let step = job.filter(|j| state == "running" && !j.is_empty() && j.bytes().all(|b| b.is_ascii_digit())).and_then(&step);
-            serde_json::json!({ "name": name, "state": state, "step": step.unwrap_or_else(|| name.clone()) })
+            let result = match raw_state(c) {
+                "SKIPPED" | "NEUTRAL" | "STALE" => "skipped",
+                "CANCELLED" => "cancelled",
+                _ => state,
+            };
+            serde_json::json!({ "name": name, "state": state, "result": result, "step": step.unwrap_or_else(|| name.clone()) })
         })
         .collect()
 }
@@ -1043,8 +1053,14 @@ pub fn repo_name(repo: &str) -> Result<&str, String> {
 /// Whether the `origin` remote of the repository at `cwd` is GitHub's `repo` (`owner/name`, any case),
 /// in https, git@ or ssh form, with or without `.git`.
 pub fn origin_is(cwd: &Path, repo: &str) -> bool {
-    let Ok(url) = run("git", cwd, &["remote", "get-url", "origin"]) else { return false };
-    owner_name(&url).eq_ignore_ascii_case(repo)
+    origin_owner_name(cwd).is_some_and(|o| o.eq_ignore_ascii_case(repo))
+}
+
+/// `owner/name` of the `origin` remote of the repository at `cwd`; `None` when there is no such remote.
+pub fn origin_owner_name(cwd: &Path) -> Option<String> {
+    let url = run("git", cwd, &["remote", "get-url", "origin"]).ok()?;
+    let o = owner_name(&url);
+    o.split_once('/').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty()).then_some(o)
 }
 
 /// `owner/name` of a GitHub remote URL in https, git@ or ssh form, with or without `.git`.
@@ -1083,7 +1099,7 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_nothing, adds_only_base, remove_worktree, repo_name, runs, sort_open, sweep_repo};
+    use super::{adds_nothing, adds_only_base, origin_is, origin_owner_name, remove_worktree, repo_name, runs, sort_open, sweep_repo};
     use serde_json::Value;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1111,6 +1127,16 @@ mod tests {
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "a"]);
         dir
+    }
+
+    #[test]
+    fn origin_owner_name_reads_the_remote() {
+        let dir = repo("origin-owner-name");
+        assert_eq!(origin_owner_name(&dir), None);
+        git(&dir, &["remote", "add", "origin", "git@github.com:Acme/widgets.git"]);
+        assert_eq!(origin_owner_name(&dir).as_deref(), Some("Acme/widgets"));
+        assert!(origin_is(&dir, "acme/WIDGETS"));
+        assert_eq!(origin_owner_name(&dir.join("..")), None);
     }
 
     fn commit(dir: &Path, file: &str, text: &str) -> String {
@@ -1321,7 +1347,10 @@ mod tests {
                 {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/43"},
                 {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/44"},
                 {"__typename": "StatusContext", "context": "ci/legacy", "state": "PENDING", "targetUrl": "https://ci.example/1"},
-                {"__typename": "CheckRun", "name": "deploy", "status": "QUEUED", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/45"}
+                {"__typename": "CheckRun", "name": "deploy", "status": "QUEUED", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/45"},
+                {"__typename": "CheckRun", "name": "docs", "status": "COMPLETED", "conclusion": "SKIPPED"},
+                {"__typename": "CheckRun", "name": "e2e", "status": "COMPLETED", "conclusion": "CANCELLED"},
+                {"__typename": "StatusContext", "context": "ci/old", "state": "ERROR"}
             ]"#,
         )
         .unwrap();
@@ -1331,11 +1360,14 @@ mod tests {
             (job == "42").then(|| "Run tests".to_string())
         });
         let want = serde_json::json!([
-            {"name": "build", "state": "running", "step": "Run tests"},
-            {"name": "lint", "state": "passed", "step": "lint"},
-            {"name": "test", "state": "failed", "step": "test"},
-            {"name": "ci/legacy", "state": "running", "step": "ci/legacy"},
-            {"name": "deploy", "state": "running", "step": "deploy"},
+            {"name": "build", "state": "running", "result": "running", "step": "Run tests"},
+            {"name": "lint", "state": "passed", "result": "passed", "step": "lint"},
+            {"name": "test", "state": "failed", "result": "failed", "step": "test"},
+            {"name": "ci/legacy", "state": "running", "result": "running", "step": "ci/legacy"},
+            {"name": "deploy", "state": "running", "result": "running", "step": "deploy"},
+            {"name": "docs", "state": "passed", "result": "skipped", "step": "docs"},
+            {"name": "e2e", "state": "failed", "result": "cancelled", "step": "e2e"},
+            {"name": "ci/old", "state": "failed", "result": "failed", "step": "ci/old"},
         ]);
         assert_eq!(got, want);
         // Only running jobs are looked up; a finished one or a commit status costs no call.

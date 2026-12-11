@@ -1574,7 +1574,8 @@ type PullRequestDiff = {
   // Null when GitHub could not be asked; `state` is null for someone asked who has not reviewed yet.
   reviewers: (Person & { state: string | null })[] | null;
   // `runs`: each check run and commit status, with the step a running GitHub Actions job is on (else its name).
-  checks: PullRequest["checks"] & { runs?: { name: string; state: "running" | "passed" | "failed"; step: string }[] };
+  // `result` tells skipped and cancelled checks apart for their mark; missing from lists stored by an older version.
+  checks: PullRequest["checks"] & { runs?: { name: string; state: "running" | "passed" | "failed"; result?: RunResult; step: string }[] };
   body: string;
   diff: string;
 };
@@ -1804,8 +1805,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
           () => "Added to the front of the queue.",
         );
   const busy = workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName);
-  // Every check while any is running or failed; once all pass, none.
-  const runs = pr.checks.state === "pending" || pr.checks.state === "failed" ? (pr.checks.runs ?? []) : [];
+  const runs = pr.checks.runs ?? [];
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
   const cancel = () => {
@@ -2081,18 +2081,22 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
                   <AgentIcon />
                 </button>
                 <span className="spinner" role="img" aria-label="Working" />
-                <span>{w.text}</span>
+                {w.text && <span>{w.text}</span>}
               </div>
             ))}
-            {runs.map((r, i) => (
-              <div key={`${i} ${r.name}`} className="muted busy-row">
-                <span className="busy-icon" role="img" aria-label="GitHub check" title={r.name}>
+            {runs.length > 0 && (
+              <div className="muted busy-row checks-row">
+                <span className="busy-icon" role="img" aria-label="GitHub checks" title="GitHub checks">
                   <GitHubIcon />
                 </span>
-                <ChecksMark checks={{ state: r.state === "running" ? "pending" : r.state, failing: [r.name] }} conflict={false} gap={false} />
-                <span>{r.step}</span>
+                {runs.map((r, i) => (
+                  <span key={`${i} ${r.name}`} className="check-run">
+                    <RunMark name={r.name} result={r.result ?? r.state} />
+                    {r.state === "running" ? r.step : r.name}
+                  </span>
+                ))}
               </div>
-            ))}
+            )}
             {pr.checks.state === "failed" && runs.length === 0 && (
               <div className="muted">
                 <ChecksMark checks={pr.checks} conflict={false} gap={false} /> Checks failed: {pr.checks.failing.join(", ")}
@@ -2427,7 +2431,7 @@ const workersOn = (workers: QueueItem[], cwd: string, worktrees: Repo["worktrees
 type Work = { name: string; text: string; agent?: string; item?: number };
 const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string): Work[] => [
   ...agentsOn(agents, cwd, worktrees, branch).map((a) => ({ name: a.name, text: a.intent ?? "", agent: a.name })),
-  ...workersOn(workers, cwd, worktrees, branch).map((i) => ({ name: "Queue worker", text: `${itemTitle(i)}${i.step ? ` (${i.step})` : ""}`, item: i.id })),
+  ...workersOn(workers, cwd, worktrees, branch).map((i) => ({ name: itemTitle(i), text: i.step ?? "", item: i.id })),
 ];
 
 // Each repository's working trees as the open session panel last polled them, so the pull request
@@ -2498,6 +2502,26 @@ function ChecksMark({ checks, conflict, gap }: { checks: PullRequest["checks"]; 
     >
       <title>{label}</title>
       {passed ? <path d="M2 6.5l2.8 2.8L10 3" /> : <path d="M6 1.5L11 10.5H1zM6 5v2.3M6 9h0" />}
+    </svg>
+  );
+}
+
+type RunResult = "running" | "passed" | "failed" | "skipped" | "cancelled";
+
+// One check's mark on the pull request page, labelled with the check's name and result.
+function RunMark({ name, result }: { name: string; result: RunResult }) {
+  const label = `${name}: ${result}`;
+  if (result === "running") return <span className="spinner" role="img" aria-label={label} title={label} />;
+  const path = {
+    passed: "M2 6.5l2.8 2.8L10 3",
+    failed: "M6 1.5L11 10.5H1zM6 5v2.3M6 9h0",
+    cancelled: "M3 3l6 6M9 3l-6 6",
+    skipped: "M6 1.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 1 0 0-9M2.8 9.2l6.4-6.4",
+  }[result];
+  return (
+    <svg className={`mark ${result}`} viewBox="0 0 12 12" role="img" aria-label={label} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+      <title>{label}</title>
+      <path d={path} />
     </svg>
   );
 }
@@ -3031,6 +3055,20 @@ function SessionPanel({
   const [prsFetch, setPrsFetch] = useState(0);
   const [prsInFlight, setPrsInFlight] = useState(0);
   const cwdsKey = cwds.join("\n");
+  // owner/name of each context folder's origin remote, for its row in Contexts.
+  const [folderRepos, setFolderRepos] = useState<Record<string, string>>({});
+  const foldersKey = folders?.join("\n") ?? "";
+  useEffect(() => {
+    const list = foldersKey ? foldersKey.split("\n") : [];
+    if (!list.length) return;
+    let stopped = false;
+    invoke<(string | null)[]>("folder_repos", { paths: list })
+      .then((r) => !stopped && setFolderRepos(Object.fromEntries(list.flatMap((f, i) => (r[i] ? [[f, r[i]]] : [])))))
+      .catch(() => {});
+    return () => {
+      stopped = true;
+    };
+  }, [foldersKey]);
   useEffect(() => {
     if (!open) return;
     const list = cwdsKey ? cwdsKey.split("\n") : [];
@@ -3408,11 +3446,12 @@ function SessionPanel({
           <Group project={project} text="Contexts" icon={<ContextIcon />} fetches={0} busy={false} count={folders.length}>
             <ul>
               {folders.flatMap((f) => {
-                const label = `Remove ${baseName(f)} from this project's contexts (the folder stays on disk)`;
+                const name = folderRepos[f] ?? baseName(f);
+                const label = `Remove ${name} from this project's contexts (the folder stays on disk)`;
                 return [
                   <li key={f} className="item tree" title={f}>
                     {expandButton(f)}
-                    <span className="label">{baseName(f)}</span>
+                    <span className="label">{name}</span>
                     <button className="remove" aria-label={label} title={label} onClick={() => onRemoveFolder?.(f)}>
                       <TrashIcon />
                     </button>
