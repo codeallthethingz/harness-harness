@@ -145,6 +145,11 @@ jobs:
         # The same release compile as the .dmg build below, so it reads the same cached objects.
         run: npx tauri build --target aarch64-apple-darwin --no-bundle --ci
 
+      - name: Rust tests
+        if: github.event_name != 'push'
+        working-directory: src-tauri
+        run: cargo test --target aarch64-apple-darwin
+
       - name: Build the app and .dmg
         if: github.event_name == 'push' && steps.version.outputs.skip != 'true'
         env:
