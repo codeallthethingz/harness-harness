@@ -1199,6 +1199,7 @@ function LogView({
   assistant,
   conversation,
   onTerminal,
+  handoff,
   terminal = false,
   onTranscript,
   itemId,
@@ -1212,6 +1213,9 @@ function LogView({
   // Shows the terminal of the agent's tmux pane below the bar, in place of the transcript (`terminal` while shown);
   // `onTranscript` hides it again.
   onTerminal?: (pane: string) => Promise<void>;
+  // A queue worker's or conversation's item, how its agent runs now (`json` or `terminal`) and its JSON agent's
+  // folder: for moving it into a terminal and back.
+  handoff?: { id: number; kind: string | null; folder: string | null };
   terminal?: boolean;
   onTranscript?: () => void;
   // The queue item the agent works on, for the Raw prompt tab; none for other agents.
@@ -1224,6 +1228,8 @@ function LogView({
   const [text, setText] = useDraft(project, `log:${sessionId}`);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  // While "Open in terminal" or "Back to JSON" runs.
+  const [switching, setSwitching] = useState(false);
   // Position in the sent messages while Up/Down recalls them (null = not recalling) and the draft to return to.
   const recall = useRef<number | null>(null);
   const draft = useRef("");
@@ -1363,6 +1369,38 @@ function LogView({
         {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
         {agent.tokens != null && <span className="persona">{Math.round(agent.tokens / 1000)}k</span>}
         {assistant?.bar}
+        {handoff && onTerminal && agent.pane?.startsWith("json:") && (
+          <button
+            className="close"
+            disabled={switching}
+            title="Stop it here and go on with the same session in a terminal"
+            onClick={() => {
+              setSwitching(true);
+              invoke<string>("open_in_terminal", { id: handoff.id })
+                .then(onTerminal)
+                .catch((e) => setSendError(String(e)))
+                .finally(() => setSwitching(false));
+            }}
+          >
+            Open in terminal
+          </button>
+        )}
+        {handoff?.kind === "terminal" && handoff.folder && agent.pane && !agent.pane.startsWith("json:") && (
+          <button
+            className="close"
+            disabled={switching}
+            title="Close its terminal and go on with the same session without one"
+            onClick={() => {
+              setSwitching(true);
+              invoke("back_to_json", { id: handoff.id })
+                .then(() => onTranscript?.())
+                .catch((e) => setSendError(String(e)))
+                .finally(() => setSwitching(false));
+            }}
+          >
+            Back to JSON
+          </button>
+        )}
         <label>
           Timestamps
           <input
@@ -1388,8 +1426,8 @@ function LogView({
             <button
               role="tab"
               aria-selected={shown === "terminal"}
-              disabled={!agent.pane}
-              title={agent.pane ? undefined : "This agent has no tmux pane"}
+              disabled={!agent.pane || agent.pane.startsWith("json:")}
+              title={!agent.pane ? "This agent has no tmux pane" : agent.pane.startsWith("json:") ? "This agent runs without a terminal" : undefined}
               onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
             >
               Terminal
@@ -1610,7 +1648,7 @@ function AssistantView({ session, error, onRetry, terminal, onTerminal }: {
           sessionId={state?.transcript ?? ""}
           transcript={state?.transcript ?? ""}
           agent={{ name: "Meta", working: !!state?.working, pane: state?.pane ?? null }}
-          assistant={{ intro: ASSISTANT_INTRO, notice, bar: session && state?.pane && showTerminal }}
+          assistant={{ intro: ASSISTANT_INTRO, notice, bar: session && state?.pane && !state.pane.startsWith("json:") && showTerminal }}
         />
       </div>
     </>
@@ -1862,14 +1900,17 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
   if (merged) return <p className="muted">This pull request was merged. {mergeNote}</p>;
   if (pr.state !== "OPEN") return <p className="muted">This pull request is no longer open.</p>;
 
+  const deklonk = deklonkOn(workers, pr.headRefName);
   // UNKNOWN mergeability (GitHub still computing it after a push) leaves the button enabled.
-  const blocked = pr.isDraft
-    ? "Draft"
-    : pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY"
-      ? "Has conflicts"
-      : pr.mergeStateStatus === "BLOCKED"
-        ? "Blocked by branch rules"
-        : null;
+  const blocked = deklonk
+    ? "Waiting for its deklonk ticket"
+    : pr.isDraft
+      ? "Draft"
+      : pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY"
+        ? "Has conflicts"
+        : pr.mergeStateStatus === "BLOCKED"
+          ? "Blocked by branch rules"
+          : null;
   const context = `In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`;
   // To the worker kept for this pull request while its checks run, else a new item at the front of the queue.
   const holder = workers.find((w) => w.state === "checks" && w.branch === pr.headRefName && w.worker_pane);
@@ -2011,6 +2052,11 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
                   </button>
                 )}
                 {blocked && <span className="muted">{blocked}</span>}
+                {deklonk && (
+                  <button className="open" onClick={() => openLink(`${QUEUE_LINK}${deklonk}`)}>
+                    Open #{deklonk}
+                  </button>
+                )}
                 {blocked === "Has conflicts" && (
                   <button
                     className="open"
@@ -2504,15 +2550,23 @@ const BranchIcon = () => (
   </Icon>
 );
 
-// A slot of the pool (`agent-<n>`, as git.rs's `is_slot`) by the branch it holds, or "free" when detached; any other
-// working tree by its folder's name.
-const treeLabel = (w: Repo["worktrees"][number]) => (/^agent-\d+$/.test(baseName(w.path)) ? (w.branch ?? "free") : baseName(w.path));
+// Whether a working tree is a slot of the pool: `wt-<n>`, or `agent-<n>` until renamed (git.rs `is_slot`).
+const isSlot = (path: string) => /^(wt|agent)-\d+$/.test(baseName(path));
+
+// A slot of the pool as its folder's name and the branch of `holder`, the queue item that holds it (its recorded
+// branch, also while the slot is detached), or for a conversation the branch checked out there; any other working
+// tree by its folder's name.
+const treeLabel = (w: Repo["worktrees"][number], holder?: QueueItem) =>
+  isSlot(w.path) ? `${baseName(w.path)} ${(holder?.state !== "talking" && holder?.branch) || w.branch || "detached"}` : baseName(w.path);
 
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
 
 // The queue workers whose item is on `branch`, whatever slot of the pool holds it. "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the
-// Agents list shows.
-const workersOn = (workers: QueueItem[], branch: string) => workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch);
+// Agents list shows. Not a deklonk item whose worker closed: it waits for its pull request to merge, which is not busy.
+const workersOn = (workers: QueueItem[], branch: string) =>
+  workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch && !(i.kind === "deklonk" && i.state === "checks" && !i.worker_pane));
+// The deklonk item the pull request on `branch` waits for before it may merge (queue.rs `check_pr`).
+const deklonkOn = (workers: QueueItem[], branch: string) => workersOn(workers, branch).find((i) => i.deklonk)?.deklonk ?? null;
 
 // One row for each queue worker working on a pull request's branch: who (`item` is its item id) and `text`, what it is doing.
 type Work = { name: string; text: string; item: number };
@@ -3372,11 +3426,14 @@ function SessionPanel({
         />
       </li>
     );
-  const worktreeCount = repoList.reduce((n, r) => n + r.worktrees.length, 0);
+  // A free slot of the pool stays on disk for its build folders but is not listed; a held one shows its holder's branch.
+  const holder = (path: string) => workers.find((i) => i.worktree === path);
+  const listedTrees = (r: (typeof repoList)[number]) => r.worktrees.filter((w) => !isSlot(w.path) || holder(w.path));
+  const worktreeCount = repoList.reduce((n, r) => n + listedTrees(r).length, 0);
   const treeRows = repoList.flatMap((r) =>
-    r.worktrees.flatMap((w) => [
+    listedTrees(r).flatMap((w) => [
       <li key={w.path} className="item tree" title={w.path}>
-        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w)}`)}
+        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w, holder(w.path))}`)}
       </li>,
       fileTree(w.path),
     ]),
@@ -3436,10 +3493,14 @@ function SessionPanel({
                       ) : (
                         <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} locked={p.mergeStateStatus === "BLOCKED"} />
                       )}
-                      <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
+                      <span className="label">{`${pre(p.cwd)}#${p.number} ${p.headRefName}`}</span>
                       {(() => {
                         const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
                         return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
+                      })()}
+                      {(() => {
+                        const deklonk = deklonkOn(workers, p.headRefName);
+                        return deklonk && <DeklonkMark item={deklonk} />;
                       })()}
                       {ready(p) && <Dot kind="ready" />}{unread.has(unreadKey.pr(p.cwd, p.number)) && <Dot kind="unread" />}
                       {p.reviewer && <ReviewIcon />}
@@ -4393,6 +4454,8 @@ type Settings = {
   agents_at_once: number;
   // The --permission-mode workers and conversations start with; empty for Claude's default.
   permission_mode: string;
+  // How new workers and conversations run: "terminal" (in tmux) or "json" (claude -p, without a terminal).
+  agent_mode: string;
   // Saved at once by set_automatic, not with Save.
   automatic: boolean;
   default_rules: string;
@@ -4602,6 +4665,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           autoUpdate: s.auto_update,
           agentsAtOnce: s.agents_at_once,
           permissionMode: s.permission_mode,
+          agentMode: s.agent_mode,
           personas: s.personas.personas,
           newerPending: Object.keys(s.personas.newer),
         }).then(() => onSaved(s))
@@ -4749,6 +4813,26 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             </div>
             <p id="permission-mode-help" className="muted">
               The permission mode queue workers and conversations start in.
+            </p>
+            <div className="settings-row">
+              <label className="folders-location">
+                How new agents run{" "}
+                <select
+                  aria-describedby="agent-mode-help"
+                  disabled={!settings}
+                  value={settings?.agent_mode ?? "json"}
+                  onChange={(e) => settings && setSettings({ ...settings, agent_mode: e.target.value })}
+                >
+                  <option value="json">Without a terminal</option>
+                  <option value="terminal">In a terminal</option>
+                </select>
+              </label>
+            </div>
+            <p id="agent-mode-help" className="muted">
+              How queue workers, conversations and Meta started from now on run. Without a terminal, Claude Code runs in the
+              background, answers come from Harness's own question cards, and an agent stopped by a sleep or restart of
+              the Mac starts again by itself; "Open in terminal" on its page moves it into a terminal. In a terminal,
+              each has a tmux pane you can open.
             </p>
           </div>
           <div role="tabpanel" id={`${tabsId}-Accounts`} aria-labelledby={`${tabsId}-Accounts-tab`} hidden={tab !== "Accounts"}>
@@ -6481,7 +6565,7 @@ function RequestDialog({
 }
 
 const QUALITY_HELP =
-  "Production adds three rules for new work: run the code clean-up skill (deklonk) on it, keep pull request descriptions short and factual, and attach before and after screenshots of screen changes.";
+  "Production adds two rules for new work: keep pull request descriptions short and factual, and attach before and after screenshots of screen changes. Each pull request a queue item opens also gets a ticket of its own at the top of the queue that runs the code clean-up skill (deklonk) on the files it changed. That ticket's pull request merges into the first one's branch, and the first one cannot be merged until it has.";
 
 // Prototype, the drawn switch, Production; the word for the state that is not chosen is muted.
 function QualityLabel({ production }: { production: boolean }) {
@@ -6696,6 +6780,8 @@ type QueueItem = {
   state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "proposed";
   text: string;
   images: string[];
+  // The triager's short name, like "add per-day charts"; its branch is made from it. Null for items triaged before it.
+  name: string | null;
   description: string | null;
   persona: string | null;
   model: string | null;
@@ -6716,6 +6802,10 @@ type QueueItem = {
   // The tokens its context holds, from its last turn.
   agent_tokens: number | null;
   worker_pane: string | null;
+  // How its agent runs now, `json` (without a terminal) or `terminal`, and its JSON agent's folder, kept while it
+  // runs in a terminal; null when nothing runs.
+  agent_kind: string | null;
+  agent_folder: string | null;
   worker_session_id: string | null;
   branch: string | null;
   worktree: string | null;
@@ -6735,6 +6825,8 @@ type QueueItem = {
   wait: number | null;
   created_at: string;
   kind: string | null;
+  // The live deklonk item this item's pull request waits for before it may merge (queue.rs `list_all`).
+  deklonk: number | null;
   // When it left the queue (finished, failed or discarded); null while it is live.
   archived_at: string | null;
   // Whether the user discarded it.
@@ -6775,6 +6867,25 @@ function useVerdicts() {
     };
   }, []);
   return verdicts;
+}
+
+// On a pull request's row: it waits for deklonk item `item`; a click opens the item, not the pull request.
+function DeklonkMark({ item }: { item: number }) {
+  const label = `Waiting for its deklonk ticket #${item}`;
+  return (
+    <span
+      className="deklonk-mark"
+      title={label}
+      aria-label={label}
+      role="link"
+      onClick={(e) => {
+        e.stopPropagation();
+        openLink(`${QUEUE_LINK}${item}`);
+      }}
+    >
+      #{item}
+    </span>
+  );
 }
 
 // The 🤖 for Fable's work: an item a Fable conversation added, or a pull request the judge lets merge by itself.
@@ -8975,7 +9086,7 @@ export default function App() {
     };
   }, [workerPane]);
   const projectWorkers = workers.filter((w) => w.project_id === selectedId);
-  const workerRows: Worker[] = workers.filter((w) => w.project_id === contextId).map((w) => ({ ...w, label: itemTitle(w) }));
+  const workerRows: Worker[] = workers.filter((w) => w.project_id === contextId).map((w) => ({ ...w, label: (w.state !== "talking" && w.branch) || itemTitle(w) }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
   const queueCall: QueueCall = async (cmd, args) => {
     try {
@@ -9654,6 +9765,7 @@ export default function App() {
           agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, model: openWorker.model, tokens: openWorker.agent_tokens, asked: openWorker.agent_asked ?? workerAsked }}
           conversation={openWorker.state === "talking"}
           onTerminal={showPane}
+          handoff={{ id: openWorker.id, kind: openWorker.agent_kind, folder: openWorker.agent_folder }}
           terminal={!!paneTerminal}
           onTranscript={() => setPaneTerminal(null)}
           itemId={openWorker.id}

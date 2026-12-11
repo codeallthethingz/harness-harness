@@ -2,6 +2,7 @@
 compile_error!("Harness does not support Windows.");
 
 mod accounts;
+mod agent;
 mod attachments;
 mod db;
 mod files;
@@ -239,6 +240,8 @@ struct Settings {
     agents_at_once: usize,
     /// The `--permission-mode` workers and conversations start with (one of PERMISSION_MODES), or empty for none.
     permission_mode: String,
+    /// How new workers and conversations run: `terminal` (in tmux) or `json` (`claude -p`, agent.rs).
+    agent_mode: String,
     /// The app-wide Automatic switch (`db::AUTOMATIC`), saved by `set_automatic`, not `save_settings`.
     automatic: bool,
     default_rules: &'static str,
@@ -250,6 +253,9 @@ struct Settings {
 /// The setting key of Settings' permission mode, and the modes `claude --permission-mode` accepts.
 const PERMISSION_MODE: &str = "permission_mode";
 const PERMISSION_MODES: &[&str] = &["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
+/// The setting key of how new agents run, and its values.
+const AGENT_MODE: &str = "agent_mode";
+const AGENT_MODES: &[&str] = &["terminal", "json"];
 
 fn read_settings(c: &Connection) -> Result<Settings, String> {
     Ok(Settings {
@@ -266,6 +272,8 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         agents_at_once: queue::agents_at_once(c)?,
         // Never saved: empty, Claude Code's default.
         permission_mode: db::get_setting(c, PERMISSION_MODE)?.unwrap_or_default(),
+        // Never saved: in a terminal.
+        agent_mode: db::get_setting(c, AGENT_MODE)?.filter(|m| AGENT_MODES.contains(&m.as_str())).unwrap_or_else(|| "json".into()),
         // Never saved: on.
         automatic: db::get_setting(c, db::AUTOMATIC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
@@ -292,6 +300,7 @@ fn save_settings(
     auto_update: bool,
     agents_at_once: usize,
     permission_mode: String,
+    agent_mode: String,
     personas: Vec<personas::Persona>,
     // The newer defaults the user has not yet chosen for, by persona name.
     newer_pending: Vec<String>,
@@ -306,6 +315,9 @@ fn save_settings(
     if !permission_mode.is_empty() && !PERMISSION_MODES.contains(&permission_mode.as_str()) {
         return Err(format!("Unknown permission mode {permission_mode}."));
     }
+    if !AGENT_MODES.contains(&agent_mode.as_str()) {
+        return Err(format!("Unknown agent mode {agent_mode}."));
+    }
     std::fs::write(data_dir(&app)?.join(AGENTS_FILE), personas::agents_json(&personas)).map_err(|e| format!("Could not save the personas file: {e}"))?;
     tmux::write_rules(&data_dir(&app)?, "rules.md", &rules)?;
     with_db(&db, |c| {
@@ -317,7 +329,8 @@ fn save_settings(
         db::set_setting(c, notify::MAC, &notify_mac.to_string())?;
         db::set_setting(c, update::AUTO, &auto_update.to_string())?;
         db::set_setting(c, queue::AGENTS_AT_ONCE, &agents_at_once.to_string())?;
-        db::set_setting(c, PERMISSION_MODE, &permission_mode)
+        db::set_setting(c, PERMISSION_MODE, &permission_mode)?;
+        db::set_setting(c, AGENT_MODE, &agent_mode)
     })?;
     queue::nudge();
     Ok(())
@@ -770,6 +783,9 @@ fn worker_rules(app: &AppHandle, project: &Project) -> Result<String, String> {
 /// Held while the assistant starts, so two calls cannot both find none running and start two.
 static STARTING: Mutex<()> = Mutex::new(());
 
+/// The tool server start (`tools::Tools::start`) the assistant without a terminal was started for.
+static ASSISTANT_START: Mutex<Option<String>> = Mutex::new(None);
+
 /// Starts the assistant (see tools.rs), or finds it running, and returns its tmux session's name: Claude Code in a
 /// folder of its own, on the main login, with the tool server as its only tools and no Remote Control.
 #[tauri::command]
@@ -792,8 +808,28 @@ async fn start_assistant(app: AppHandle) -> Result<String, String> {
             tmux::shell_quote(&tools::config_file(&app)?.to_string_lossy()),
             tmux::shell_quote(&tools::allowed()),
         );
-        tmux::assistant(&dir.to_string_lossy(), &tools.start, &command)?;
-        Ok(tmux::ASSISTANT.to_string())
+        let handle = format!("{}{}", agent::PREFIX, tmux::ASSISTANT);
+        if with_db(&app.state::<Db>(), read_settings)?.agent_mode != "json" {
+            agent::stop(&handle)?;
+            tmux::assistant(&dir.to_string_lossy(), &tools.start, &command)?;
+            return Ok(tmux::ASSISTANT.to_string());
+        }
+        let mut started = ASSISTANT_START.lock().unwrap_or_else(|e| e.into_inner());
+        if agent::alive(&handle) && started.as_deref() == Some(tools.start.as_str()) {
+            return Ok(handle);
+        }
+        if tmux::sessions().iter().any(|s| s == tmux::ASSISTANT) {
+            tmux::kill(tmux::ASSISTANT);
+        }
+        // One left from an earlier app start holds an old port and token for the tool server: it goes on with --continue.
+        agent::stop(&handle)?;
+        if agent::session_id(&handle).is_some() {
+            command += " --continue";
+        }
+        with_db(&app.state::<Db>(), |c| agent::reset(c, &handle))?;
+        agent::start(tmux::ASSISTANT, &dir.to_string_lossy(), accounts::MAIN, None, &command, None)?;
+        *started = Some(tools.start.clone());
+        Ok(handle)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -888,6 +924,11 @@ fn list_remote_sessions(app: AppHandle) -> Result<Vec<sessions::Session>, String
 async fn assistant_state(app: AppHandle) -> Result<Option<sessions::Assistant>, String> {
     let claude = home(&app)?.join(".claude");
     tauri::async_runtime::spawn_blocking(move || {
+        let handle = format!("{}{}", agent::PREFIX, tmux::ASSISTANT);
+        if agent::alive(&handle) {
+            // Before its first message it has no session yet; its page shows the introduction meanwhile.
+            return Some(agent::session_id(&handle).map_or_else(|| sessions::Assistant::starting(&handle), |id| sessions::assistant_in(&claude, Some(handle.clone()), id)));
+        }
         let mut a = sessions::assistant(&claude);
         if let Some(a) = a.as_mut() {
             a.pane = a.pane.take().filter(|p| tmux::choosing(p) == Ok(false));
@@ -902,7 +943,12 @@ async fn assistant_state(app: AppHandle) -> Result<Option<sessions::Assistant>, 
 #[tauri::command]
 fn transcript_log(app: AppHandle, session_id: String, transcript: String, pane: Option<String>) -> Result<Vec<sessions::Entry>, String> {
     let running = pane.as_deref().and_then(tmux::running_command);
-    sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript, running.as_deref())
+    let mut log = sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript, running.as_deref())?;
+    // shortcut: these go after the transcript's entries, not at their place in it; give them times if order matters.
+    if let Some(p) = pane.filter(|p| agent::is_json(p) && transcript == session_id) {
+        log.extend(sessions::raw_entries(&agent::unknown(&p)));
+    }
+    Ok(log)
 }
 
 /// What queue item `item_id`'s agent was started with, for its Raw prompt tab (queue.rs `raw_prompt`).
@@ -1323,6 +1369,18 @@ fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
     tmux::send(pane, &images, &text)
 }
 
+/// Moves item `id`'s agent without a terminal into a tmux terminal (queue.rs `open_in_terminal`).
+#[tauri::command]
+async fn open_in_terminal(app: AppHandle, id: i64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || queue::open_in_terminal(&app, id)).await.map_err(|e| e.to_string())?
+}
+
+/// Moves item `id`'s agent from its terminal back to running without one (queue.rs `back_to_json`).
+#[tauri::command]
+async fn back_to_json(app: AppHandle, id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || queue::back_to_json(&app, id)).await.map_err(|e| e.to_string())?
+}
+
 /// Ends the queue worker, conversation or agent in tmux pane `pane` by closing the pane: no message is sent, so it
 /// spends no tokens. Any other pane is refused.
 #[tauri::command]
@@ -1335,6 +1393,8 @@ async fn end_agent(app: AppHandle, pane: String) -> Result<(), String> {
         if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| matches!(i.state.as_str(), "working" | "checks") && i.worker_pane.as_deref() == Some(pane.as_str())) {
             with_db(&db, |c| db::add_event(c, item.id, "action", Some("stop")))?;
             with_db(&db, |c| db::stop_work(c, item.id))?;
+            // Without its pane recorded, a JSON agent is not started again (queue.rs `restart_agents`).
+            with_db(&db, |c| db::close_checks_worker(c, item.id))?;
             queue::record_usage(&app, &item);
             queue::remove_worker_files(&app, item.id);
             queue::nudge();
@@ -1368,7 +1428,11 @@ async fn show_pane(pane: String) -> Result<String, String> {
 #[tauri::command]
 async fn answer_question(app: AppHandle, pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        tmux::answer(&pane, &answers)?;
+        if agent::is_json(&pane) {
+            with_db(&app.state::<Db>(), |c| agent::answer(c, &pane, &answers))?;
+        } else {
+            tmux::answer(&pane, &answers)?;
+        }
         pane_action(&app, &pane, "answer");
         Ok(())
     })
@@ -1378,14 +1442,28 @@ async fn answer_question(app: AppHandle, pane: String, answers: Vec<tmux::Answer
 
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
 #[tauri::command]
-async fn pane_prompting(pane: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || tmux::prompting(&pane)).await.map_err(|e| e.to_string())?
+async fn pane_prompting(app: AppHandle, pane: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if agent::is_json(&pane) {
+            return with_db(&app.state::<Db>(), |c| agent::pending(c, &pane)).map(|r| !r.is_empty());
+        }
+        tmux::prompting(&pane)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The Claude Code dialog showing in a queue worker's or conversation's tmux pane (`%<number>`), if any; see `sessions::on_screen`.
 #[tauri::command]
-async fn pane_dialog(pane: String) -> Result<Option<sessions::Asked>, String> {
-    tauri::async_runtime::spawn_blocking(move || sessions::on_screen(Some(&pane))).await.map_err(|e| e.to_string())
+async fn pane_dialog(app: AppHandle, pane: String) -> Result<Option<sessions::Asked>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if agent::is_json(&pane) {
+            return with_db(&app.state::<Db>(), |c| agent::pending(c, &pane)).ok().and_then(|r| r.first().map(agent::asked));
+        }
+        sessions::on_screen(Some(&pane))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1626,7 +1704,7 @@ async fn confirm_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
 }
 
 /// `harness queue add <file>`, run by a conversation: proposes the file's text as an item of the conversation's
-/// project, found from `$TMUX_PANE`, and prints its number. Writes to the database without the app.
+/// project, found from `caller_pane`, and prints its number. Writes to the database without the app.
 fn queue_add(args: &[String]) -> Result<i64, String> {
     let (conn, text) = queue_cli(args, "add")?;
     let (project, ..) = conversation(&conn)?;
@@ -1635,18 +1713,18 @@ fn queue_add(args: &[String]) -> Result<i64, String> {
     Ok(id)
 }
 
-/// Marks item `id` as spawned by the conversation or worker in this tmux pane (`$TMUX_PANE`), as `kind`.
+/// Marks item `id` as spawned by the conversation or worker in this tmux pane (`caller_pane`), as `kind`.
 fn spawned_by_pane(conn: &Connection, id: i64, kind: &str) -> Result<(), String> {
-    let pane = std::env::var("TMUX_PANE").unwrap_or_default();
+    let pane = caller_pane().unwrap_or_default();
     db::pane_item(conn, &pane)?.map_or(Ok(()), |parent| db::set_spawn(conn, id, parent, kind))
 }
 
 /// `harness queue cleanup <file>`, run by a conversation or a queue worker on Fable: adds the file's text to the
-/// caller's project as a chore, without the user, marked as added by that caller, found from `$TMUX_PANE`. The app's
+/// caller's project as a chore, without the user, marked as added by that caller, found from `caller_pane`. The app's
 /// queue loop starts its triager.
 fn queue_cleanup(args: &[String]) -> Result<i64, String> {
     let (conn, text) = queue_cli(args, "cleanup")?;
-    let pane = std::env::var("TMUX_PANE").map_err(|_| "Not in a tmux pane: only a Harness conversation or queue worker can add a cleanup item.".to_string())?;
+    let pane = caller_pane().ok_or("Not run by Harness: only a Harness conversation or queue worker can add a cleanup item.")?;
     let (project, model, first_line) = db::cleanup_caller(&conn, &pane)?
         .ok_or("This pane is not a Harness conversation or a queue worker at work: only those can add a cleanup item.")?;
     cleanup_allowed(model.as_deref())?;
@@ -1703,12 +1781,12 @@ fn app_db() -> Result<Connection, String> {
 
 /// `harness worktree <branch>`, run by a conversation or its agents in a repository's folder: takes a slot of that
 /// repository's pool (queue.rs `take_slot_for`) with `<branch>` checked out, made from the default branch if it does
-/// not exist, records it on the conversation found from `$TMUX_PANE`, and returns its path.
+/// not exist, records it on the conversation found from `caller_pane`, and returns its path.
 // shortcut: a conversation holds one slot; a second `harness worktree` moves its hold to the new one, so the first can
 // be taken while its agent still works there. Store several per item if conversations run parallel agents.
 fn worktree_cli(args: &[String]) -> Result<String, String> {
     let [branch] = args else { return Err("Usage: harness worktree <branch>".into()) };
-    let pane = std::env::var("TMUX_PANE").map_err(|_| "Not in a tmux pane: only a Harness conversation can take a working tree.".to_string())?;
+    let pane = caller_pane().ok_or("Not run by Harness: only a Harness conversation can take a working tree.")?;
     let conn = app_db()?;
     let item = db::pane_item(&conn, &pane)?.map(|id| db::queue_item(&conn, id)).transpose()?;
     let item = item.ok_or("This pane is not a Harness conversation: only a conversation can take a working tree.")?;
@@ -1722,9 +1800,14 @@ fn worktree_cli(args: &[String]) -> Result<String, String> {
     queue::take_slot_for(Path::new(&home), &folder, item.id, git::Checkout::Branch(branch), &|| db::all_queue_items(&conn), &|slot| db::set_worktree(&conn, item.id, Some(slot)))
 }
 
-/// The conversation in this tmux pane (`$TMUX_PANE`): its project, model and first line.
+/// The tmux pane, or the `json:` handle of the agent without a terminal (agent.rs `start`), this command runs in.
+fn caller_pane() -> Option<String> {
+    std::env::var("HARNESS_PANE").or_else(|_| std::env::var("TMUX_PANE")).ok().filter(|p| !p.is_empty())
+}
+
+/// The conversation in this tmux pane (`caller_pane`): its project, model and first line.
 fn conversation(conn: &Connection) -> Result<(String, Option<String>, String), String> {
-    let pane = std::env::var("TMUX_PANE").map_err(|_| "Not in a tmux pane: only a Harness conversation can add a queue item.".to_string())?;
+    let pane = caller_pane().ok_or("Not run by Harness: only a Harness conversation can add a queue item.")?;
     db::talking_conversation(conn, &pane)?.ok_or_else(|| "This pane is not a Harness conversation: only a conversation can add a queue item.".into())
 }
 
@@ -1885,7 +1968,14 @@ fn set_queue_item(db: State<Db>, id: i64, field: String, value: String) -> Resul
         if !known {
             return Err(format!("There is no {field} named {value}."));
         }
-        db::set_queue_choice(c, id, &field, &value)
+        db::set_queue_choice(c, id, &field, &value)?;
+        // A worker running without a terminal changes model now; one in a terminal keeps it until its next start.
+        if field == "model" && !value.is_empty() {
+            if let Some(pane) = db::queue_item(c, id)?.worker_pane.filter(|p| agent::is_json(p) && agent::alive(p)) {
+                let _ = agent::set_model(&pane, &value);
+            }
+        }
+        Ok(())
     })
 }
 
@@ -1980,6 +2070,8 @@ fn main() {
             ignore_unhandled_keys();
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            agent::init(&dir);
+            agent::watch();
             let conn = db::open(dir.join("harness.db"))?;
             db::forget_orchestrator_rules(&conn)?;
             // Best effort: a folder that cannot be made must not stop the app from starting.
@@ -2005,7 +2097,14 @@ fn main() {
             // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
             // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.
             let folders = all_folders(&app.state::<Db>());
-            std::thread::spawn(move || git::sweep(&folders).iter().for_each(|l| eprintln!("{l}")));
+            let items = with_db(&app.state::<Db>(), db::all_queue_items).unwrap_or_default();
+            let home_dir = home(app.handle());
+            std::thread::spawn(move || {
+                if let Ok(h) = home_dir {
+                    queue::rename_old_slots(&h, &folders, &items);
+                }
+                git::sweep(&folders).iter().for_each(|l| eprintln!("{l}"));
+            });
             app.manage(Terminals::default());
             app.manage(sessions::ArtifactScans::default());
             app.manage(usage::TokenScans::default());
@@ -2127,6 +2226,8 @@ fn main() {
             pane_dialog,
             answer_question,
             end_agent,
+            open_in_terminal,
+            back_to_json,
             show_pane,
             open_terminal,
             write_terminal,

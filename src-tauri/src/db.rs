@@ -222,6 +222,16 @@ const MIGRATIONS: &[&str] = &[
     // The last pull request view fetched (`git::pull_request_diff`'s JSON as text), shown at once when the view opens.
     "CREATE TABLE pr_views (folder TEXT NOT NULL, number INTEGER NOT NULL, data TEXT NOT NULL, fetched_at TEXT NOT NULL,
         PRIMARY KEY (folder, number));",
+    // Agents run as `claude -p` (agent.rs), by handle: where reading their outbox resumes, and the permission and
+    // question requests already answered, so none shows twice.
+    "CREATE TABLE agent_outboxes (handle TEXT PRIMARY KEY, offset INTEGER NOT NULL);
+    CREATE TABLE agent_answered (handle TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (handle, request_id));",
+    // How a worker or conversation runs now (`json` or `terminal`), and its JSON agent's folder name under
+    // `agents/`, kept while it runs in a terminal so "Back to JSON" resumes the same agent.
+    "ALTER TABLE queue_items ADD COLUMN agent_kind TEXT;
+    ALTER TABLE queue_items ADD COLUMN agent_folder TEXT;",
+    // The triager's short name for the item, which its branch is made from (queue.rs `free_branch`).
+    "ALTER TABLE queue_items ADD COLUMN name TEXT;",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -469,6 +479,33 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Stri
     .map_err(err)
 }
 
+/// Agent `handle`'s outbox offset and the ids of its requests already answered.
+pub fn agent_state(conn: &Connection, handle: &str) -> Result<(u64, std::collections::HashSet<String>), String> {
+    let offset: i64 = conn.query_row("SELECT offset FROM agent_outboxes WHERE handle = ?1", [handle], |r| r.get(0)).optional().map_err(err)?.unwrap_or(0);
+    let mut stmt = conn.prepare("SELECT request_id FROM agent_answered WHERE handle = ?1").map_err(err)?;
+    let answered = stmt.query_map([handle], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    Ok((offset as u64, answered))
+}
+
+pub fn set_agent_offset(conn: &Connection, handle: &str, offset: u64) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO agent_outboxes (handle, offset) VALUES (?1, ?2) ON CONFLICT (handle) DO UPDATE SET offset = ?2",
+        params![handle, offset as i64],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
+pub fn agent_answered(conn: &Connection, handle: &str, request_id: &str) -> Result<(), String> {
+    conn.execute("INSERT OR IGNORE INTO agent_answered (handle, request_id) VALUES (?1, ?2)", params![handle, request_id]).map(drop).map_err(err)
+}
+
+/// Starts agent `handle`'s record afresh at outbox offset `offset`, with nothing answered.
+pub fn reset_agent(conn: &Connection, handle: &str, offset: u64) -> Result<(), String> {
+    conn.execute("DELETE FROM agent_answered WHERE handle = ?1", [handle]).map_err(err)?;
+    set_agent_offset(conn, handle, offset)
+}
+
 /// Deletes saved rules written for the Orchestrator older versions started, so `tmux::DEFAULT_RULES` applies.
 // Kept: the releases before v0.95.0 are still downloadable, and one can update straight to the newest.
 pub fn forget_orchestrator_rules(conn: &Connection) -> Result<(), String> {
@@ -629,7 +666,7 @@ pub struct QueueItem {
     pub attempts: i64,
     /// The report of a worker that stopped without finishing, while the triager rewrites the brief from it.
     pub worker_report: Option<String>,
-    /// `merged`, `checks`, `conflict` or `change` for an item Harness added for a pull request; None for the user's.
+    /// `merged`, `checks`, `conflict`, `change` or `deklonk` for an item Harness added for a pull request; None for the user's.
     pub kind: Option<String>,
     /// The item's pull request, from its worker's `done` report or the event that added it, and the folder `gh` reads
     /// it in.
@@ -661,6 +698,12 @@ pub struct QueueItem {
     pub parent_id: Option<i64>,
     pub spawn_type: Option<String>,
     pub spawn_kind: Option<String>,
+    /// `json` while its agent runs as `claude -p` (agent.rs), `terminal` while in tmux; None when nothing runs.
+    pub agent_kind: Option<String>,
+    /// Its JSON agent's folder name, also while it was handed to a terminal ("Back to JSON" resumes it).
+    pub agent_folder: Option<String>,
+    /// A name of three or four words from the triager, like "add per-day charts"; its branch is made from it.
+    pub name: Option<String>,
     /// While triaging, the triager's newest step (`list_queue`); while a worker or conversation runs, its newest tool call's description (`list_all_queue`).
     pub step: Option<String>,
     /// While a worker or conversation runs, whether its agent is mid-turn, and whether its last turn asks the user
@@ -673,9 +716,11 @@ pub struct QueueItem {
     pub agent_tokens: Option<u64>,
     /// Seconds left before a newly briefed item may start (queue.rs `WAIT`); set by the `list_queue` command only.
     pub wait: Option<u64>,
+    /// The live deklonk item this item's pull request waits for before it may merge (`list_all_queue`).
+    pub deklonk: Option<i64>,
 }
 
-const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind";
+const QUEUE_COLUMNS: &str = "id, project_id, position, state, text, images, description, persona, model, model_reason, size, overlaps, note, triager_session_id, error, created_at, updated_at, worker_pane, worker_session_id, branch, worktree, attempts, worker_report, kind, pr_number, pr_url, pr_folder, checks_head, pr_failure, category, added_by, overnight, merged_prs, archived_at, deleted, mode, group_id, parent_id, spawn_type, spawn_kind, agent_kind, agent_folder, name";
 
 fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
@@ -720,12 +765,16 @@ fn to_queue_item(r: &Row) -> rusqlite::Result<QueueItem> {
         parent_id: r.get(37)?,
         spawn_type: r.get(38)?,
         spawn_kind: r.get(39)?,
+        agent_kind: r.get(40)?,
+        agent_folder: r.get(41)?,
+        name: r.get(42)?,
         step: None,
         agent_working: false,
         agent_asking: false,
         agent_asked: None,
         agent_tokens: None,
         wait: None,
+        deklonk: None,
     })
 }
 
@@ -841,7 +890,8 @@ pub fn add_conversation(conn: &Connection, project: &str, text: &str, images: &[
 pub fn set_talking(conn: &Connection, id: i64, pane: &str, session_id: &str, model: &str) -> Result<bool, String> {
     let n = conn
         .execute(
-            &format!("UPDATE queue_items SET worker_pane = ?2, worker_session_id = ?3, model = ?4, updated_at = {NOW} WHERE id = ?1 AND state = 'talking'"),
+            &format!("UPDATE queue_items SET worker_pane = ?2, worker_session_id = ?3, model = ?4, agent_kind = CASE WHEN ?2 LIKE 'json:%' THEN 'json' ELSE 'terminal' END,
+                    agent_folder = CASE WHEN ?2 LIKE 'json:%' THEN substr(?2, 6) END, updated_at = {NOW} WHERE id = ?1 AND state = 'talking'"),
             params![id, pane, session_id, model],
         )
         .map_err(err)?;
@@ -1272,6 +1322,17 @@ pub fn item_for_pr(conn: &Connection, folder: &str, number: i64) -> Result<Optio
     conn.query_row("SELECT MIN(id) FROM queue_items WHERE pr_folder = ?1 AND pr_number = ?2", params![folder, number], |r| r.get(0)).map_err(err)
 }
 
+/// The `deklonk` item spawned by item `id` (queue.rs `add_finishing`), only a live one when `live`: while there is a
+/// live one, `id`'s pull request waits for it.
+pub fn deklonk_of(conn: &Connection, id: i64, live: bool) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT MIN(id) FROM queue_items WHERE kind = 'deklonk' AND parent_id = ?1 AND (?2 = 0 OR archived_at IS NULL)",
+        params![id, live],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
 /// Whether item `id` has recorded the checks run on head commit `head`.
 pub fn has_checks_run(conn: &Connection, id: i64, head: &str) -> Result<bool, String> {
     conn.query_row(
@@ -1412,6 +1473,7 @@ pub fn start_triage(conn: &Connection, id: i64, triager_session_id: &str, note: 
 /// A brief rewritten at the user's request goes to the bottom of the queue; one rewritten from a worker's report
 /// keeps its place. Either way the worker's attempts start again from 0.
 pub struct Brief<'a> {
+    pub name: &'a str,
     pub description: &'a str,
     pub persona: &'a str,
     pub model: &'a str,
@@ -1422,7 +1484,7 @@ pub struct Brief<'a> {
 
 pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &Brief) -> Result<bool, String> {
     let sql = format!(
-        "UPDATE queue_items SET state = 'queued', description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
+        "UPDATE queue_items SET state = 'queued', name = NULLIF(?9, ''), description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
             category = CASE WHEN added_by IS NULL THEN NULLIF(?8, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
@@ -1430,7 +1492,7 @@ pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &B
          WHERE id = ?1 AND triager_session_id = ?2 AND state = 'triaging'"
     );
     let n = conn
-        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.category])
+        .execute(&sql, params![id, triager_session_id, b.description, b.persona, b.model, b.model_reason, b.size, b.category, b.name])
         .map_err(err)?;
     Ok(n > 0)
 }
@@ -1474,9 +1536,23 @@ pub fn start_work(conn: &Connection, id: i64, pane: &str, session_id: &str, bran
         .execute(
             &format!(
                 "UPDATE queue_items SET state = 'working', worker_pane = ?2, worker_session_id = ?3, branch = ?4, worktree = ?5,
+                    agent_kind = CASE WHEN ?2 LIKE 'json:%' THEN 'json' ELSE 'terminal' END,
+                    agent_folder = CASE WHEN ?2 LIKE 'json:%' THEN substr(?2, 6) END,
                     error = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'queued'"
             ),
             params![id, pane, session_id, branch, worktree],
+        )
+        .map_err(err)?;
+    Ok(n > 0)
+}
+
+/// Records the pane a running worker or conversation moved to, and how it runs now (`json` or `terminal`); its JSON
+/// agent's folder stays. False when it no longer runs.
+pub fn set_agent_pane(conn: &Connection, id: i64, pane: &str, kind: &str) -> Result<bool, String> {
+    let n = conn
+        .execute(
+            &format!("UPDATE queue_items SET worker_pane = ?2, agent_kind = ?3, updated_at = {NOW} WHERE id = ?1 AND worker_pane IS NOT NULL AND archived_at IS NULL"),
+            params![id, pane, kind],
         )
         .map_err(err)?;
     Ok(n > 0)
@@ -1488,7 +1564,7 @@ pub const WORK_ATTEMPTS: i64 = 2;
 /// The user ended a working item's worker: `stopped`, in the same place. The worker's session id stays, so its page
 /// still opens.
 pub fn stop_work(conn: &Connection, id: i64) -> Result<(), String> {
-    conn.execute(&format!("UPDATE queue_items SET state = 'stopped', worker_pane = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'working'"), [id])
+    conn.execute(&format!("UPDATE queue_items SET state = 'stopped', worker_pane = NULL, agent_kind = NULL, agent_folder = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'working'"), [id])
         .map(|_| ())
         .map_err(err)
 }
@@ -1498,7 +1574,7 @@ pub fn stop_work(conn: &Connection, id: i64) -> Result<(), String> {
 pub fn fail_work(conn: &Connection, id: i64, from: &str, error: &str) -> Result<(), String> {
     conn.execute(
         &format!(
-            "UPDATE queue_items SET attempts = attempts + 1, worker_pane = NULL, updated_at = {NOW},
+            "UPDATE queue_items SET attempts = attempts + 1, worker_pane = NULL, agent_kind = NULL, agent_folder = NULL, updated_at = {NOW},
                 state = CASE WHEN attempts + 1 >= {WORK_ATTEMPTS} THEN 'work_failed' ELSE 'queued' END,
                 error = CASE WHEN attempts + 1 >= {WORK_ATTEMPTS} THEN ?3 ELSE NULL END
              WHERE id = ?1 AND state = ?2"
@@ -1525,7 +1601,7 @@ pub fn retry_work(conn: &Connection, id: i64) -> Result<(), String> {
 pub fn report_work(conn: &Connection, id: i64, triager_session_id: &str, report: &str) -> Result<(), String> {
     conn.execute(
         &format!(
-            "UPDATE queue_items SET state = 'triaging', worker_pane = NULL, triager_session_id = ?2, worker_report = ?3, error = NULL,
+            "UPDATE queue_items SET state = 'triaging', worker_pane = NULL, agent_kind = NULL, agent_folder = NULL, triager_session_id = ?2, worker_report = ?3, error = NULL,
                 updated_at = {NOW} WHERE id = ?1 AND state = 'working'"
         ),
         params![id, triager_session_id, report],
@@ -1544,7 +1620,7 @@ pub fn save_report(conn: &Connection, id: i64, report: &str) -> Result<(), Strin
 /// The checks of item `id`'s pull request passed with boxes of its brief still unticked: its worker is closed, and the
 /// item stays, waiting on its checks.
 pub fn close_checks_worker(conn: &Connection, id: i64) -> Result<(), String> {
-    conn.execute(&format!("UPDATE queue_items SET worker_pane = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'checks'"), [id]).map(|_| ()).map_err(err)
+    conn.execute(&format!("UPDATE queue_items SET worker_pane = NULL, agent_kind = NULL, agent_folder = NULL, updated_at = {NOW} WHERE id = ?1 AND state = 'checks'"), [id]).map(|_| ()).map_err(err)
 }
 
 /// Item `id`'s branch is now `branch`: the head of the pull request its worker opened.
@@ -1597,7 +1673,7 @@ pub fn saw_checks(conn: &Connection, id: i64, url: &str, head: &str) -> Result<(
 pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> Result<(), String> {
     conn.execute(
         &format!(
-            "UPDATE queue_items SET state = 'queued', worker_pane = NULL, checks_head = ?2, pr_failure = ?3, attempts = 0,
+            "UPDATE queue_items SET state = 'queued', worker_pane = NULL, agent_kind = NULL, agent_folder = NULL, checks_head = ?2, pr_failure = ?3, attempts = 0,
                 updated_at = {NOW} WHERE id = ?1 AND state = 'checks'"
         ),
         params![id, head, failure],
@@ -1894,6 +1970,38 @@ mod tests {
     }
 
     #[test]
+    fn a_json_conversation_keeps_its_agent_folder_through_a_terminal_and_back() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let talk = add_conversation(&conn, &p.id, "hi", &[], "").unwrap();
+        set_talking(&conn, talk.id, "json:queue-talk-1-fable", "sess", "fable").unwrap();
+        let kind = |c: &Connection| queue_item(c, talk.id).map(|i| (i.worker_pane, i.agent_kind, i.agent_folder)).unwrap();
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(kind(&conn), (some("json:queue-talk-1-fable"), some("json"), some("queue-talk-1-fable")));
+        assert_eq!(talking_conversation(&conn, "json:queue-talk-1-fable").unwrap().map(|t| t.2), some("hi"));
+        assert!(set_agent_pane(&conn, talk.id, "%4", "terminal").unwrap());
+        assert_eq!(kind(&conn), (some("%4"), some("terminal"), some("queue-talk-1-fable")));
+        assert!(set_agent_pane(&conn, talk.id, "json:queue-talk-1-fable", "json").unwrap());
+        assert_eq!(kind(&conn), (some("json:queue-talk-1-fable"), some("json"), some("queue-talk-1-fable")));
+    }
+
+    #[test]
+    fn a_tmux_worker_is_a_terminal_agent_and_stopping_clears_it() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let id = add_proposed_queue_item(&conn, &p.id, "Fix it").unwrap();
+        conn.execute("UPDATE queue_items SET state = 'queued' WHERE id = ?1", [id]).unwrap();
+        assert!(start_work(&conn, id, "%3", "sess", "b", "/w").unwrap());
+        let item = queue_item(&conn, id).unwrap();
+        assert_eq!((item.agent_kind.as_deref(), item.agent_folder), (Some("terminal"), None));
+        stop_work(&conn, id).unwrap();
+        let item = queue_item(&conn, id).unwrap();
+        assert_eq!((item.worker_pane, item.agent_kind), (None, None));
+        // Nothing runs: no pane to move.
+        assert!(!set_agent_pane(&conn, id, "%5", "terminal").unwrap());
+    }
+
+    #[test]
     fn a_working_pane_is_a_cleanup_caller_and_not_a_conversation() {
         let conn = open(":memory:").unwrap();
         let p = create_project(&conn, "p").unwrap();
@@ -1921,7 +2029,7 @@ mod tests {
         start_triage(&conn, id, "s1", None).unwrap();
         assert!(untriaged(&conn).unwrap().is_empty());
         // The triager cannot make it anything but a chore; the user's items keep the triager's category.
-        let brief = Brief { description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature" };
+        let brief = Brief { name: "n", description: "d", persona: "", model: "opus", model_reason: "", size: "small", category: "feature" };
         assert!(finish_triage(&conn, id, "s1", &brief).unwrap());
         assert!(finish_triage(&conn, mine, "s0", &brief).unwrap());
         assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));
@@ -2097,6 +2205,21 @@ mod tests {
         assert_eq!(get(late), (root, Some(root), Some("follow_up".into()), Some("checks".into())));
         assert_eq!(get(orphan), (orphan, None, None, None));
         assert_eq!(spawn_counts(&conn, &p.id).unwrap(), [(root, "before_pr".into(), 1), (root, "follow_up".into(), 1)]);
+    }
+
+    #[test]
+    fn deklonk_of_finds_the_tickets_deklonk_item_even_after_it_has_its_own_pull_request() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let ticket = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        conn.execute("UPDATE queue_items SET pr_number = 7, pr_folder = '/f' WHERE id = ?1", [ticket]).unwrap();
+        assert_eq!(deklonk_of(&conn, ticket, false).unwrap(), None);
+        let n = NewFinishing { project: &p.id, position: 0, kind: "deklonk", text: "t", model: "m", branch: Some("b"), worktree: None, number: 7, folder: "/f", triager: None, merged: None };
+        let d = add_finishing_item(&conn, &n).unwrap();
+        conn.execute("UPDATE queue_items SET pr_number = 8 WHERE id = ?1", [d]).unwrap();
+        assert_eq!((deklonk_of(&conn, ticket, true).unwrap(), deklonk_of(&conn, d, true).unwrap()), (Some(d), None));
+        archive_queue_item(&conn, d, false).unwrap();
+        assert_eq!((deklonk_of(&conn, ticket, true).unwrap(), deklonk_of(&conn, ticket, false).unwrap()), (None, Some(d)));
     }
 
 }

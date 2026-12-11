@@ -3274,6 +3274,16 @@ li.muted,
 }
 
 /* Fable's work: an item a Fable conversation added, or a pull request the judge lets merge by itself. */
+/* App.tsx DeklonkMark: the deklonk item a pull request waits for, as a link to it. */
+.deklonk-mark {
+  margin-right: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  text-decoration: underline;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
 .robot-head {
   margin-right: 4px;
   font-size: 11px;

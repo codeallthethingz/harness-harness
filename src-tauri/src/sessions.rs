@@ -163,6 +163,13 @@ pub struct Assistant {
     working: bool,
 }
 
+impl Assistant {
+    /// An assistant in `pane` that has no session yet.
+    pub fn starting(pane: &str) -> Self {
+        Assistant { pane: Some(pane.into()), transcript: None, working: false }
+    }
+}
+
 /// The running assistant session, read from `claude` as `list` reads others; None while Claude Code is starting.
 pub fn assistant(claude: &Path) -> Option<Assistant> {
     let entries = std::fs::read_dir(claude.join("sessions")).ok()?;
@@ -171,10 +178,14 @@ pub fn assistant(claude: &Path) -> Option<Assistant> {
         .filter_map(|e| serde_json::from_slice::<Session>(&std::fs::read(e.path()).ok()?).ok())
         .find(|s| s.tmux.as_deref().is_some_and(|t| t.split(':').next() == Some(crate::tmux::ASSISTANT)) && is_running(s.pid))?;
     let pane = s.tmux.as_deref().and_then(|t| t.rsplit('.').next()).filter(|p| p.starts_with('%')).map(String::from);
-    let id = s.session_id?;
+    Some(assistant_in(claude, pane, s.session_id?))
+}
+
+/// The assistant running in `pane` (a tmux pane or an agent.rs handle) as session `id`.
+pub fn assistant_in(claude: &Path, pane: Option<String>, id: String) -> Assistant {
     let dir = project_dir(claude, &id);
     let working = dir.as_deref().and_then(|d| read_transcript(d, &id)).is_some_and(|(_, working, ..)| working);
-    Some(Assistant { pane, transcript: dir.map(|_| id), working })
+    Assistant { pane, transcript: dir.map(|_| id), working }
 }
 
 /// Whether `pane` is an agent's own tmux pane in a team under `claude` (never a team lead's).
@@ -415,6 +426,15 @@ struct Answered {
 /// What an agent was asked, what it said and the tools it called, from the transcript at
 /// `<session's projects/ child>/<transcript>.jsonl`: its task, then the end of the transcript.
 /// `running`: the shell command the agent's tmux pane shows running, added as its last call until the transcript has it.
+/// Log entries for messages Claude Code sent that Harness has no reading for, each shown as its raw JSON.
+pub fn raw_entries(values: &[Value]) -> Vec<Entry> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Entry { key: format!("raw-{i}"), time: None, kind: Kind::Text { text: format!("```json\n{}\n```", serde_json::to_string_pretty(v).unwrap_or_default()) } })
+        .collect()
+}
+
 pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str, running: Option<&str>) -> Result<Vec<Entry>, String> {
     // Both come from the front end; keep them to plain names so the path stays inside projects/.
     if !safe_name(session_id) || !safe_name(transcript) {
@@ -888,13 +908,14 @@ fn asked_in(v: &Value) -> Option<Asked> {
     Some(Asked { time: v["timestamp"].as_str()?.to_string(), questions, screen: false }).filter(|a| !a.questions.is_empty())
 }
 
-/// Pane ids of every tmux pane, or None if tmux could not be asked.
+/// Pane ids of every tmux pane (none when no tmux server runs, as when every agent runs without a terminal),
+/// or None if tmux could not be asked.
 pub fn live_panes() -> Option<HashSet<String>> {
-    let out = Command::new("tmux")
-        .args(["list-panes", "-a", "-F", "#{pane_id}"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = Command::new("tmux").args(["list-panes", "-a", "-F", "#{pane_id}"]).output().ok()?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && (err.contains("no server running") || err.contains("error connecting to")) {
+        return Some(HashSet::new());
+    }
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect())

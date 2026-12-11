@@ -1,19 +1,20 @@
 ---
 name: deklonk
-description: Find the worst-CRAP function in the repo, pin it with tests, prove the tests with mutation testing, refactor it under CRAP 10, clean the names, and open one PR for review. Usage - /deklonk [directory to search].
+description: Take a pull request and, for every function it changed or added, pin it with tests, prove the tests with mutation testing, refactor it under CRAP 10 where it scores 10 or more, clean the names, and open one PR for review. Usage - /deklonk <pull request number or URL>.
 ---
 
 # deklonk
 
-Reduce the complexity of one **target** function, chosen by CRAP score, without changing
-what it does. The order is the safety argument: tests
+Pin, mutation-test and, where a function scores CRAP 10 or more, refactor every
+**target**: each function a pull request changed or added, without changing what it
+does. The order is the safety argument: tests
 **pin** the behaviour before any production line moves, mutation testing proves the pin
 holds, and only then is the code reshaped. Each step has a gate; the next step starts
 when the gate passes.
 
 Tools: `crapper` (CRAP per function, worst first) and `mutator` (mutation testing), both
 on PATH; `--help` on either gives the flags. Run them from the directory that holds the
-target's build file (`go.mod`, `package.json`, `Cargo.toml`), which is also where they
+targets' build file (`go.mod`, `package.json`, `Cargo.toml`), which is also where they
 write `.metrics/` and `target/`.
 
 ## 0. Prerequisites
@@ -31,56 +32,60 @@ installing anything:
 
 ## 1. Target
 
-Run `crapper` in every module (directory with a build file) under the argument, or under
-the repo root when there is none. The target is the single function with the highest
-CRAP score across those reports. Tell the user which function, its file and its score,
-and carry on; the choice needs no approval.
+Read the pull request's diff (`gh pr diff <n>`) and list every function it changed or
+added. Those are the targets. Never pick a function outside the diff. Run `crapper` in
+each module (directory with a build file) that holds a target. Tell the user the list and
+carry on; the choice needs no approval.
 
-Save that module's report: the target's branch count, coverage and CRAP are the "before"
-column of the PR. If no function scores 10 or more, say so and stop.
+Save each target's branch count, coverage and CRAP from those reports: they are the
+"before" numbers of the PR.
 
-**Gate:** one named target function with its before numbers.
+**Gate:** a named list of targets, each with its before numbers.
 
 ## 2. Branch
 
-Create a branch in its own `git worktree`; all later steps run there. Follow the repo's
-own rules for branching and landing where it has them.
+If Harness gave the run a working tree (a queue worker's message names one, or
+`harness worktree <branch>` printed one), work there and never run `git worktree add`.
+Otherwise create a branch in its own `git worktree`; all later steps run there. Follow
+the repo's own rules for branching and landing where it has them.
+
+The commits go on the pull request's own branch, so they land in that pull request.
 
 ## 3. Pin (test files only)
 
-Write tests that enter through the target's existing entry points and assert on what a
-caller can observe: output, return values, error text, requests made, files written.
+Run this for every target. Write tests that enter through the target's existing entry
+points and assert on what a caller can observe: output, return values, error text, requests made, files written.
 
 Where the code has no test seam, pin it from outside the process boundary it already
 has: swap a default transport, point `HOME` and config paths at temp directories, capture
 stdout. When the only way to reach a line is to change production code, name the line
 and ask the user.
 
-Every test changes into a temp directory before it runs the target, so a default path
+Every test changes into a temp directory before it runs a target, so a default path
 resolves there and never to a tracked file.
 
-**Gate:** `crapper` shows 100% coverage for the target, or each uncovered line
+**Gate:** `crapper` shows 100% coverage for each target, or each uncovered line
 is listed with the reason it cannot be reached. `git diff --stat` against the base shows
 test files only. Commit.
 
 ## 4. Mutate (test files only)
 
-Run `mutator --mutate-all <file>`. For each **survivor** in the target, tighten
-the test that should have caught it: assert the exact value, the exact count, the exact
-error. A survivor that no caller could ever observe is **equivalent**: record its line
-and the reason, and leave it.
+Run `mutator --mutate-all <file>` for every file that holds a target. For each
+**survivor** in a target, tighten the test that should have caught it: assert the exact
+value, the exact count, the exact error.
 
 `mutator` rewrites the source file for each mutant and restores it. After every run,
 `git status` shows no modified production file; restore it with git if a run was
 interrupted.
 
-**Gate:** every survivor in the target is killed or recorded as equivalent.
+**Gate:** every mutant in each target is killed.
 The diff since step 3 is test files only. Commit.
 
 ## 5. Refactor (production files only)
 
-Extract functions until the target and everything extracted from it score under 10 in
-`crapper <file>`. Other functions in the file are out of scope, whatever they score. In order
+Only for targets whose before CRAP is 10 or more; targets under 10 skip steps 5 and 6.
+Extract functions until each such target and everything extracted from it score under 10
+in `crapper <file>`. Other functions in the file are out of scope, whatever they score. In order
 of payoff: one function per subcommand or case, then one per distinct job inside the
 largest remainder (parse the flags, load the state, check the precondition, do the
 write), then merge logic that two callers each carry a copy of.
@@ -119,13 +124,13 @@ Tests change only where they reference a renamed identifier.
 Push and open a single PR with the commits in step order. The body, written for a
 reviewer who has seen none of this:
 
-- what the target was and what it is now, in two sentences;
+- what the targets were and what they are now, in two sentences;
 - the commits in order, one line each, saying which touch tests only and which touch
   production only;
-- a before/after table: function, branches, coverage, CRAP score. The first row is the
-  target before the run; CRAP is always its own column, even where coverage is 100%
+- a before/after table with a row for every target, plus a row for each function the
+  refactor created. Columns: function, branches, coverage, CRAP score, mutation result
+  (mutants caught/total). CRAP is always its own column, even where coverage is 100%
   and it equals the branch count;
-- the mutation result: mutants caught of total, each equivalent survivor with its reason;
 - bugs and inconsistencies found and left alone;
 - what was checked, and what was not (anything only a live system would show).
 
@@ -136,7 +141,7 @@ that is in the PR body, printed in full in the reply. Merging is theirs.
 
 ## 8. Record
 
-Add the target and every function the run created to `~/.claude/deklonk/functions.yaml`,
+Add every target and every function the run created to `~/.claude/deklonk/functions.yaml`,
 the table of functions this skill has named, across all repos. Its purpose: a name that
 collects entries from several repos with the same description is a candidate for a
 shared library.
@@ -158,10 +163,3 @@ Then tell the user, in the same reply as the PR link, about any key this run tou
 that now has entries from more than one repo, or two entries whose `does` disagree.
 
 **Gate:** every function in the PR's before/after table has an entry.
-
-## Delegating
-
-Steps 3, 4, 5 and 6 each run well as a fresh subagent on the strongest model the repo's
-instructions allow. Brief it with the target, the worktree path, that one step's
-section and its gate, and check the gate yourself when it reports. Describe behaviour in
-the brief and let the agent choose the names.
