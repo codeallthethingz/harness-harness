@@ -6,10 +6,14 @@ import { PlusIcon, QrIcon, QueueIcon, TalkIcon } from "./icons";
 import { SessionTerminal } from "./terminal";
 import { DiffView } from "./diff";
 import { AssistantView, LogView } from "./log";
-import { AccountUsageRows, BreakAlert, HandsOnTime, PairPhoneDialog, PhoneWelcome, type Settings, SettingsDialog, Setup, Updates } from "./settings";
+import { AccountUsageRows, Updates } from "./about";
+import { BreakAlert, HandsOnTime, type Settings, SettingsDialog, Setup } from "./settings";
+import { PairPhoneDialog, PhoneWelcome } from "./phone";
 import { MetricsPane } from "./metrics";
 import { BriefView, DeleteItemDialog, itemRank, NewItemDialog, QueueColumn, TALK_HINT } from "./queue";
-import { ArchiveDialog, ArtifactView, CloudDialog, ConnectDialog, DeleteDialog, FileDialog, FileView, FolderDialog, NameField, ProjectRow, ProjectSettingsDialog, RepoDialog } from "./project";
+import { ArchiveDialog, CloudDialog, ConnectDialog, DeleteDialog, FileDialog, FolderDialog, ProjectSettingsDialog, RepoDialog } from "./dialogs";
+import { ArtifactView, FileView } from "./files";
+import { NameField, ProjectRow } from "./project";
 
 // The faded line under a project's name, short, and the full sentence for its tooltip: its fixed account; none on
 // Automatic or the main login.
