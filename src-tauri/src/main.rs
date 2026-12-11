@@ -223,8 +223,14 @@ async fn folder_options(app: AppHandle, db: State<'_, Db>) -> Result<FolderOptio
 /// Settings save, and read by each queue worker's and conversation's start.
 const AGENTS_FILE: &str = "agents.json";
 
+/// The app's identifier, naming its data folder; a debug build's differs, so `cargo tauri dev` never opens the
+/// installed app's database and queue.
+fn identifier() -> &'static str {
+    if cfg!(debug_assertions) { "dev.harness.desktop.dev" } else { "dev.harness.desktop" }
+}
+
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path().app_data_dir().map_err(|e| e.to_string())
+    app.path().app_data_dir().map(|d| d.with_file_name(identifier())).map_err(|e| e.to_string())
 }
 
 #[derive(serde::Serialize)]
@@ -1607,7 +1613,7 @@ async fn list_all_queue(app: AppHandle) -> Result<Vec<db::QueueItem>, String> {
 }
 
 /// Starts a conversation in the project, outside the queue, whose first message is `text` with `images` (paths
-/// `save_attachment` returned), as `persona` (the researcher when None); returns its row, which list_all_queue lists.
+/// `save_attachment` returned), as the chat persona (`persona` may be None); returns its row, which list_all_queue lists.
 #[tauri::command]
 async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>, model: Option<String>, persona: Option<String>) -> Result<db::QueueItem, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1764,8 +1770,8 @@ fn item_tick(args: &[String]) -> Result<(), String> {
     let [number, text] = args else { return Err("Usage: harness item tick <number> \"<box text>\"".into()) };
     let number: i64 = number.trim_start_matches('#').parse().map_err(|_| format!("{number} is not a queue item number."))?;
     let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
-    // queue.rs `brief_path`, under Tauri's app_data_dir on macOS.
-    let path = Path::new(&home).join(format!("Library/Application Support/dev.harness.desktop/queue-briefs/{number}.md"));
+    // queue.rs `brief_path`, under `data_dir` on macOS.
+    let path = Path::new(&home).join(format!("Library/Application Support/{}/queue-briefs/{number}.md", identifier()));
     let brief = std::fs::read_to_string(&path).map_err(|e| format!("Could not read the brief of item {number} at {}: {e}", path.display()))?;
     let ticked = queue::tick(&brief, text)?;
     std::fs::write(&path, ticked).map_err(|e| format!("Could not write {}: {e}", path.display()))
@@ -1774,8 +1780,8 @@ fn item_tick(args: &[String]) -> Result<(), String> {
 /// The app's database, opened from outside the app.
 fn app_db() -> Result<Connection, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
-    // Tauri's app_data_dir on macOS, from the identifier in tauri.conf.json.
-    let path = Path::new(&home).join("Library/Application Support/dev.harness.desktop/harness.db");
+    // `data_dir` on macOS.
+    let path = Path::new(&home).join(format!("Library/Application Support/{}/harness.db", identifier()));
     db::open_existing(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))
 }
 
@@ -1893,8 +1899,8 @@ fn set_queue_item_overnight(db: State<Db>, id: i64, on: bool) -> Result<(), Stri
     Ok(())
 }
 
-/// Adds an item at the front of a project's queue for pull request `number` in folder `cwd`: `kind` `merged` cleans
-/// up after its merge, `checks` fixes its failed checks, `change` makes the change `note` asks for (queue.rs `add_finishing`).
+/// Adds an item at the front of a project's queue for pull request `number` in folder `cwd`: `kind` `checks`
+/// fixes its failed checks, `conflict` resolves its conflicts, `change` makes the change `note` asks for (queue.rs `add_finishing`).
 #[tauri::command]
 async fn add_finishing_item(app: AppHandle, cwd: String, kind: String, number: i64, title: String, branch: String, note: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -2068,7 +2074,7 @@ fn main() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             ignore_unhandled_keys();
-            let dir = app.path().app_data_dir()?;
+            let dir = data_dir(app.handle())?;
             std::fs::create_dir_all(&dir)?;
             agent::init(&dir);
             agent::watch();

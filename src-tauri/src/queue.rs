@@ -39,7 +39,7 @@ fn queue_link_rules() -> String {
 /// Every worker's instructions after the project's own; the same on every start, so the prompt cache holds.
 const WORKER_RULES: &str = prompts::text(include_str!("../../prompts/worker.md"));
 
-/// Where an item Harness adds for a merged pull request or failed checks goes in its project's queue (in position
+/// Where an item Harness adds for a pull request's failed checks or conflicts goes in its project's queue (in position
 /// order, each item's position and whether it is such an item): below the run of them at the top, above everything
 /// else.
 fn front_position(items: &[(i64, bool)]) -> i64 {
@@ -47,68 +47,12 @@ fn front_position(items: &[(i64, bool)]) -> i64 {
 }
 
 /// The briefs Harness writes itself, for follow-up work on a pull request (`add_finishing`).
-const MERGED: &str = prompts::text(include_str!("../../prompts/briefs/merged.md"));
-const MERGED_ONE: &str = prompts::text(include_str!("../../prompts/briefs/merged-one.md"));
-const MERGED_MANY: &str = prompts::text(include_str!("../../prompts/briefs/merged-many.md"));
-const MERGED_STEPS: &str = prompts::text(include_str!("../../prompts/briefs/merged-steps.md"));
-const MERGED_UPDATE: &str = prompts::text(include_str!("../../prompts/briefs/merged-update.md"));
-const MERGED_NO_UPDATE: &str = prompts::text(include_str!("../../prompts/briefs/merged-no-update.md"));
-const MERGED_INTO: &str = prompts::text(include_str!("../../prompts/briefs/merged-into.md"));
-const MERGED_CLEANED: &str = prompts::text(include_str!("../../prompts/briefs/merged-cleaned.md"));
-const MERGED_REPORTED: &str = prompts::text(include_str!("../../prompts/briefs/merged-reported.md"));
 const DETACHED: &str = prompts::text(include_str!("../../prompts/briefs/detached.md"));
 const CHECKS: &str = prompts::text(include_str!("../../prompts/briefs/checks.md"));
 const CONFLICT: &str = prompts::text(include_str!("../../prompts/briefs/conflict.md"));
 const CHANGE: &str = prompts::text(include_str!("../../prompts/briefs/change.md"));
 const CHANGE_SAME_PR: &str = prompts::text(include_str!("../../prompts/briefs/change-same-pr.md"));
-const CHANGE_TICKET: &str = prompts::text(include_str!("../../prompts/briefs/change-ticket.md"));
 const DEKLONK: &str = prompts::text(include_str!("../../prompts/briefs/deklonk.md"));
-
-/// What Harness's own clean-up of pull request `pr` did, for its brief.
-fn merged_note(pr: &db::MergedPr) -> String {
-    let side = pr.into_branch.as_ref().map(|b| format!("{} ", prompts::fill(MERGED_INTO, &[("base", b)]))).unwrap_or_default();
-    if pr.note.is_empty() {
-        format!("{side}{MERGED_CLEANED}")
-    } else {
-        format!("{side}{}", prompts::fill(MERGED_REPORTED, &[("note", &pr.note)]))
-    }
-}
-
-/// What a `merged` item's worker does after the pull requests `prs` in `folder` merged: the clean-up steps once per
-/// pull request, then one update of the main checkout, if any of them merged into the default branch.
-fn merged_brief(folder: &str, prs: &[db::MergedPr]) -> String {
-    let steps = |pr: &db::MergedPr, first: usize| {
-        let n = |i: usize| (first + i).to_string();
-        prompts::fill(MERGED_STEPS, &[("first", &n(0)), ("second", &n(1)), ("third", &n(2)), ("number", &pr.number.to_string()), ("branch", &pr.branch)])
-    };
-    // A merge into another pull request's branch changes nothing on the default branch, so the main checkout stays as it is.
-    let to_default = prs.iter().any(|pr| pr.into_branch.is_none());
-    let then = if to_default { ", then update the main checkout once" } else { "" };
-    let (intro, clean, last) = match prs {
-        [pr] => (
-            prompts::fill(MERGED_ONE, &[("number", &pr.number.to_string()), ("title", &pr.title), ("branch", &pr.branch), ("folder", folder), ("note", &merged_note(pr))]),
-            steps(pr, 1),
-            4,
-        ),
-        _ => {
-            let list: String = prs.iter().map(|pr| format!("- #{} ({}, branch `{}`). {}\n", pr.number, pr.title, pr.branch, merged_note(pr))).collect();
-            let each: String = prs.iter().enumerate().map(|(i, pr)| format!("Pull request #{}:\n{}", pr.number, steps(pr, i * 3 + 1))).collect::<Vec<_>>().join("\n");
-            (prompts::fill(MERGED_MANY, &[("folder", folder), ("list", &list), ("then", then)]), each, prs.len() * 3 + 1)
-        }
-    };
-    let update = if to_default { prompts::fill(MERGED_UPDATE, &[("step", &last.to_string()), ("folder", folder)]) } else { format!("\n{MERGED_NO_UPDATE}") };
-    prompts::fill(MERGED, &[("intro", &intro), ("steps", &clean), ("update", &update)])
-}
-
-/// The branch pull request `number` in `folder` merged into, when that is not the default branch (another pull
-/// request's). None when it is the default branch, or when `gh` or git cannot say: then the main checkout is updated as before.
-fn side_base(folder: &str, number: i64) -> Option<String> {
-    let cwd = Path::new(folder);
-    let default = crate::git::default_branch(cwd)?;
-    let out = crate::git::run("gh", cwd, &["pr", "view", &number.to_string(), "--json", "baseRefName"]).ok()?;
-    let base = serde_json::from_str::<Value>(&out).ok()?["baseRefName"].as_str()?.to_string();
-    (!base.is_empty() && base != default).then_some(base)
-}
 
 /// What a worker on an open pull request's branch is told of the working tree Harness took for it: detached, because git
 /// checks a branch out in only one tree and another tree (the user's, running the app) may have it.
@@ -130,18 +74,10 @@ fn conflict_brief(prs: &[db::MergedPr]) -> String {
     prompts::fill(CONFLICT, &[("list", &list), ("number", &number), ("detached", &detached(first))])
 }
 
-/// What the item's worker does to make the change `instruction` on pull request `number`. When the pull request's
-/// ticket still has unticked boxes (`ticket`: its number and those boxes' texts), the change is later work on it, so it
-/// gets a new pull request into `branch`; otherwise it goes on the same pull request.
-fn change_brief(number: i64, title: &str, branch: &str, instruction: &str, ticket: Option<(i64, &[&str])>) -> String {
+/// What the item's worker does to make the change `instruction` on pull request `number`: it goes on the same pull request.
+fn change_brief(number: i64, title: &str, branch: &str, instruction: &str) -> String {
     let number = number.to_string();
-    let how = match ticket {
-        Some((id, boxes)) if !boxes.is_empty() => {
-            let list: String = boxes.iter().map(|b| format!("- {b}\n")).collect();
-            prompts::fill(CHANGE_TICKET, &[("ticket", &id.to_string()), ("queue", QUEUE_LINK), ("boxes", &list), ("branch", branch)])
-        }
-        _ => prompts::fill(CHANGE_SAME_PR, &[("number", &number), ("branch", branch)]),
-    };
+    let how = prompts::fill(CHANGE_SAME_PR, &[("number", &number), ("branch", branch)]);
     prompts::fill(CHANGE, &[("number", &number), ("title", title), ("instruction", instruction), ("detached", &detached(branch)), ("how", &how)])
 }
 
@@ -158,10 +94,10 @@ fn unchecked_boxes(brief: &str) -> Vec<&str> {
 
 /// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there (a
 /// `change` goes through triage there first, which holds back the items below it: see `to_start`):
-/// `kind` is `merged` (clean up), `checks` (fix its failed checks, `note` naming them), `conflict` (merge
+/// `kind` is `checks` (fix its failed checks, `note` naming them), `conflict` (merge
 /// its base branch `note` in and resolve the conflicts), `change` (make the
 /// change `note` asks for), `deklonk` (run `/deklonk` on it, in a pull request into its branch; one per pull request
-/// ever, archived or not); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
+/// ever, archived or not). `merged` is refused: Harness cleans up after a merge itself. Nothing is added when the folder is no
 /// project's, when an item for the same pull request and event exists, or, for checks and conflicts, when any item has the pull
 /// request or its branch (a worker kept for it gets a checks failure from `check_pr`). Every `change` is added.
 /// A conflict also finds the rest: every other open pull request of the user's that conflicts joins the same item.
@@ -186,28 +122,24 @@ fn add_one(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, 
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
     // The working tree is a slot taken when the worker starts (`start_worker`).
-    let into_branch = if kind == "merged" { side_base(folder, number) } else { None };
-    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string(), into_branch };
+    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string(), into_branch: None };
     let (text, md, model) = match kind {
-        "merged" | "conflict" => (
-            prs_text(kind, std::slice::from_ref(&pr)),
-            joined_brief(kind, folder, std::slice::from_ref(&pr)),
-            // Opus for a conflict: it is resolved by reading what both sides meant.
-            if kind == "merged" { "sonnet" } else { "opus" },
+        "conflict" => (
+            prs_text(std::slice::from_ref(&pr)),
+            conflict_brief(std::slice::from_ref(&pr)),
+            // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
+            "opus",
         ),
         // Opus, not sonnet: the cause of a failed check is not known yet.
         "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus"),
         "change" => {
-            // The ticket is the first item that had this pull request: the one that opened it.
-            let ticket = with_db(&db, |c| db::item_for_pr(c, folder, number))?.map(|id| (id, brief(app, id)));
-            let ticket = ticket.as_ref().map(|(id, b)| (*id, unchecked_boxes(b)));
-            (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note, ticket.as_ref().map(|(id, b)| (*id, b.as_slice()))), "opus")
+            (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus")
         }
         "deklonk" => (format!("Run /deklonk on pull request #{number}: {title}"), deklonk_brief(number, title, branch), "opus"),
         _ => return Err(format!("No item is added for {kind}.")),
     };
     // A change is follow-up work in the user's words, and a deklonk item needs a model picked for the code it cleans, so a
-    // triager briefs them, starting from Harness's brief; merged and checks items follow fixed steps and are queued as written.
+    // triager briefs them, starting from Harness's brief; checks and conflict items follow fixed steps and are queued as written.
     let triager = matches!(kind, "change" | "deklonk").then(|| uuid::Uuid::new_v4().to_string());
     let added = with_db(&db, |c| {
         let items = db::queue_items(c, &project.id)?;
@@ -228,8 +160,8 @@ fn add_one(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, 
         if let Some(waiting) = waiting(&items, kind, folder) {
             let prs = [waiting.merged_prs.as_slice(), std::slice::from_ref(&pr)].concat();
             // False when its worker started in between: then the pull request gets an item of its own below.
-            if db::update_merged_item(c, waiting.id, &prs_text(kind, &prs), &prs)? {
-                return Ok(Some((waiting.id, joined_brief(kind, folder, &prs))));
+            if db::update_merged_item(c, waiting.id, &prs_text(&prs), &prs)? {
+                return Ok(Some((waiting.id, conflict_brief(&prs))));
             }
         }
         let at = front_position(&items.iter().map(|i| (i.position, i.kind.is_some())).collect::<Vec<_>>());
@@ -239,12 +171,12 @@ fn add_one(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, 
             kind,
             text: &text,
             model,
-            branch: (kind != "merged").then_some(branch),
+            branch: Some(branch),
             worktree: None,
             number,
             folder,
             triager: triager.as_deref(),
-            merged: matches!(kind, "merged" | "conflict").then_some(&pr),
+            merged: (kind == "conflict").then_some(&pr),
         };
         db::add_finishing_item(c, &item).map(|id| Some((id, md.clone())))
     })?;
@@ -260,12 +192,11 @@ fn add_one(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, 
     Ok(())
 }
 
-/// One item per repository while it waits, for a clean-up or a conflict: a pull request of `kind` (`merged` or
-/// `conflict`) joins the queued one in `folder` whose worker has not started. Items from before `merged_prs` lack the
-/// title and branch to rebuild their brief, so they are not joined.
+/// One `conflict` item per repository while it waits: a conflicting pull request joins the queued one in `folder`
+/// whose worker has not started.
 fn waiting<'a>(items: &'a [QueueItem], kind: &str, folder: &str) -> Option<&'a QueueItem> {
     items.iter().find(|i| {
-        matches!(kind, "merged" | "conflict")
+        kind == "conflict"
             && i.kind.as_deref() == Some(kind)
             && i.pr_folder.as_deref() == Some(folder)
             && i.state == "queued"
@@ -274,18 +205,12 @@ fn waiting<'a>(items: &'a [QueueItem], kind: &str, folder: &str) -> Option<&'a Q
     })
 }
 
-/// The brief of a `merged` or `conflict` item for the pull requests `prs` in `folder`.
-fn joined_brief(kind: &str, folder: &str, prs: &[db::MergedPr]) -> String {
-    if kind == "conflict" { conflict_brief(prs) } else { merged_brief(folder, prs) }
-}
-
-/// The text of a `merged` item cleaning up after `prs`, or of a `conflict` item resolving theirs.
-fn prs_text(kind: &str, prs: &[db::MergedPr]) -> String {
-    let what = if kind == "conflict" { "Resolve the conflicts of" } else { "Clean up after merged" };
+/// The text of a `conflict` item resolving the conflicts of `prs`.
+fn prs_text(prs: &[db::MergedPr]) -> String {
     match prs {
-        [pr] => format!("{what} pull request #{}: {}", pr.number, pr.title),
+        [pr] => format!("Resolve the conflicts of pull request #{}: {}", pr.number, pr.title),
         _ => format!(
-            "{what} pull requests {}: {}",
+            "Resolve the conflicts of pull requests {}: {}",
             prs.iter().map(|p| format!("#{}", p.number)).collect::<Vec<_>>().join(", "),
             prs.iter().map(|p| p.title.as_str()).collect::<Vec<_>>().join("; ")
         ),
@@ -737,7 +662,8 @@ pub fn set_working_limit(c: &rusqlite::Connection, n: usize, max: usize) -> Resu
 /// Items that hold lower projects back until they leave the queue: any state but a conversation or an item it proposed
 /// that the user has not added yet. Overnight items do not, so that a running one does not stop the next one at night.
 fn holds(i: &QueueItem) -> bool {
-    !matches!(i.state.as_str(), "talking" | "proposed") && !i.overnight
+    // A `merged` clean-up saved before Harness cleaned up after merges itself never starts, so it holds nothing.
+    !matches!(i.state.as_str(), "talking" | "proposed") && !i.overnight && i.kind.as_deref() != Some("merged")
 }
 
 /// The local hours, from `NIGHT_START` up to `NIGHT_END`, in which an overnight item may start.
@@ -773,8 +699,8 @@ pub fn to_start(
     let busy: Vec<&QueueItem> = items.iter().filter(|i| i.state == "working").collect();
     let can_start = |i: &QueueItem, picked: &[&QueueItem]| {
         i.state == "queued" && busy.len() + picked.len() < limit && ready(i.id) && !busy.iter().chain(picked).any(|b| same_part(&files(i.id), &files(b.id)))
-            // Clean-ups of one repository run one at a time; later merges join the queued one.
-            && !(i.kind.as_deref() == Some("merged") && busy.iter().chain(picked).any(|b| b.kind.as_deref() == Some("merged") && b.pr_folder == i.pr_folder))
+            // A clean-up item saved before Harness cleaned up after merges itself never starts.
+            && i.kind.as_deref() != Some("merged")
     };
     let Some(first) = projects.iter().find(|p| items.iter().any(|i| &i.project_id == *p && holds(i))) else {
         if !night {
@@ -969,7 +895,8 @@ pub fn raw_prompt(app: &AppHandle, id: i64) -> Result<String, String> {
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
     let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This project no longer exists.")?;
     let folder = main_folder(app, project)?;
-    Ok(prompt_sections(&home(app)?, &data_dir(app)?, id, item.persona.as_deref(), &folder, item.worker_session_id.as_deref()))
+    let persona = if item.kind.as_deref() == Some("conversation") { Some(CONVERSATION_PERSONA) } else { item.persona.as_deref() };
+    Ok(prompt_sections(&home(app)?, &data_dir(app)?, id, persona, &folder, item.worker_session_id.as_deref()))
 }
 
 /// `raw_prompt`'s text: each source under a heading that names its file. `folder` is where `claude` runs.
@@ -1126,7 +1053,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     if let Some(slot) = item.worktree.as_deref().filter(|w| crate::git::is_slot(Path::new(w))) {
         release_slot(app, folder, item, slot, matches!(pr["state"].as_str(), Some("OPEN" | "MERGED")))?;
     }
-    // A worker that opened a pull request of its own from another's branch (`change_brief`) has it from now on.
+    // A worker that opened a pull request of its own from another's branch has it from now on.
     if let Some(head_branch) = pr["headRefName"].as_str().filter(|b| !b.is_empty() && item.branch.as_deref() != Some(b)) {
         with_db(&db, |c| db::set_branch(c, item.id, head_branch))?;
     }
@@ -1138,8 +1065,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     }
     let pane = item.worker_pane.clone().unwrap_or_default();
     let passed = matches!(checks["state"].as_str(), Some("passed" | "none"));
-    // Later boxes get pull requests of their own (`change_brief`); the ticket waits for them in the working section. So
-    // does a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
+    // A ticket with unticked boxes waits in the working section. So does a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
     let waits = || -> Result<bool, String> {
         Ok(item.kind.as_deref() == Some("deklonk") || with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_some() || !unchecked_boxes(&brief(app, item.id)).is_empty())
     };
@@ -1228,6 +1154,9 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     if item.state != "queued" {
         return Ok(());
     }
+    if item.kind.as_deref() == Some("merged") {
+        return Err("Harness cleans up after a merged pull request itself; this item has nothing to run.".into());
+    }
     let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This item's project no longer exists.")?;
     let folder = main_folder(app, project)?;
     let data = data_dir(app)?;
@@ -1235,10 +1164,8 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let token = accounts::token_for(&account)?;
 
     // A started item keeps its branch, so a worker that starts again continues the last one's work in whichever slot is
-    // free. A merged pull request's clean-up has neither: it works in the main checkout.
-    let merged = item.kind.as_deref() == Some("merged");
+    // free.
     let branch = match item.branch.clone() {
-        _ if merged => String::new(),
         Some(b) => b,
         None => {
             let name = [item.name.as_deref(), item.description.as_deref()].into_iter().flatten().find(|n| !n.trim().is_empty());
@@ -1248,10 +1175,9 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         }
     };
     // An item started before slots keeps the branch-named working tree it has until it finishes.
-    let legacy = item.worktree.clone().filter(|w| !merged && !crate::git::is_slot(Path::new(w)) && Path::new(w).join(".git").exists());
+    let legacy = item.worktree.clone().filter(|w| !crate::git::is_slot(Path::new(w)) && Path::new(w).join(".git").exists());
     let resumed = legacy.is_some();
     let worktree = match legacy {
-        _ if merged => String::new(),
         Some(w) => w,
         None => take_slot(app, item.pr_folder.as_deref().unwrap_or(&folder), &item, &branch)?,
     };
@@ -1263,11 +1189,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let global = with_db(&db, crate::read_settings)?.rules;
     let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES, worker_tick_rules().trim(), worker_cleanup_rules(item.model.as_deref()).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
-    let mut prompt = if merged {
-        format!("Main checkout: {folder}\nThis item has no branch: work in the main checkout.\nReport file: {}\n", report.display())
-    } else {
-        format!("Main checkout: {folder}\nItem number: {id}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display())
-    };
+    let mut prompt = format!("Main checkout: {folder}\nItem number: {id}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display());
     if resumed {
         prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
     }
@@ -1301,9 +1223,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     if !json {
         command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
     }
-    if !merged {
-        command += &format!(" --add-dir {}", tmux::shell_quote(&worktree));
-    }
+    command += &format!(" --add-dir {}", tmux::shell_quote(&worktree));
 
     save_launch(&data, id, &command)?;
     let pane = start_session(app, json, &format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command, &prompt)?;
@@ -1663,8 +1583,9 @@ pub fn back_to_json(app: &AppHandle, id: i64) -> Result<(), String> {
 const CUT_OFF: &str = "Your last turn was cut off: Harness stopped while you were working, and has started you again. Check what you had done before it stopped, then go on.";
 
 /// The `claude` command a worker or a conversation starts with, before its first message: its session, the agents
-/// file, the usage settings, the Harness tools for a conversation (`tools`), its rules, its persona (if it still exists),
-/// its model and the permission mode from Settings.
+/// file, the usage settings, the Harness tools for a conversation (`tools`), its rules, its persona (if it still exists;
+/// always CONVERSATION_PERSONA for a conversation, so one saved as `researcher` or `actor` resumes as it), its model
+/// and the permission mode from Settings.
 fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Option<&str>, model: Option<&str>, tools: bool) -> Result<String, String> {
     let db = app.state::<Db>();
     let data = data_dir(app)?;
@@ -1681,6 +1602,7 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
         if tools { crate::tools::flags(app)? } else { String::new() },
         q(rules),
     );
+    let persona = if tools { Some(CONVERSATION_PERSONA) } else { persona };
     if let Some(p) = persona.filter(|p| !p.is_empty() && with_db(&db, personas::load).is_ok_and(|s| s.personas.iter().any(|x| x.name == *p))) {
         command += &format!(" --agent {}", tmux::shell_quote(p));
     }
@@ -1712,20 +1634,18 @@ fn conversation_rules(fable: bool, tools: bool, project: &str) -> String {
     rules
 }
 
-/// The persona a conversation runs as, and the other one the user may start it as instead.
-const CONVERSATION_PERSONA: &str = "researcher";
-const ACTION_PERSONA: &str = "actor";
+/// The persona every conversation runs as.
+const CONVERSATION_PERSONA: &str = "chat";
 
 /// Conversations still in their first seconds, which `step` leaves alone while `watch_start` may move them to another model.
 static STARTING_TALKS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLock::new(Mutex::default);
 
 /// Starts a conversation in project `project` whose first message is `text` with `images`: a row in state `talking`
-/// and a `claude` in its own tmux session, outside the queue and its limit, as `persona` (CONVERSATION_PERSONA when
-/// empty or None, else only ACTION_PERSONA). Returns the row.
+/// and a `claude` in its own tmux session, outside the queue and its limit, as CONVERSATION_PERSONA; `persona` may
+/// name it, or `researcher` or `actor` (the two it replaced), or be empty or None. Returns the row.
 pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String], model: Option<&str>, persona: Option<&str>) -> Result<QueueItem, String> {
     let persona = match persona.unwrap_or("") {
-        "" | CONVERSATION_PERSONA => CONVERSATION_PERSONA,
-        ACTION_PERSONA => ACTION_PERSONA,
+        "" | CONVERSATION_PERSONA | "researcher" | "actor" => CONVERSATION_PERSONA,
         other => return Err(format!("A conversation cannot run as {other}.")),
     };
     let m = match model {
@@ -1975,7 +1895,7 @@ fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, conflict_brief, merged_brief, prs_text, waiting, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, conflict_brief, prs_text, waiting, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
@@ -2130,18 +2050,12 @@ mod tests {
     }
 
     #[test]
-    fn one_merged_clean_up_runs_per_repository() {
-        let projects = vec!["a".to_string()];
-        let merged = |id, state, folder: &str| {
-            let mut i = item(id, "a", state);
-            i.kind = Some("merged".into());
-            i.pr_folder = Some(folder.into());
-            i
-        };
-        let running = vec![merged(1, "working", "/r"), merged(2, "queued", "/r"), merged(3, "queued", "/other")];
-        assert_eq!(to_start(&projects, &running, 5, false, &|_| true, &|_| Vec::new()).0, vec![3]);
-        let idle = vec![merged(1, "queued", "/r"), merged(2, "queued", "/r")];
-        assert_eq!(to_start(&projects, &idle, 5, false, &|_| true, &|_| Vec::new()).0, vec![1]);
+    fn a_saved_merged_clean_up_never_starts_or_holds_the_queue() {
+        let projects = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let merged = |id, project| QueueItem { kind: Some("merged".into()), pr_folder: Some("/r".into()), ..item(id, project, "queued") };
+        let items = vec![merged(1, "a"), merged(2, "b"), item(3, "b", "queued"), item(4, "c", "queued")];
+        // Project a has only the old clean-up, so b comes first and c, below it, also starts.
+        assert_eq!(to_start(&projects, &items, 5, false, &|_| true, &|_| Vec::new()), (vec![3, 4], Some(("b".into(), 1))));
     }
 
     #[test]
@@ -2352,28 +2266,6 @@ mod tests {
         db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new(), into_branch: None }
     }
 
-    #[test]
-    fn a_merge_into_another_pull_requests_branch_leaves_the_main_checkout() {
-        let side = db::MergedPr { into_branch: Some("feat-a".into()), ..merged(330, "feat-a-2") };
-        let brief = merged_brief("/repo", std::slice::from_ref(&side));
-        assert!(brief.contains("git branch -D feat-a-2") && brief.contains("merged into `feat-a`"));
-        assert!(!brief.contains("git merge --ff-only") && brief.contains("do not update the main checkout"));
-        // Beside one into the default branch, the main checkout is updated once.
-        let mixed = merged_brief("/repo", &[merged(328, "fix-a"), side]);
-        assert_eq!(mixed.matches("git merge --ff-only").count(), 1);
-    }
-
-    #[test]
-    fn a_combined_clean_up_names_each_branch_and_updates_once() {
-        let brief = merged_brief("/repo", &[merged(328, "fix-a"), merged(329, "feat-b")]);
-        assert!(brief.contains("git branch -D fix-a") && brief.contains("git branch -D feat-b"));
-        assert_eq!(brief.matches("git merge --ff-only").count(), 1);
-        assert!(brief.contains("7. Update the main checkout") && !brief.contains("tag") && !brief.contains("release"));
-        let one = merged_brief("/repo", &[merged(328, "fix-a")]);
-        assert!(one.contains("Pull request #328 (Title 328, branch `fix-a`)") && one.contains("4. Update the main checkout") && !one.contains("tag"));
-        assert_eq!(prs_text("merged", &[merged(328, "a"), merged(329, "b")]), "Clean up after merged pull requests #328, #329: Title 328; Title 329");
-    }
-
     fn conflicting(number: i64, branch: &str) -> db::MergedPr {
         db::MergedPr { note: "main".into(), ..merged(number, branch) }
     }
@@ -2394,8 +2286,8 @@ mod tests {
             waiting_item(4, "conflict", "queued", "/r", None),
         ];
         assert_eq!(waiting(&items, "conflict", "/r").map(|i| i.id), Some(4));
-        assert_eq!(waiting(&items, "merged", "/r").map(|i| i.id), Some(2));
-        // Once its worker started, a new conflict gets an item of its own; checks are never joined.
+        // Once its worker started, a new conflict gets an item of its own; old merged items and checks are never joined.
+        assert_eq!(waiting(&items, "merged", "/r").map(|i| i.id), None);
         assert_eq!(waiting(&items[..3], "conflict", "/r").map(|i| i.id), None);
         assert_eq!(waiting(&items, "checks", "/r").map(|i| i.id), None);
     }
@@ -2407,8 +2299,8 @@ mod tests {
         assert!(brief.contains("- #328 (Title 328): branch `fix-a`, base branch `main`"));
         assert!(brief.contains("- #329 (Title 329): branch `feat-b`, base branch `fix-a`"));
         assert!(brief.contains("`origin/fix-a` checked out") && brief.contains("report `done` with #328"));
-        assert_eq!(prs_text("conflict", &prs), "Resolve the conflicts of pull requests #328, #329: Title 328; Title 329");
-        assert_eq!(prs_text("conflict", &prs[..1]), "Resolve the conflicts of pull request #328: Title 328");
+        assert_eq!(prs_text(&prs), "Resolve the conflicts of pull requests #328, #329: Title 328; Title 329");
+        assert_eq!(prs_text(&prs[..1]), "Resolve the conflicts of pull request #328: Title 328");
         let combined = QueueItem { kind: Some("conflict".into()), pr_number: Some(328), pr_folder: Some("/repo".into()), merged_prs: prs.to_vec(), ..item(1, "p", "queued") };
         assert!(covers(&combined, "/repo", 329));
     }
@@ -2445,19 +2337,12 @@ mod tests {
     }
 
     #[test]
-    fn a_change_on_a_ticket_with_unticked_boxes_gets_its_own_pull_request() {
+    fn a_change_goes_on_the_same_pull_request() {
+        let same = super::change_brief(7, "Title", "feat-a", "Fix the label");
+        assert!(same.contains("git push origin HEAD:feat-a") && same.contains("gh pr edit 7") && same.contains("Open no new pull request"));
+        assert!(!same.contains("gh pr create"));
         let ticket = "## Approach\n- [x] Part one\n- [ ] Part two\n  - [ ] Part three\n";
-        let open = super::unchecked_boxes(ticket);
-        assert_eq!(open, ["Part two", "Part three"]);
-        let new = super::change_brief(7, "Title", "feat-a", "Do part two", Some((283, &open)));
-        assert!(new.contains("ticket [#283](https://harness.invalid/queue/283)") && new.contains("- Part two\n- Part three\n"));
-        assert!(new.contains("gh pr create --base feat-a") && new.contains("item tick 283"));
-        assert!(!new.contains("Open no new pull request") && !new.contains("- [ ]"));
-        for ticket in [None, Some((283, &[][..]))] {
-            let same = super::change_brief(7, "Title", "feat-a", "Fix the label", ticket);
-            assert!(same.contains("git push origin HEAD:feat-a") && same.contains("gh pr edit 7") && same.contains("Open no new pull request"));
-            assert!(!same.contains("gh pr create"));
-        }
+        assert_eq!(super::unchecked_boxes(ticket), ["Part two", "Part three"]);
         assert!(super::unchecked_boxes("## Approach\nNo boxes.\n").is_empty());
     }
 

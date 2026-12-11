@@ -40,7 +40,7 @@ pub struct Request {
 static PENDING: Mutex<Vec<(Request, Sender<Option<String>>)>> = Mutex::new(Vec::new());
 
 fn dir() -> PathBuf {
-    std::env::temp_dir().join("harness-secrets")
+    std::env::temp_dir().join(if cfg!(debug_assertions) { "harness-secrets-dev" } else { "harness-secrets" })
 }
 
 /// The socket's path, as written and with symbolic links resolved (`/var` is one on macOS), for Claude Code's sandbox.

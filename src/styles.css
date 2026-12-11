@@ -3625,7 +3625,7 @@ body.resizing {
     text-overflow: ellipsis;
   }
 
-  /* New item and New research, at the top bar's right end before the ⋯ menu. */
+  /* New item and New chat, at the top bar's right end before the ⋯ menu. */
   .bar-new,
   .bar-talk {
     flex: none;
@@ -3790,7 +3790,7 @@ body.resizing {
     display: none;
   }
 
-  /* At the top bar's right end, after New item and New research. */
+  /* At the top bar's right end, after New item and New chat. */
   .ask-menu-button {
     flex: none;
     min-width: 44px;

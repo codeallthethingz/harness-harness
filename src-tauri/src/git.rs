@@ -818,7 +818,7 @@ fn update_default_branch(cwd: &Path, branch: &str, default: &str, tip_merged: bo
         // Refused by git if the default branch is checked out in another working tree or has diverged.
         git(&["fetch", "origin", &format!("{default}:{default}")])
     };
-    updated.err().map(|_| format!("The local `{default}` was not updated: it has diverged from GitHub's or is checked out elsewhere."))
+    updated.err().map(|e| format!("The local `{default}` was not updated (it may have diverged from GitHub's or be checked out elsewhere): {e}"))
 }
 
 /// Step 2 of `clean_up`: deletes `branch` on GitHub, only if its tip there is the merged commit `head` or adds nothing
@@ -900,7 +900,8 @@ fn remove_worktree(cwd: &Path, path: &str) -> Result<(), String> {
             let _ = std::fs::remove_file(Path::new(path).join(&e[3..]));
         }
     }
-    if run("git", cwd, &["worktree", "remove", path]).is_ok() || !Path::new(path).exists() {
+    let removed = run("git", cwd, &["worktree", "remove", path]);
+    if removed.is_ok() || !Path::new(path).exists() {
         return Ok(()); // Gone anyway (another git process removed it first) counts as removed.
     }
     // git checks the tree is clean, deregisters it, then deletes the folder; a file Finder writes meanwhile makes that
@@ -909,7 +910,7 @@ fn remove_worktree(cwd: &Path, path: &str) -> Result<(), String> {
     if listed.is_ok_and(|l| !l.lines().filter_map(|l| l.strip_prefix("worktree ")).any(|w| real(Path::new(w)) == real(Path::new(path)))) {
         return std::fs::remove_dir_all(path).map_err(|e| format!("The folder {path} was left behind: {e}."));
     }
-    Err(format!("The working tree at {path} was kept: it has uncommitted changes or untracked files."))
+    Err(format!("The working tree at {path} was not removed: {}.", removed.err().unwrap_or_default().trim().trim_end_matches('.')))
 }
 
 /// Whether a `git status --porcelain` entry is an untracked `.DS_Store` file, which Finder writes into any folder it shows.
@@ -1849,20 +1850,16 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         let (dir, head) = merged("diverged-current");
         commit(&dir, "local.txt", "local\n");
         gh_answers(&dir, &format!("echo {head}"), "true");
-        assert_eq!(
-            super::clean_up(&dir, "b", "main", "main", &head, false),
-            ["The local `main` was not updated: it has diverged from GitHub's or is checked out elsewhere."]
-        );
+        let notes = super::clean_up(&dir, "b", "main", "main", &head, false);
+        assert!(notes.len() == 1 && notes[0].starts_with("The local `main` was not updated (it may have diverged from GitHub's or be checked out elsewhere): "), "{notes:?}");
         assert!(!has_branch(&dir, "b"));
 
         let (dir, head) = merged("diverged-other");
         commit(&dir, "local.txt", "local\n");
         git(&dir, &["checkout", "-q", "--detach"]);
         gh_answers(&dir, &format!("echo {head}"), "true");
-        assert_eq!(
-            super::clean_up(&dir, "b", "main", "main", &head, false),
-            ["The local `main` was not updated: it has diverged from GitHub's or is checked out elsewhere."]
-        );
+        let notes = super::clean_up(&dir, "b", "main", "main", &head, false);
+        assert!(notes.len() == 1 && notes[0].starts_with("The local `main` was not updated (it may have diverged from GitHub's or be checked out elsewhere): "), "{notes:?}");
         assert!(!has_branch(&dir, "b"));
     }
 
@@ -1983,10 +1980,8 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         git(&dir, &["worktree", "add", "-q", wt.to_str().unwrap(), "b"]);
         std::fs::write(wt.join("new.txt"), "new\n").unwrap();
         let path = super::real(&wt).display().to_string();
-        assert_eq!(
-            super::clean_up(&dir, "b", "main", "main", &head, true),
-            [format!("The working tree at {path} was kept: it has uncommitted changes or untracked files. Its branch `b` was kept.")]
-        );
+        let notes = super::clean_up(&dir, "b", "main", "main", &head, true);
+        assert!(notes.len() == 1 && notes[0].starts_with(&format!("The working tree at {path} was not removed: ")) && notes[0].ends_with("Its branch `b` was kept."), "{notes:?}");
         assert!(wt.join("new.txt").exists());
         assert!(has_branch(&dir, "b"));
     }
@@ -2012,6 +2007,19 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         );
         assert_eq!(git(&slot, &["branch", "--show-current"]), "b");
         assert!(has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_names_the_reason_a_locked_working_tree_was_not_removed() {
+        let (dir, head) = merged("worktree-locked");
+        let wt = dir.parent().unwrap().join("wt");
+        git(&dir, &["worktree", "add", "-q", wt.to_str().unwrap(), "b"]);
+        git(&dir, &["worktree", "lock", "--reason", "held by test", wt.to_str().unwrap()]);
+        let path = super::real(&wt).display().to_string();
+        let notes = super::clean_up(&dir, "b", "main", "main", &head, true);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with(&format!("The working tree at {path} was not removed: ")) && notes[0].contains("locked"), "{notes:?}");
+        assert!(wt.exists());
     }
 
     #[test]
