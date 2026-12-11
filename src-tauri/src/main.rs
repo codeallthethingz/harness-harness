@@ -933,6 +933,14 @@ async fn git_repo(cwd: String) -> Result<git::Repo, String> {
     tauri::async_runtime::spawn_blocking(move || git::repo(Path::new(&cwd))).await.map_err(|e| e.to_string())?
 }
 
+/// The folder's `origin` remote URL; None when it has no `origin` or is not a git repository.
+#[tauri::command]
+async fn origin_url(cwd: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || git::run("git", Path::new(&cwd), &["remote", "get-url", "origin"]).ok().map(|u| u.trim().to_string()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn commented_pull_requests(cwd: String) -> Result<Vec<u64>, String> {
     tauri::async_runtime::spawn_blocking(move || git::commented_pull_requests(Path::new(&cwd))).await.map_err(|e| e.to_string())?
@@ -1895,6 +1903,7 @@ fn main() {
             assistant_state,
             session_artifacts,
             git_repo,
+            origin_url,
             pull_requests,
             pr_verdicts,
             swept_pull_requests,
