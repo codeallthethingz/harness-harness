@@ -70,9 +70,13 @@ test files only. Commit.
 
 ## 4. Mutate (test files only)
 
-Run `mutator --mutate-all <file>` for every file that holds a target. For each
+Run `mutator --max-workers 1 --mutate-all <file>` for every file that holds a target. For each
 **survivor** in a target, tighten the test that should have caught it: assert the exact
 value, the exact count, the exact error.
+
+Always pass `--max-workers 1`. The default is one worker per core, and each worker builds
+the project into its own directory, so a compiled project runs one full build per core
+at once and exhausts the machine's memory.
 
 `mutator` rewrites the source file for each mutant and restores it. After every run,
 `git status` shows no modified production file; restore it with git if a run was
@@ -96,7 +100,7 @@ commit reviewable: the same tests pass before and after.
 
 A bug found on the way is recorded for the PR and left as it is.
 
-Then run `mutator` again (its default reruns survivors and sites in new or rewritten
+Then run `mutator --max-workers 1` again (its default reruns survivors and sites in new or rewritten
 functions). A new survivor is killed in a separate test-only commit after the refactor
 commit.
 
