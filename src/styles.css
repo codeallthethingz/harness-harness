@@ -2267,6 +2267,11 @@ li.muted,
   font-size: 14px;
 }
 
+/* 1.5 times the 420px of .connect. The max-width rules still shrink it on narrow windows. */
+.connect.about {
+  width: 630px;
+}
+
 /* While an update installs, a light band sweeps across "Harness <version>". */
 .about-open.busy {
   color: transparent;
