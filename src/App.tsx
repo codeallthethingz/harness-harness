@@ -964,6 +964,21 @@ function AskChoice({ choice, multi, pressed, onClick }: { choice: AskQuestion["o
 // On a touch screen Return adds a line, as in the Conversation box, and the Send button sends.
 const touch = matchMedia("(pointer: coarse)").matches;
 
+// Set on focus so it covers every field, including ones added later; no field has to remember the setting.
+document.addEventListener(
+  "focusin",
+  (e) => {
+    const t = e.target;
+    if (!(t instanceof HTMLTextAreaElement || (t instanceof HTMLInputElement && t.matches(":not([type]), [type=text], [type=search], [type=url], [type=email], [type=password]")))) return;
+    t.setAttribute("autocapitalize", "off");
+    if (!touch) {
+      t.spellcheck = false;
+      t.setAttribute("autocorrect", "off");
+    }
+  },
+  true,
+);
+
 // `assistant`: the Assistant's page (see AssistantView), a conversation with these parts; the field stays while it has no pane.
 type AssistantParts = { intro: ReactNode; notice: ReactNode; bar: ReactNode };
 
@@ -1521,9 +1536,6 @@ function LogView({
                 autoFocus={!!assistant}
                 value={text}
                 readOnly={sending}
-                spellCheck
-                autoCorrect="on"
-                autoCapitalize="sentences"
                 onChange={(e) => {
                   recall.current = null;
                   setText(e.target.value);
@@ -3433,12 +3445,15 @@ function SessionPanel({
   const listedTrees = (r: (typeof repoList)[number]) => r.worktrees.filter((w) => !isSlot(w.path) || holder(w.path));
   const worktreeCount = repoList.reduce((n, r) => n + listedTrees(r).length, 0);
   const treeRows = repoList.flatMap((r) =>
-    listedTrees(r).flatMap((w) => [
-      <li key={w.path} className="item tree" title={w.path}>
-        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w, holder(w.path))}`)}
-      </li>,
-      fileTree(w.path),
-    ]),
+    [
+      ...(multi && listedTrees(r).length ? [<li key={"th" + r.cwd} className="file-context">{baseName(r.cwd)}</li>] : []),
+      ...listedTrees(r).flatMap((w) => [
+        <li key={w.path} className={multi ? "item tree nested" : "item tree"} title={w.path}>
+          {expandLabel(w.path, treeLabel(w, holder(w.path)))}
+        </li>,
+        fileTree(w.path),
+      ]),
+    ],
   );
 
   return (
@@ -3686,7 +3701,7 @@ function SessionPanel({
           <ul>{branchRows}</ul>
         </Group>
         <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? worktreeCount : undefined}>
-          <ul>{treeRows}</ul>
+          <ul className={multi ? "nested-trees" : undefined}>{treeRows}</ul>
         </Group>
       </div>
     </div>
@@ -6969,7 +6984,6 @@ function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { pr
         value={text}
         readOnly={sending}
         autoFocus
-        spellCheck
         onChange={(e) => setText(e.target.value)}
         onPaste={pictures.onPaste}
       />
