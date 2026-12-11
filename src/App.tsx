@@ -1934,11 +1934,22 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
   const context = `In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`;
   // To the worker kept for this pull request while its checks run, else a new item at the front of the queue.
   const holder = workers.find((w) => w.state === "checks" && w.branch === pr.headRefName && w.worker_pane);
-  const request = (instruction: string) =>
+  const request = (instruction: string, kind = "change") =>
     holder
       ? invoke("send_to_pane", { pane: holder.worker_pane, text: `${context}: ${instruction}` }).then(() => "Sent to the agent working on it.")
-      : invoke("add_finishing_item", { cwd, kind: "change", number, title: pr.title, branch: pr.headRefName, note: instruction }).then(
-          () => "Added to the front of the queue.",
+      : invoke<string>("add_finishing_item", {
+          cwd,
+          kind,
+          number,
+          title: pr.title,
+          branch: pr.headRefName,
+          note: kind === "change" ? instruction : "",
+        }).then((r) =>
+          r === "started"
+            ? "Started the existing conflict item."
+            : r === "skipped"
+              ? "An agent is already resolving its conflicts."
+              : "Added to the front of the queue.",
         );
   const busy = workOn(workers, pr.headRefName);
   const runs = (pr.checks.runs ?? []).filter((r) => r.result !== "skipped");
@@ -2083,7 +2094,7 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
                     onClick={() => {
                       setResolveAsked(pr.headRefOid);
                       setMergeError(null);
-                      request("Resolve conflicts.")
+                      request("Resolve conflicts.", "conflict")
                         .then(setResolveSent)
                         .catch((e) => {
                           setMergeError(String(e));
@@ -2876,17 +2887,20 @@ const prCache = new Map<string, PullRequest[]>(
   })(),
 );
 
-// Folder and pull request number -> the head commit whose failed checks were last queued for fixing, so the 5 s
-// poll adds one item per push. Entries go once their pull request leaves the list.
+// Folder and pull request number -> the head commit whose failed checks (conflicts) were last queued for fixing, so
+// the 5 s poll adds one item per push. Entries go once their pull request leaves the list.
 const CHECKS_TOLD_KEY = "checksTold";
-const checksTold: Record<string, string> = (() => {
+const CONFLICTS_TOLD_KEY = "conflictsTold";
+const loadTold = (k: string): Record<string, string> => {
   try {
-    const v = JSON.parse(localStorage.getItem(CHECKS_TOLD_KEY) ?? "{}");
+    const v = JSON.parse(localStorage.getItem(k) ?? "{}");
     return v && typeof v === "object" && !Array.isArray(v) ? v : {};
   } catch {
     return {};
   }
-})();
+};
+const checksTold = loadTold(CHECKS_TOLD_KEY);
+const conflictsTold = loadTold(CONFLICTS_TOLD_KEY);
 
 // The open pull requests a merge's clean-up found in conflict with their base branch (git.rs `update_open`); the others
 // it updated itself.
@@ -2895,7 +2909,7 @@ type Conflict = { number: number; title: string; headRefName: string; baseRefNam
 // An item at the front of the queue for each conflicting pull request, to merge the base branch in and resolve it.
 const queueConflicts = (cwd: string, conflicts: Conflict[] | undefined) => {
   for (const c of conflicts ?? [])
-    void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: c.baseRefName }).catch(() => {});
+    void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: "" }).catch(() => {});
 };
 
 // The idle sessions of the last sessions poll, by pane, so every send button can warn without new props.
@@ -3273,18 +3287,27 @@ function SessionPanel({
                   (e) => !stopped && setError(cwd, String(e)),
                 );
               }
-              // Failed checks on a pull request I opened: an item at the front of the queue fixes them, unless a queue
-              // worker already has the pull request (queue.rs `add_finishing`).
+              // Failed checks or a conflict on a pull request I opened: an item at the front of the queue fixes them, unless
+              // a queue worker already has the pull request (queue.rs `add_finishing`).
               // shortcut: only while a panel for the folder is fetching, like the merge clean-up above.
               const key = (n: number) => `${cwd}\n${n}`;
-              for (const k of Object.keys(checksTold)) if (k.startsWith(`${cwd}\n`) && !r.some((p) => key(p.number) === k)) delete checksTold[k];
+              for (const told of [checksTold, conflictsTold])
+                for (const k of Object.keys(told)) if (k.startsWith(`${cwd}\n`) && !r.some((p) => key(p.number) === k)) delete told[k];
               for (const p of r) {
-                if (!p.mine || p.checks.state !== "failed" || !p.headRefOid || checksTold[key(p.number)] === p.headRefOid) continue;
+                if (!p.mine || !p.headRefOid) continue;
+                // A conflict with the base branch, however it came (a push to it outside the app, a merge on GitHub), gets
+                // the same item a merge's clean-up adds.
+                if (p.mergeable === "CONFLICTING" && conflictsTold[key(p.number)] !== p.headRefOid) {
+                  conflictsTold[key(p.number)] = p.headRefOid;
+                  void invoke("add_finishing_item", { cwd, kind: "conflict", number: p.number, title: p.title, branch: p.headRefName, note: "" }).catch(() => {});
+                }
+                if (p.checks.state !== "failed" || checksTold[key(p.number)] === p.headRefOid) continue;
                 checksTold[key(p.number)] = p.headRefOid;
                 void invoke("add_finishing_item", { cwd, kind: "checks", number: p.number, title: p.title, branch: p.headRefName, note: p.checks.failing.join(", ") }).catch(() => {});
               }
               try {
                 localStorage.setItem(CHECKS_TOLD_KEY, JSON.stringify(checksTold));
+                localStorage.setItem(CONFLICTS_TOLD_KEY, JSON.stringify(conflictsTold));
               } catch {}
               prCache.set(cwd, r);
               onPrs(cwd, r);
