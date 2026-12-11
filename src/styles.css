@@ -27,10 +27,11 @@
   --branch: #e2dfdb;
   --file: #f2ec9b;
   --artifact: #9ddcf0;
-  /* Agent log: message blocks, code, and tool names by family (files, shell, search; agents reuse --pr). */
+  /* Agent log: message blocks, code, and tool names by family (files, edits, shell, search; agents reuse --pr). */
   --log-message-bg: #1f2937;
   --code-bg: rgba(255, 255, 255, 0.07);
   --tool-file: #7dd3fc;
+  --tool-edit: #f0a8d8;
   --tool-shell: #86e3a0;
   --tool-search: #f5d48a;
   /* Markdown file view: a lighter neutral gray than --bg; --fg is 12:1 on it, --muted 6:1. */
@@ -435,6 +436,12 @@ span.name {
   border: 1px solid var(--ok);
   border-radius: 3px;
   line-height: 13px;
+}
+
+/* An edit's box in its own colour; other tools keep the default. */
+.log-steps .step.edit {
+  border-color: var(--tool-edit);
+  color: var(--tool-edit);
 }
 
 /* Read by screen readers, not shown. */
@@ -1447,6 +1454,7 @@ li.muted,
 }
 
 .tool-name.file { color: var(--tool-file); }
+.tool-name.edit { color: var(--tool-edit); }
 .tool-name.shell { color: var(--tool-shell); }
 .tool-name.search { color: var(--tool-search); }
 .tool-name.agent { color: var(--pr); }
