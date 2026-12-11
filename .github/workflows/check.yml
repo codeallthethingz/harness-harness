@@ -42,11 +42,13 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       # Tauri's Linux build needs the WebKitGTK packages; the tmux tests need tmux.
-      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev tmux
+      - name: Install the Linux packages for Tauri and tmux
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev tmux
       - run: npm ci
       # Tauri reads ../dist while the Rust code compiles.
       - run: npm run build
-      - id: rust
+      - name: Read the Rust version
+        id: rust
         run: echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       # Same rules as the cache in release.yml: every run reads, only a push to main saves.
       - name: Rust build cache

@@ -120,7 +120,8 @@ jobs:
           restore-keys: rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
       # A restored bundle folder holds the .dmg of the run that saved the cache, under that run's version; the check and upload
       # steps below expect exactly one .dmg.
-      - run: rm -rf src-tauri/target/aarch64-apple-darwin/release/bundle
+      - name: Delete the cached .dmg folder
+        run: rm -rf src-tauri/target/aarch64-apple-darwin/release/bundle
         if: steps.version.outputs.skip != 'true'
 
       - name: Build the app and .dmg
