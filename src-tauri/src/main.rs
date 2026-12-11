@@ -1710,8 +1710,7 @@ fn worktree_cli(args: &[String]) -> Result<String, String> {
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     // The main checkout, also when run inside a linked working tree, so the pool is the repository's.
-    let common = git::run("git", &cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|_| format!("{} is not in a git repository.", cwd.display()))?;
-    let folder = Path::new(common.trim()).parent().ok_or("The repository has no folder.")?.to_string_lossy().into_owned();
+    let folder = git::main_checkout(&cwd).ok_or_else(|| format!("{} is not in a git repository.", cwd.display()))?;
     let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
     queue::take_slot_for(Path::new(&home), &folder, item.id, git::Checkout::Branch(branch), &|| db::all_queue_items(&conn), &|slot| db::set_worktree(&conn, item.id, Some(slot)))
 }

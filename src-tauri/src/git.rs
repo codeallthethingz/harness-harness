@@ -916,6 +916,12 @@ fn dirty(path: &Path) -> bool {
     run("git", path, &["status", "--porcelain", "-z", "--untracked-files=all"]).map_or(true, |s| s.split('\0').any(|e| !e.is_empty() && !is_ds_store(e)))
 }
 
+/// The main checkout of the repository that holds `path`, also when `path` is a linked working tree.
+pub fn main_checkout(path: &Path) -> Option<String> {
+    let common = run("git", path, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
+    Some(Path::new(common.trim()).parent()?.to_string_lossy().into_owned())
+}
+
 /// Whether `path` is a slot of the pool (`take_slot`): its folder is named `agent-<n>`.
 pub fn is_slot(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("agent-")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1420,6 +1426,15 @@ mod tests {
         commit(&slot, &format!("{branch}.txt"), "work\n");
         git(&slot, &["update-ref", &format!("refs/remotes/origin/{branch}"), "HEAD"]);
         slot
+    }
+
+    #[test]
+    fn main_checkout_of_a_slot_is_its_repository() {
+        let (dir, root) = slot_setup("main-checkout");
+        let slot = take_slot(&dir, &root, FREE, Checkout::Branch("one"), &|_| Ok(())).unwrap();
+        assert_eq!(super::main_checkout(&slot).map(|p| super::real(Path::new(&p))), Some(super::real(&dir)));
+        assert_eq!(super::main_checkout(&dir).map(|p| super::real(Path::new(&p))), Some(super::real(&dir)));
+        assert_eq!(super::main_checkout(&root.join("gone")), None);
     }
 
     #[test]
