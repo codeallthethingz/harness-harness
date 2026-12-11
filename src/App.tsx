@@ -2975,39 +2975,10 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
 }
 
 
-// Pull requests (`cwd#number`) that have been ready to merge, with the head commit they had then. After a merge the
-// queue's clean-up item merges the default branch into the others, which re-runs their checks; they keep counting meanwhile.
-const wasReady = new Map<string, string>();
-// `cwd#number ready head`: whether `head` adds nothing since `ready` but the default branch; undefined while asking.
-const defaultOnly = new Map<string, boolean | undefined>();
-
-// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no agent or queue worker working on it;
-// or once that held, checks running again on a head that only merged in the default branch. Failed checks, a conflict, a draft,
-// an agent on it or any other new commit end it.
-const readyToMerge = (p: PullRequest, agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"]) => {
-  const key = `${cwd}#${p.number}`;
-  const head = p.headRefOid ?? "";
-  if (p.checks.state === "failed" || p.isDraft || p.mergeable === "CONFLICTING" || workOn(agents, workers, cwd, worktrees, p.headRefName).length > 0) {
-    wasReady.delete(key);
-    return false;
-  }
-  if (p.checks.state !== "pending") wasReady.set(key, head);
-  const ready = wasReady.get(key);
-  if (ready === undefined || ready === head) return ready !== undefined;
-  const asked = `${key} ${ready} ${head}`;
-  if (!defaultOnly.has(asked)) {
-    defaultOnly.set(asked, undefined);
-    invoke<boolean>("only_default_merged", { cwd, number: p.number, ready, head }).then(
-      (yes) => defaultOnly.set(asked, yes),
-      () => defaultOnly.set(asked, false),
-    );
-  }
-  const yes = defaultOnly.get(asked);
-  // Still counted while asking: it was ready a poll ago, and git answers within seconds.
-  if (yes === false) wasReady.delete(key);
-  else if (yes) wasReady.set(key, head);
-  return yes !== false;
-};
+// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no agent or queue worker working on it.
+// Running checks, failed checks, a conflict, a draft or an agent on it end it: there is nothing to act on.
+const readyToMerge = (p: PullRequest, agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"]) =>
+  !(p.checks.state === "failed" || p.checks.state === "pending" || p.isDraft || p.mergeable === "CONFLICTING" || workOn(agents, workers, cwd, worktrees, p.headRefName).length > 0);
 
 // A pull request with the folder of the repository it belongs to; numbers repeat across repositories.
 type FolderPr = PullRequest & { cwd: string };
