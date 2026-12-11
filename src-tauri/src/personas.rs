@@ -17,9 +17,11 @@ const KEY: &str = "persona_store";
 const DEFAULTS: &[&str] = &[
     include_str!("../../prompts/personas/coder.md"),
     include_str!("../../prompts/personas/simple-coder.md"),
-    include_str!("../../prompts/personas/researcher.md"),
-    include_str!("../../prompts/personas/actor.md"),
+    include_str!("../../prompts/personas/chat.md"),
 ];
+
+/// Defaults no longer shipped: the conversation personas that `chat` replaced.
+const RETIRED: &[&str] = &["researcher", "actor"];
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Persona {
@@ -70,7 +72,8 @@ pub fn defaults() -> Vec<Persona> {
 
 /// Brings `stored` up to date with the shipped defaults; None (nothing stored yet) gives the defaults. A default whose
 /// shipped text changed replaces the user's copy while that copy still equals its base, and otherwise waits in
-/// `newer` for the user to choose. A deleted default stays deleted; a default new in this version is added.
+/// `newer` for the user to choose. A deleted default stays deleted; a default new in this version is added. A retired
+/// default goes while the user's copy still equals its base; a changed copy stays as one of the user's own.
 pub fn reconcile(shipped: &[Persona], stored: Option<Store>) -> Store {
     let Some(mut s) = stored else {
         return Store {
@@ -79,6 +82,12 @@ pub fn reconcile(shipped: &[Persona], stored: Option<Store>) -> Store {
             ..Store::default()
         };
     };
+    for name in RETIRED {
+        if let Some(b) = s.bases.remove(*name) {
+            s.personas.retain(|p| *p != b);
+        }
+        s.newer.remove(*name);
+    }
     update(shipped, |p| &p.name, &mut s.personas, &mut s.bases, &mut s.newer);
     s
 }
@@ -200,7 +209,7 @@ mod tests {
     #[test]
     fn defaults_parse_and_validate() {
         let all = defaults();
-        assert_eq!(all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["coder", "simple-coder", "researcher", "actor"]);
+        assert_eq!(all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["coder", "simple-coder", "chat"]);
         validate(&all, crate::tmux::MODELS).unwrap();
     }
 
@@ -267,5 +276,16 @@ mod tests {
         let s = reconcile(&[named("a", "2")], Some(s));
         assert!(s.newer.is_empty());
         assert_eq!(s.bases["a"], named("a", "2"));
+    }
+
+    #[test]
+    fn retired_defaults_go_unless_the_user_changed_them() {
+        let mut s = reconcile(&[named("researcher", "1"), named("actor", "1"), named("chat", "1")], None);
+        s.personas[1].body = "mine".into();
+        s.newer.insert("actor".into(), named("actor", "2"));
+        let s = reconcile(&[named("chat", "1")], Some(s));
+        assert_eq!(s.personas, [named("actor", "mine"), named("chat", "1")]);
+        assert_eq!(s.bases.keys().collect::<Vec<_>>(), ["chat"]);
+        assert!(s.newer.is_empty());
     }
 }
