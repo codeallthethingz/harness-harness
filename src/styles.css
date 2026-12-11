@@ -899,10 +899,6 @@ button.item.nested {
   border-radius: 50%;
 }
 
-.line.closed {
-  opacity: 0.55;
-}
-
 /* A still open ring, still distinct from the filled green dot. */
 @media (prefers-reduced-motion: reduce) {
   .spinner {
