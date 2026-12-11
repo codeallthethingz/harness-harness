@@ -115,7 +115,7 @@ input[aria-invalid="true"] {
 }
 
 .sidebar {
-  width: 260px;
+  width: var(--sidebar-w, 260px);
   flex: none;
   display: flex;
   flex-direction: column;
@@ -2568,7 +2568,7 @@ li.muted,
 /* The selected project's queue, right of the main area. Each item has a strip on its left in its state's colour,
    and its state in words: Triaging grey, Queued blue, Changing amber, Triage failed red. */
 .queue {
-  width: 500px;
+  width: var(--queue-w, 500px);
   flex: none;
   display: flex;
   flex-direction: column;
@@ -3275,6 +3275,60 @@ li.muted,
   color: var(--accent);
 }
 
+/* The drag handles on the sidebar's right edge and the queue's left edge (App.tsx's ResizeHandle). The negative
+   margins lay them over the panes' borders, taking no width of their own. */
+.resize-handle {
+  flex: none;
+  position: relative;
+  z-index: 12;
+  width: 6px;
+  margin: 0 -3px;
+  cursor: col-resize;
+}
+
+.resize-handle:hover,
+.resize-handle:focus-visible,
+.resize-handle:active {
+  background: var(--accent);
+  outline: none;
+}
+
+body.resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
+/* The grid view keeps its fixed width. */
+.resize-handle:has(+ .queue.grid) {
+  display: none;
+}
+
+/* Wide windows: the queue dragged closed leaves the main area's top bar with only the button that opens it again. */
+@media (min-width: 1101px) {
+  .app.queue-closed .queue {
+    display: none;
+  }
+
+  .app.queue-closed .main-bar {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .app.queue-closed .main-bar > :not(.queue-open-button) {
+    display: none;
+  }
+
+  .app.queue-closed .queue-open-button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+  }
+}
+
 /* The terminal key bar, the main area's top bar and the drawers' backdrops exist on the phone layout only. */
 .keybar,
 .main-bar,
@@ -3288,6 +3342,10 @@ li.muted,
    button in the main area's top bar (App.tsx's queueLayout). transform: none when open, as a transform
    would make the drawer the containing block of its position: fixed menus. */
 @media (max-width: 1100px) {
+  .resize-handle.right {
+    display: none;
+  }
+
   .queue {
     z-index: 13;
     width: min(500px, 85vw);
@@ -3349,6 +3407,10 @@ li.muted,
    position and is out of the tab order and the accessibility tree. Touch targets at least 44px, text
    at least 14px, and inputs 16px so the browser does not zoom on focus. */
 @media (max-width: 700px) {
+  .resize-handle {
+    display: none;
+  }
+
   .app {
     display: grid;
     grid-template: minmax(0, 1fr) / minmax(0, 1fr);
