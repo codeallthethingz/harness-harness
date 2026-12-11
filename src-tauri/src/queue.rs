@@ -65,9 +65,9 @@ fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String
     prompts::fill(CHECKS, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("failing", failing), ("detached", &detached(branch))])
 }
 
-/// What the item's worker does to resolve the conflicts of pull request `number` with its base branch `base`.
-fn conflict_brief(number: i64, title: &str, branch: &str, base: &str) -> String {
-    prompts::fill(CONFLICT, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("base", base), ("detached", &detached(branch))])
+/// What the item's worker does to resolve the conflicts of pull request `number`.
+fn conflict_brief(number: i64) -> String {
+    prompts::fill(CONFLICT, &[("number", &number.to_string())])
 }
 
 /// What the item's worker does to make the change `instruction` on pull request `number`: it goes on the same pull request.
@@ -90,22 +90,23 @@ fn unchecked_boxes(brief: &str) -> Vec<&str> {
 
 /// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there (a
 /// `change` goes through triage there first, which holds back the items below it: see `to_start`):
-/// `kind` is `checks` (fix its failed checks, `note` naming them), `conflict` (merge
-/// its base branch `note` in and resolve the conflicts), `change` (make the
+/// `kind` is `checks` (fix its failed checks, `note` naming them), `conflict` (resolve its conflicts), `change` (make the
 /// change `note` asks for), `deklonk` (run `/deklonk` on it, in a pull request into its branch; one per pull request
 /// ever, archived or not). `merged` is refused: Harness cleans up after a merge itself. Nothing is added when the folder is no
-/// project's, when an item for the same pull request and event exists, or, for checks and conflicts, when any item has the pull
-/// request or its branch (a worker kept for it gets a checks failure from `check_pr`). Every `change` is added.
-pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
+/// project's, when an item for the same pull request and event exists, or, for checks, when any item has the pull
+/// request or its branch (a worker kept for it gets a checks failure from `check_pr`). Every `change` is added. A
+/// conflict item that exists already and has no worker is started at once instead, whatever the project's pause.
+/// Returns `added`, `started` or `skipped`.
+pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<&'static str, String> {
     let db = app.state::<Db>();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
-    let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
+    let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok("skipped") };
     // The working tree is a slot taken when the worker starts (`start_worker`).
     let (text, md, model) = match kind {
         // Opus, not sonnet: the cause of a failed check is not known yet.
         "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus"),
         // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
-        "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus"),
+        "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number), "opus"),
         "change" => {
             (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus")
         }
@@ -117,10 +118,10 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     let triager = matches!(kind, "change" | "deklonk").then(|| uuid::Uuid::new_v4().to_string());
     let added = with_db(&db, |c| {
         let items = db::queue_items(c, &project.id)?;
-        let same_pr = |i: &&QueueItem| covers(i, folder, number);
-        let taken = kind != "change"
-            && (items.iter().filter(same_pr).any(|i| i.kind.as_deref() == Some(kind) || matches!(kind, "checks" | "conflict"))
-                || (matches!(kind, "checks" | "conflict") && items.iter().any(|i| i.branch.as_deref() == Some(branch))));
+        let taken = taken_by(&items, kind, folder, number, branch);
+        if let Some(i) = taken.filter(|i| kind == "conflict" && i.state == "queued" && i.worker_pane.is_none()) {
+            return Ok(Err(i.id));
+        }
         // Its item reports with its own pull request's number, so it no longer covers this one: found by its parent.
         let deklonked = || -> Result<bool, String> {
             Ok(match db::item_for_pr(c, folder, number)? {
@@ -128,8 +129,8 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
                 None => false,
             })
         };
-        if taken || kind == "deklonk" && deklonked()? {
-            return Ok(None);
+        if taken.is_some() || kind == "deklonk" && deklonked()? {
+            return Ok(Ok(None));
         }
         let at = front_position(&items.iter().map(|i| (i.position, i.kind.is_some())).collect::<Vec<_>>());
         let item = db::NewFinishing {
@@ -144,18 +145,33 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             folder,
             triager: triager.as_deref(),
         };
-        db::add_finishing_item(c, &item).map(|id| Some((id, md.clone())))
+        db::add_finishing_item(c, &item).map(|id| Ok(Some((id, md.clone()))))
     })?;
-    if let Some((id, md)) = added {
-        let dir = brief_dir(app)?;
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save the brief: {e}"))?;
-        std::fs::write(brief_path(app, id)?, md).map_err(|e| format!("Could not save the brief: {e}"))?;
-        match &triager {
-            Some(session) => crate::start_triager(app, id, session)?,
-            None => nudge(),
-        }
+    // Outside `with_db`: `force_start` takes its own locks.
+    let added = match added {
+        Err(id) => return force_start(app, id).map(|_| "started"),
+        Ok(added) => added,
+    };
+    let Some((id, md)) = added else { return Ok("skipped") };
+    let dir = brief_dir(app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save the brief: {e}"))?;
+    std::fs::write(brief_path(app, id)?, md).map_err(|e| format!("Could not save the brief: {e}"))?;
+    match &triager {
+        Some(session) => crate::start_triager(app, id, session)?,
+        None => nudge(),
     }
-    Ok(())
+    Ok("added")
+}
+
+/// The item that keeps `add_finishing` from adding a `kind` item for pull request `number` in `folder`: one of the same
+/// kind for it, or, for checks, any item with the pull request or its branch `branch`. None for a `change`.
+fn taken_by<'a>(items: &'a [QueueItem], kind: &str, folder: &str, number: i64, branch: &str) -> Option<&'a QueueItem> {
+    if kind == "change" {
+        return None;
+    }
+    let same_pr = |i: &&QueueItem| covers(i, folder, number);
+    items.iter().filter(same_pr).find(|i| i.kind.as_deref() == Some(kind) || kind == "checks")
+        .or_else(|| items.iter().find(|i| kind == "checks" && i.branch.as_deref() == Some(branch)))
 }
 
 /// Whether item `i` is about pull request `number` in `folder`: its own, or one of those a combined clean-up covers.
@@ -2225,6 +2241,26 @@ mod tests {
         assert!(covers(&combined, "/repo", 328));
         assert!(!covers(&combined, "/repo", 330));
         assert!(!covers(&combined, "/other", 329));
+    }
+
+    #[test]
+    fn only_a_conflict_item_for_the_pull_request_takes_a_conflict() {
+        let pr = |id: i64, kind: Option<&str>| QueueItem {
+            kind: kind.map(Into::into),
+            pr_number: Some(7),
+            pr_folder: Some("/repo".into()),
+            branch: Some("feat-a".into()),
+            ..item(id, "p", "queued")
+        };
+        // The ticket that opened the pull request, on its branch, takes a checks fix but not a conflict.
+        let ticket = [pr(1, None)];
+        assert!(super::taken_by(&ticket, "conflict", "/repo", 7, "feat-a").is_none());
+        assert_eq!(super::taken_by(&ticket, "checks", "/repo", 7, "feat-a").map(|i| i.id), Some(1));
+        let both = [pr(1, None), pr(2, Some("conflict"))];
+        assert_eq!(super::taken_by(&both, "conflict", "/repo", 7, "feat-a").map(|i| i.id), Some(2));
+        assert!(super::taken_by(&both, "conflict", "/repo", 8, "feat-b").is_none());
+        assert!(super::taken_by(&both, "change", "/repo", 7, "feat-a").is_none());
+        assert!(super::conflict_brief(7).trim_end().ends_with("## Approach\nResolve the conflicts in pull request #7."));
     }
 
     #[test]

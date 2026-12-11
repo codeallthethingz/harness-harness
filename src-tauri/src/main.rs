@@ -1899,15 +1899,16 @@ fn set_queue_item_overnight(db: State<Db>, id: i64, on: bool) -> Result<(), Stri
     Ok(())
 }
 
-/// Adds an item at the front of a project's queue for pull request `number` in folder `cwd`: `kind` `checks`
-/// fixes its failed checks, `conflict` resolves its conflicts, `change` makes the change `note` asks for (queue.rs `add_finishing`).
+/// Adds an item at the front of a project's queue for pull request `number` in folder `cwd`: `kind` `checks` fixes its
+/// failed checks, `conflict` resolves its conflicts, `change` makes the change `note` asks for (queue.rs `add_finishing`).
+/// Returns `added`, `started` or `skipped`.
 #[tauri::command]
-async fn add_finishing_item(app: AppHandle, cwd: String, kind: String, number: i64, title: String, branch: String, note: String) -> Result<(), String> {
+async fn add_finishing_item(app: AppHandle, cwd: String, kind: String, number: i64, title: String, branch: String, note: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        queue::add_finishing(&app, &cwd, &kind, number, &title, &branch, &note)?;
+        let done = queue::add_finishing(&app, &cwd, &kind, number, &title, &branch, &note)?;
         // A requested change, a checks fix or a conflict fix touches the item that opened the pull request.
         pr_action(&app, &cwd, number, if kind == "change" { "request change" } else { &kind });
-        Ok(())
+        Ok(done.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
