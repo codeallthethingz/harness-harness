@@ -3444,12 +3444,15 @@ function SessionPanel({
   const listedTrees = (r: (typeof repoList)[number]) => r.worktrees.filter((w) => !isSlot(w.path) || holder(w.path));
   const worktreeCount = repoList.reduce((n, r) => n + listedTrees(r).length, 0);
   const treeRows = repoList.flatMap((r) =>
-    listedTrees(r).flatMap((w) => [
-      <li key={w.path} className="item tree" title={w.path}>
-        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w, holder(w.path))}`)}
-      </li>,
-      fileTree(w.path),
-    ]),
+    [
+      ...(multi && listedTrees(r).length ? [<li key={"th" + r.cwd} className="file-context">{baseName(r.cwd)}</li>] : []),
+      ...listedTrees(r).flatMap((w) => [
+        <li key={w.path} className={multi ? "item tree nested" : "item tree"} title={w.path}>
+          {expandLabel(w.path, treeLabel(w, holder(w.path)))}
+        </li>,
+        fileTree(w.path),
+      ]),
+    ],
   );
 
   return (
@@ -3697,7 +3700,7 @@ function SessionPanel({
           <ul>{branchRows}</ul>
         </Group>
         <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? worktreeCount : undefined}>
-          <ul>{treeRows}</ul>
+          <ul className={multi ? "nested-trees" : undefined}>{treeRows}</ul>
         </Group>
       </div>
     </div>
