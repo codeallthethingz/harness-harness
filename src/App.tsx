@@ -2985,16 +2985,32 @@ type Nestable = { cwd: string; headRefName: string; baseRefName?: string };
 // `prs` in the same order, except that a pull request into another listed one's branch in the same folder comes right
 // after it (after its earlier children), one level deeper, to any depth. Only those `nests` allows are moved or nested.
 export function nestPrs<T extends Nestable>(prs: T[], nests: (p: T) => boolean): { pr: T; depth: number }[] {
-  const parent = (p: T) => (nests(p) ? prs.find((q) => q !== p && nests(q) && q.cwd === p.cwd && q.headRefName === p.baseRefName) : undefined);
+  // Each pull request's parent and children worked out once: the panel nests on every render, and `nests` scans the list.
+  const nesting = prs.filter(nests);
+  const byHead = new Map<string, T[]>();
+  for (const q of nesting) {
+    const k = `${q.cwd}\n${q.headRefName}`;
+    byHead.set(k, [...(byHead.get(k) ?? []), q]);
+  }
+  const parent = new Map<T, T>();
+  const children = new Map<T, T[]>();
+  for (const p of nesting) {
+    const q = byHead.get(`${p.cwd}\n${p.baseRefName}`)?.find((q) => q !== p);
+    if (q) parent.set(p, q);
+  }
+  for (const p of prs) {
+    const q = parent.get(p);
+    if (q) children.set(q, [...(children.get(q) ?? []), p]);
+  }
   const out: { pr: T; depth: number }[] = [];
   const seen = new Set<T>();
   const add = (p: T, depth: number) => {
     if (seen.has(p)) return;
     seen.add(p);
     out.push({ pr: p, depth });
-    prs.filter((c) => parent(c) === p).forEach((c) => add(c, depth + 1));
+    children.get(p)?.forEach((c) => add(c, depth + 1));
   };
-  prs.filter((p) => !parent(p)).forEach((p) => add(p, 0));
+  prs.filter((p) => !parent.has(p)).forEach((p) => add(p, 0));
   // Two pull requests into each other's branches have no root; they stay, unnested.
   prs.forEach((p) => add(p, 0));
   return out;
