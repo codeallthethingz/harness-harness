@@ -46,13 +46,30 @@ fn front_position(items: &[(i64, bool)]) -> i64 {
     items.iter().find(|(_, front)| !front).or(items.last()).map_or(1, |&(p, front)| if front { p + 1 } else { p })
 }
 
+/// The briefs Harness writes itself, for follow-up work on a pull request (`add_finishing`).
+const MERGED: &str = prompts::text(include_str!("../../prompts/briefs/merged.md"));
+const MERGED_ONE: &str = prompts::text(include_str!("../../prompts/briefs/merged-one.md"));
+const MERGED_MANY: &str = prompts::text(include_str!("../../prompts/briefs/merged-many.md"));
+const MERGED_STEPS: &str = prompts::text(include_str!("../../prompts/briefs/merged-steps.md"));
+const MERGED_UPDATE: &str = prompts::text(include_str!("../../prompts/briefs/merged-update.md"));
+const MERGED_NO_UPDATE: &str = prompts::text(include_str!("../../prompts/briefs/merged-no-update.md"));
+const MERGED_INTO: &str = prompts::text(include_str!("../../prompts/briefs/merged-into.md"));
+const MERGED_CLEANED: &str = prompts::text(include_str!("../../prompts/briefs/merged-cleaned.md"));
+const MERGED_REPORTED: &str = prompts::text(include_str!("../../prompts/briefs/merged-reported.md"));
+const DETACHED: &str = prompts::text(include_str!("../../prompts/briefs/detached.md"));
+const CHECKS: &str = prompts::text(include_str!("../../prompts/briefs/checks.md"));
+const CONFLICT: &str = prompts::text(include_str!("../../prompts/briefs/conflict.md"));
+const CHANGE: &str = prompts::text(include_str!("../../prompts/briefs/change.md"));
+const CHANGE_SAME_PR: &str = prompts::text(include_str!("../../prompts/briefs/change-same-pr.md"));
+const CHANGE_TICKET: &str = prompts::text(include_str!("../../prompts/briefs/change-ticket.md"));
+
 /// What Harness's own clean-up of pull request `pr` did, for its brief.
 fn merged_note(pr: &db::MergedPr) -> String {
-    let side = pr.into_branch.as_ref().map(|b| format!("It merged into `{b}`, another pull request's branch, not the default branch. ")).unwrap_or_default();
+    let side = pr.into_branch.as_ref().map(|b| format!("{} ", prompts::fill(MERGED_INTO, &[("base", b)]))).unwrap_or_default();
     if pr.note.is_empty() {
-        format!("{side}Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.")
+        format!("{side}{MERGED_CLEANED}")
     } else {
-        format!("{side}Harness's own clean-up reported: {}", pr.note)
+        format!("{side}{}", prompts::fill(MERGED_REPORTED, &[("note", &pr.note)]))
     }
 }
 
@@ -60,44 +77,26 @@ fn merged_note(pr: &db::MergedPr) -> String {
 /// pull request, then one update of the main checkout, if any of them merged into the default branch.
 fn merged_brief(folder: &str, prs: &[db::MergedPr]) -> String {
     let steps = |pr: &db::MergedPr, first: usize| {
-        let (number, branch) = (pr.number, &pr.branch);
-        format!(
-            "{first}. Confirm the merge: `gh pr view {number} --json state,headRefOid` must say MERGED. If it does not, change nothing for it and report `failed`.\n\
-{}. Remove its working tree if `git worktree list` still shows one for `{branch}` in a folder not named `agent-<n>` (Harness reuses those; leave them): \
-`git worktree remove <path>`, only if it has no uncommitted changes and no commits that are not in the pull request. Never use `--force` on a working tree \
-with changes; leave it and say so.\n\
-{}. Delete the branch locally (`git branch -D {branch}`) and on the remote (`git push origin --delete {branch}`) if they still exist. First \
-compare the branch tip with the pull request's `headRefOid`; if the branch has commits that are not in the pull request, leave it and say so.\n",
-            first + 1,
-            first + 2
-        )
+        let n = |i: usize| (first + i).to_string();
+        prompts::fill(MERGED_STEPS, &[("first", &n(0)), ("second", &n(1)), ("third", &n(2)), ("number", &pr.number.to_string()), ("branch", &pr.branch)])
     };
     // A merge into another pull request's branch changes nothing on the default branch, so the main checkout stays as it is.
     let to_default = prs.iter().any(|pr| pr.into_branch.is_none());
     let then = if to_default { ", then update the main checkout once" } else { "" };
     let (intro, clean, last) = match prs {
         [pr] => (
-            format!("Pull request #{} ({}, branch `{}`) in `{folder}` was merged. {}", pr.number, pr.title, pr.branch, merged_note(pr)),
+            prompts::fill(MERGED_ONE, &[("number", &pr.number.to_string()), ("title", &pr.title), ("branch", &pr.branch), ("folder", folder), ("note", &merged_note(pr))]),
             steps(pr, 1),
             4,
         ),
         _ => {
             let list: String = prs.iter().map(|pr| format!("- #{} ({}, branch `{}`). {}\n", pr.number, pr.title, pr.branch, merged_note(pr))).collect();
             let each: String = prs.iter().enumerate().map(|(i, pr)| format!("Pull request #{}:\n{}", pr.number, steps(pr, i * 3 + 1))).collect::<Vec<_>>().join("\n");
-            (format!("These pull requests in `{folder}` were merged:\n{list}\nDo the first three steps for each of them{then}."), each, prs.len() * 3 + 1)
+            (prompts::fill(MERGED_MANY, &[("folder", folder), ("list", &list), ("then", then)]), each, prs.len() * 3 + 1)
         }
     };
-    if !to_default {
-        return format!(
-            "## Files\n\n## Approach\n{intro}\n\n{clean}\nNothing merged into the default branch: do not update the main checkout.\n\n\
-Report `done` with no number, listing what each step did.\n"
-        );
-    }
-    format!(
-        "## Files\n\n## Approach\n{intro}\n\n{clean}\
-{last}. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\n\
-Report `done` with no number, listing what each step did.\n"
-    )
+    let update = if to_default { prompts::fill(MERGED_UPDATE, &[("step", &last.to_string()), ("folder", folder)]) } else { format!("\n{MERGED_NO_UPDATE}") };
+    prompts::fill(MERGED, &[("intro", &intro), ("steps", &clean), ("update", &update)])
 }
 
 /// The branch pull request `number` in `folder` merged into, when that is not the default branch (another pull
@@ -113,59 +112,32 @@ fn side_base(folder: &str, number: i64) -> Option<String> {
 /// What a worker on an open pull request's branch is told of the working tree Harness took for it: detached, because git
 /// checks a branch out in only one tree and another tree (the user's, running the app) may have it.
 fn detached(branch: &str) -> String {
-    format!(
-        "The branch `{branch}` is on GitHub already: your working tree has `origin/{branch}` checked out, detached. Work only in \
-that working tree, never in another one that has the branch checked out."
-    )
+    prompts::fill(DETACHED, &[("branch", branch)])
 }
 
 /// What the item's worker does to fix the failed checks `failing` on pull request `number`.
 fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String {
-    format!(
-        "## Files\n\n## Approach\nThe checks of pull request #{number} ({title}) failed: {failing}. {}\n\n\
-Read the failed runs with `gh pr checks {number}`, then `gh run view <run id> --log-failed`, find the cause, fix it, run the \
-check locally, commit, and push with `git push origin HEAD:{branch}`. If the pull request did not cause the failure (a flaky run, an outage, or a failure also on the default branch), \
-change no code: re-run it once with `gh run rerun <run id> --failed` and say so in the report. Never weaken or skip a check. Open no new \
-pull request; report `done` with #{number}.\n",
-        detached(branch)
-    )
+    prompts::fill(CHECKS, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("failing", failing), ("detached", &detached(branch))])
 }
 
 /// What the item's worker does to resolve the conflicts of pull request `number` with its base branch `base`.
 fn conflict_brief(number: i64, title: &str, branch: &str, base: &str) -> String {
-    format!(
-        "## Files\n\n## Approach\nPull request #{number} ({title}) conflicts with its base branch `{base}`. {}\n\n\
-`git fetch origin`, then `git merge origin/{base}`. Resolve each conflict keeping the behaviour of both sides, run the \
-project's checks, commit the merge and push with `git push origin HEAD:{branch}`. Merge only: never rebase, never force push. Open no new pull request; report `done` with \
-#{number}.\n",
-        detached(branch)
-    )
+    prompts::fill(CONFLICT, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("base", base), ("detached", &detached(branch))])
 }
 
 /// What the item's worker does to make the change `instruction` on pull request `number`. When the pull request's
 /// ticket still has unticked boxes (`ticket`: its number and those boxes' texts), the change is later work on it, so it
 /// gets a new pull request into `branch`; otherwise it goes on the same pull request.
 fn change_brief(number: i64, title: &str, branch: &str, instruction: &str, ticket: Option<(i64, &[&str])>) -> String {
+    let number = number.to_string();
     let how = match ticket {
         Some((id, boxes)) if !boxes.is_empty() => {
             let list: String = boxes.iter().map(|b| format!("- {b}\n")).collect();
-            format!(
-                "Its ticket [#{id}]({QUEUE_LINK}{id}) still has these boxes unticked:\n{list}\n\
-This is later work on that ticket, so it gets a pull request of its own. In your working tree, make a new branch from \
-there (`git switch -c <new branch>`), do the change, run the project's checks, commit, push the new branch, and open a \
-new pull request into `{branch}` (`gh pr create --base {branch}`). Once it is pushed, tick on ticket #{id} each of those \
-boxes your pull request completes (`item tick {id} \"<box text>\"`, as your rules say). Never rebase or force push. \
-Report `done` with the new pull request's number.\n"
-            )
+            prompts::fill(CHANGE_TICKET, &[("ticket", &id.to_string()), ("queue", QUEUE_LINK), ("boxes", &list), ("branch", branch)])
         }
-        _ => format!(
-            "To resolve conflicts, merge its base branch in (`gh pr view {number} --json baseRefName`); never rebase or force push. \
-Run the project's checks, commit, and push with `git push origin HEAD:{branch}`. If the change makes the pull request's \
-description wrong, correct it with `gh pr edit {number} --body-file <file>` before you report. Open no new pull request; \
-report `done` with #{number}.\n"
-        ),
+        _ => prompts::fill(CHANGE_SAME_PR, &[("number", &number), ("branch", branch)]),
     };
-    format!("## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\n{} {how}", detached(branch))
+    prompts::fill(CHANGE, &[("number", &number), ("title", title), ("instruction", instruction), ("detached", &detached(branch)), ("how", &how)])
 }
 
 /// The texts of the unticked boxes (`- [ ] …` lines) of a ticket's brief.
