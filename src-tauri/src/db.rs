@@ -1080,12 +1080,13 @@ pub struct Metrics {
     pub daily: Vec<DayFigures>,
 }
 
-/// One archive day (`YYYY-MM-DD`, UTC): items finished, and their average seconds through the queue.
+/// One archive day (`YYYY-MM-DD`, UTC): items finished, and their average seconds through the queue and in GitHub Actions.
 #[derive(Serialize, Default, Debug, PartialEq)]
 pub struct DayFigures {
     pub day: String,
     pub finished: i64,
     pub queued: f64,
+    pub checks: f64,
 }
 
 /// The archive day (`YYYY-MM-DD`) of an item, from `archived_at` as `NOW` writes it.
@@ -1100,6 +1101,7 @@ fn daily_figures(conn: &Connection, kept: &[Archived]) -> Result<Vec<DayFigures>
         let d = days.entry(archive_day(a).into()).or_default();
         d.finished += 1;
         d.queued += a.times.queued;
+        d.checks += a.times.checks;
     }
     let (Some(first), Some(last)) = (days.keys().next().cloned(), days.keys().next_back().cloned()) else { return Ok(vec![]) };
     let mut stmt = conn.prepare("WITH RECURSIVE d(day) AS (SELECT ?1 UNION ALL SELECT date(day, '+1 day') FROM d WHERE day < ?2) SELECT day FROM d").map_err(err)?;
@@ -1108,7 +1110,8 @@ fn daily_figures(conn: &Connection, kept: &[Archived]) -> Result<Vec<DayFigures>
         .into_iter()
         .map(|day| {
             let d = days.remove(&day).unwrap_or_default();
-            DayFigures { queued: if d.finished > 0 { d.queued / d.finished as f64 } else { 0.0 }, finished: d.finished, day }
+            let avg = |sum: f64| if d.finished > 0 { sum / d.finished as f64 } else { 0.0 };
+            DayFigures { queued: avg(d.queued), checks: avg(d.checks), finished: d.finished, day }
         })
         .collect())
 }
@@ -2062,8 +2065,16 @@ mod tests {
         for (id, day) in ids.iter().zip(["2026-01-01T10:00:00.000Z", "2026-01-01T23:00:00.000Z", "2026-01-03T01:00:00.000Z"]) {
             conn.execute("UPDATE queue_items SET archived_at = ?2 WHERE id = ?1", params![id, day]).unwrap();
         }
-        let days: Vec<(String, i64)> = project_metrics(&conn, &p.id, &MetricFilters::default()).unwrap().daily.into_iter().map(|d| (d.day, d.finished)).collect();
+        conn.execute(
+            "INSERT INTO queue_events VALUES (?1, '2026-01-01T10:00:00.000Z', 'checks_run', '{\"head\":\"h\",\"passed\":true,\"started\":\"2026-01-01T09:00:00Z\",\"finished\":\"2026-01-01T09:01:00Z\"}')",
+            [ids[0]],
+        )
+        .unwrap();
+        let daily = project_metrics(&conn, &p.id, &MetricFilters::default()).unwrap().daily;
+        let days: Vec<(String, i64)> = daily.iter().map(|d| (d.day.clone(), d.finished)).collect();
         assert_eq!(days, [("2026-01-01".into(), 2), ("2026-01-02".into(), 0), ("2026-01-03".into(), 1)]);
+        // 60 s of checks across the two items finished on the first day.
+        assert_eq!(daily.iter().map(|d| d.checks).collect::<Vec<_>>(), [30.0, 0.0, 0.0]);
         assert_eq!(metric_items(&conn, &p.id, &MetricFilters::default(), "day:2026-01-01").unwrap().len(), 2);
         let to = MetricFilters { to: Some("2026-01-02".into()), ..Default::default() };
         assert_eq!(project_metrics(&conn, &p.id, &to).unwrap().daily.len(), 1);
