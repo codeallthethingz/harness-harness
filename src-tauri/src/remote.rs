@@ -160,6 +160,7 @@ const REMOTE: &[&str] = &[
     "markdown_files",
     "read_markdown",
     "browse_files",
+    "read_file",
     "add_important_file",
     "remove_important_file",
     "send_to_pane",

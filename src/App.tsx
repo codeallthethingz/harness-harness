@@ -117,7 +117,8 @@ type Row = { key: string; project?: true; old?: Folder; cloud?: Folder; session?
 // What the main area shows: a row (by its key), or one of its session's agents by name, or one of
 // the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
 // of the folder `cwd`. `file` is an important file's absolute path and `label` its row label.
-type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; artifact?: string; label?: string };
+// `tree`: `file` was picked in a file tree in the session panel, so it is read with read_file, not read_markdown.
+type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; tree?: boolean; artifact?: string; label?: string };
 
 const baseName = (path: string) => path.split("/").pop() || path;
 
@@ -2536,7 +2537,7 @@ function RunMark({ name, result }: { name: string; result: RunResult }) {
 // and answer in order. Holds null until the first answer, then the result or the error message;
 // keeps the last answer while closed, so the panel slides shut and reopens with it.
 // Also returns how many calls have started and whether one is in flight, for a heading.
-function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?: number, path?: string, reload = 0) {
+function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?: number, path?: string, reload = 0, id?: string) {
   const [result, setResult] = useState<T | string | null>(null);
   const [fetches, setFetches] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -2548,7 +2549,7 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
       setFetches((n) => n + 1);
       setBusy(true);
       shown()
-        .then(() => invoke<T>(cmd, { cwd, number, path }))
+        .then(() => invoke<T>(cmd, { cwd, number, path, id }))
         // The phone lost the Mac: keep the last answer, as the bar at the top says so.
         .then((r) => !stopped && setResult(r), (e) => !stopped && e !== UNREACHABLE && setResult(String(e)))
         .then(() => {
@@ -2563,7 +2564,7 @@ function usePoll<T>(cmd: string, cwd: string, open: boolean, ms: number, number?
       clearTimeout(timer);
       setBusy(false);
     };
-  }, [cmd, cwd, open, ms, number, path, reload]);
+  }, [cmd, cwd, open, ms, number, path, reload, id]);
   return [result, fetches, busy] as const;
 }
 
@@ -3246,7 +3247,42 @@ function SessionPanel({
       .filter((b) => !prCache.get(r.cwd)?.some((p) => p.headRefName === b.name))
       .map((b) => row(at(r.cwd, b.name), `${pre(r.cwd)}${b.name}`, b.name, "item branch")),
   );
-  const treeRows = repoList.flatMap((r) => r.worktrees.map((w) => row(w.path, `${pre(r.cwd)}${baseName(w.path)}`, w.path, "item tree")));
+  // Working tree and context rows whose file tree is shown, by path.
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const expandButton = (path: string) => {
+    const on = expanded.has(path);
+    const label = `${on ? "Hide" : "Show"} the files in ${baseName(path)}`;
+    return (
+      <button
+        className="expand"
+        aria-expanded={on}
+        aria-label={label}
+        title={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          setExpanded(toggled(expanded, path));
+        }}
+      >
+        {on ? "−" : "+"}
+      </button>
+    );
+  };
+  const fileTree = (path: string) =>
+    expanded.has(path) && (
+      <li key={`${path}\nfiles`}>
+        <FileTree
+          project={project}
+          dir={path}
+          depth={1}
+          current={view?.session === rowKey && view.tree ? view.file : undefined}
+          onOpen={(file, name) => onView({ session: rowKey, file, label: name, tree: true })}
+        />
+      </li>
+    );
+  const worktreeCount = repoList.reduce((n, r) => n + r.worktrees.length, 0);
+  const treeRows = repoList.flatMap((r) =>
+    r.worktrees.flatMap((w) => [row(w.path, `${pre(r.cwd)}${baseName(w.path)}`, w.path, "item tree", expandButton(w.path)), fileTree(w.path)]),
+  );
 
   return (
     <div className="slide" data-open={open} inert={!open}>
@@ -3416,17 +3452,19 @@ function SessionPanel({
         {folders && (
           <Group project={project} text="Contexts" icon={<ContextIcon />} fetches={0} busy={false} count={folders.length}>
             <ul>
-              {folders.map((f) => {
+              {folders.flatMap((f) => {
                 const name = folderRepos[f] ?? baseName(f);
                 const label = `Remove ${name} from this project's contexts (the folder stays on disk)`;
-                return (
+                return [
                   <li key={f} className="item tree" title={f}>
+                    {expandButton(f)}
                     <span className="label">{name}</span>
                     <button className="remove" aria-label={label} title={label} onClick={() => onRemoveFolder?.(f)}>
                       <TrashIcon />
                     </button>
-                  </li>
-                );
+                  </li>,
+                  fileTree(f),
+                ];
               })}
             </ul>
           </Group>
@@ -3503,7 +3541,7 @@ function SessionPanel({
         <Group project={project} text="Branches" icon={<BranchIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? branchRows.length : undefined}>
           <ul>{branchRows}</ul>
         </Group>
-        <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? treeRows.length : undefined}>
+        <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? worktreeCount : undefined}>
           <ul>{treeRows}</ul>
         </Group>
       </div>
@@ -3969,15 +4007,89 @@ function FolderDialog({
 
 type DirEntry = { name: string; path: string; dir: boolean };
 
+// `s` with `key` added, or taken out if it was there.
+function toggled(s: Set<string>, key: string) {
+  const next = new Set(s);
+  if (!next.delete(key)) next.add(key);
+  return next;
+}
+
+// The files and folders in `dir` (none for null), from browse_files: null while loading, or the error message.
+function useDir(id: string, dir: string | null) {
+  const [entries, setEntries] = useState<DirEntry[] | string | null>(null);
+  useEffect(() => {
+    setEntries(null);
+    if (dir === null) return;
+    let stale = false;
+    invoke<DirEntry[]>("browse_files", { id, dir }).then(
+      (e) => !stale && setEntries(e),
+      (e) => !stale && setEntries(String(e)),
+    );
+    return () => void (stale = true);
+  }, [id, dir]);
+  return entries;
+}
+
+// The files and folders under a working tree or context row of the session panel, `depth` steps in. A folder
+// loads when it opens and opens in place; a file opens in the main area.
+function FileTree({
+  project,
+  dir,
+  depth,
+  current,
+  onOpen,
+}: {
+  project: string;
+  dir: string;
+  depth: number;
+  // The file open in the main area, if it came from a file tree.
+  current?: string;
+  onOpen: (path: string, name: string) => void;
+}) {
+  const entries = useDir(project, dir);
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const indent = { "--depth": depth } as CSSProperties;
+  if (!Array.isArray(entries) || !entries.length)
+    return (
+      <p className="muted file-tree-note" style={indent}>
+        {entries === null ? "Loading…" : typeof entries === "string" ? entries : "Nothing to show in this folder."}
+      </p>
+    );
+  return (
+    <ul className="file-tree">
+      {entries.map((e) => (
+        <li key={e.path} title={e.path}>
+          <button
+            className={e.dir ? "item tree" : "item tree-file"}
+            style={indent}
+            aria-expanded={e.dir ? expanded.has(e.path) : undefined}
+            aria-current={!e.dir && current === e.path ? "true" : undefined}
+            onClick={() => (e.dir ? setExpanded(toggled(expanded, e.path)) : onOpen(e.path, e.name))}
+          >
+            <span className="expand" aria-hidden="true">
+              {e.dir && (expanded.has(e.path) ? "−" : "+")}
+            </span>
+            <span className="label">{e.name}</span>
+          </button>
+          {e.dir && expanded.has(e.path) && <FileTree project={project} dir={e.path} depth={depth + 1} current={current} onOpen={onOpen} />}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 // The Important files +: starts at the project's contexts, and steps into folders until a file is picked. Built in
 // the page, not the Mac's file picker, so the phone can use it too. The Mac hides what git ignores and dot-folders.
 function FileDialog({ project, onAdd, onClose }: { project: Project; onAdd: (path: string) => Promise<string | null>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   // null at the list of contexts.
   const [dir, setDir] = useState<string | null>(null);
-  const [entries, setEntries] = useState<DirEntry[] | null>(null);
+  const loaded = useDir(project.id, dir);
+  const entries = dir === null ? project.folders.map((f) => ({ name: baseName(f.path), path: f.path, dir: true })) : Array.isArray(loaded) ? loaded : null;
   const [adding, setAdding] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // Adding's error; cleared on moving to another folder, like the folder's own.
+  const [addError, setAddError] = useState<string | null>(null);
+  const error = addError ?? (typeof loaded === "string" ? loaded : null);
   const [before] = useState(() => document.activeElement as HTMLElement | null);
 
   useEffect(() => {
@@ -3986,26 +4098,16 @@ function FileDialog({ project, onAdd, onClose }: { project: Project; onAdd: (pat
     return () => void (before?.isConnected && before.focus());
   }, [before]);
 
-  useEffect(() => {
-    setError(null);
-    if (dir === null) return setEntries(project.folders.map((f) => ({ name: baseName(f.path), path: f.path, dir: true })));
-    setEntries(null);
-    let stale = false;
-    invoke<DirEntry[]>("browse_files", { id: project.id, dir }).then(
-      (e) => !stale && setEntries(e),
-      (e) => !stale && setError(String(e)),
-    );
-    return () => void (stale = true);
-  }, [dir, project]);
+  useEffect(() => setAddError(null), [dir]);
 
   async function pick(e: DirEntry) {
     if (e.dir) return setDir(e.path);
     if (adding) return;
     setAdding(true);
-    setError(null);
+    setAddError(null);
     const err = await onAdd(e.path);
     if (!err) return dialog.current?.close();
-    setError(err);
+    setAddError(err);
     setAdding(false);
   }
 
@@ -6067,8 +6169,10 @@ function ArtifactView({ url }: { url: string }) {
 
 // A Markdown file in a session's folder, read-only, refreshed every 2 seconds so the agent's edits
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
-function FileView({ cwd, path, name, project, onSent }: { cwd: string; path: string; name: string; project: string; onSent: () => void }) {
-  const [file] = usePoll<{ text: string; truncated: boolean }>("read_markdown", cwd, true, 2000, undefined, path);
+// `tree`: the file came from a file tree in the session panel; it may be any file in the project's folders or their
+// working trees. Only Markdown is rendered; any other file shows as plain text.
+function FileView({ cwd, path, name, project, tree, onSent }: { cwd: string; path: string; name: string; project: string; tree?: boolean; onSent: () => void }) {
+  const [file] = usePoll<{ text: string; truncated: boolean }>(tree ? "read_file" : "read_markdown", cwd, true, 2000, undefined, path, 0, project);
   const [asking, setAsking] = useState(false);
   // Focus returns here when the dialog closes; WebKit does not focus a button on click, so it is not
   // read from document.activeElement.
@@ -6087,7 +6191,7 @@ function FileView({ cwd, path, name, project, onSent }: { cwd: string; path: str
         </div>
       </header>
       <div className="log" tabIndex={0} aria-label={`Contents of ${name}`}>
-        <Markdown text={file.text} />
+        {/\.(md|markdown)$/i.test(path) ? <Markdown text={file.text} /> : <pre className="file-text">{file.text}</pre>}
         {file.truncated && <p className="muted">This file is longer than 256 KB; the rest is not shown.</p>}
       </div>
       {asking && (
@@ -8996,6 +9100,7 @@ export default function App() {
           path={view.file}
           name={view.label ?? view.file}
           project={selected!.id}
+          tree={view.tree}
           onSent={showTerminal}
         />
       );
