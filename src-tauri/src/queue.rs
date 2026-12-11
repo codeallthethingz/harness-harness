@@ -66,12 +66,19 @@ fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String
 }
 
 /// What a `conflict` item's worker does to resolve the conflicts of the pull requests `prs` with their base branches
-/// (each one's `note`), one after another, starting from the first one's branch, which the working tree has checked out.
+/// (each one's `note`), one after another, each in its own working tree (`worktree`) or, with none, in the worker's,
+/// which has the first such one's branch checked out detached.
 fn conflict_brief(prs: &[db::MergedPr]) -> String {
-    let list: String = prs.iter().map(|pr| format!("- #{} ({}): branch `{}`, base branch `{}`\n", pr.number, pr.title, pr.branch, pr.note)).collect();
-    let first = prs.first().map_or("", |pr| pr.branch.as_str());
+    let list: String = prs
+        .iter()
+        .map(|pr| {
+            let tree = pr.worktree.as_ref().map_or("your working tree".to_string(), |w| format!("its own working tree `{w}`"));
+            format!("- #{} ({}): branch `{}`, base branch `{}`, in {tree}\n", pr.number, pr.title, pr.branch, pr.note)
+        })
+        .collect();
     let number = prs.first().map_or(String::new(), |pr| pr.number.to_string());
-    prompts::fill(CONFLICT, &[("list", &list), ("number", &number), ("detached", &detached(first))])
+    let shared = prs.iter().find(|pr| pr.worktree.is_none()).map_or(String::new(), |pr| detached(&pr.branch));
+    prompts::fill(CONFLICT, &[("list", &list), ("number", &number), ("detached", &shared)])
 }
 
 /// What the item's worker does to make the change `instruction` on pull request `number`: it goes on the same pull request.
@@ -122,7 +129,7 @@ fn add_one(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, 
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
     // The working tree is a slot taken when the worker starts (`start_worker`).
-    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string(), into_branch: None };
+    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string(), into_branch: None, worktree: None };
     let (text, md, model) = match kind {
         "conflict" => (
             prs_text(std::slice::from_ref(&pr)),
@@ -1174,12 +1181,17 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
             free_branch(Path::new(item.pr_folder.as_deref().unwrap_or(&folder)), branch.trim_end_matches('-'))
         }
     };
+    let repo = item.pr_folder.as_deref().unwrap_or(&folder);
+    // A conflict is resolved in the working tree its pull request was built in; a slot is taken only for those with none.
+    let prs = if item.kind.as_deref() == Some("conflict") && !item.merged_prs.is_empty() { own_trees(app, &item, repo)? } else { Vec::new() };
+    let shared = prs.iter().find(|pr| pr.worktree.is_none()).map_or(&branch, |pr| &pr.branch);
     // An item started before slots keeps the branch-named working tree it has until it finishes.
     let legacy = item.worktree.clone().filter(|w| !crate::git::is_slot(Path::new(w)) && Path::new(w).join(".git").exists());
     let resumed = legacy.is_some();
-    let worktree = match legacy {
-        Some(w) => w,
-        None => take_slot(app, item.pr_folder.as_deref().unwrap_or(&folder), &item, &branch)?,
+    let worktree = match (legacy, prs.first().and_then(|pr| pr.worktree.clone())) {
+        (Some(w), _) => w,
+        (None, Some(own)) if prs.iter().all(|pr| pr.worktree.is_some()) => own,
+        _ => take_slot(app, repo, &item, shared)?,
     };
     let report = report_path(app, id)?;
     std::fs::create_dir_all(report.parent().unwrap_or(&data)).map_err(|e| e.to_string())?;
@@ -1229,6 +1241,9 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
     }
     command += &format!(" --add-dir {}", tmux::shell_quote(&worktree));
+    for w in prs.iter().filter_map(|pr| pr.worktree.as_deref()).filter(|w| *w != worktree) {
+        command += &format!(" {}", tmux::shell_quote(w));
+    }
 
     save_launch(&data, id, &command)?;
     let pane = start_session(app, json, &format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command, &prompt)?;
@@ -1238,6 +1253,21 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         remove_worker_files(app, id);
     }
     Ok(())
+}
+
+/// The pull requests of `conflict` item `item` in the repository at `folder`, each with the working tree an earlier item
+/// built it in (`worktree`) when that tree still has its branch checked out and nothing uncommitted. Saves them on the
+/// item, so no other item takes those trees while it lives (`held_by_another`), and its brief, which names them.
+fn own_trees(app: &AppHandle, item: &QueueItem, folder: &str) -> Result<Vec<db::MergedPr>, String> {
+    let db = app.state::<Db>();
+    let mut prs = item.merged_prs.clone();
+    for pr in &mut prs {
+        let trees = with_db(&db, |c| db::pr_worktrees(c, folder, pr.number, &pr.branch, item.id))?;
+        pr.worktree = trees.into_iter().find(|w| crate::git::on_branch(Path::new(w), &pr.branch));
+    }
+    with_db(&db, |c| db::update_merged_item(c, item.id, &item.text, &prs))?;
+    std::fs::write(brief_path(app, item.id)?, conflict_brief(&prs)).map_err(|e| format!("Could not save the brief: {e}"))?;
+    Ok(prs)
 }
 
 /// `base`, or else `base-2`, `base-3` and so on: the first name that is no branch in the repository at `folder` nor on
@@ -1313,11 +1343,15 @@ pub fn rename_old_slots(home: &Path, folders: &[String], items: &[QueueItem]) {
     }
 }
 
-/// Whether an item other than `id` that is queued, at work, waiting on its checks or talking holds the working tree `path`.
+/// Whether an item other than `id` that is queued, at work, waiting on its checks or talking holds the working tree `path`:
+/// its own, or one a `conflict` item resolves a pull request's conflicts in.
 fn held_by_another(items: &[QueueItem], id: i64, path: &Path) -> bool {
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let held = |w: &str| real(Path::new(w)) == real(path);
     items.iter().any(|i| {
-        i.id != id && matches!(i.state.as_str(), "queued" | "working" | "checks" | "talking") && i.worktree.as_deref().is_some_and(|w| real(Path::new(w)) == real(path))
+        i.id != id
+            && matches!(i.state.as_str(), "queued" | "working" | "checks" | "talking")
+            && (i.worktree.as_deref().is_some_and(held) || i.merged_prs.iter().filter_map(|pr| pr.worktree.as_deref()).any(held))
     })
 }
 
@@ -1460,8 +1494,10 @@ fn resume_command(app: &AppHandle, item: &QueueItem, session_id: &str) -> Result
     let rules = data_dir(app)?.join(format!("worker-rules-{}.md", item.id));
     let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
     let mut command = claude_command(app, session_id, &rules, item.persona.as_deref(), model, item.state == "talking")?.replacen("--session-id", "--resume", 1);
-    if let Some(w) = item.worktree.as_deref().filter(|w| !w.is_empty()) {
-        command += &format!(" --add-dir {}", tmux::shell_quote(w));
+    let own = item.merged_prs.iter().filter_map(|pr| pr.worktree.as_deref());
+    let trees: Vec<&str> = item.worktree.as_deref().into_iter().chain(own).filter(|w| !w.is_empty()).collect();
+    if !trees.is_empty() {
+        command += &format!(" --add-dir {}", trees.iter().map(|w| tmux::shell_quote(w)).collect::<Vec<_>>().join(" "));
     }
     Ok(command)
 }
@@ -2217,6 +2253,11 @@ mod tests {
         // A finished item holds nothing.
         assert!(!held_by_another(&items, 9, Path::new("/nowhere/agent-2")));
         assert!(held_by_another(&items, 9, Path::new("/nowhere/agent-3")));
+        // A conflict item holds each pull request's own working tree it resolves in.
+        let own = db::MergedPr { worktree: Some("/nowhere/agent-4".into()), ..merged(5, "b") };
+        let conflict = [QueueItem { merged_prs: vec![own], ..item(4, "p", "working") }];
+        assert!(held_by_another(&conflict, 9, Path::new("/nowhere/agent-4")));
+        assert!(!held_by_another(&conflict, 4, Path::new("/nowhere/agent-4")));
     }
 
     fn overnight(id: i64, project: &str, state: &str) -> QueueItem {
@@ -2268,7 +2309,7 @@ mod tests {
     }
 
     fn merged(number: i64, branch: &str) -> db::MergedPr {
-        db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new(), into_branch: None }
+        db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new(), into_branch: None, worktree: None }
     }
 
     fn conflicting(number: i64, branch: &str) -> db::MergedPr {
@@ -2301,9 +2342,16 @@ mod tests {
     fn a_combined_conflict_item_names_each_pull_request() {
         let prs = [conflicting(328, "fix-a"), db::MergedPr { note: "fix-a".into(), ..conflicting(329, "feat-b") }];
         let brief = conflict_brief(&prs);
-        assert!(brief.contains("- #328 (Title 328): branch `fix-a`, base branch `main`"));
-        assert!(brief.contains("- #329 (Title 329): branch `feat-b`, base branch `fix-a`"));
+        assert!(brief.contains("- #328 (Title 328): branch `fix-a`, base branch `main`, in your working tree"));
+        assert!(brief.contains("- #329 (Title 329): branch `feat-b`, base branch `fix-a`, in your working tree"));
         assert!(brief.contains("`origin/fix-a` checked out") && brief.contains("report `done` with #328"));
+        // One with a working tree of its own is resolved there; the shared tree has the first without one checked out.
+        let own = [db::MergedPr { worktree: Some("/wt/wt-3".into()), ..prs[0].clone() }, prs[1].clone()];
+        let brief = conflict_brief(&own);
+        assert!(brief.contains("- #328 (Title 328): branch `fix-a`, base branch `main`, in its own working tree `/wt/wt-3`"));
+        assert!(brief.contains("`origin/feat-b` checked out") && !brief.contains("`origin/fix-a` checked out"));
+        let all = [own[0].clone(), db::MergedPr { worktree: Some("/wt/wt-4".into()), ..prs[1].clone() }];
+        assert!(!conflict_brief(&all).contains("checked out, detached"));
         assert_eq!(prs_text(&prs), "Resolve the conflicts of pull requests #328, #329: Title 328; Title 329");
         assert_eq!(prs_text(&prs[..1]), "Resolve the conflicts of pull request #328: Title 328");
         let combined = QueueItem { kind: Some("conflict".into()), pr_number: Some(328), pr_folder: Some("/repo".into()), merged_prs: prs.to_vec(), ..item(1, "p", "queued") };

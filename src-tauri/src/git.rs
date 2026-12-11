@@ -924,6 +924,11 @@ fn dirty(path: &Path) -> bool {
     run("git", path, &["status", "--porcelain", "-z", "--untracked-files=all"]).map_or(true, |s| s.split('\0').any(|e| !e.is_empty() && !is_ds_store(e)))
 }
 
+/// Whether the working tree `path` exists, has `branch` checked out and nothing uncommitted.
+pub fn on_branch(path: &Path, branch: &str) -> bool {
+    path.is_dir() && run("git", path, &["branch", "--show-current"]).is_ok_and(|b| b.trim() == branch) && !dirty(path)
+}
+
 /// The main checkout of the repository that holds `path`, also when `path` is a linked working tree.
 pub fn main_checkout(path: &Path) -> Option<String> {
     let common = run("git", path, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
@@ -1480,6 +1485,17 @@ mod tests {
         commit(&slot, &format!("{branch}.txt"), "work\n");
         git(&slot, &["update-ref", &format!("refs/remotes/origin/{branch}"), "HEAD"]);
         slot
+    }
+
+    #[test]
+    fn on_branch_needs_the_branch_checked_out_and_nothing_uncommitted() {
+        let (dir, root) = slot_setup("on-branch");
+        let slot = pushed_slot(&dir, &root, "one");
+        assert!(super::on_branch(&slot, "one"));
+        assert!(!super::on_branch(&slot, "two"));
+        std::fs::write(slot.join("loose.txt"), "x").unwrap();
+        assert!(!super::on_branch(&slot, "one"));
+        assert!(!super::on_branch(&root.join("gone"), "one"));
     }
 
     #[test]

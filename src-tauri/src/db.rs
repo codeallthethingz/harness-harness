@@ -1317,6 +1317,16 @@ pub fn item_for_pr(conn: &Connection, folder: &str, number: i64) -> Result<Optio
     conn.query_row("SELECT MIN(id) FROM queue_items WHERE pr_folder = ?1 AND pr_number = ?2", params![folder, number], |r| r.get(0)).map_err(err)
 }
 
+/// The working trees items other than `id` recorded for pull request `number` in `folder` or its branch `branch`,
+/// archived ones too, newest first.
+pub fn pr_worktrees(conn: &Connection, folder: &str, number: i64, branch: &str, id: i64) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT worktree FROM queue_items WHERE pr_folder = ?1 AND (pr_number = ?2 OR branch = ?3) AND id <> ?4 AND worktree IS NOT NULL ORDER BY id DESC")
+        .map_err(err)?;
+    let trees = stmt.query_map(params![folder, number, branch, id], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    trees
+}
+
 /// The `deklonk` item spawned by item `id` (queue.rs `add_finishing`), only a live one when `live`: while there is a
 /// live one, `id`'s pull request waits for it.
 pub fn deklonk_of(conn: &Connection, id: i64, live: bool) -> Result<Option<i64>, String> {
@@ -1688,6 +1698,10 @@ pub struct MergedPr {
     /// The branch it merged into when that is another pull request's, not the default branch: the main checkout is not updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub into_branch: Option<String>,
+    /// For a `conflict` item's pull request, the working tree its conflicts are resolved in, once its worker starts: the
+    /// one the pull request's branch is checked out in (queue.rs `own_trees`); None when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// An item Harness adds for a pull request: failed checks, conflicts or a change asked for (queue.rs `add_finishing`).
