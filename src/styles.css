@@ -457,6 +457,26 @@ span.name {
   overflow-wrap: anywhere;
 }
 
+/* A repository row's copy-address button, after its name: shown on hover or focus on a desktop, always on a phone. */
+.row-line .copy-address {
+  flex: none;
+  padding: 0 16px 0 4px;
+  line-height: 0;
+  color: var(--muted);
+  opacity: 0;
+}
+
+.row-line:hover .copy-address,
+.row-line .copy-address:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .row-line .copy-address {
+    opacity: 1;
+  }
+}
+
 .start {
   flex: none;
   padding: 0 16px 0 6px;
