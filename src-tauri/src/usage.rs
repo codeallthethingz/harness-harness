@@ -238,20 +238,16 @@ pub struct TokenScan {
     /// By message and request id, as a message is written once per content block: the record's folder, branch,
     /// and its input, output, cache read and cache write tokens.
     messages: HashMap<String, (String, String, [u64; 4])>,
-    /// Working-tree paths in the session's own folders, tool calls and text.
-    trees: HashSet<String>,
 }
 
 /// Scans by transcript path, so a poll reads only what was written since the last one.
 pub type TokenScans = Mutex<HashMap<PathBuf, TokenScan>>;
 
 /// The input, output, cache read and cache write tokens of the sessions in Claude Code's folders `dirs` that worked
-/// on `branch` of the repository at `repo`: every message written on that branch in the repository or in its working
-/// tree `tree`, and every message of a session that named `tree` in its own tool calls or text, as a teammate that
-/// works there by `cd` keeps the lead's folder and branch.
-// shortcut: a session that worked in several working trees counts whole toward each; split by record if one agent
-// takes on several pull requests.
-pub fn pull_request_tokens(scans: &TokenScans, dirs: &[PathBuf], repo: &str, branch: &str, tree: Option<&str>) -> Result<[u64; 4], String> {
+/// on `branch` of the repository at `repo`: every message of the sessions `sessions` (the queue workers Harness started
+/// on the branch, by session id), and every message written on that branch in the repository or in one of its working
+/// trees under `trees`. Not by a working tree's path: a slot of the pool serves one branch after another.
+pub fn pull_request_tokens(scans: &TokenScans, dirs: &[PathBuf], repo: &str, branch: &str, trees: &str, sessions: &[String]) -> Result<[u64; 4], String> {
     let under = |p: &str, root: &str| p == root || p.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
     let mut scans = scans.lock().map_err(|e| e.to_string())?;
     let mut counted: HashMap<&str, [u64; 4]> = HashMap::new();
@@ -261,14 +257,13 @@ pub fn pull_request_tokens(scans: &TokenScans, dirs: &[PathBuf], repo: &str, bra
         if std::fs::metadata(path).map_or(0, |m| m.len()) < scan.offset {
             *scan = TokenScan::default();
         }
-        let TokenScan { offset, messages, trees } = scan;
-        each_new_line(path, offset, |line| read_tokens(line, messages, trees));
+        let TokenScan { offset, messages } = scan;
+        each_new_line(path, offset, |line| read_tokens(line, messages));
     }
     for path in &paths {
-        let scan = &scans[path];
-        let tied = tree.is_some_and(|t| scan.trees.iter().any(|p| under(p, t)));
-        for (id, (cwd, b, tokens)) in &scan.messages {
-            if tied || (b == branch && (under(cwd, repo) || tree.is_some_and(|t| under(cwd, t)))) {
+        let tied = session_of(path).is_some_and(|s| sessions.iter().any(|t| t == s));
+        for (id, (cwd, b, tokens)) in &scans[path].messages {
+            if tied || (b == branch && (under(cwd, repo) || under(cwd, trees))) {
                 counted.insert(id, *tokens);
             }
         }
@@ -276,28 +271,27 @@ pub fn pull_request_tokens(scans: &TokenScans, dirs: &[PathBuf], repo: &str, bra
     Ok(counted.values().fold([0; 4], |a, t| std::array::from_fn(|i| a[i] + t[i])))
 }
 
-/// Adds one transcript line to a `TokenScan`'s parts.
-fn read_tokens(line: &[u8], messages: &mut HashMap<String, (String, String, [u64; 4])>, trees: &mut HashSet<String>) {
-    let path = has(line, b"/worktrees/");
-    // Most lines carry none of these, so they skip the JSON parser.
-    if !path && !has(line, b"\"usage\"") {
+/// The session a transcript belongs to: its name, or for a sub-agent's (`<session>/subagents/<agent>.jsonl`) its
+/// session's.
+fn session_of(path: &Path) -> Option<&str> {
+    let parent = path.parent()?;
+    let file = if parent.file_name()? == "subagents" { parent.parent()? } else { path };
+    file.file_stem()?.to_str()
+}
+
+/// Adds one transcript line to a `TokenScan`'s messages.
+fn read_tokens(line: &[u8], messages: &mut HashMap<String, (String, String, [u64; 4])>) {
+    // Most lines carry no usage, so they skip the JSON parser.
+    if !has(line, b"\"usage\"") {
         return;
     }
     let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
-    let cwd = v["cwd"].as_str().unwrap_or_default();
-    if path {
-        let mut texts = vec![cwd];
-        // Tool output and messages to the session are skipped, so a `git worktree list` or a brief naming another tree does not tie it.
-        if v["type"] == "assistant" {
-            crate::sessions::strings(&v["message"]["content"], &mut texts);
-        }
-        trees.extend(texts.iter().flat_map(|t| crate::sessions::worktree_paths(t)));
-    }
     let usage = &v["message"]["usage"];
     let (true, Some(id)) = (v["type"] == "assistant" && usage.is_object(), v["message"]["id"].as_str()) else { return };
     let n = |k: &str| usage[k].as_u64().unwrap_or(0);
     let tokens = [n("input_tokens"), n("output_tokens"), n("cache_read_input_tokens"), n("cache_creation_input_tokens")];
     let key = format!("{id}/{}", v["requestId"].as_str().unwrap_or_default());
+    let cwd = v["cwd"].as_str().unwrap_or_default();
     messages.insert(key, (cwd.to_string(), v["gitBranch"].as_str().unwrap_or_default().to_string(), tokens));
 }
 
@@ -317,4 +311,32 @@ fn assistant_tokens(line: &[u8]) -> Option<(u64, String, f64)> {
 /// The unix hour of a UTC time such as `2026-12-06T12:34:56.789Z`.
 fn hour(t: &str) -> Option<u64> {
     u64::try_from(crate::sessions::unix_secs(t)? as i64 / 3600).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: &str, cwd: &str, branch: &str, output: u64) -> String {
+        json!({"type": "assistant", "cwd": cwd, "gitBranch": branch, "requestId": "r", "message": {"id": id, "usage": {"output_tokens": output}}}).to_string() + "\n"
+    }
+
+    #[test]
+    fn sessions_that_used_one_slot_count_toward_their_own_branch_only() {
+        let dir = std::env::temp_dir().join(format!("harness-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot = "/h/harness-harness/worktrees/repo/agent-1";
+        // The first worker's last message ran after its slot was released (detached), so only its session ties it to "a".
+        let first = record("m1", slot, "a", 10) + &record("m2", slot, "", 1);
+        std::fs::write(dir.join("s1.jsonl"), first).unwrap();
+        std::fs::write(dir.join("s2.jsonl"), record("m3", slot, "b", 100)).unwrap();
+        let scans = TokenScans::default();
+        let count = |branch: &str, session: &str| {
+            pull_request_tokens(&scans, &[dir.clone()], "/repo", branch, "/h/harness-harness/worktrees/repo", &[session.to_string()]).unwrap()[1]
+        };
+        assert_eq!(count("a", "s1"), 11);
+        assert_eq!(count("b", "s2"), 100);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

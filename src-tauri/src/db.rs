@@ -1302,6 +1302,24 @@ pub fn await_checks(conn: &Connection, id: i64, number: i64, folder: &str) -> Re
     .map_err(err)
 }
 
+/// The sessions of the queue workers Harness started on `branch`, archived items' included: each item's current one and
+/// those that ended (`save_usage`).
+pub fn branch_sessions(conn: &Connection, branch: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT worker_session_id FROM queue_items WHERE branch = ?1 AND worker_session_id IS NOT NULL
+             UNION SELECT u.session FROM queue_usage u JOIN queue_items i ON i.id = u.item_id WHERE i.branch = ?1 AND u.role = 'worker'",
+        )
+        .map_err(err)?;
+    let sessions = stmt.query_map([branch], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    sessions
+}
+
+/// Sets the working tree item `id` holds: a slot it took, or None once it gave the slot back.
+pub fn set_worktree(conn: &Connection, id: i64, worktree: Option<&str>) -> Result<(), String> {
+    conn.execute("UPDATE queue_items SET worktree = ?2 WHERE id = ?1", params![id, worktree]).map(|_| ()).map_err(err)
+}
+
 /// Records the pull request's link and the head whose failed checks went to the worker.
 pub fn saw_checks(conn: &Connection, id: i64, url: &str, head: &str) -> Result<(), String> {
     conn.execute("UPDATE queue_items SET pr_url = ?2, checks_head = ?3 WHERE id = ?1", params![id, url, head]).map(|_| ()).map_err(err)

@@ -917,19 +917,22 @@ async fn session_artifacts(app: AppHandle, cwd: String) -> Result<Vec<sessions::
 
 /// The tokens spent on the pull request whose branch is `path` (usePoll's name for it) in the repository at `cwd`, as
 /// `usage::pull_request_tokens` counts them, in the transcript folders of that repository, its working tree for the branch,
-/// and its project's first folder and own folder.
+/// and its project's first folder and own folder: the sessions of the queue workers on the branch, and what was written on
+/// the branch in the repository or its working trees.
 #[tauri::command]
 async fn pull_request_tokens(app: AppHandle, cwd: String, path: String) -> Result<[u64; 4], String> {
     let home = home(&app)?;
     let claude = home.join(".claude");
     let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false))?;
+    let sessions = with_db(&app.state::<Db>(), |c| db::branch_sessions(c, &path))?;
     tauri::async_runtime::spawn_blocking(move || {
         let tree = git::repo(Path::new(&cwd))?.worktrees.into_iter().find(|w| w.branch.as_ref() == Some(&path)).map(|w| w.path);
         let project = projects.iter().find(|p| p.folders.iter().any(|f| f.path == cwd));
         let own = project.map(|p| workspace::root(&home).join(&p.id).to_string_lossy().into_owned());
         let first = project.and_then(|p| p.folders.first()).map(|f| f.path.clone());
-        let dirs: Vec<PathBuf> = [Some(cwd.clone()), tree.clone(), first, own].into_iter().flatten().map(|f| sessions::records_dir(&claude, &f)).collect();
-        usage::pull_request_tokens(&app.state::<usage::TokenScans>(), &dirs, &cwd, &path, tree.as_deref())
+        let trees = home.join("harness-harness/worktrees").join(Path::new(&cwd).file_name().unwrap_or_default()).to_string_lossy().into_owned();
+        let dirs: Vec<PathBuf> = [Some(cwd.clone()), tree, first, own].into_iter().flatten().map(|f| sessions::records_dir(&claude, &f)).collect();
+        usage::pull_request_tokens(&app.state::<usage::TokenScans>(), &dirs, &cwd, &path, &trees, &sessions)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1630,11 +1633,37 @@ fn queue_cli(args: &[String], verb: &str) -> Result<(Connection, String), String
     if text.chars().count() > tools::MAX_TEXT {
         return Err(format!("{file} is longer than {} characters.", tools::MAX_TEXT));
     }
+    Ok((app_db()?, text.to_string()))
+}
+
+/// The app's database, opened from outside the app.
+fn app_db() -> Result<Connection, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
     // Tauri's app_data_dir on macOS, from the identifier in tauri.conf.json.
     let path = Path::new(&home).join("Library/Application Support/dev.harness.desktop/harness.db");
-    let conn = db::open_existing(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-    Ok((conn, text.to_string()))
+    db::open_existing(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))
+}
+
+/// `harness worktree <branch>`, run by a conversation or its sub-agents in a repository's folder: takes a slot of that
+/// repository's pool (queue.rs `take_slot_for`) with `<branch>` checked out, made from the default branch if it does
+/// not exist, records it on the conversation found from `$TMUX_PANE`, and returns its path.
+// shortcut: a conversation holds one slot; a second `harness worktree` moves its hold to the new one, so the first can
+// be taken while its sub-agent still works there. Store several per item if conversations run parallel sub-agents.
+fn worktree_cli(args: &[String]) -> Result<String, String> {
+    let [branch] = args else { return Err("Usage: harness worktree <branch>".into()) };
+    let pane = std::env::var("TMUX_PANE").map_err(|_| "Not in a tmux pane: only a Harness conversation can take a working tree.".to_string())?;
+    let conn = app_db()?;
+    let item = db::pane_item(&conn, &pane)?.map(|id| db::queue_item(&conn, id)).transpose()?;
+    let item = item.ok_or("This pane is not a Harness conversation: only a conversation can take a working tree.")?;
+    if item.state != "talking" {
+        return Err(format!("Harness gave this queue worker its working tree already: {}", item.worktree.unwrap_or_default()));
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    // The main checkout, also when run inside a linked working tree, so the pool is the repository's.
+    let common = git::run("git", &cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|_| format!("{} is not in a git repository.", cwd.display()))?;
+    let folder = Path::new(common.trim()).parent().ok_or("The repository has no folder.")?.to_string_lossy().into_owned();
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
+    queue::take_slot_for(Path::new(&home), &folder, item.id, git::Checkout::Branch(branch), &|| db::all_queue_items(&conn), &|slot| db::set_worktree(&conn, item.id, Some(slot)))
 }
 
 /// The conversation in this tmux pane (`$TMUX_PANE`): its project, model and first line.
@@ -1812,6 +1841,7 @@ With no command, opens the Harness app. Commands:
   secret done <path>                           Delete that file.
   queue add <file>                             Propose the file's text as a queue item of this conversation's project.
   queue cleanup <file>                         Add the file's text to this project's queue as a chore.
+  worktree <branch>                            Take a working tree of this repository with the branch checked out; prints its path.
   -h, --help                                   Show this text.
 ";
 
@@ -1848,6 +1878,17 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "queue") && args.get(2).is_some_and(|a| a == "add" || a == "cleanup") {
         match if args[2] == "add" { queue_add(&args[3..]) } else { queue_cleanup(&args[3..]) } {
             Ok(id) => println!("{id}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // A conversation taking a working tree (queue.rs `conversation_rules`): no window then.
+    if args.get(1).is_some_and(|a| a == "worktree") {
+        match worktree_cli(&args[2..]) {
+            Ok(path) => println!("{path}"),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);

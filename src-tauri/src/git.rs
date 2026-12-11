@@ -773,31 +773,52 @@ fn fast_forward(dir: &Path, branch: &str) -> Result<String, String> {
 /// would change nothing counts as merged too. A folder on `branch` is switched to the default branch only then. Never forces anything, so uncommitted or unmerged work stays. Returns a note
 /// for each step left undone.
 fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool) -> Vec<String> {
-    let mut notes = Vec::new();
     if branch.is_empty() || default.is_empty() || branch == default {
         return vec!["The branch was not cleaned up: its name or the default branch's is unknown.".into()];
     }
+    // None if there is no local branch. Checked before anything else, so a branch with commits made
+    // after the merge is never switched away from.
+    let tip = run("git", cwd, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok();
+    let tip_merged = tip.as_deref().is_some_and(|t| tip_is_merged(cwd, default, head, t.trim()));
+    let mut notes = Vec::new();
+    notes.extend(update_default_branch(cwd, branch, default, tip_merged));
+    if !from_fork {
+        notes.extend(delete_merged_branch_on_github(cwd, branch, default, head));
+    }
+    if tip.is_some() {
+        notes.extend(delete_merged_local_branch(cwd, branch, default, tip_merged));
+    }
+    notes
+}
+
+/// Whether commit `sha` is in `cwd`, fetching it from origin by id (so a fork's works too) when it is not.
+fn has_commit(cwd: &Path, sha: &str) -> bool {
+    run("git", cwd, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok() || run("git", cwd, &["fetch", "--quiet", "origin", sha]).is_ok()
+}
+
+/// Whether merging commit `sha` into GitHub's `default` would change nothing (such as a merge of the default branch
+/// into the pull request's branch, made after the merge).
+fn adds_nothing_to_default(cwd: &Path, default: &str, sha: &str) -> bool {
+    let _ = run("git", cwd, &["fetch", "--quiet", "origin", default]);
+    has_commit(cwd, sha) && adds_nothing(cwd, &format!("origin/{default}"), sha)
+}
+
+/// Whether the local branch's `tip` is the merged commit `head`, an ancestor of it, or adds nothing to `default`.
+/// After "Update and merge" the tip is behind `head`, a commit GitHub made, so `head` is fetched; if that fails, only
+/// an equal tip counts.
+fn tip_is_merged(cwd: &Path, default: &str, head: &str, tip: &str) -> bool {
+    !head.is_empty()
+        && (tip.eq_ignore_ascii_case(head)
+            || has_commit(cwd, head) && run("git", cwd, &["merge-base", "--is-ancestor", tip, head]).is_ok()
+            || adds_nothing_to_default(cwd, default, tip))
+}
+
+/// Step 1 of `clean_up`: fast-forwards the local `default` (never a merge commit), switching to it first from a clean
+/// `branch` whose tip is merged. A note if it could not.
+fn update_default_branch(cwd: &Path, branch: &str, default: &str, tip_merged: bool) -> Option<String> {
     let git = |args: &[&str]| run("git", cwd, args);
     let current = git(&["branch", "--show-current"]).unwrap_or_default().trim().to_string();
     let clean = git(&["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|s| s.is_empty());
-    // None if there is no local branch. Checked before anything else, so a branch with commits made
-    // after the merge is never switched away from.
-    let tip = git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok();
-    // After "Update and merge" the tip is behind `head`, a commit GitHub made, so `head` is fetched
-    // (by commit, so a fork's works too) before the branch on GitHub is deleted; if that fails, only an equal tip counts.
-    let has = |sha: &str| git(&["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok() || git(&["fetch", "--quiet", "origin", sha]).is_ok();
-    // Commits added after the merge that bring nothing new (such as a merge of the default branch into this one) count as merged.
-    let merged_into_default = |sha: &str| {
-        let _ = git(&["fetch", "--quiet", "origin", default]);
-        has(sha) && adds_nothing(cwd, &format!("origin/{default}"), sha)
-    };
-    let tip_merged = tip.as_ref().is_some_and(|t| {
-        let t = t.trim();
-        !head.is_empty()
-            && (t.eq_ignore_ascii_case(head) || has(head) && git(&["merge-base", "--is-ancestor", t, head]).is_ok() || merged_into_default(t))
-    });
-
-    // 1. The local default branch: fast-forward only, never a merge commit.
     let updated = if current == default {
         fast_forward(cwd, default)
     } else if current == branch && clean && tip_merged {
@@ -808,63 +829,76 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
         // Refused by git if the default branch is checked out in another working tree or has diverged.
         git(&["fetch", "origin", &format!("{default}:{default}")])
     };
-    if updated.is_err() {
-        notes.push(format!("The local `{default}` was not updated: it has diverged from GitHub's or is checked out elsewhere."));
-    }
+    updated.err().map(|_| format!("The local `{default}` was not updated: it has diverged from GitHub's or is checked out elsewhere."))
+}
 
-    // 2. The branch on GitHub, only if its tip is the merged commit or adds nothing to the default branch, so
-    // commits pushed after the merge stay. A fork's branch is not on origin; GitHub may already have deleted it (404).
-    if !from_fork {
-        let encoded = url_path(branch);
-        let remote = run("gh", cwd, &["api", &format!("repos/{{owner}}/{{repo}}/git/ref/heads/{encoded}"), "--jq", ".object.sha"]);
-        match remote {
-            Err(e) if e.contains("Not Found") => {}
-            Err(e) => notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}")),
-            Ok(sha) if head.is_empty() || !sha.trim().eq_ignore_ascii_case(head) && !merged_into_default(sha.trim()) => {
-                notes.push(format!("The branch `{branch}` was kept on GitHub: it has commits pushed after the merge."))
-            }
-            Ok(_) => {
-                let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{encoded}");
-                if let Err(e) = run("gh", cwd, &["api", "-X", "DELETE", &path]) {
-                    if !e.contains("Reference does not exist") {
-                        notes.push(format!("The branch `{branch}` was not deleted on GitHub: {e}"));
-                    }
-                }
-            }
+/// Step 2 of `clean_up`: deletes `branch` on GitHub, only if its tip there is the merged commit `head` or adds nothing
+/// to `default`, so commits pushed after the merge stay. GitHub may already have deleted it (404). A note if it is kept.
+fn delete_merged_branch_on_github(cwd: &Path, branch: &str, default: &str, head: &str) -> Option<String> {
+    let encoded = url_path(branch);
+    match run("gh", cwd, &["api", &format!("repos/{{owner}}/{{repo}}/git/ref/heads/{encoded}"), "--jq", ".object.sha"]) {
+        Err(e) if e.contains("Not Found") => None,
+        Err(e) => Some(format!("The branch `{branch}` was not deleted on GitHub: {e}")),
+        Ok(sha) if head.is_empty() || !sha.trim().eq_ignore_ascii_case(head) && !adds_nothing_to_default(cwd, default, sha.trim()) => {
+            Some(format!("The branch `{branch}` was kept on GitHub: it has commits pushed after the merge."))
         }
+        Ok(_) => delete_branch_on_github(cwd, branch, &encoded),
     }
+}
 
-    // 3. The local branch, only if its tip is the merged commit, an ancestor of it, or adds nothing.
-    if tip.is_none() {
-        return notes; // No local branch.
-    }
+/// Deletes `branch` (`encoded` for a URL) on GitHub; one already gone counts as deleted. A note if it failed.
+fn delete_branch_on_github(cwd: &Path, branch: &str, encoded: &str) -> Option<String> {
+    let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{encoded}");
+    let e = run("gh", cwd, &["api", "-X", "DELETE", &path]).err()?;
+    (!e.contains("Reference does not exist")).then(|| format!("The branch `{branch}` was not deleted on GitHub: {e}"))
+}
+
+/// Steps 3 and 4 of `clean_up`: deletes the local `branch` once its tip is merged and no folder has it checked out,
+/// first freeing each linked working tree on it. A note on why it was kept.
+fn delete_merged_local_branch(cwd: &Path, branch: &str, default: &str, tip_merged: bool) -> Option<String> {
+    let git = |args: &[&str]| run("git", cwd, args);
     if !tip_merged {
-        notes.push(format!("The local branch `{branch}` was kept: it has commits that are not in the pull request."));
-        return notes;
+        return Some(format!("The local branch `{branch}` was kept: it has commits that are not in the pull request."));
     }
-    let now = git(&["branch", "--show-current"]).unwrap_or_default();
-    if now.trim() == branch {
-        notes.push(format!("The local branch `{branch}` was kept: it is still checked out in this folder."));
-        return notes;
+    if git(&["branch", "--show-current"]).unwrap_or_default().trim() == branch {
+        return Some(format!("The local branch `{branch}` was kept: it is still checked out in this folder."));
     }
-    // 4. A linked working tree with the branch checked out goes first; `remove_worktree` keeps it
-    // if it has uncommitted or untracked files. The first entry is the main working tree, never removed.
-    let list = git(&["worktree", "list", "--porcelain"]).unwrap_or_default();
+    if let Some(note) = free_worktrees_on(cwd, branch, default) {
+        return Some(note);
+    }
+    let e = git(&["branch", "-D", branch]).err()?;
+    // Another git process may have deleted it since the check above; that is not a failure.
+    git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .is_ok()
+        .then(|| format!("The local branch `{branch}` was not deleted: {e}"))
+}
+
+/// Frees each linked working tree with `branch` checked out (the first entry, the main working tree, never), stopping
+/// at the first that is kept, with a note on why.
+fn free_worktrees_on(cwd: &Path, branch: &str, default: &str) -> Option<String> {
+    let list = run("git", cwd, &["worktree", "list", "--porcelain"]).unwrap_or_default();
     let target = format!("branch refs/heads/{branch}");
-    for entry in list.split("\n\n").skip(1).filter(|e| e.lines().any(|l| l == target)) {
-        let Some(path) = entry.lines().find_map(|l| l.strip_prefix("worktree ")) else { continue };
-        if let Err(note) = remove_worktree(cwd, path) {
-            notes.push(format!("{note} Its branch `{branch}` was kept."));
-            return notes;
-        }
+    list.split("
+
+")
+        .skip(1)
+        .filter(|e| e.lines().any(|l| l == target))
+        .filter_map(|e| e.lines().find_map(|l| l.strip_prefix("worktree ")))
+        .find_map(|path| clear_or_remove_worktree(cwd, path, default).err())
+        .map(|note| format!("{note} Its branch `{branch}` was kept."))
+}
+
+/// Frees the working tree at `path`: a slot is cleared to `origin/<default>` for the next session; any other is removed.
+/// Either is kept if it has uncommitted or untracked files.
+fn clear_or_remove_worktree(cwd: &Path, path: &str, default: &str) -> Result<(), String> {
+    let dir = Path::new(path);
+    if !is_slot(dir) {
+        return remove_worktree(cwd, path);
     }
-    if let Err(e) = git(&["branch", "-D", branch]) {
-        // Another git process may have deleted it since the check above; that is not a failure.
-        if git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
-            notes.push(format!("The local branch `{branch}` was not deleted: {e}"));
-        }
+    if dirty(dir) {
+        return Err(format!("The working tree at {path} was kept on the branch: it has uncommitted changes or untracked files."));
     }
-    notes
+    clear_slot(dir, &format!("origin/{default}"))
 }
 
 /// Removes the linked working tree at `path`, never forcing. Untracked `.DS_Store` files (Finder writes them into any
@@ -872,7 +906,7 @@ fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool
 fn remove_worktree(cwd: &Path, path: &str) -> Result<(), String> {
     let status = run("git", Path::new(path), &["status", "--porcelain", "-z", "--untracked-files=all"]).unwrap_or_default();
     let entries: Vec<&str> = status.split('\0').filter(|e| !e.is_empty()).collect();
-    if !entries.is_empty() && entries.iter().all(|e| e.strip_prefix("?? ").is_some_and(|f| Path::new(f).ends_with(".DS_Store"))) {
+    if !entries.is_empty() && entries.iter().all(|e| is_ds_store(e)) {
         for e in &entries {
             let _ = std::fs::remove_file(Path::new(path).join(&e[3..]));
         }
@@ -887,6 +921,165 @@ fn remove_worktree(cwd: &Path, path: &str) -> Result<(), String> {
         return std::fs::remove_dir_all(path).map_err(|e| format!("The folder {path} was left behind: {e}."));
     }
     Err(format!("The working tree at {path} was kept: it has uncommitted changes or untracked files."))
+}
+
+/// Whether a `git status --porcelain` entry is an untracked `.DS_Store` file, which Finder writes into any folder it shows.
+fn is_ds_store(entry: &str) -> bool {
+    entry.strip_prefix("?? ").is_some_and(|f| Path::new(f).ends_with(".DS_Store"))
+}
+
+/// Whether the working tree at `path` has uncommitted changes or untracked files other than `.DS_Store`; true if git
+/// cannot tell.
+fn dirty(path: &Path) -> bool {
+    run("git", path, &["status", "--porcelain", "-z", "--untracked-files=all"]).map_or(true, |s| s.split('\0').any(|e| !e.is_empty() && !is_ds_store(e)))
+}
+
+/// Whether `path` is a slot of the pool (`take_slot`): its folder is named `agent-<n>`.
+pub fn is_slot(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("agent-")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The slots of the repository at `cwd` in `root` (`~/harness-harness/worktrees/<repository>`), with the branch each
+/// has checked out, in the order git lists them.
+fn slots(cwd: &Path, root: &Path) -> Result<Vec<(PathBuf, Option<String>)>, String> {
+    let root = real(root);
+    Ok(run("git", cwd, &["worktree", "list", "--porcelain"])?
+        .split("\n\n")
+        .filter_map(|e| {
+            let path = PathBuf::from(e.lines().find_map(|l| l.strip_prefix("worktree "))?);
+            let branch = e.lines().find_map(|l| l.strip_prefix("branch refs/heads/")).map(String::from);
+            (is_slot(&path) && path.parent().is_some_and(|p| real(p) == root)).then_some((path, branch))
+        })
+        .collect())
+}
+
+/// Holds the pool of `root` for one take or release at a time, across processes (the app and `harness` commands);
+/// let go when the file is dropped.
+fn lock_pool(root: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(root).map_err(|e| format!("Could not make {}: {e}", root.display()))?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(".slots.lock")).map_err(|e| e.to_string())?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(format!("Could not lock the working trees in {}.", root.display()));
+    }
+    Ok(file)
+}
+
+/// The current folder of every process of this user, from one `lsof`.
+pub fn process_folders() -> Result<Vec<PathBuf>, String> {
+    run("lsof", Path::new("/"), &["-a", "-d", "cwd", "-Fn"]).map(|o| o.lines().filter_map(|l| l.strip_prefix('n')).map(PathBuf::from).collect())
+}
+
+/// Whether any of `folders` (as `process_folders` gives them) is `path` or inside it.
+pub fn runs_in(folders: &[PathBuf], path: &Path) -> bool {
+    let path = real(path);
+    folders.iter().any(|f| f.starts_with(&path))
+}
+
+/// Detaches the slot at `slot` onto `base` and removes its untracked files, keeping ignored ones (build folders such as
+/// `src-tauri/target` and `node_modules`) for the next session. Uncommitted work is stashed first, under a message that
+/// names the branch; commits stay on their branch.
+fn clear_slot(slot: &Path, base: &str) -> Result<(), String> {
+    let git = |args: &[&str]| run("git", slot, args);
+    if dirty(slot) {
+        let on = git(&["branch", "--show-current"]).ok().map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        let on = on.map_or_else(|| "a detached HEAD".to_string(), |b| format!("branch {b}"));
+        git(&["stash", "push", "-u", "-m", &format!("harness: left in {} on {on}", slot.display())])?;
+    }
+    git(&["checkout", "--quiet", "--detach", base])?;
+    git(&["clean", "-fdq"]).map(|_| ())
+}
+
+/// What a slot is taken for: a branch checked out there (made from the default branch if it does not exist), or a
+/// branch on GitHub checked out detached, for a session working on a pull request whose branch may be checked out in
+/// another working tree.
+#[derive(Clone, Copy)]
+pub enum Checkout<'a> {
+    Branch(&'a str),
+    Detached(&'a str),
+}
+
+/// Takes a slot of the pool in `root` (`agent-<n>`) for the repository at `cwd` and checks `checkout` out there; returns
+/// its path. A slot is free when `in_use` says no session holds it and no process runs in it (an Err counts as in
+/// use); among free ones, the one with the branch already checked out goes first. A free slot is cleared
+/// (`clear_slot`) before use. With none free, the pool grows by one. `hold` records who holds the slot while the pool
+/// is still locked, so that `in_use` in the next take sees it.
+pub fn take_slot(
+    cwd: &Path,
+    root: &Path,
+    in_use: &dyn Fn(&Path) -> Result<bool, String>,
+    checkout: Checkout,
+    hold: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let _pool = lock_pool(root)?;
+    let default = default_branch(cwd).ok_or("The repository has no `origin/HEAD`, so its default branch is unknown.")?;
+    let _ = run("git", cwd, &["fetch", "--quiet", "origin", &default]);
+    let base = format!("origin/{default}");
+    let slots = slots(cwd, root)?;
+    let wanted = match checkout {
+        Checkout::Branch(b) => Some(b),
+        Checkout::Detached(_) => None,
+    };
+    let free = slots.iter().filter(|(p, _)| p.is_dir() && in_use(p) == Ok(false)).min_by_key(|(_, b)| b.as_deref() != wanted);
+    let slot = match free {
+        Some((path, _)) => {
+            clear_slot(path, &base)?;
+            path.clone()
+        }
+        None => {
+            let path = (1..).map(|n| root.join(format!("agent-{n}"))).find(|p| !p.exists() && !slots.iter().any(|(s, _)| s == p)).unwrap_or_default();
+            run("git", cwd, &["worktree", "add", "--quiet", "--detach", &path.to_string_lossy(), &base])?;
+            path
+        }
+    };
+    let git = |args: &[&str]| run("git", &slot, args);
+    match checkout {
+        Checkout::Detached(b) => {
+            let _ = git(&["fetch", "--quiet", "origin", b]);
+            git(&["checkout", "--quiet", "--detach", &format!("origin/{b}")])?;
+        }
+        Checkout::Branch(b) if git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]).is_ok() => {
+            git(&["checkout", "--quiet", b])?;
+        }
+        Checkout::Branch(b) => {
+            let _ = git(&["fetch", "--quiet", "origin", b]);
+            let remote = format!("refs/remotes/origin/{b}");
+            let from = if git(&["rev-parse", "--verify", "--quiet", &remote]).is_ok() { remote } else { base };
+            git(&["checkout", "--quiet", "--no-track", "-b", b, &from])?;
+        }
+    }
+    hold(&slot)?;
+    Ok(slot)
+}
+
+/// Gives back the slot at `slot` once its work is safe: `has_pr` (its branch `branch` has a pull request, open or
+/// merged), its commit is `origin/<branch>`, nothing but `.DS_Store` is uncommitted, and `in_use` says no process runs
+/// in it. With more than `limit` slots in the pool, it is removed, build folders and all; otherwise cleared for the next
+/// session (`clear_slot`). Err says why it was kept.
+pub fn release_slot(cwd: &Path, slot: &Path, branch: &str, limit: usize, has_pr: bool, in_use: &dyn Fn(&Path) -> Result<bool, String>) -> Result<(), String> {
+    let root = slot.parent().ok_or("A slot has a parent folder.")?;
+    let _pool = lock_pool(root)?;
+    let git = |args: &[&str]| run("git", slot, args);
+    if !has_pr {
+        return Err(format!("its branch `{branch}` has no pull request"));
+    }
+    let _ = git(&["fetch", "--quiet", "origin", branch]);
+    let head = git(&["rev-parse", "HEAD"])?.trim().to_string();
+    if git(&["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).ok().as_deref().map(str::trim) != Some(head.as_str()) {
+        return Err(format!("its commit is not the tip of `{branch}` on GitHub"));
+    }
+    if dirty(slot) {
+        return Err("it has uncommitted changes or untracked files".into());
+    }
+    if in_use(slot) != Ok(false) {
+        return Err("a program is running in it, or Harness could not tell".into());
+    }
+    let default = default_branch(cwd).ok_or("The repository has no `origin/HEAD`, so its default branch is unknown.")?;
+    if slots(cwd, root)?.len() > limit {
+        // Ignored files (build folders) do not stop `git worktree remove`.
+        return remove_worktree(cwd, &slot.to_string_lossy());
+    }
+    clear_slot(slot, &format!("origin/{default}"))
 }
 
 /// Whether merging `tip` into `base` would change nothing: everything on `tip` is already in `base`.
@@ -905,10 +1098,9 @@ fn adds_nothing(cwd: &Path, base: &str, tip: &str) -> bool {
 pub fn sweep(folders: &[String]) -> Vec<String> {
     let _one_at_a_time = CLEAN_UP.lock().unwrap_or_else(|e| e.into_inner());
     let keep: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
-    // One lsof for the whole sweep: the current folder of every process of this user.
-    let cwds: Result<Vec<PathBuf>, String> =
-        run("lsof", Path::new("/"), &["-a", "-d", "cwd", "-Fn"]).map(|o| o.lines().filter_map(|l| l.strip_prefix('n')).map(PathBuf::from).collect());
-    let in_use = |p: &Path| cwds.clone().map(|c| c.iter().any(|c| c.starts_with(real(p))));
+    // One lsof for the whole sweep.
+    let cwds = process_folders();
+    let in_use = |p: &Path| cwds.as_ref().map(|c| runs_in(c, p)).map_err(Clone::clone);
     let mut repos = Vec::new();
     let mut notes = Vec::new();
     for folder in folders {
@@ -949,7 +1141,8 @@ fn sweep_repo(
         let (Some(path), Some(sha)) = (field("worktree "), field("HEAD ")) else { continue };
         let branch = field("branch refs/heads/");
         let p = Path::new(path);
-        if !p.is_dir() || field("locked").is_some() || keep.iter().any(|k| real(k) == real(p)) {
+        // Slots are reused, not swept: see `take_slot` and `release_slot`.
+        if !p.is_dir() || field("locked").is_some() || is_slot(p) || keep.iter().any(|k| real(k) == real(p)) {
             continue;
         }
         // A detached working tree counts by its commit.
@@ -1099,7 +1292,9 @@ pub fn clone(repo: &str, dest: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_nothing, adds_only_base, origin_is, origin_owner_name, remove_worktree, repo_name, runs, sort_open, sweep_repo};
+    use super::{
+        adds_nothing, adds_only_base, origin_is, origin_owner_name, release_slot, remove_worktree, repo_name, runs, sort_open, sweep_repo, take_slot, Checkout,
+    };
     use serde_json::Value;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1226,6 +1421,135 @@ mod tests {
         let (dir, wt) = sweep_repo_setup("sweep-project-folder");
         sweep_repo(&dir, &[wt.clone()], SystemTime::now() + DAY, &|_| Ok(false), &|_| Ok(false));
         assert!(wt.exists());
+    }
+
+    /// A repository as `sweep_repo_setup` makes it, and the folder its slots go in.
+    fn slot_setup(name: &str) -> (PathBuf, PathBuf) {
+        let (dir, _) = sweep_repo_setup(name);
+        let root = dir.parent().unwrap().join("slots");
+        (dir, root)
+    }
+
+    const FREE: &dyn Fn(&Path) -> Result<bool, String> = &|_| Ok(false);
+
+    /// A slot on branch `branch` with one commit pushed (`origin/<branch>` at its tip), as after a worker opened its pull request.
+    fn pushed_slot(dir: &Path, root: &Path, branch: &str) -> PathBuf {
+        let slot = take_slot(dir, root, &|_| Ok(true), Checkout::Branch(branch), &|_| Ok(())).unwrap();
+        commit(&slot, &format!("{branch}.txt"), "work\n");
+        git(&slot, &["update-ref", &format!("refs/remotes/origin/{branch}"), "HEAD"]);
+        slot
+    }
+
+    #[test]
+    fn take_slot_grows_the_pool_then_reuses_a_free_slot() {
+        let (dir, root) = slot_setup("slot-take");
+        let one = super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("one"), &|_| Ok(())).unwrap());
+        assert!(one.ends_with("agent-1"));
+        assert_eq!(git(&one, &["branch", "--show-current"]), "one");
+        // Held by a session: the pool grows.
+        let held = one.clone();
+        let two = super::real(&take_slot(&dir, &root, &|p| Ok(super::real(p) == held), Checkout::Branch("two"), &|_| Ok(())).unwrap());
+        assert!(two.ends_with("agent-2"));
+        // Both free: the first is reused, and its branch keeps its commit.
+        commit(&one, "one.txt", "one\n");
+        let again = take_slot(&dir, &root, FREE, Checkout::Branch("three"), &|_| Ok(())).unwrap();
+        assert_eq!(super::real(&again), one);
+        assert_eq!(git(&again, &["branch", "--show-current"]), "three");
+        assert!(branch_exists(&dir, "one"));
+        // A branch already in a free slot gets that slot.
+        assert_eq!(super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("two"), &|_| Ok(())).unwrap()), two);
+    }
+
+    #[test]
+    fn take_slot_records_the_hold_so_the_next_take_skips_the_slot() {
+        let (dir, root) = slot_setup("slot-hold");
+        let holds = std::cell::RefCell::new(Vec::new());
+        let in_use = |p: &Path| Ok(holds.borrow().contains(&super::real(p)));
+        let hold = |p: &Path| {
+            holds.borrow_mut().push(super::real(p));
+            Ok(())
+        };
+        let one = take_slot(&dir, &root, &in_use, Checkout::Branch("one"), &hold).unwrap();
+        let two = take_slot(&dir, &root, &in_use, Checkout::Branch("two"), &hold).unwrap();
+        assert_ne!(super::real(&one), super::real(&two));
+        assert_eq!(*holds.borrow(), [super::real(&one), super::real(&two)]);
+    }
+
+    #[test]
+    fn take_slot_checks_out_a_pull_request_branch_detached() {
+        let (dir, root) = slot_setup("slot-detached");
+        git(&dir, &["update-ref", "refs/remotes/origin/pr", "main"]);
+        let slot = take_slot(&dir, &root, FREE, Checkout::Detached("pr"), &|_| Ok(())).unwrap();
+        assert_eq!(git(&slot, &["branch", "--show-current"]), "");
+        assert!(!branch_exists(&dir, "pr"));
+    }
+
+    #[test]
+    fn take_slot_stashes_a_dirty_slot_then_clears_it() {
+        let (dir, root) = slot_setup("slot-dirty");
+        commit(&dir, ".gitignore", "target\n");
+        git(&dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+        let slot = take_slot(&dir, &root, FREE, Checkout::Branch("left"), &|_| Ok(())).unwrap();
+        std::fs::write(slot.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(slot.join("new.txt"), "new\n").unwrap();
+        std::fs::create_dir_all(slot.join("target")).unwrap();
+        std::fs::write(slot.join("target/build"), "x").unwrap();
+        assert_eq!(super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("next"), &|_| Ok(())).unwrap()), super::real(&slot));
+        assert_eq!(git(&slot, &["status", "--porcelain"]), "");
+        assert_eq!(std::fs::read_to_string(slot.join("a.txt")).unwrap(), "a\n");
+        assert!(!slot.join("new.txt").exists());
+        assert!(slot.join("target/build").exists(), "ignored files stay");
+        assert!(git(&dir, &["stash", "list"]).contains("on branch left"));
+        assert!(branch_exists(&dir, "left"));
+    }
+
+    #[test]
+    fn release_slot_is_refused_until_the_work_is_safe() {
+        let (dir, root) = slot_setup("slot-refused");
+        let slot = pushed_slot(&dir, &root, "b1");
+        assert!(release_slot(&dir, &slot, "b1", 5, false, FREE).unwrap_err().contains("no pull request"));
+        commit(&slot, "unpushed.txt", "x\n");
+        assert!(release_slot(&dir, &slot, "b1", 5, true, FREE).unwrap_err().contains("not the tip"));
+        git(&slot, &["update-ref", "refs/remotes/origin/b1", "HEAD"]);
+        std::fs::write(slot.join("notes.txt"), "mine").unwrap();
+        assert!(release_slot(&dir, &slot, "b1", 5, true, FREE).unwrap_err().contains("uncommitted"));
+        std::fs::remove_file(slot.join("notes.txt")).unwrap();
+        std::fs::write(slot.join(".DS_Store"), "x").unwrap();
+        assert!(release_slot(&dir, &slot, "b1", 5, true, &|_| Ok(true)).unwrap_err().contains("running"));
+        assert!(release_slot(&dir, &slot, "b1", 5, true, &|_| Err("lsof failed".into())).is_err());
+        assert_eq!(git(&slot, &["branch", "--show-current"]), "b1");
+        assert_eq!(release_slot(&dir, &slot, "b1", 5, true, FREE), Ok(()));
+        assert_eq!(git(&slot, &["branch", "--show-current"]), "");
+    }
+
+    #[test]
+    fn release_slot_removes_above_the_limit_and_keeps_build_folders_at_it() {
+        let (dir, root) = slot_setup("slot-limit");
+        commit(&dir, ".gitignore", "target\n");
+        git(&dir, &["update-ref", "refs/remotes/origin/main", "main"]);
+        let one = pushed_slot(&dir, &root, "b1");
+        let two = pushed_slot(&dir, &root, "b2");
+        assert!(two.ends_with("agent-2"));
+        for s in [&one, &two] {
+            std::fs::create_dir_all(s.join("target")).unwrap();
+            std::fs::write(s.join("target/build"), "x").unwrap();
+        }
+        // Two slots, limit 1: the first released goes, the second stays with its build folder.
+        assert_eq!(release_slot(&dir, &one, "b1", 1, true, FREE), Ok(()));
+        assert!(!one.exists());
+        assert!(branch_exists(&dir, "b1"));
+        assert_eq!(release_slot(&dir, &two, "b2", 1, true, FREE), Ok(()));
+        assert!(two.join("target/build").exists());
+        assert_eq!(git(&two, &["branch", "--show-current"]), "");
+    }
+
+    #[test]
+    fn sweep_skips_a_slot() {
+        let (dir, root) = slot_setup("sweep-slot");
+        let slot = take_slot(&dir, &root, FREE, Checkout::Branch("s"), &|_| Ok(())).unwrap();
+        let notes = sweep_after(&dir, DAY, false, false);
+        assert!(slot.exists() && branch_exists(&dir, "s"), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("agent-1")), "{notes:?}");
     }
 
     #[test]
@@ -1372,5 +1696,297 @@ mod tests {
         assert_eq!(got, want);
         // Only running jobs are looked up; a finished one or a commit status costs no call.
         assert_eq!(*asked.borrow(), ["42", "45"]);
+    }
+
+    // `clean_up` pinned from outside: real repositories with a bare `origin`, and a fake `gh` on PATH that answers from
+    // `.git/gh-ref` (the branch's tip on GitHub) and `.git/gh-delete` (its deletion), shell lines each, and logs every call.
+
+    /// Puts the fake `gh` first on PATH, once for the test process.
+    fn fake_gh_on_path() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let bin = std::env::temp_dir().join(format!("harness-fake-gh-{}", std::process::id()));
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = "#!/bin/sh\nd=$(git rev-parse --git-common-dir)\necho \"$*\" >> \"$d/gh-calls\"\n\
+case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { echo \"fake gh: no $f\" >&2; exit 1; }\n. \"$d/$f\"\n";
+            std::fs::write(bin.join("gh"), script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+        });
+    }
+
+    /// What the fake `gh` answers in `dir`: `tip` for the branch's tip on GitHub, `delete` for deleting it.
+    fn gh_answers(dir: &Path, tip: &str, delete: &str) {
+        std::fs::write(dir.join(".git/gh-ref"), tip).unwrap();
+        std::fs::write(dir.join(".git/gh-delete"), delete).unwrap();
+    }
+
+    fn gh_calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join(".git/gh-calls")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    const GH_REF: &str = "api repos/{owner}/{repo}/git/ref/heads/b --jq .object.sha";
+    const GH_DELETE: &str = "api -X DELETE repos/{owner}/{repo}/git/refs/heads/b";
+
+    /// A clone `repo` of a bare `origin` where branch `b` (one commit, pushed) was squash-merged into `main` on origin;
+    /// the clone's own `main` is one commit behind, with `main` checked out. Returns the clone and `b`'s tip.
+    fn merged(name: &str) -> (PathBuf, String) {
+        fake_gh_on_path();
+        let root = std::env::temp_dir().join(format!("harness-clean-up-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        git(&root, &["clone", "-q", origin.to_str().unwrap(), "repo"]);
+        let dir = root.join("repo");
+        git(&dir, &["checkout", "-q", "-b", "main"]);
+        commit(&dir, "a.txt", "a\n");
+        git(&dir, &["push", "-q", "-u", "origin", "main"]);
+        git(&dir, &["remote", "set-head", "origin", "main"]);
+        git(&dir, &["checkout", "-q", "-b", "b"]);
+        let head = commit(&dir, "b.txt", "b\n");
+        git(&dir, &["push", "-q", "origin", "b"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        git(&dir, &["merge", "-q", "--squash", "b"]);
+        git(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "squash b"]);
+        git(&dir, &["push", "-q", "origin", "main"]);
+        git(&dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        (dir, head)
+    }
+
+    fn has_branch(dir: &Path, branch: &str) -> bool {
+        Command::new("git").args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).current_dir(dir).output().unwrap().status.success()
+    }
+
+    fn up_to_date(dir: &Path) -> bool {
+        git(dir, &["rev-parse", "main"]) == git(dir, &["rev-parse", "origin/main"])
+    }
+
+    #[test]
+    fn clean_up_refuses_an_unknown_or_default_branch() {
+        let (dir, head) = merged("refuses");
+        let note = ["The branch was not cleaned up: its name or the default branch's is unknown."];
+        for (branch, default) in [("", "main"), ("b", ""), ("main", "main")] {
+            assert_eq!(super::clean_up(&dir, branch, default, &head, false), note, "{branch:?} {default:?}");
+        }
+        assert!(has_branch(&dir, "b"));
+        assert!(gh_calls(&dir).is_empty());
+        assert!(!up_to_date(&dir));
+    }
+
+    #[test]
+    fn clean_up_from_the_default_branch_updates_it_and_deletes_both_branches() {
+        let (dir, head) = merged("from-default");
+        gh_answers(&dir, &format!("echo {head}"), "true");
+        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), Vec::<String>::new());
+        assert!(up_to_date(&dir));
+        assert!(!has_branch(&dir, "b"));
+        assert_eq!(git(&dir, &["branch", "--show-current"]), "main");
+        assert_eq!(gh_calls(&dir), [GH_REF, GH_DELETE]);
+    }
+
+    #[test]
+    fn clean_up_on_the_merged_branch_switches_to_the_default_branch() {
+        let (dir, head) = merged("on-branch");
+        git(&dir, &["checkout", "-q", "b"]);
+        gh_answers(&dir, &format!("echo {}", head.to_uppercase()), "true");
+        assert_eq!(super::clean_up(&dir, "b", "main", &head.to_uppercase(), false), Vec::<String>::new());
+        assert_eq!(git(&dir, &["branch", "--show-current"]), "main");
+        assert!(up_to_date(&dir));
+        assert!(!has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_keeps_the_merged_branch_checked_out_with_changes() {
+        let (dir, head) = merged("on-branch-dirty");
+        git(&dir, &["checkout", "-q", "b"]);
+        std::fs::write(dir.join("b.txt"), "changed\n").unwrap();
+        gh_answers(&dir, &format!("echo {head}"), "true");
+        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), ["The local branch `b` was kept: it is still checked out in this folder."]);
+        assert_eq!(git(&dir, &["branch", "--show-current"]), "b");
+        assert!(up_to_date(&dir), "main is fetched into place while b is checked out");
+        assert_eq!(gh_calls(&dir), [GH_REF, GH_DELETE]);
+    }
+
+    #[test]
+    fn clean_up_notes_a_default_branch_that_cannot_fast_forward() {
+        let (dir, head) = merged("diverged-current");
+        commit(&dir, "local.txt", "local\n");
+        gh_answers(&dir, &format!("echo {head}"), "true");
+        assert_eq!(
+            super::clean_up(&dir, "b", "main", &head, false),
+            ["The local `main` was not updated: it has diverged from GitHub's or is checked out elsewhere."]
+        );
+        assert!(!has_branch(&dir, "b"));
+
+        let (dir, head) = merged("diverged-other");
+        commit(&dir, "local.txt", "local\n");
+        git(&dir, &["checkout", "-q", "--detach"]);
+        gh_answers(&dir, &format!("echo {head}"), "true");
+        assert_eq!(
+            super::clean_up(&dir, "b", "main", &head, false),
+            ["The local `main` was not updated: it has diverged from GitHub's or is checked out elsewhere."]
+        );
+        assert!(!has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_leaves_a_forks_branch_on_github_alone() {
+        let (dir, head) = merged("fork");
+        assert_eq!(super::clean_up(&dir, "b", "main", &head, true), Vec::<String>::new());
+        assert!(gh_calls(&dir).is_empty());
+        assert!(!has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_reports_what_github_says_about_the_branch() {
+        let fail = |msg: &str| format!("echo '{msg}' >&2; exit 1");
+        let cases = [
+            ("not-found", fail("gh: Not Found (HTTP 404)"), "true".to_string(), vec![GH_REF], vec![]),
+            ("ref-error", fail("gh: Server Error (HTTP 500)"), "true".to_string(), vec![GH_REF], vec!["The branch `b` was not deleted on GitHub: gh: Server Error (HTTP 500)"]),
+            ("gone", "echo HEAD".to_string(), fail("gh: Reference does not exist (HTTP 422)"), vec![GH_REF, GH_DELETE], vec![]),
+            ("delete-error", "echo HEAD".to_string(), fail("gh: Forbidden (HTTP 403)"), vec![GH_REF, GH_DELETE], vec!["The branch `b` was not deleted on GitHub: gh: Forbidden (HTTP 403)"]),
+        ];
+        for (name, tip, delete, calls, notes) in cases {
+            let (dir, head) = merged(name);
+            gh_answers(&dir, &tip.replace("HEAD", &head), &delete);
+            assert_eq!(super::clean_up(&dir, "b", "main", &head, false), notes, "{name}");
+            assert_eq!(gh_calls(&dir), calls, "{name}");
+            assert!(!has_branch(&dir, "b"), "{name}");
+        }
+    }
+
+    #[test]
+    fn clean_up_keeps_both_branches_when_the_merged_commit_is_unknown() {
+        let (dir, head) = merged("no-head");
+        gh_answers(&dir, &format!("echo {head}"), "true");
+        assert_eq!(
+            super::clean_up(&dir, "b", "main", "", false),
+            [
+                "The branch `b` was kept on GitHub: it has commits pushed after the merge.",
+                "The local branch `b` was kept: it has commits that are not in the pull request."
+            ]
+        );
+        assert_eq!(gh_calls(&dir), [GH_REF]);
+        assert!(has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_keeps_branches_with_commits_after_the_merge() {
+        let (dir, head) = merged("later-commits");
+        git(&dir, &["checkout", "-q", "b"]);
+        let later = commit(&dir, "c.txt", "c\n");
+        git(&dir, &["checkout", "-q", "main"]);
+        gh_answers(&dir, &format!("echo {later}"), "true");
+        assert_eq!(
+            super::clean_up(&dir, "b", "main", &head, false),
+            [
+                "The branch `b` was kept on GitHub: it has commits pushed after the merge.",
+                "The local branch `b` was kept: it has commits that are not in the pull request."
+            ]
+        );
+        assert_eq!(gh_calls(&dir), [GH_REF]);
+        assert!(has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_counts_a_tip_that_adds_nothing_to_the_default_branch_as_merged() {
+        let (dir, head) = merged("adds-nothing");
+        git(&dir, &["checkout", "-q", "b"]);
+        git(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-edit", "origin/main"]);
+        let tip = git(&dir, &["rev-parse", "HEAD"]);
+        git(&dir, &["push", "-q", "origin", "b"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        gh_answers(&dir, &format!("echo {tip}"), "true");
+        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), Vec::<String>::new());
+        assert_eq!(gh_calls(&dir), [GH_REF, GH_DELETE]);
+        assert!(!has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_counts_a_local_tip_behind_the_merged_commit_as_merged() {
+        let (dir, _) = merged("behind");
+        // The merged commit is on GitHub only, as after "Update and merge": fetched by its id.
+        git(&dir, &["checkout", "-q", "b"]);
+        let head = commit(&dir, "later.txt", "later\n");
+        git(&dir, &["push", "-q", "origin", "b"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        git(&dir, &["reset", "-q", "--hard", "HEAD"]);
+        git(&dir, &["branch", "-f", "b", "b~1"]);
+        git(&dir, &["update-ref", "-d", "refs/remotes/origin/b"]);
+        git(&dir, &["reflog", "expire", "--expire=now", "--all"]);
+        git(&dir, &["gc", "-q", "--prune=now"]);
+        assert!(!Command::new("git").args(["cat-file", "-e", &format!("{head}^{{commit}}")]).current_dir(&dir).output().unwrap().status.success());
+        gh_answers(&dir, &format!("echo {head}"), "true");
+        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), Vec::<String>::new());
+        assert!(!has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_without_a_local_branch_stops_after_github() {
+        let (dir, head) = merged("no-local");
+        git(&dir, &["branch", "-D", "b"]);
+        gh_answers(&dir, &format!("echo {head}"), "true");
+        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), Vec::<String>::new());
+        assert_eq!(gh_calls(&dir), [GH_REF, GH_DELETE]);
+        assert!(up_to_date(&dir));
+    }
+
+    #[test]
+    fn clean_up_removes_a_clean_working_tree_on_the_branch_and_keeps_a_dirty_one() {
+        let (dir, head) = merged("worktree");
+        let wt = dir.parent().unwrap().join("wt");
+        git(&dir, &["worktree", "add", "-q", wt.to_str().unwrap(), "b"]);
+        gh_answers(&dir, &format!("echo {head}"), "true");
+        assert_eq!(super::clean_up(&dir, "b", "main", &head, true), Vec::<String>::new());
+        assert!(!wt.exists());
+        assert!(!has_branch(&dir, "b"));
+
+        let (dir, head) = merged("worktree-dirty");
+        let wt = dir.parent().unwrap().join("wt");
+        git(&dir, &["worktree", "add", "-q", wt.to_str().unwrap(), "b"]);
+        std::fs::write(wt.join("new.txt"), "new\n").unwrap();
+        let path = super::real(&wt).display().to_string();
+        assert_eq!(
+            super::clean_up(&dir, "b", "main", &head, true),
+            [format!("The working tree at {path} was kept: it has uncommitted changes or untracked files. Its branch `b` was kept.")]
+        );
+        assert!(wt.join("new.txt").exists());
+        assert!(has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_clears_a_clean_slot_on_the_branch_and_keeps_a_dirty_one() {
+        let (dir, head) = merged("slot");
+        let slot = dir.parent().unwrap().join("agent-1");
+        git(&dir, &["worktree", "add", "-q", slot.to_str().unwrap(), "b"]);
+        assert_eq!(super::clean_up(&dir, "b", "main", &head, true), Vec::<String>::new());
+        assert_eq!(git(&slot, &["rev-parse", "HEAD"]), git(&dir, &["rev-parse", "origin/main"]));
+        assert_eq!(git(&slot, &["branch", "--show-current"]), "");
+        assert!(!has_branch(&dir, "b"));
+
+        let (dir, head) = merged("slot-dirty");
+        let slot = dir.parent().unwrap().join("agent-1");
+        git(&dir, &["worktree", "add", "-q", slot.to_str().unwrap(), "b"]);
+        std::fs::write(slot.join("new.txt"), "new\n").unwrap();
+        let path = super::real(&slot).display().to_string();
+        assert_eq!(
+            super::clean_up(&dir, "b", "main", &head, true),
+            [format!("The working tree at {path} was kept on the branch: it has uncommitted changes or untracked files. Its branch `b` was kept.")]
+        );
+        assert_eq!(git(&slot, &["branch", "--show-current"]), "b");
+        assert!(has_branch(&dir, "b"));
+    }
+
+    #[test]
+    fn clean_up_notes_a_local_branch_git_will_not_delete() {
+        let (dir, head) = merged("locked");
+        std::fs::write(dir.join(".git/refs/heads/b.lock"), "").unwrap();
+        let notes = super::clean_up(&dir, "b", "main", &head, true);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("The local branch `b` was not deleted: "), "{notes:?}");
+        assert!(has_branch(&dir, "b"));
     }
 }

@@ -2428,27 +2428,33 @@ const BranchIcon = () => (
   </Icon>
 );
 
+// A slot of the pool (`agent-<n>`, as git.rs's `is_slot`) by the branch it holds, or "free" when detached; any other
+// working tree by its folder's name.
+const treeLabel = (w: Repo["worktrees"][number]) => (/^agent-\d+$/.test(baseName(w.path)) ? (w.branch ?? "free") : baseName(w.path));
+
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
 
 // The sub-agents working in a linked working tree (never the repository's own folder `cwd`) that has
 // `branch` checked out: the folder their transcript last named is that tree or inside it.
+// shortcut: a slot of the pool can be retaken while a sub-agent that named it for an earlier branch still works (a
+// conversation that moved to another slot), and that agent then counts toward the new branch; compare the time it named
+// the slot with the time the slot was taken if that shows up.
 const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
   agents.filter(
     (a) => a.working && !a.closed && worktrees.some((w) => w.path !== cwd && w.branch === branch && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))),
   );
 
-// Queue workers are their own Claude sessions, never in a session's agents: those whose worker runs on `branch`, checked out
-// in a linked working tree of this repository. An item without a branch works in the repository's own folder and never counts.
-// "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the Sub-agents list shows.
-const workersOn = (workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
-  workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch && worktrees.some((w) => w.path !== cwd && w.branch === branch));
+// Queue workers are their own Claude sessions, never in a session's agents: those whose item is on `branch`, whatever slot
+// of the pool holds it. "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the
+// Sub-agents list shows.
+const workersOn = (workers: QueueItem[], branch: string) => workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch);
 
 // One row for each sub-agent and queue worker working on a pull request's branch: who (`agent` names a sub-agent,
 // `item` is a queue worker's item id) and `text`, what it is doing.
 type Work = { name: string; text: string; agent?: string; item?: number };
 const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string): Work[] => [
   ...agentsOn(agents, cwd, worktrees, branch).map((a) => ({ name: a.name, text: a.intent ?? "", agent: a.name })),
-  ...workersOn(workers, cwd, worktrees, branch).map((i) => ({ name: itemTitle(i), text: i.step ?? "", item: i.id })),
+  ...workersOn(workers, branch).map((i) => ({ name: itemTitle(i), text: i.step ?? "", item: i.id })),
 ];
 
 // Each repository's working trees as the open session panel last polled them, so the pull request
@@ -3291,7 +3297,7 @@ function SessionPanel({
     );
   const worktreeCount = repoList.reduce((n, r) => n + r.worktrees.length, 0);
   const treeRows = repoList.flatMap((r) =>
-    r.worktrees.flatMap((w) => [row(w.path, `${pre(r.cwd)}${baseName(w.path)}`, w.path, "item tree", expandButton(w.path)), fileTree(w.path)]),
+    r.worktrees.flatMap((w) => [row(w.path, `${pre(r.cwd)}${treeLabel(w)}`, w.path, "item tree", expandButton(w.path)), fileTree(w.path)]),
   );
 
   return (
