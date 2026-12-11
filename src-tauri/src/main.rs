@@ -1636,6 +1636,19 @@ fn queue_cli(args: &[String], verb: &str) -> Result<(Connection, String), String
     Ok((app_db()?, text.to_string()))
 }
 
+/// `harness item tick <number> "<box text>"`: ticks the one matching box in queue item `<number>`'s brief file
+/// (queue.rs `tick`), changing nothing else in it. Works on the file, without the app.
+fn item_tick(args: &[String]) -> Result<(), String> {
+    let [number, text] = args else { return Err("Usage: harness item tick <number> \"<box text>\"".into()) };
+    let number: i64 = number.trim_start_matches('#').parse().map_err(|_| format!("{number} is not a queue item number."))?;
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
+    // queue.rs `brief_path`, under Tauri's app_data_dir on macOS.
+    let path = Path::new(&home).join(format!("Library/Application Support/dev.harness.desktop/queue-briefs/{number}.md"));
+    let brief = std::fs::read_to_string(&path).map_err(|e| format!("Could not read the brief of item {number} at {}: {e}", path.display()))?;
+    let ticked = queue::tick(&brief, text)?;
+    std::fs::write(&path, ticked).map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
 /// The app's database, opened from outside the app.
 fn app_db() -> Result<Connection, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
@@ -1841,6 +1854,7 @@ With no command, opens the Harness app. Commands:
   secret done <path>                           Delete that file.
   queue add <file>                             Propose the file's text as a queue item of this conversation's project.
   queue cleanup <file>                         Add the file's text to this project's queue as a chore.
+  item tick <number> \"<box text>\"             Tick the one box in queue item <number>'s brief whose text matches.
   worktree <branch>                            Take a working tree of this repository with the branch checked out; prints its path.
   -h, --help                                   Show this text.
 ";
@@ -1882,6 +1896,14 @@ fn main() {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
+        }
+        return;
+    }
+    // A queue worker ticking a box of its item's brief (queue.rs `worker_tick_rules`): no window then.
+    if args.get(1).is_some_and(|a| a == "item") && args.get(2).is_some_and(|a| a == "tick") {
+        if let Err(e) = item_tick(&args[3..]) {
+            eprintln!("{e}");
+            std::process::exit(1);
         }
         return;
     }

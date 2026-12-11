@@ -36,7 +36,11 @@ The brief:
 - files: the files the work will change, as paths from the project's folder, each followed by the part of it that \
 changes in brackets: the functions, components or blocks of styles, like `src/App.tsx (QueueRow, blockers)`. Empty \
 if you could not tell.
-- approach: how to do it, in short markdown: what to change in each file, and how to check it works.
+- approach: how to do it, in short markdown: what to change in each file, and how to check it works. For a large or \
+x-large item, list its pieces of work as task lines, `- [ ] <piece>`, each one a piece that can be pushed on its own, \
+each text different from the others; the worker ticks each box once it is pushed. Group the boxes under headings \
+(`### Phase 1: …`) only when the work has phases, each building on the one before. A paper cut or small item gets no \
+boxes.
 - persona: the persona that should do the work, from the list below, or an empty string for none.
 - model: the model to run it on, strongest first: fable, opus, sonnet, haiku. Start from the persona's own model, \
 then move it:
@@ -81,7 +85,8 @@ has commits, an earlier worker on this item made them: read them with `git log` 
 an earlier worker left uncommitted is in `git stash list`, under a message that names the branch.
 - Install the dependencies there (for example `npm ci`) before running checks.
 - Do what the brief says, check it works, commit, push the branch and open a pull request with `gh`. Title it as a \
-Conventional Commit (`feat: …`, `fix: …`). Do not merge it.
+Conventional Commit (`feat: …`, `fix: …`). Do not merge it. Its description covers only what that pull request \
+contains.
 - If your message says the item has no branch, skip the branch, working tree and pull request: do the brief in \
 the main checkout, as it says, and report `done` with no number.
 - Do not start sub-agents, teammates or Remote Control. Do not ask questions: there is nobody to answer. Decide, \
@@ -104,15 +109,16 @@ fn front_position(items: &[(i64, bool)]) -> i64 {
 
 /// What Harness's own clean-up of pull request `pr` did, for its brief.
 fn merged_note(pr: &db::MergedPr) -> String {
+    let side = pr.into_branch.as_ref().map(|b| format!("It merged into `{b}`, another pull request's branch, not the default branch. ")).unwrap_or_default();
     if pr.note.is_empty() {
-        "Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.".to_string()
+        format!("{side}Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.")
     } else {
-        format!("Harness's own clean-up reported: {}", pr.note)
+        format!("{side}Harness's own clean-up reported: {}", pr.note)
     }
 }
 
 /// What a `merged` item's worker does after the pull requests `prs` in `folder` merged: the clean-up steps once per
-/// pull request, then one update of the main checkout and one release.
+/// pull request, then one update of the main checkout and one release, for those that merged into the default branch.
 fn merged_brief(folder: &str, prs: &[db::MergedPr]) -> String {
     let steps = |pr: &db::MergedPr, first: usize| {
         let (number, branch) = (pr.number, &pr.branch);
@@ -127,6 +133,9 @@ compare the branch tip with the pull request's `headRefOid`; if the branch has c
             first + 2
         )
     };
+    // A merge into another pull request's branch changes nothing on the default branch, so it sets off no release.
+    let released: Vec<String> = prs.iter().filter(|pr| pr.into_branch.is_none()).map(|pr| pr.number.to_string()).collect();
+    let then = if released.is_empty() { "" } else { ", then update the main checkout and release once" };
     let (intro, clean, last) = match prs {
         [pr] => (
             format!("Pull request #{} ({}, branch `{}`) in `{folder}` was merged. {}", pr.number, pr.title, pr.branch, merged_note(pr)),
@@ -136,11 +145,17 @@ compare the branch tip with the pull request's `headRefOid`; if the branch has c
         _ => {
             let list: String = prs.iter().map(|pr| format!("- #{} ({}, branch `{}`). {}\n", pr.number, pr.title, pr.branch, merged_note(pr))).collect();
             let each: String = prs.iter().enumerate().map(|(i, pr)| format!("Pull request #{}:\n{}", pr.number, steps(pr, i * 3 + 1))).collect::<Vec<_>>().join("\n");
-            (format!("These pull requests in `{folder}` were merged:\n{list}\nDo the first three steps for each of them, then update the main checkout and release once."), each, prs.len() * 3 + 1)
+            (format!("These pull requests in `{folder}` were merged:\n{list}\nDo the first three steps for each of them{then}."), each, prs.len() * 3 + 1)
         }
     };
-    let numbers = prs.iter().map(|pr| pr.number.to_string()).collect::<Vec<_>>().join(", ");
-    let bump = if prs.len() > 1 { " with the largest version bump any of these pull requests calls for," } else { "" };
+    if released.is_empty() {
+        return format!(
+            "## Files\n\n## Approach\n{intro}\n\n{clean}\nNothing merged into the default branch: do not update the main checkout and do not release.\n\n\
+Report `done` with no number, listing what each step did.\n"
+        );
+    }
+    let numbers = released.join(", ");
+    let bump = if released.len() > 1 { " with the largest version bump any of these pull requests calls for," } else { "" };
     format!(
         "## Files\n\n## Approach\n{intro}\n\n{clean}\
 {last}. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\
@@ -152,6 +167,16 @@ already contains the merge commit (`gh pr view <number> --json mergeCommit`) of 
 Report `done` with no number, listing what each step did.\n",
         last + 1
     )
+}
+
+/// The branch pull request `number` in `folder` merged into, when that is not the default branch (another pull
+/// request's). None when it is the default branch, or when `gh` or git cannot say: then it is released as before.
+fn side_base(folder: &str, number: i64) -> Option<String> {
+    let cwd = Path::new(folder);
+    let default = crate::git::default_branch(cwd)?;
+    let out = crate::git::run("gh", cwd, &["pr", "view", &number.to_string(), "--json", "baseRefName"]).ok()?;
+    let base = serde_json::from_str::<Value>(&out).ok()?["baseRefName"].as_str()?.to_string();
+    (!base.is_empty() && base != default).then_some(base)
 }
 
 /// What a worker on an open pull request's branch is told of the working tree Harness took for it: detached, because git
@@ -186,13 +211,35 @@ project's checks, commit the merge and push with `git push origin HEAD:{branch}`
     )
 }
 
-/// What the item's worker does to make the change `instruction` on pull request `number`.
-fn change_brief(number: i64, title: &str, branch: &str, instruction: &str) -> String {
-    format!(
-        "## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\n{} To resolve conflicts, merge the default branch in; never rebase or force push. Run the project's \
-checks, commit, and push with `git push origin HEAD:{branch}`. Open no new pull request; report `done` with #{number}.\n",
-        detached(branch)
-    )
+/// What the item's worker does to make the change `instruction` on pull request `number`. When the pull request's
+/// ticket still has unticked boxes (`ticket`: its number and those boxes' texts), the change is later work on it, so it
+/// gets a new pull request into `branch`; otherwise it goes on the same pull request.
+fn change_brief(number: i64, title: &str, branch: &str, instruction: &str, ticket: Option<(i64, &[&str])>) -> String {
+    let how = match ticket {
+        Some((id, boxes)) if !boxes.is_empty() => {
+            let list: String = boxes.iter().map(|b| format!("- {b}\n")).collect();
+            format!(
+                "Its ticket [#{id}]({QUEUE_LINK}{id}) still has these boxes unticked:\n{list}\n\
+This is later work on that ticket, so it gets a pull request of its own. In your working tree, make a new branch from \
+there (`git switch -c <new branch>`), do the change, run the project's checks, commit, push the new branch, and open a \
+new pull request into `{branch}` (`gh pr create --base {branch}`). Once it is pushed, tick on ticket #{id} each of those \
+boxes your pull request completes (`item tick {id} \"<box text>\"`, as your rules say). Never rebase or force push. \
+Report `done` with the new pull request's number.\n"
+            )
+        }
+        _ => format!(
+            "To resolve conflicts, merge its base branch in (`gh pr view {number} --json baseRefName`); never rebase or force push. \
+Run the project's checks, commit, and push with `git push origin HEAD:{branch}`. If the change makes the pull request's \
+description wrong, correct it with `gh pr edit {number} --body-file <file>` before you report. Open no new pull request; \
+report `done` with #{number}.\n"
+        ),
+    };
+    format!("## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\n{} {how}", detached(branch))
+}
+
+/// The texts of the unticked boxes (`- [ ] …` lines) of a ticket's brief.
+fn unchecked_boxes(brief: &str) -> Vec<&str> {
+    boxes(brief).filter(|b| !b.1).map(|b| b.2).collect()
 }
 
 /// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there (a
@@ -207,14 +254,20 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
     // The working tree is a slot taken when the worker starts (`start_worker`).
-    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string() };
+    let into_branch = if kind == "merged" { side_base(folder, number) } else { None };
+    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string(), into_branch };
     let (text, md, model) = match kind {
         "merged" => (merged_text(std::slice::from_ref(&pr)), merged_brief(folder, std::slice::from_ref(&pr)), "sonnet"),
         // Opus, not sonnet: the cause of a failed check is not known yet.
         "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus"),
         // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
         "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus"),
-        "change" => (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus"),
+        "change" => {
+            // The ticket is the first item that had this pull request: the one that opened it.
+            let ticket = with_db(&db, |c| db::item_for_pr(c, folder, number))?.map(|id| (id, brief(app, id)));
+            let ticket = ticket.as_ref().map(|(id, b)| (*id, unchecked_boxes(b)));
+            (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note, ticket.as_ref().map(|(id, b)| (*id, b.as_slice()))), "opus")
+        }
         _ => return Err(format!("No item is added for {kind}.")),
     };
     // A change is follow-up work in the user's words, so a triager briefs it, starting from `change_brief`; merged and
@@ -979,7 +1032,8 @@ const CHECKS_EVERY: Duration = Duration::from_secs(30);
 static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::default);
 
 /// Reads a kept worker's pull request: merged, closed, or its checks passed (or there are none) closes the worker and
-/// removes the item. Failed checks on a head not yet seen go to the worker as a message, or, if its pane is gone, back
+/// archives the item, except that passed checks with boxes of its brief still unticked close the worker and keep the
+/// item. Failed checks on a head not yet seen go to the worker as a message, or, if its pane is gone, back
 /// to the queue for a new worker. Still running: wait.
 fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
     {
@@ -991,7 +1045,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     }
     let (Some(number), Some(folder)) = (item.pr_number, item.pr_folder.as_deref()) else { return Ok(()) };
     let n = number.to_string();
-    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefOid,statusCheckRollup,mergeable"])?;
+    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefName,headRefOid,statusCheckRollup,mergeable"])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let head = pr["headRefOid"].as_str().unwrap_or_default();
     let url = pr["url"].as_str().unwrap_or_default();
@@ -1009,8 +1063,20 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     if let Some(slot) = item.worktree.as_deref().filter(|w| crate::git::is_slot(Path::new(w))) {
         release_slot(app, folder, item, slot, matches!(pr["state"].as_str(), Some("OPEN" | "MERGED")))?;
     }
+    // A worker that opened a pull request of its own from another's branch (`change_brief`) has it from now on.
+    if let Some(head_branch) = pr["headRefName"].as_str().filter(|b| !b.is_empty() && item.branch.as_deref() != Some(b)) {
+        with_db(&db, |c| db::set_branch(c, item.id, head_branch))?;
+    }
     let pane = item.worker_pane.clone().unwrap_or_default();
-    if pr["state"] != "OPEN" || matches!(checks["state"].as_str(), Some("passed" | "none")) {
+    let passed = matches!(checks["state"].as_str(), Some("passed" | "none"));
+    // Later boxes get pull requests of their own (`change_brief`); the ticket waits for them in the working section.
+    let boxes_left = pr["state"] == "OPEN" && passed && !unchecked_boxes(&brief(app, item.id)).is_empty();
+    if boxes_left && !pane.is_empty() {
+        let _ = tmux::kill_pane(&pane);
+        record_usage(app, item);
+        with_db(&db, |c| db::close_checks_worker(c, item.id))?;
+    }
+    if pr["state"] != "OPEN" || passed && !boxes_left {
         if !pane.is_empty() {
             let _ = tmux::kill_pane(&pane);
         }
@@ -1123,12 +1189,12 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
 
     // The rules from Settings, then the project's, then the secrets rules and the worker's own.
     let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES, worker_cleanup_rules(item.model.as_deref()).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES, worker_tick_rules().trim(), worker_cleanup_rules(item.model.as_deref()).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
     let mut prompt = if merged {
         format!("Main checkout: {folder}\nThis item has no branch: work in the main checkout.\nReport file: {}\n", report.display())
     } else {
-        format!("Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display())
+        format!("Main checkout: {folder}\nItem number: {id}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display())
     };
     if resumed {
         prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
@@ -1237,6 +1303,59 @@ fn worker_cleanup_rules(model: Option<&str>) -> String {
 scratchpad, then run `{exe} queue cleanup <file>`. It prints the new item's number.
 - If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
     )
+}
+
+/// The rule every worker gets after its own: how to tick a box of its item's checklist (main.rs `item_tick`).
+fn worker_tick_rules() -> String {
+    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
+    format!(
+        "## Ticking the brief's boxes
+- If the brief lists pieces of work as `- [ ]` boxes, tick each box once that piece is pushed: \
+`{exe} item tick <item number> \"<box text>\"`, with the item number your message gives. It ticks the one box whose text \
+matches and fails when none or several match. Never tick a box whose piece is not pushed.
+- If it fails with \"Could not\", run it again with the Bash sandbox turned off."
+    )
+}
+
+/// The box lines (`- [ ] …`, `- [x] …`) of a brief: each one's line index, whether it is ticked, and its text.
+fn boxes(brief: &str) -> impl Iterator<Item = (usize, bool, &str)> {
+    brief.split_inclusive('\n').enumerate().filter_map(|(i, l)| {
+        let l = l.trim_start();
+        let (ticked, text) = match l.strip_prefix("- [ ]") {
+            Some(t) => (false, t),
+            None => (true, l.strip_prefix("- [x]").or_else(|| l.strip_prefix("- [X]"))?),
+        };
+        Some((i, ticked, text.trim()))
+    })
+}
+
+/// Ticks the one unchecked box (`- [ ] …` line) of `brief` whose text is `text`, or, when none is, the one that contains
+/// it: rewrites that line's `[ ]` to `[x]` and leaves every other character as it was. Err says why when no box or
+/// several match.
+pub fn tick(brief: &str, text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Give the text of the box to tick.".into());
+    }
+    let lines: Vec<&str> = brief.split_inclusive('\n').collect();
+    let boxes: Vec<(usize, bool, &str)> = boxes(brief).collect();
+    let open: Vec<&(usize, bool, &str)> = boxes.iter().filter(|b| !b.1).collect();
+    let exact: Vec<_> = open.iter().filter(|b| b.2 == text).collect();
+    let found: Vec<_> = if exact.is_empty() { open.iter().filter(|b| b.2.contains(text)).collect() } else { exact };
+    match found.as_slice() {
+        [b] => {
+            let mut out = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+            out[b.0] = out[b.0].replacen("- [ ]", "- [x]", 1);
+            Ok(out.concat())
+        }
+        [] if boxes.iter().any(|b| b.1 && b.2.contains(text)) => Err(format!("The box \"{text}\" is ticked already.")),
+        [] => Err(format!("No unticked box matches \"{text}\".")),
+        _ => Err(format!(
+            "{} unticked boxes match \"{text}\"; give more of the text: {}",
+            found.len(),
+            found.iter().map(|b| format!("\"{}\"", b.2)).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// The first message a worker restarted mid-work by `move_off_limits` gets.
@@ -1931,7 +2050,20 @@ mod tests {
     }
 
     fn merged(number: i64, branch: &str) -> db::MergedPr {
-        db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new() }
+        db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new(), into_branch: None }
+    }
+
+    #[test]
+    fn a_merge_into_another_pull_requests_branch_starts_no_release() {
+        let side = db::MergedPr { into_branch: Some("feat-a".into()), ..merged(330, "feat-a-2") };
+        let brief = merged_brief("/repo", std::slice::from_ref(&side));
+        assert!(brief.contains("git branch -D feat-a-2") && brief.contains("merged into `feat-a`"));
+        assert!(!brief.contains("tag the default branch") && !brief.contains("git merge --ff-only"));
+        assert!(brief.contains("do not release"));
+        // Beside one into the default branch, only that one is released.
+        let mixed = merged_brief("/repo", &[merged(328, "fix-a"), side]);
+        assert_eq!(mixed.matches("tag the default branch").count(), 1);
+        assert!(mixed.contains("every pull request (328)") && !mixed.contains("largest"));
     }
 
     #[test]
@@ -1960,6 +2092,39 @@ mod tests {
         assert!(covers(&combined, "/repo", 328));
         assert!(!covers(&combined, "/repo", 330));
         assert!(!covers(&combined, "/other", 329));
+    }
+
+    #[test]
+    fn ticks_the_one_box_that_matches_and_nothing_else() {
+        let brief = "## Approach\n### Phase 1: base\n- [ ] Add the command\n- [ ] Add the command's tests\n  - [x] Done before\nText - [ ] not a box\n- [ x] not a box\n";
+        assert_eq!(
+            super::tick(brief, "Add the command").unwrap(),
+            "## Approach\n### Phase 1: base\n- [x] Add the command\n- [ ] Add the command's tests\n  - [x] Done before\nText - [ ] not a box\n- [ x] not a box\n"
+        );
+        assert_eq!(super::tick(brief, " tests ").unwrap(), brief.replacen("- [ ] Add the command's", "- [x] Add the command's", 1));
+        assert!(super::tick(brief, "Add the").unwrap_err().starts_with("2 unticked boxes match"));
+        assert_eq!(super::tick(brief, "Missing").unwrap_err(), "No unticked box matches \"Missing\".");
+        assert_eq!(super::tick(brief, "Done before").unwrap_err(), "The box \"Done before\" is ticked already.");
+        assert!(super::tick(brief, "").is_err());
+        // A file without a final newline keeps it that way.
+        assert_eq!(super::tick("- [ ] one", "one").unwrap(), "- [x] one");
+    }
+
+    #[test]
+    fn a_change_on_a_ticket_with_unticked_boxes_gets_its_own_pull_request() {
+        let ticket = "## Approach\n- [x] Part one\n- [ ] Part two\n  - [ ] Part three\n";
+        let open = super::unchecked_boxes(ticket);
+        assert_eq!(open, ["Part two", "Part three"]);
+        let new = super::change_brief(7, "Title", "feat-a", "Do part two", Some((283, &open)));
+        assert!(new.contains("ticket [#283](https://harness.invalid/queue/283)") && new.contains("- Part two\n- Part three\n"));
+        assert!(new.contains("gh pr create --base feat-a") && new.contains("item tick 283"));
+        assert!(!new.contains("Open no new pull request") && !new.contains("- [ ]"));
+        for ticket in [None, Some((283, &[][..]))] {
+            let same = super::change_brief(7, "Title", "feat-a", "Fix the label", ticket);
+            assert!(same.contains("git push origin HEAD:feat-a") && same.contains("gh pr edit 7") && same.contains("Open no new pull request"));
+            assert!(!same.contains("gh pr create"));
+        }
+        assert!(super::unchecked_boxes("## Approach\nNo boxes.\n").is_empty());
     }
 
     #[test]
