@@ -3042,6 +3042,44 @@ li.muted,
   font-variant-numeric: tabular-nums;
 }
 
+/* A day per bar; the SVG stretches to the card, so the axis and top value are HTML around it. */
+.metrics-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.metrics-timeline svg {
+  width: 100%;
+  height: 120px;
+  border-bottom: 1px solid var(--border);
+}
+
+.metrics-timeline g {
+  cursor: pointer;
+  outline: none;
+}
+
+.metrics-timeline-hit {
+  fill: transparent;
+}
+
+.metrics-timeline g:hover .metrics-timeline-hit,
+.metrics-timeline g:focus-visible .metrics-timeline-hit {
+  fill: var(--hover);
+}
+
+.metrics-timeline-max,
+.metrics-timeline-axis {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.metrics-timeline-axis {
+  display: flex;
+  justify-content: space-between;
+}
+
 /* A group's sums under its first item, and the items it spawned indented below. */
 .queue-archive-group {
   margin: 0;
