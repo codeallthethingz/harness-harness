@@ -2887,17 +2887,20 @@ const prCache = new Map<string, PullRequest[]>(
   })(),
 );
 
-// Folder and pull request number -> the head commit whose failed checks were last queued for fixing, so the 5 s
-// poll adds one item per push. Entries go once their pull request leaves the list.
+// Folder and pull request number -> the head commit whose failed checks (conflicts) were last queued for fixing, so
+// the 5 s poll adds one item per push. Entries go once their pull request leaves the list.
 const CHECKS_TOLD_KEY = "checksTold";
-const checksTold: Record<string, string> = (() => {
+const CONFLICTS_TOLD_KEY = "conflictsTold";
+const loadTold = (k: string): Record<string, string> => {
   try {
-    const v = JSON.parse(localStorage.getItem(CHECKS_TOLD_KEY) ?? "{}");
+    const v = JSON.parse(localStorage.getItem(k) ?? "{}");
     return v && typeof v === "object" && !Array.isArray(v) ? v : {};
   } catch {
     return {};
   }
-})();
+};
+const checksTold = loadTold(CHECKS_TOLD_KEY);
+const conflictsTold = loadTold(CONFLICTS_TOLD_KEY);
 
 // The open pull requests a merge's clean-up found in conflict with their base branch (git.rs `update_open`); the others
 // it updated itself.
@@ -3284,18 +3287,27 @@ function SessionPanel({
                   (e) => !stopped && setError(cwd, String(e)),
                 );
               }
-              // Failed checks on a pull request I opened: an item at the front of the queue fixes them, unless a queue
-              // worker already has the pull request (queue.rs `add_finishing`).
+              // Failed checks or a conflict on a pull request I opened: an item at the front of the queue fixes them, unless
+              // a queue worker already has the pull request (queue.rs `add_finishing`).
               // shortcut: only while a panel for the folder is fetching, like the merge clean-up above.
               const key = (n: number) => `${cwd}\n${n}`;
-              for (const k of Object.keys(checksTold)) if (k.startsWith(`${cwd}\n`) && !r.some((p) => key(p.number) === k)) delete checksTold[k];
+              for (const told of [checksTold, conflictsTold])
+                for (const k of Object.keys(told)) if (k.startsWith(`${cwd}\n`) && !r.some((p) => key(p.number) === k)) delete told[k];
               for (const p of r) {
-                if (!p.mine || p.checks.state !== "failed" || !p.headRefOid || checksTold[key(p.number)] === p.headRefOid) continue;
+                if (!p.mine || !p.headRefOid) continue;
+                // A conflict with the base branch, however it came (a push to it outside the app, a merge on GitHub), gets
+                // the same item a merge's clean-up adds.
+                if (p.mergeable === "CONFLICTING" && conflictsTold[key(p.number)] !== p.headRefOid) {
+                  conflictsTold[key(p.number)] = p.headRefOid;
+                  void invoke("add_finishing_item", { cwd, kind: "conflict", number: p.number, title: p.title, branch: p.headRefName, note: "" }).catch(() => {});
+                }
+                if (p.checks.state !== "failed" || checksTold[key(p.number)] === p.headRefOid) continue;
                 checksTold[key(p.number)] = p.headRefOid;
                 void invoke("add_finishing_item", { cwd, kind: "checks", number: p.number, title: p.title, branch: p.headRefName, note: p.checks.failing.join(", ") }).catch(() => {});
               }
               try {
                 localStorage.setItem(CHECKS_TOLD_KEY, JSON.stringify(checksTold));
+                localStorage.setItem(CONFLICTS_TOLD_KEY, JSON.stringify(conflictsTold));
               } catch {}
               prCache.set(cwd, r);
               onPrs(cwd, r);
