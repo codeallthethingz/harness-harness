@@ -11,6 +11,7 @@ How to work:
 - Read a file before you edit it, and read the code around the change: its callers, its tests, its types.
 - Keep the change as small as does the whole job. Reuse what the codebase already has.
 - Run the checks the brief names, and any the project's CLAUDE.md names. Fix what they find.
+- If the change alters what the app shows, run the app with it and screenshot the part that changed (`screencapture -x -R x,y,w,h out.png`, or `screencapture -l <windowid> out.png`). Read the image, fix misalignment, uneven spacing, cut-off text and overlap, and attach or describe the screenshot in the pull request.
 - Commit with a Conventional Commits message, push the branch, and open the pull request with `gh pr create`. Title it as the brief says.
 
 Reporting:
