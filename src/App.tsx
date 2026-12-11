@@ -1334,7 +1334,15 @@ function LogView({
   }
 
   return (
-    <div className="pane" onKeyDown={interrupt}>
+    <div
+      className="pane"
+      onKeyDown={interrupt}
+      onClick={(e) => {
+        // Not on a control, and not while text is selected, so copying log text still works.
+        if (isRemote || phoneLayout.matches || !getSelection()?.isCollapsed) return;
+        if (!(e.target as HTMLElement).closest("button, a, input, textarea, select, summary, [role=button], [tabindex]")) box.current?.focus();
+      }}
+    >
       <div className="log-bar">
         {agent.persona && <span className="persona">Persona: {agent.persona}</span>}
         {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
@@ -6561,6 +6569,8 @@ type QueueItem = {
   agent_asking: boolean;
   // Its unanswered AskUserQuestion, for the agent pane's question card.
   agent_asked: Asked | null;
+  // The tokens its context holds, from its last turn.
+  agent_tokens: number | null;
   worker_pane: string | null;
   worker_session_id: string | null;
   branch: string | null;
@@ -9093,7 +9103,7 @@ export default function App() {
           key={`worker-${openWorker.id}`}
           sessionId={openWorker.worker_session_id}
           transcript={openWorker.worker_session_id}
-          agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, asked: openWorker.agent_asked ?? workerAsked }}
+          agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, model: openWorker.model, tokens: openWorker.agent_tokens, asked: openWorker.agent_asked ?? workerAsked }}
           conversation={openWorker.state === "talking"}
           onTerminal={showPane}
           project={openWorker.project_id}
