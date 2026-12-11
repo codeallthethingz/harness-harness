@@ -4470,6 +4470,7 @@ function FindBar({ focus, onClose }: { focus: number; onClose: () => void }) {
     let stopped = false;
     const run = () => {
       if (stopped) return;
+      clearMarks();
       const found = findRanges(query, barRef.current!);
       highlight.current = new Highlight(...found);
       CSS.highlights.set("find", highlight.current);
