@@ -3412,6 +3412,23 @@ dialog.zoom img {
   object-fit: contain;
 }
 
+dialog.zoom img.can-zoom { cursor: zoom-in; }
+
+/* Original size: scrolls; flex centring would put the top and left of a large image out of reach. */
+dialog.zoom.full {
+  overflow: auto;
+  align-items: normal;
+  justify-content: normal;
+}
+
+dialog.zoom.full img {
+  max-width: none;
+  max-height: none;
+  flex: none;
+  margin: auto;
+  cursor: zoom-out;
+}
+
 .zoom-close {
   position: fixed;
   top: 12px;

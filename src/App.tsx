@@ -1086,9 +1086,12 @@ function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   };
 }
 
-// An image that opens full-window on click; a click outside it, the X or Escape closes it.
+// An image that opens full-window on click, fit to the window; a click on it switches to its original size and back
+// when it is larger than shown. A click outside it, the X or Escape closes it.
 function ZoomImage({ src, alt, className, loading }: { src: string; alt?: string; className?: string; loading?: "lazy" }) {
   const [open, setOpen] = useState(false);
+  const [full, setFull] = useState(false);
+  const [canZoom, setCanZoom] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (open) dialog.current?.showModal();
@@ -1099,8 +1102,14 @@ function ZoomImage({ src, alt, className, loading }: { src: string; alt?: string
         <img className={className} src={src} alt={alt} loading={loading} />
       </button>
       {open && (
-        <dialog ref={dialog} className="zoom" aria-label={alt} onClose={() => setOpen(false)} onClick={(e) => e.target === e.currentTarget && dialog.current?.close()}>
-          <img src={src} alt={alt} onClick={(e) => e.stopPropagation()} />
+        <dialog ref={dialog} className={full ? "zoom full" : "zoom"} aria-label={alt} onClose={() => (setOpen(false), setFull(false))} onClick={(e) => e.target === e.currentTarget && dialog.current?.close()}>
+          <img
+            src={src}
+            alt={alt}
+            className={canZoom ? "can-zoom" : undefined}
+            onLoad={(e) => setCanZoom(e.currentTarget.naturalWidth > e.currentTarget.width || e.currentTarget.naturalHeight > e.currentTarget.height)}
+            onClick={(e) => (e.stopPropagation(), canZoom && setFull((f) => !f))}
+          />
           <button type="button" className="zoom-close" aria-label="Close" onClick={() => dialog.current?.close()}>
             ×
           </button>
