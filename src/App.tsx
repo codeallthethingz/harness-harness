@@ -7626,7 +7626,7 @@ type Metrics = {
   tools: ToolCount[];
   spawned: { before_pr?: number; follow_up?: number };
   models: string[];
-  daily: { day: string; finished: number; queued: number }[];
+  daily: { day: string; finished: number; queued: number; checks: number }[];
 };
 
 const timeLabels: [string, string][] = [
@@ -7884,6 +7884,10 @@ function MetricsPane({ project, onClose }: { project: Project; onClose: () => vo
             <div className="metrics-card wide">
               <h3>Time in queue per day</h3>
               {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.queued} text={span} series={2} open={open} />}
+            </div>
+            <div className="metrics-card wide">
+              <h3>GitHub Actions time per pull request</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.checks} text={span} series={3} open={open} />}
             </div>
             <div className="metrics-card">
               <h3>Your touch points</h3>
