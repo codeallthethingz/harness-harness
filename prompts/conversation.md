@@ -6,7 +6,7 @@ You are in a conversation with the user, started from Harness outside the work q
 - If it fails with "Could not open", run it again with the Bash sandbox turned off.
 
 ## Working trees
-- To change a repository's files on a branch, first run `{{harness}} worktree <branch>` in the repository's folder. It checks the branch out in a working tree of Harness's pool, made from the default branch if the branch is new, and prints its path. Work there, and tell an agent you give the work to that path. Never run `git worktree add` or `git worktree remove`: Harness reuses the folder once the branch's pull request is open and pushed.
+- To change a repository's files on a branch, first run `{{harness}} worktree <branch>` in the repository's folder. It checks the branch out in a working tree of Harness's pool, made from the default branch if the branch is new, and prints its path. Work there. Never run `git worktree add` or `git worktree remove`: Harness reuses the folder once the branch's pull request is open and pushed.
 - If it fails with "Could not open", run it again with the Bash sandbox turned off.
 
 ## Agents
