@@ -2480,6 +2480,8 @@ type PullRequest = {
   number: number;
   title: string;
   headRefName: string;
+  // Missing from lists stored by an older version of the app.
+  baseRefName?: string;
   // Both missing from lists stored by an older version of the app.
   headRefOid?: string;
   // Whether I opened it.
@@ -2970,6 +2972,26 @@ const readyToMerge = (p: PullRequest, agents: Agent[], workers: QueueItem[], cwd
 type FolderPr = PullRequest & { cwd: string };
 const prKey = (p: FolderPr) => `${p.cwd}#${p.number}`;
 
+type Nestable = { cwd: string; headRefName: string; baseRefName?: string };
+
+// `prs` in the same order, except that a pull request into another listed one's branch in the same folder comes right
+// after it (after its earlier children), one level deeper, to any depth. Only those `nests` allows are moved or nested.
+export function nestPrs<T extends Nestable>(prs: T[], nests: (p: T) => boolean): { pr: T; depth: number }[] {
+  const parent = (p: T) => (nests(p) ? prs.find((q) => q !== p && nests(q) && q.cwd === p.cwd && q.headRefName === p.baseRefName) : undefined);
+  const out: { pr: T; depth: number }[] = [];
+  const seen = new Set<T>();
+  const add = (p: T, depth: number) => {
+    if (seen.has(p)) return;
+    seen.add(p);
+    out.push({ pr: p, depth });
+    prs.filter((c) => parent(c) === p).forEach((c) => add(c, depth + 1));
+  };
+  prs.filter((p) => !parent(p)).forEach((p) => add(p, 0));
+  // Two pull requests into each other's branches have no root; they stay, unnested.
+  prs.forEach((p) => add(p, 0));
+  return out;
+}
+
 // usePoll for several folders at once: each folder's last answer under its path, fetch starts summed,
 // busy while any call is in flight.
 function usePolls<T>(cmd: string, cwds: string[], open: boolean, ms: number) {
@@ -3227,7 +3249,7 @@ function SessionPanel({
   // Pull requests of different repositories on the same branch sit together under that branch's name;
   // the groups come first, and the rest follow under "Not grouped".
   const shared = (p: FolderPr) => multi && !!shownPrs?.some((q) => q.cwd !== p.cwd && q.headRefName === p.headRefName);
-  const orderedPrs = shownPrs && [
+  const groupedPrs = shownPrs && [
     ...shownPrs.flatMap((p, _, all) => {
       if (!shared(p)) return [];
       const group = all.filter((q) => q.headRefName === p.headRefName);
@@ -3235,6 +3257,10 @@ function SessionPanel({
     }),
     ...shownPrs.filter((p) => !shared(p)),
   ];
+  // Grouped ones keep their place under the shared branch's name; the others nest under the pull request they go into.
+  const nested = groupedPrs && nestPrs(groupedPrs, (p) => !shared(p));
+  const orderedPrs = nested?.map((n) => n.pr);
+  const depthOf = (p: FolderPr) => nested?.find((n) => n.pr === p)?.depth ?? 0;
   useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
   const agentsOnPr = (p: FolderPr) => {
     const r = repoList.find((r) => r.cwd === p.cwd);
@@ -3351,6 +3377,7 @@ function SessionPanel({
                   <li key={prKey(p)} className={i % 2 ? "stripe" : undefined} title={p.title}>
                     <button
                       className={relevant(p) ? "item pr relevant" : "item pr"}
+                      style={depthOf(p) ? ({ "--depth": depthOf(p) } as CSSProperties) : undefined}
                       aria-current={isOpen(p) ? "true" : undefined}
                       onClick={() => onView({ session: rowKey, pr: p.number, cwd: p.cwd })}
                     >
