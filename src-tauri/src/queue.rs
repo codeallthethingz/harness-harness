@@ -74,12 +74,11 @@ const WORKER_RULES: &str = "## Your job
 You are a worker: you do one item of a project's work queue, alone, with nobody watching. Your message gives the \
 brief, the branch and working tree to use, and the file to write your report to.
 
-- Create the branch and working tree first, from the up-to-date default branch of the main checkout you were \
-started in: `git fetch origin`, then `git worktree add -b <branch> <working tree> origin/<default branch>`. The \
-working tree's folder may already exist, empty; that is fine. If your message says an earlier worker on this item \
-left the working tree, continue there instead: read what it did with `git status` and `git log`, and keep what \
-fits the brief. If the branch exists but the working tree does not, add it without `-b`. Work only in the working \
-tree; never change the main checkout.
+- Harness has made your working tree, with the branch checked out (or, for a pull request that is open already, \
+its commit, detached). Work only there; never change the main checkout, and never run `git worktree add` or \
+`git worktree remove`: Harness reuses the folder once your pull request is open and pushed. If the branch already \
+has commits, an earlier worker on this item made them: read them with `git log` and keep what fits the brief. Work \
+an earlier worker left uncommitted is in `git stash list`, under a message that names the branch.
 - Install the dependencies there (for example `npm ci`) before running checks.
 - Do what the brief says, check it works, commit, push the branch and open a pull request with `gh`. Title it as a \
 Conventional Commit (`feat: …`, `fix: …`). Do not merge it.
@@ -119,8 +118,9 @@ fn merged_brief(folder: &str, prs: &[db::MergedPr]) -> String {
         let (number, branch) = (pr.number, &pr.branch);
         format!(
             "{first}. Confirm the merge: `gh pr view {number} --json state,headRefOid` must say MERGED. If it does not, change nothing for it and report `failed`.\n\
-{}. Remove its working tree if `git worktree list` still shows one for `{branch}`: `git worktree remove <path>`, only if it has no uncommitted \
-changes and no commits that are not in the pull request. Never use `--force` on a working tree with changes; leave it and say so.\n\
+{}. Remove its working tree if `git worktree list` still shows one for `{branch}` in a folder not named `agent-<n>` (Harness reuses those; leave them): \
+`git worktree remove <path>`, only if it has no uncommitted changes and no commits that are not in the pull request. Never use `--force` on a working tree \
+with changes; leave it and say so.\n\
 {}. Delete the branch locally (`git branch -D {branch}`) and on the remote (`git push origin --delete {branch}`) if they still exist. First \
 compare the branch tip with the pull request's `headRefOid`; if the branch has commits that are not in the pull request, leave it and say so.\n",
             first + 1,
@@ -154,13 +154,12 @@ Report `done` with no number, listing what each step did.\n",
     )
 }
 
-/// How a worker on an open pull request's branch gets a working tree of its own: detached, because git checks a branch out
-/// in only one tree and another tree (the user's, running the app) may have it.
+/// What a worker on an open pull request's branch is told of the working tree Harness took for it: detached, because git
+/// checks a branch out in only one tree and another tree (the user's, running the app) may have it.
 fn detached(branch: &str) -> String {
     format!(
-        "The branch `{branch}` is on GitHub already: instead of creating it, `git fetch origin {branch}`, then \
-`git worktree add --detach <working tree> origin/{branch}`. Work only in that working tree, never in another one that has the branch \
-checked out. Once the push succeeds, remove it with `git worktree remove <working tree>`."
+        "The branch `{branch}` is on GitHub already: your working tree has `origin/{branch}` checked out, detached. Work only in \
+that working tree, never in another one that has the branch checked out."
     )
 }
 
@@ -207,17 +206,15 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     let db = app.state::<Db>();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
-    // Named for the pull request, not the branch: `worktrees/<repo>/<branch>` may be the user's own tree with the branch checked out.
-    let repo = Path::new(folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let worktree = home(app)?.join("harness-harness/worktrees").join(repo).join(format!("pr-{number}-{kind}")).to_string_lossy().into_owned();
+    // The working tree is a slot taken when the worker starts (`start_worker`).
     let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string() };
-    let (text, md, model, worktree) = match kind {
-        "merged" => (merged_text(std::slice::from_ref(&pr)), merged_brief(folder, std::slice::from_ref(&pr)), "sonnet", None),
+    let (text, md, model) = match kind {
+        "merged" => (merged_text(std::slice::from_ref(&pr)), merged_brief(folder, std::slice::from_ref(&pr)), "sonnet"),
         // Opus, not sonnet: the cause of a failed check is not known yet.
-        "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus", Some(worktree)),
+        "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus"),
         // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
-        "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus", Some(worktree)),
-        "change" => (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus", Some(worktree)),
+        "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus"),
+        "change" => (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus"),
         _ => return Err(format!("No item is added for {kind}.")),
     };
     // A change is follow-up work in the user's words, so a triager briefs it, starting from `change_brief`; merged and
@@ -252,7 +249,7 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             text: &text,
             model,
             branch: (kind != "merged").then_some(branch),
-            worktree: worktree.as_deref(),
+            worktree: None,
             number,
             folder,
             triager: triager.as_deref(),
@@ -1009,6 +1006,9 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
             eprintln!("queue: item {}: checks: {e}", item.id);
         }
     }
+    if let Some(slot) = item.worktree.as_deref().filter(|w| crate::git::is_slot(Path::new(w))) {
+        release_slot(app, folder, item, slot, matches!(pr["state"].as_str(), Some("OPEN" | "MERGED")))?;
+    }
     let pane = item.worker_pane.clone().unwrap_or_default();
     if pr["state"] != "OPEN" || matches!(checks["state"].as_str(), Some("passed" | "none")) {
         if !pane.is_empty() {
@@ -1034,7 +1034,18 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         failing.join(", ")
     );
     if live.contains(&pane) {
-        tmux::send(&pane, &[], &format!("{failure} Do not write the report again."))?;
+        // A worker that gave its slot back takes one again, with its branch checked out, before it hears of the failure.
+        let fresh = with_db(&db, |c| db::queue_item(c, item.id))?;
+        let tree = match (fresh.worktree, item.branch.as_deref()) {
+            (None, Some(branch)) => {
+                let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+                let slot = take_slot(app, folder, item, branch)?;
+                with_db(&db, |c| db::set_worktree(c, item.id, Some(&slot)))?;
+                format!(" Your working tree is now {slot}, with `{branch}` checked out; work only there.")
+            }
+            _ => String::new(),
+        };
+        tmux::send(&pane, &[], &format!("{failure}{tree} Do not write the report again."))?;
         with_db(&db, |c| db::saw_checks(c, item.id, url, head))?;
     } else {
         record_usage(app, item);
@@ -1086,27 +1097,27 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
     let token = accounts::token_for(&account)?;
 
-    // A started item keeps its branch and working tree, so a worker that starts again continues the last one's work.
-    // A merged pull request's clean-up has neither: it works in the main checkout.
+    // A started item keeps its branch, so a worker that starts again continues the last one's work in whichever slot is
+    // free. A merged pull request's clean-up has neither: it works in the main checkout.
     let merged = item.kind.as_deref() == Some("merged");
-    let (branch, worktree) = match (item.branch.clone(), item.worktree.clone()) {
-        _ if merged => (String::new(), String::new()),
-        (Some(b), Some(w)) => (b, w),
-        _ => {
+    let branch = match item.branch.clone() {
+        _ if merged => String::new(),
+        Some(b) => b,
+        None => {
             let title = item.description.as_deref().unwrap_or(&item.text);
             let mut branch = format!("q{id}-{}", tmux::slug(title));
             branch.truncate(branch.char_indices().nth(48).map_or(branch.len(), |(i, _)| i));
-            let branch = branch.trim_end_matches('-').to_string();
-            let repo = std::path::Path::new(&folder).file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let worktree = home(app)?.join("harness-harness/worktrees").join(&repo).join(&branch).to_string_lossy().into_owned();
-            (branch, worktree)
+            branch.trim_end_matches('-').to_string()
         }
     };
-    let resumed = !merged && std::path::Path::new(&worktree).join(".git").exists();
-    // Made now, empty, so `--add-dir` names a folder that exists; `git worktree add` accepts an empty folder.
-    if !merged {
-        std::fs::create_dir_all(&worktree).map_err(|e| format!("Could not make the working tree's folder: {e}"))?;
-    }
+    // An item started before slots keeps the branch-named working tree it has until it finishes.
+    let legacy = item.worktree.clone().filter(|w| !merged && !crate::git::is_slot(Path::new(w)) && Path::new(w).join(".git").exists());
+    let resumed = legacy.is_some();
+    let worktree = match legacy {
+        _ if merged => String::new(),
+        Some(w) => w,
+        None => take_slot(app, item.pr_folder.as_deref().unwrap_or(&folder), &item, &branch)?,
+    };
     let report = report_path(app, id)?;
     std::fs::create_dir_all(report.parent().unwrap_or(&data)).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&report);
@@ -1157,6 +1168,42 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         // The item left the queue (deleted, put on hold) while its worker started.
         let _ = tmux::kill_pane(&pane);
         remove_worker_files(app, id);
+    }
+    Ok(())
+}
+
+/// Takes a slot of the repository at `folder` for item `item` (git.rs `take_slot`) and checks `branch` out there: detached
+/// at GitHub's tip for a pull request's follow-up, which may find the branch checked out elsewhere. Call it holding
+/// `STARTING`, and record the path on the item before letting go, so no other start takes the same slot.
+fn take_slot(app: &AppHandle, folder: &str, item: &QueueItem, branch: &str) -> Result<String, String> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    // Slots held by items at work or waiting on their checks (until `release_slot` gives one back).
+    let held: Vec<PathBuf> = with_db(&app.state::<Db>(), db::all_queue_items)?
+        .into_iter()
+        .filter(|i| matches!(i.state.as_str(), "working" | "checks"))
+        .filter_map(|i| i.worktree.map(|w| real(Path::new(&w))))
+        .collect();
+    let processes = crate::git::process_folders();
+    let in_use = |p: &Path| if held.contains(&real(p)) { Ok(true) } else { processes.as_ref().map(|f| crate::git::runs_in(f, p)).map_err(Clone::clone) };
+    let checkout = if matches!(item.kind.as_deref(), Some("checks" | "conflict" | "change")) {
+        crate::git::Checkout::Detached(branch)
+    } else {
+        crate::git::Checkout::Branch(branch)
+    };
+    let root = home(app)?.join("harness-harness/worktrees").join(Path::new(folder).file_name().unwrap_or_default());
+    crate::git::take_slot(Path::new(folder), &root, &in_use, checkout).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Gives back the slot `slot` of item `item`, waiting on the checks of its pull request in `folder` (`has_pr`: open or
+/// merged), when git.rs `release_slot` allows; the item then holds none. A slot that cannot go yet is tried at the next read.
+fn release_slot(app: &AppHandle, folder: &str, item: &QueueItem, slot: &str, has_pr: bool) -> Result<(), String> {
+    let db = app.state::<Db>();
+    let limit = with_db(&db, agents_at_once)?;
+    let processes = crate::git::process_folders();
+    let in_use = |p: &Path| processes.as_ref().map(|f| crate::git::runs_in(f, p)).map_err(Clone::clone);
+    let branch = item.branch.as_deref().unwrap_or_default();
+    if crate::git::release_slot(Path::new(folder), Path::new(slot), branch, limit, has_pr, &in_use).is_ok() {
+        with_db(&db, |c| db::set_worktree(c, item.id, None))?;
     }
     Ok(())
 }

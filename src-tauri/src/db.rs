@@ -1302,6 +1302,11 @@ pub fn await_checks(conn: &Connection, id: i64, number: i64, folder: &str) -> Re
     .map_err(err)
 }
 
+/// Sets the working tree item `id` holds: a slot it took, or None once it gave the slot back.
+pub fn set_worktree(conn: &Connection, id: i64, worktree: Option<&str>) -> Result<(), String> {
+    conn.execute("UPDATE queue_items SET worktree = ?2 WHERE id = ?1", params![id, worktree]).map(|_| ()).map_err(err)
+}
+
 /// Records the pull request's link and the head whose failed checks went to the worker.
 pub fn saw_checks(conn: &Connection, id: i64, url: &str, head: &str) -> Result<(), String> {
     conn.execute("UPDATE queue_items SET pr_url = ?2, checks_head = ?3 WHERE id = ?1", params![id, url, head]).map(|_| ()).map_err(err)
