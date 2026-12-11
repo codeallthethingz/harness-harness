@@ -1173,11 +1173,29 @@ fn project_folders(db: &Db, id: &str) -> Result<Vec<String>, String> {
     Ok(p.folders.into_iter().map(|f| f.path).collect())
 }
 
-/// A folder's entries for the Add an important file dialog, if it is inside one of the project's folders.
+/// `folders` and the working trees of their repositories, which can sit outside them: where the file trees in the
+/// left-hand navigation may list and read.
+fn with_worktrees(mut folders: Vec<String>) -> Vec<String> {
+    let trees: Vec<String> =
+        folders.iter().filter_map(|f| git::repo(Path::new(f)).ok()).flat_map(|r| r.worktrees.into_iter().map(|w| w.path)).collect();
+    folders.extend(trees);
+    folders
+}
+
+/// A folder's entries for the Add an important file dialog and the file trees in the left-hand navigation, if it is
+/// inside one of the project's folders or their working trees.
 #[tauri::command]
 async fn browse_files(db: State<'_, Db>, id: String, dir: String) -> Result<Vec<files::DirEntry>, String> {
     let contexts = project_folders(&db, &id)?;
-    tauri::async_runtime::spawn_blocking(move || files::browse(Path::new(&dir), &contexts)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || files::browse(Path::new(&dir), &with_worktrees(contexts))).await.map_err(|e| e.to_string())?
+}
+
+/// A file picked in a file tree in the left-hand navigation, if it is inside one of the project's folders or their
+/// working trees.
+#[tauri::command]
+async fn read_file(db: State<'_, Db>, id: String, path: String) -> Result<files::File, String> {
+    let contexts = project_folders(&db, &id)?;
+    tauri::async_runtime::spawn_blocking(move || files::read_inside(Path::new(&path), &with_worktrees(contexts))).await.map_err(|e| e.to_string())?
 }
 
 /// False if the file was already added. Only a file inside one of the project's folders can be added.
@@ -1902,6 +1920,7 @@ fn main() {
             markdown_files,
             read_markdown,
             browse_files,
+            read_file,
             add_important_file,
             remove_important_file,
             send_to_pane,

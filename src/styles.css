@@ -661,6 +661,31 @@ span.name {
   color: var(--tree);
 }
 
+/* A working tree or context row's + that shows its files, and a folder's + or − in the file tree: in the row's left
+   padding, so the names line up with the rows that have none. */
+.item .expand {
+  flex: none;
+  width: 10px;
+  margin-left: -16px;
+  padding: 0;
+  color: var(--muted);
+  line-height: 1;
+  text-align: center;
+}
+
+/* A file tree's rows, one step further in per folder (a button row has 1px less, as its border takes it). */
+.file-tree .item {
+  padding-left: calc(26px + var(--depth) * 12px);
+}
+
+.file-tree-note.muted {
+  padding-left: calc(27px + var(--depth) * 12px);
+}
+
+.item.tree-file {
+  color: var(--file);
+}
+
 /* An artifact row: its main button shows the artifact in the main area, the button right after the name in the
    browser. The row, not the button, carries the selected band, so it runs to the panel's edge. */
 .artifact-row {
@@ -3448,4 +3473,11 @@ dialog.zoom img {
 
 .find-bar span {
   white-space: nowrap;
+}
+
+/* A file other than Markdown, in the main area. */
+.file-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

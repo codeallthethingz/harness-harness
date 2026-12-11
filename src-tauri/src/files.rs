@@ -60,10 +60,23 @@ pub fn read(dir: &Path, home: &Path, added: &[String], path: &str) -> Result<Fil
     if !added.iter().any(|a| a == path) && !list(dir, home)?.iter().any(|e| e.path == path) {
         return Err(format!("{path} is not one of the session's important files, or no longer exists."));
     }
+    read_capped(Path::new(path))
+}
+
+/// Reads `path` if it is a file inside one of `contexts`.
+pub fn read_inside(path: &Path, contexts: &[String]) -> Result<File, String> {
+    let real = inside(path, contexts)?;
+    if !real.is_file() {
+        return Err(format!("{} is not a file.", path.display()));
+    }
+    read_capped(&real)
+}
+
+fn read_capped(path: &Path) -> Result<File, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("Could not read {path}: {e}"))?;
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let truncated = bytes.len() as u64 > MAX_BYTES;
     bytes.truncate(MAX_BYTES as usize);
     Ok(File { text: String::from_utf8_lossy(&bytes).into_owned(), truncated })
@@ -160,6 +173,10 @@ mod tests {
         assert_eq!(names, ["sub"], "links out of the context are not listed");
         let names: Vec<String> = browse(&ctx.join("sub"), &contexts).unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["a.md"]);
+        assert!(read_inside(&ctx.join("sub/a.md"), &contexts).is_ok());
+        assert!(read_inside(&outside.join("secret.md"), &contexts).is_err(), "a file outside the contexts");
+        assert!(read_inside(&ctx.join("secret.md"), &contexts).is_err(), "a symlink out of the context");
+        assert!(read_inside(&ctx.join("sub"), &contexts).is_err(), "a folder");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
