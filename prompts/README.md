@@ -25,4 +25,5 @@ The system prompt files are joined in this order, with a blank line between them
 ## Briefs for follow-up work
 
 `briefs/` holds the briefs Harness writes itself when a pull request merged, its checks failed, it conflicts with its
-base branch, or the user asked for a change on it. `briefs/detached.md` goes inside the last three.
+base branch, the user asked for a change on it, or, in Production, it opened and needs its `/deklonk` clean-up
+(`briefs/deklonk.md`). `briefs/detached.md` goes inside all but the first.

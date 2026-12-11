@@ -1900,14 +1900,17 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
   if (merged) return <p className="muted">This pull request was merged. {mergeNote}</p>;
   if (pr.state !== "OPEN") return <p className="muted">This pull request is no longer open.</p>;
 
+  const deklonk = deklonkOn(workers, pr.headRefName);
   // UNKNOWN mergeability (GitHub still computing it after a push) leaves the button enabled.
-  const blocked = pr.isDraft
-    ? "Draft"
-    : pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY"
-      ? "Has conflicts"
-      : pr.mergeStateStatus === "BLOCKED"
-        ? "Blocked by branch rules"
-        : null;
+  const blocked = deklonk
+    ? "Waiting for its deklonk ticket"
+    : pr.isDraft
+      ? "Draft"
+      : pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY"
+        ? "Has conflicts"
+        : pr.mergeStateStatus === "BLOCKED"
+          ? "Blocked by branch rules"
+          : null;
   const context = `In pull request ${ref} (${pr.title}, branch ${pr.headRefName})`;
   // To the worker kept for this pull request while its checks run, else a new item at the front of the queue.
   const holder = workers.find((w) => w.state === "checks" && w.branch === pr.headRefName && w.worker_pane);
@@ -2049,6 +2052,11 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
                   </button>
                 )}
                 {blocked && <span className="muted">{blocked}</span>}
+                {deklonk && (
+                  <button className="open" onClick={() => openLink(`${QUEUE_LINK}${deklonk}`)}>
+                    Open #{deklonk}
+                  </button>
+                )}
                 {blocked === "Has conflicts" && (
                   <button
                     className="open"
@@ -2554,8 +2562,11 @@ const treeLabel = (w: Repo["worktrees"][number], holder?: QueueItem) =>
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
 
 // The queue workers whose item is on `branch`, whatever slot of the pool holds it. "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the
-// Agents list shows.
-const workersOn = (workers: QueueItem[], branch: string) => workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch);
+// Agents list shows. Not a deklonk item whose worker closed: it waits for its pull request to merge, which is not busy.
+const workersOn = (workers: QueueItem[], branch: string) =>
+  workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch && !(i.kind === "deklonk" && i.state === "checks" && !i.worker_pane));
+// The deklonk item the pull request on `branch` waits for before it may merge (queue.rs `check_pr`).
+const deklonkOn = (workers: QueueItem[], branch: string) => workersOn(workers, branch).find((i) => i.deklonk)?.deklonk ?? null;
 
 // One row for each queue worker working on a pull request's branch: who (`item` is its item id) and `text`, what it is doing.
 type Work = { name: string; text: string; item: number };
@@ -3486,6 +3497,10 @@ function SessionPanel({
                       {(() => {
                         const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
                         return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
+                      })()}
+                      {(() => {
+                        const deklonk = deklonkOn(workers, p.headRefName);
+                        return deklonk && <DeklonkMark item={deklonk} />;
                       })()}
                       {ready(p) && <Dot kind="ready" />}{unread.has(unreadKey.pr(p.cwd, p.number)) && <Dot kind="unread" />}
                       {p.reviewer && <ReviewIcon />}
@@ -6550,7 +6565,7 @@ function RequestDialog({
 }
 
 const QUALITY_HELP =
-  "Production adds three rules for new work: run the code clean-up skill (deklonk) on it, keep pull request descriptions short and factual, and attach before and after screenshots of screen changes.";
+  "Production adds two rules for new work: keep pull request descriptions short and factual, and attach before and after screenshots of screen changes. Each pull request a queue item opens also gets a ticket of its own at the top of the queue that runs the code clean-up skill (deklonk) on the files it changed. That ticket's pull request merges into the first one's branch, and the first one cannot be merged until it has.";
 
 // Prototype, the drawn switch, Production; the word for the state that is not chosen is muted.
 function QualityLabel({ production }: { production: boolean }) {
@@ -6810,6 +6825,8 @@ type QueueItem = {
   wait: number | null;
   created_at: string;
   kind: string | null;
+  // The live deklonk item this item's pull request waits for before it may merge (queue.rs `list_all`).
+  deklonk: number | null;
   // When it left the queue (finished, failed or discarded); null while it is live.
   archived_at: string | null;
   // Whether the user discarded it.
@@ -6850,6 +6867,25 @@ function useVerdicts() {
     };
   }, []);
   return verdicts;
+}
+
+// On a pull request's row: it waits for deklonk item `item`; a click opens the item, not the pull request.
+function DeklonkMark({ item }: { item: number }) {
+  const label = `Waiting for its deklonk ticket #${item}`;
+  return (
+    <span
+      className="deklonk-mark"
+      title={label}
+      aria-label={label}
+      role="link"
+      onClick={(e) => {
+        e.stopPropagation();
+        openLink(`${QUEUE_LINK}${item}`);
+      }}
+    >
+      #{item}
+    </span>
+  );
 }
 
 // The 🤖 for Fable's work: an item a Fable conversation added, or a pull request the judge lets merge by itself.
