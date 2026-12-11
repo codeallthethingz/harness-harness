@@ -7064,7 +7064,7 @@ function BriefView({
       )}
       <h3>{item.added_by ? "What a conversation added" : "What you asked for"}</h3>
       {item.added_by && <p className="muted">Added without asking you, by the conversation “{item.added_by}”.</p>}
-      {item.text && <p className="brief-text">{item.text}</p>}
+      {item.text && <Markdown text={item.text} />}
       {item.images.length > 0 && (
         <div className="brief-images">
           {item.images.map((p, n) => (
