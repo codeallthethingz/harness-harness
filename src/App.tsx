@@ -118,7 +118,8 @@ type Row = { key: string; project?: true; old?: Folder; cloud?: Folder; session?
 // the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
 // of the folder `cwd`. `file` is an important file's absolute path and `label` its row label.
 // `tree`: `file` was picked in a file tree in the session panel, so it is read with read_file, not read_markdown.
-type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; tree?: boolean; artifact?: string; label?: string };
+// `metrics`: the selected project's Metrics, shown in place of the queue.
+type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; tree?: boolean; artifact?: string; label?: string; metrics?: boolean };
 
 const baseName = (path: string) => path.split("/").pop() || path;
 
@@ -7537,9 +7538,97 @@ const timeLabels: [string, string][] = [
   ["conflict", "Resolving conflicts"],
 ];
 
-// A project's archived items in figures, narrowed by filters; each figure opens the archived items behind it.
+type Slice = { key: string; label: string; value: number };
+
+// A slice or bar that opens the archived items behind it, by click or by Enter or Space.
+const press = (go: () => void) => ({
+  role: "button",
+  tabIndex: 0,
+  onClick: go,
+  onKeyDown: (e: KeyboardEvent) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), go()),
+});
+
+// A donut of `slices` in series colours, with a legend of buttons naming each slice and its value.
+function Donut({ slices, open, small }: { slices: Slice[]; open: (key: string, label: string) => void; small?: boolean }) {
+  const total = slices.reduce((a, s) => a + s.value, 0);
+  let start = 0;
+  return (
+    <div className={small ? "metrics-donut small" : "metrics-donut"}>
+      {/* r gives a circumference of 100, so a slice's dash length is its percentage. */}
+      <svg viewBox="0 0 42 42" aria-hidden={total === 0}>
+        <circle cx="21" cy="21" r="15.915" className="metrics-donut-track" />
+        {total > 0 &&
+          slices.map((s, i) => {
+            const pct = (s.value / total) * 100;
+            const at = start;
+            start += pct;
+            if (!s.value) return null;
+            // A gap of 0.6 between slices, none when one slice is the whole ring.
+            const len = pct === 100 ? 100 : Math.max(pct - 0.6, 0.1);
+            return (
+              <circle
+                key={s.key}
+                cx="21"
+                cy="21"
+                r="15.915"
+                className="metrics-slice"
+                style={{ stroke: `var(--series-${i + 1})` }}
+                strokeDasharray={`${len} ${100 - len}`}
+                strokeDashoffset={25 - at}
+                aria-label={`${s.label}: ${s.value}`}
+                {...press(() => open(s.key, s.label))}
+              >
+                <title>{`${s.label}: ${s.value}`}</title>
+              </circle>
+            );
+          })}
+        <text x="21" y="21" className="metrics-donut-total">
+          {total.toLocaleString()}
+        </text>
+      </svg>
+      <ul className="metrics-legend">
+        {slices.map((s, i) => (
+          <li key={s.key}>
+            <button type="button" onClick={() => open(s.key, s.label)}>
+              <span className="metrics-swatch" style={{ background: `var(--series-${i + 1})` }} />
+              {s.label} <strong>{s.value.toLocaleString()}</strong>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// Horizontal bars, one button per row; `text` is the value shown beside the bar.
+function Bars({ rows, open }: { rows: (Slice & { text: string })[]; open: (key: string, label: string) => void }) {
+  const max = Math.max(...rows.map((r) => r.value), 0);
+  return (
+    <ul className="metrics-bars">
+      {rows.map((r) => (
+        <li key={r.key}>
+          <button type="button" aria-label={`${r.label}: ${r.text}`} title={`${r.label}: ${r.text}`} onClick={() => open(r.key, r.label)}>
+            <span className="metrics-bar-label">{r.label}</span>
+            <span className="metrics-bar-track">
+              <span className="metrics-bar" style={{ width: `${max ? (r.value / max) * 100 : 0}%` }} />
+            </span>
+            <span className="metrics-bar-value">{r.text}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const tokenParts = [
+  ["input", "Input"],
+  ["output", "Output"],
+  ["cache_read", "Cache read"],
+  ["cache_write", "Cache write"],
+] as const;
+
+// A project's archived items as charts, narrowed by filters; each slice or bar lists the archived items behind it.
 function MetricsPane({ project, onClose }: { project: Project; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [filters, setFilters] = useState({ from: "", to: "", mode: "", model: "", kind: "" });
   const [m, setM] = useState<Metrics | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -7547,7 +7636,6 @@ function MetricsPane({ project, onClose }: { project: Project; onClose: () => vo
   const [list, setList] = useState<ArchivedItem[] | null>(null);
   const args = { project: project.id, filters: Object.fromEntries(Object.entries(filters).map(([k, v]) => [k, v || null])) };
 
-  useEffect(() => dialog.current?.showModal(), []);
   useEffect(() => {
     let live = true;
     invoke<Metrics>("project_metrics", args).then(
@@ -7568,17 +7656,19 @@ function MetricsPane({ project, onClose }: { project: Project; onClose: () => vo
   }
 
   const set = (k: keyof typeof filters) => (e: { target: { value: string } }) => setFilters({ ...filters, [k]: e.target.value });
-  const fig = (key: string, label: string, text: string | number) => (
-    <button type="button" className="metrics-figure" onClick={() => open(key, label)}>
-      {text}
-    </button>
-  );
   const per = (n: number) => (m?.items ? n / m.items : 0);
   const num = (n: number) => n.toLocaleString();
+  const none = <p className="muted">None recorded.</p>;
+  const tokenMax = Math.max(...(m?.tokens ?? []).map((t) => t.input + t.output + t.cache_read + t.cache_write), 0);
 
   return (
-    <dialog ref={dialog} className="connect metrics" aria-labelledby="metrics-title" onClose={onClose}>
-      <h2 id="metrics-title">{project.name} metrics</h2>
+    <section className="metrics" aria-labelledby="metrics-title">
+      <div className="metrics-head">
+        <h2 id="metrics-title">{project.name} metrics</h2>
+        <button type="button" className="close" onClick={onClose}>
+          Close
+        </button>
+      </div>
       <div className="queue-archive-filters">
         <input type="date" aria-label="Archived from" value={filters.from} onChange={set("from")} />
         <input type="date" aria-label="Archived until" value={filters.to} onChange={set("to")} />
@@ -7624,141 +7714,110 @@ function MetricsPane({ project, onClose }: { project: Project; onClose: () => vo
         </>
       ) : (
         m && (
-          <div className="metrics-body">
-            <p>
-              Finished {fig("finished", "Finished", m.finished)} · Discarded {fig("discarded", "Discarded", m.discarded)} · Conversations{" "}
-              {fig("conversations", "Conversations", m.conversations)}
-            </p>
-            <h3>Times</h3>
-            <table>
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Total</th>
-                  <th>Average</th>
-                </tr>
-              </thead>
-              <tbody>
-                {timeLabels.map(([k, label]) => (
-                  <tr key={k}>
-                    <td>{label}</td>
-                    <td>{fig(`time:${k}`, label, span(m.times[k] ?? 0))}</td>
-                    <td>{span(per(m.times[k] ?? 0))}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <h3>Your touch points</h3>
-            {m.touches.length === 0 ? (
-              <p className="muted">None recorded.</p>
-            ) : (
-              <table>
-                <thead>
-                  <tr>
-                    <th>Kind</th>
-                    <th>Count</th>
-                    <th>Per item</th>
-                    <th>Items</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {m.touches.map((t) => (
-                    <tr key={t.kind}>
-                      <td>{t.kind || "other"}</td>
-                      <td>{t.count}</td>
-                      <td>{per(t.count).toFixed(1)}</td>
-                      <td>{fig(`touch:${t.kind}`, `Touch points: ${t.kind || "other"}`, t.items)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-            <h3>Tokens</h3>
-            {m.tokens.length === 0 ? (
-              <p className="muted">None recorded.</p>
-            ) : (
-              <table>
-                <thead>
-                  <tr>
-                    <th>Model</th>
-                    <th>Input</th>
-                    <th>Output</th>
-                    <th>Cache read</th>
-                    <th>Cache write</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {m.tokens.map((t) => (
-                    <tr key={t.model}>
-                      <td>{fig(`model:${t.model}`, `Model: ${t.model || "unknown"}`, t.model || "unknown")}</td>
-                      <td>{num(t.input)}</td>
-                      <td>{num(t.output)}</td>
-                      <td>{num(t.cache_read)}</td>
-                      <td>{num(t.cache_write)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-            <h3>Tool calls</h3>
-            {m.tools.length === 0 ? (
-              <p className="muted">None recorded.</p>
-            ) : (
-              <table>
-                <thead>
-                  <tr>
-                    <th>Tool</th>
-                    <th>Calls</th>
-                    <th>Items</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {m.tools.map((r) => {
-                    const name = r.program ? `${r.tool}: ${r.program}` : r.tool;
-                    return (
-                      <tr key={`${r.tool} ${r.program}`}>
-                        <td>{name}</td>
-                        <td>{num(r.calls)}</td>
-                        <td>{fig(`tool:${r.tool}:${r.program}`, `Tool: ${name}`, r.items)}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-            <h3>Tickets spawned</h3>
-            <table>
-              <thead>
-                <tr>
-                  <th>When</th>
-                  <th>Count</th>
-                  <th>Per item</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(
-                  [
-                    ["before_pr", "Before the pull request"],
-                    ["follow_up", "Follow-up"],
-                  ] as const
-                ).map(([k, label]) => (
-                  <tr key={k}>
-                    <td>{label}</td>
-                    <td>{fig(`spawned:${k}`, `Spawned: ${label}`, m.spawned[k] ?? 0)}</td>
-                    <td>{per(m.spawned[k] ?? 0).toFixed(1)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="metrics-grid">
+            <div className="metrics-card">
+              <h3>Outcomes</h3>
+              <Donut
+                open={open}
+                slices={[
+                  { key: "finished", label: "Finished", value: m.finished },
+                  { key: "discarded", label: "Discarded", value: m.discarded },
+                  { key: "conversations", label: "Conversations", value: m.conversations },
+                ]}
+              />
+            </div>
+            <div className="metrics-card">
+              <h3>Tickets spawned</h3>
+              <Donut
+                small
+                open={open}
+                slices={[
+                  { key: "spawned:before_pr", label: "Before the pull request", value: m.spawned.before_pr ?? 0 },
+                  { key: "spawned:follow_up", label: "Follow-up", value: m.spawned.follow_up ?? 0 },
+                ]}
+              />
+            </div>
+            <div className="metrics-card wide">
+              <h3>Times</h3>
+              <Bars
+                open={open}
+                rows={timeLabels.map(([k, label]) => {
+                  const t = m.times[k] ?? 0;
+                  return { key: `time:${k}`, label, value: t, text: `${span(t)} · ${span(per(t))} per item` };
+                })}
+              />
+            </div>
+            <div className="metrics-card">
+              <h3>Your touch points</h3>
+              {m.touches.length === 0
+                ? none
+                : (
+                    <Bars
+                      open={open}
+                      rows={m.touches.map((t) => ({
+                        key: `touch:${t.kind}`,
+                        label: t.kind || "other",
+                        value: t.count,
+                        text: `${t.count} · ${per(t.count).toFixed(1)} per item · ${plural(t.items, "item", "items")}`,
+                      }))}
+                    />
+                  )}
+            </div>
+            <div className="metrics-card">
+              <h3>Tool calls</h3>
+              {m.tools.length === 0
+                ? none
+                : (
+                    <Bars
+                      open={open}
+                      rows={m.tools.map((r) => {
+                        const name = r.program ? `${r.tool}: ${r.program}` : r.tool;
+                        return { key: `tool:${r.tool}:${r.program}`, label: name, value: r.calls, text: `${num(r.calls)} · ${plural(r.items, "item", "items")}` };
+                      })}
+                    />
+                  )}
+            </div>
+            <div className="metrics-card wide">
+              <h3>Tokens</h3>
+              {m.tokens.length === 0 ? (
+                none
+              ) : (
+                <>
+                  <ul className="metrics-legend row">
+                    {tokenParts.map(([k, label], i) => (
+                      <li key={k}>
+                        <span className="metrics-swatch" style={{ background: `var(--series-${i + 1})` }} />
+                        {label}
+                      </li>
+                    ))}
+                  </ul>
+                  <ul className="metrics-bars">
+                    {m.tokens.map((t) => {
+                      const model = t.model || "unknown";
+                      const text = tokenParts.map(([k, label]) => `${label} ${num(t[k])}`).join(", ");
+                      const total = tokenParts.reduce((a, [k]) => a + t[k], 0);
+                      return (
+                        <li key={t.model}>
+                          <button type="button" aria-label={`${model}: ${text}`} title={`${model}: ${text}`} onClick={() => open(`model:${t.model}`, `Model: ${model}`)}>
+                            <span className="metrics-bar-label">{model}</span>
+                            <span className="metrics-bar-track">
+                              {tokenParts.map(([k], i) => (
+                                <span key={k} className="metrics-bar" style={{ width: `${tokenMax ? (t[k] / tokenMax) * 100 : 0}%`, background: `var(--series-${i + 1})` }} />
+                              ))}
+                            </span>
+                            <span className="metrics-bar-value">{num(total)}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              )}
+            </div>
           </div>
         )
       )}
-      <div className="settings-row settings-actions">
-        <button type="button" className="close" onClick={() => dialog.current?.close()}>
-          Close
-        </button>
-      </div>
-    </dialog>
+    </section>
   );
 }
 
@@ -8621,7 +8680,7 @@ export default function App() {
   const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
-  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "file" | "connect" | "cloud" | "settings" | "metrics" | "delete" | "archive"; id: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "file" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 0 while the find bar is closed; otherwise counts Cmd/Ctrl+F presses.
   const [findFocus, setFindFocus] = useState(0);
@@ -8805,6 +8864,10 @@ export default function App() {
   const [archiveTarget, setArchiveTarget] = useState<ArchiveTarget | null>(null);
   // The brief a queue item link in a terminal opens once its project is selected; otherwise a project or view change closes the brief.
   const briefNext = useRef<number | null>(null);
+  // The page the Metrics view returns to when closed.
+  const beforeMetrics = useRef<{ project: string | null; view: View | null } | null>(null);
+  // Metrics hide the queue, unless a queue item or worker took the main pane meanwhile.
+  const metricsShown = !!view?.metrics && briefId === null;
   useEffect(() => {
     setBriefId(briefNext.current);
     briefNext.current = null;
@@ -9581,6 +9644,19 @@ export default function App() {
       ) : (
         <p className="muted">This item is no longer in the queue.</p>
       );
+    if (metricsShown && selected)
+      return (
+        <MetricsPane
+          key={selected.id}
+          project={selected}
+          onClose={() => {
+            const b = beforeMetrics.current;
+            beforeMetrics.current = null;
+            if (b) setSelectedId(b.project);
+            setView(b ? b.view : { session: view!.session });
+          }}
+        />
+      );
     // Nothing in it: no folder and no session running.
     if (selected && !selected.folders.length && projectRows(selected).every((r) => r.project)) {
       const a = adds(selected);
@@ -9814,7 +9890,12 @@ export default function App() {
                 }
               }}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
-              onMetrics={() => setDialog({ kind: "metrics", id: p.id })}
+              onMetrics={() => {
+                if (!view?.metrics) beforeMetrics.current = { project: selectedId, view };
+                setSelectedId(p.id);
+                setView({ session: view?.session ?? "project", metrics: true });
+                closeNav();
+              }}
               showClosed={showClosed.includes(p.id)}
               worktreePrsOnly={relevantPrsOnly}
               sessionsFetches={sessionsFetches}
@@ -9919,7 +10000,7 @@ export default function App() {
               <AskMenu production={context.production} onToggleProduction={() => toggleQuality(context)} />
             </>
           )}
-          {context && !setupLocked && (
+          {context && !setupLocked && !metricsShown && (
             <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
               <QueueIcon />
               {context.queue > 0 && <span className="queue-count">{context.queue}</span>}
@@ -9993,7 +10074,6 @@ export default function App() {
             onClose={closeDialog}
           />
         )}
-        {dialog?.kind === "metrics" && dialogProject && <MetricsPane project={dialogProject} onClose={closeDialog} />}
         {dialog?.kind === "settings" && dialogProject && (
           <ProjectSettingsDialog
             project={dialogProject}
@@ -10034,7 +10114,7 @@ export default function App() {
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
           {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={!setup && (paneTerminal ? paneTerminal === t : briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined)} onLink={openTerminalLink} />
+            <SessionTerminal key={t} tmuxSession={t} shown={!setup && (paneTerminal ? paneTerminal === t : briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !view?.metrics)} onLink={openTerminalLink} />
           ))}
           {/* A queue worker or conversation runs in a tmux session of its own, which no row attaches. */}
           {paneTerminal && !terminals.includes(paneTerminal) && (
@@ -10042,7 +10122,7 @@ export default function App() {
           )}
         </div>
       </main>
-      {context && !setup && (
+      {context && !setup && !metricsShown && (
         <>
           {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
           <QueueColumn

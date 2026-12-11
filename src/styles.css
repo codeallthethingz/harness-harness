@@ -21,6 +21,11 @@
   --warn: #f59e0b;
   /* Session panel: group headings a touch darker than the sidebar, and one pastel or gray per kind of row. */
   --heading-bg: #1f1f21;
+  /* Chart series, in this order: blue, orange, aqua, yellow; checked for colour-blind separation on --bg. */
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
   --agent: #86e3a0;
   --tree: #f0a8a0;
   --pr: #c9b8f5;
@@ -2800,44 +2805,211 @@ li.muted,
   text-align: right;
 }
 
-/* The Metrics pane: wider than other dialogs for its tables, scrolling inside a short window. */
-.connect.metrics {
-  width: 640px;
-  max-height: 85vh;
-  overflow-y: auto;
+/* The Metrics pane fills the main area: a grid of chart cards that scrolls inside it. */
+.metrics {
+  padding: 16px 32px 32px;
   font-size: 12px;
 }
 
+.metrics-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* Inputs elsewhere in .main fill the width; the filters sit in one row. */
+.metrics .queue-archive-filters input {
+  width: auto;
+}
+
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.metrics-card {
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--heading-bg);
+}
+
+.metrics-card.wide {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 900px) {
+  .metrics {
+    padding: 12px 16px 24px;
+  }
+
+  .metrics-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Label and value on one line, the bar under them; .metrics outranks the wide-window rules further down. */
+  .metrics .metrics-bars button {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 10px;
+  }
+
+  .metrics .metrics-bar-track {
+    grid-column: 1 / -1;
+    order: 1;
+  }
+}
+
 .metrics h3 {
-  margin: 12px 0 4px;
+  margin: 0 0 12px;
   font-size: 13px;
 }
 
-.metrics table {
-  width: 100%;
-  border-collapse: collapse;
+.metrics-donut {
+  display: flex;
+  align-items: center;
+  gap: 20px;
 }
 
-.metrics th,
-.metrics td {
-  padding: 1px 4px;
-  text-align: left;
+.metrics-donut svg {
+  width: 140px;
+  flex: none;
+  overflow: visible;
 }
 
-.metrics td + td,
-.metrics th + th {
-  text-align: right;
+.metrics-donut.small svg {
+  width: 100px;
 }
 
-/* A figure opens the items behind it, so it reads as a link. */
-.metrics-figure {
+.metrics-donut circle {
+  fill: none;
+  stroke-width: 7;
+}
+
+.metrics-donut-track {
+  stroke: var(--border);
+}
+
+.metrics-slice {
+  cursor: pointer;
+}
+
+.metrics-slice:hover,
+.metrics-slice:focus-visible {
+  stroke-width: 9;
+  outline: none;
+}
+
+.metrics-donut-total {
+  fill: var(--fg);
+  font-size: 7px;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+.metrics-legend {
+  margin: 0;
   padding: 0;
-  color: var(--accent);
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.metrics-legend.row {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-bottom: 8px;
+  color: var(--muted);
+}
+
+.metrics-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.metrics-legend button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
   background: none;
   border: none;
-  text-decoration: underline;
-  cursor: pointer;
+  color: var(--fg);
   font: inherit;
+  cursor: pointer;
+}
+
+.metrics-legend button:hover {
+  background: var(--hover);
+}
+
+.metrics-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex: none;
+}
+
+.metrics-bars {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* A row is one button: label, bar, then its value in text. */
+.metrics-bars button {
+  display: grid;
+  grid-template-columns: minmax(80px, 160px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 3px 4px;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.metrics-bars button:hover {
+  background: var(--hover);
+}
+
+.metrics-bar-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.metrics-bar-track {
+  display: flex;
+  gap: 2px;
+  height: 12px;
+}
+
+.metrics-bar {
+  height: 100%;
+  background: var(--series-1);
+  border-radius: 0 4px 4px 0;
+}
+
+/* A stacked bar rounds only its last segment's end. */
+.metrics-bar:has(+ .metrics-bar) {
+  border-radius: 0;
+}
+
+.metrics-bar-value {
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 /* A group's sums under its first item, and the items it spawned indented below. */
