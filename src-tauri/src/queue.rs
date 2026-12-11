@@ -1276,6 +1276,18 @@ matches and fails when none or several match. Never tick a box whose piece is no
     )
 }
 
+/// The box lines (`- [ ] …`, `- [x] …`) of a brief: each one's line index, whether it is ticked, and its text.
+fn boxes(brief: &str) -> impl Iterator<Item = (usize, bool, &str)> {
+    brief.split_inclusive('\n').enumerate().filter_map(|(i, l)| {
+        let l = l.trim_start();
+        let (ticked, text) = match l.strip_prefix("- [ ]") {
+            Some(t) => (false, t),
+            None => (true, l.strip_prefix("- [x]").or_else(|| l.strip_prefix("- [X]"))?),
+        };
+        Some((i, ticked, text.trim()))
+    })
+}
+
 /// Ticks the one unchecked box (`- [ ] …` line) of `brief` whose text is `text`, or, when none is, the one that contains
 /// it: rewrites that line's `[ ]` to `[x]` and leaves every other character as it was. Err says why when no box or
 /// several match.
@@ -1285,20 +1297,7 @@ pub fn tick(brief: &str, text: &str) -> Result<String, String> {
         return Err("Give the text of the box to tick.".into());
     }
     let lines: Vec<&str> = brief.split_inclusive('\n').collect();
-    // Each box line's index, whether it is ticked, and its text.
-    let boxes: Vec<(usize, bool, &str)> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| {
-            let rest = l.trim_start().strip_prefix("- [")?;
-            let ticked = match rest.chars().next()? {
-                ' ' => false,
-                'x' | 'X' => true,
-                _ => return None,
-            };
-            Some((i, ticked, rest.get(2..)?.trim()))
-        })
-        .collect();
+    let boxes: Vec<(usize, bool, &str)> = boxes(brief).collect();
     let open: Vec<&(usize, bool, &str)> = boxes.iter().filter(|b| !b.1).collect();
     let exact: Vec<_> = open.iter().filter(|b| b.2 == text).collect();
     let found: Vec<_> = if exact.is_empty() { open.iter().filter(|b| b.2.contains(text)).collect() } else { exact };
@@ -2056,10 +2055,10 @@ mod tests {
 
     #[test]
     fn ticks_the_one_box_that_matches_and_nothing_else() {
-        let brief = "## Approach\n### Phase 1: base\n- [ ] Add the command\n- [ ] Add the command's tests\n  - [x] Done before\nText - [ ] not a box\n";
+        let brief = "## Approach\n### Phase 1: base\n- [ ] Add the command\n- [ ] Add the command's tests\n  - [x] Done before\nText - [ ] not a box\n- [ x] not a box\n";
         assert_eq!(
             super::tick(brief, "Add the command").unwrap(),
-            "## Approach\n### Phase 1: base\n- [x] Add the command\n- [ ] Add the command's tests\n  - [x] Done before\nText - [ ] not a box\n"
+            "## Approach\n### Phase 1: base\n- [x] Add the command\n- [ ] Add the command's tests\n  - [x] Done before\nText - [ ] not a box\n- [ x] not a box\n"
         );
         assert_eq!(super::tick(brief, " tests ").unwrap(), brief.replacen("- [ ] Add the command's", "- [x] Add the command's", 1));
         assert!(super::tick(brief, "Add the").unwrap_err().starts_with("2 unticked boxes match"));
