@@ -153,7 +153,7 @@ fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, 
                     let was = known.insert(n, ready);
                     // New since the app started: save its view now, so it opens at once when clicked.
                     if !first && was.is_none() {
-                        crate::prefetch_pr_view(app, folder, n as u32);
+                        crate::commands::prs::prefetch_pr_view(app, folder, n as u32);
                     }
                     if !first && ready && was != Some(true) {
                         let text = match pr["title"].as_str() {
