@@ -491,6 +491,12 @@ fn model_unavailable(error: &str) -> bool {
         .any(|p| e.contains(p))
 }
 
+/// What a triager's message adds after the item: a worker's report on the current brief, the user's note on it, or
+/// that Harness wrote it for follow-up work on an open pull request.
+const TRIAGE_REPORT: &str = prompts::text(include_str!("../../prompts/messages/triage-report.md"));
+const TRIAGE_NOTE: &str = prompts::text(include_str!("../../prompts/messages/triage-note.md"));
+const TRIAGE_FOLLOW_UP: &str = prompts::text(include_str!("../../prompts/messages/triage-follow-up.md"));
+
 /// What varies from run to run, after the fixed opening: the item, its images, and on a revision the note and the
 /// current brief. The rest of the queue is left out, so no brief copies what blocks it; `to_start` works that out.
 fn message(app: &AppHandle, item: &QueueItem) -> String {
@@ -512,21 +518,14 @@ fn message(app: &AppHandle, item: &QueueItem) -> String {
         )
     };
     if let Some(report) = &item.worker_report {
-        m.push_str(&format!(
-            "\nA worker tried the current brief and stopped without finishing. Its report starts with `brief wrong` (the \
-brief cannot be done as written) or `failed` (it could not finish for another reason). Rewrite the brief using the \
-report:\n\n{}\n\n{}",
-            report.trim(),
-            current()
-        ));
+        m.push('\n');
+        m.push_str(&prompts::fill(TRIAGE_REPORT, &[("report", report.trim()), ("current", &current())]));
     } else if let Some(note) = &item.note {
-        m.push_str(&format!("\nThe user asked for changes to the brief:\n\n{}\n\n{}", note.trim(), current()));
+        m.push('\n');
+        m.push_str(&prompts::fill(TRIAGE_NOTE, &[("note", note.trim()), ("current", &current())]));
     } else if item.kind.is_some() {
-        m.push_str(&format!(
-            "\nThis is follow-up work on a pull request that is already open. Harness wrote a first brief for it; keep its \
-steps on the branch and the pull request, and fill in the rest:\n\n{}",
-            current()
-        ));
+        m.push('\n');
+        m.push_str(&prompts::fill(TRIAGE_FOLLOW_UP, &[("current", &current())]));
     }
     m
 }
@@ -1019,6 +1018,9 @@ static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::de
 /// archives the item, except that passed checks with boxes of its brief still unticked close the worker and keep the
 /// item. Failed checks on a head not yet seen go to the worker as a message, or, if its pane is gone, back
 /// to the queue for a new worker. Still running: wait.
+/// What a worker kept for its pull request is told when the checks fail (`check_pr`).
+const CHECKS_FAILED: &str = prompts::text(include_str!("../../prompts/messages/checks-failed.md"));
+
 fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
     {
         let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1087,12 +1089,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         return Ok(());
     }
     let failing: Vec<&str> = checks["failing"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
-    let failure = format!(
-        "Pull request #{number} has failed checks: {}. Read them with `gh pr checks {number}`, then `gh run view <run id> --log-failed`. \
-         Fix the cause on this branch and push; if the pull request did not cause it, re-run the failed jobs once with \
-         `gh run rerun <run id> --failed`. Never weaken or skip a check.",
-        failing.join(", ")
-    );
+    let failure = prompts::fill(CHECKS_FAILED, &[("number", &n), ("failing", &failing.join(", "))]);
     if live.contains(&pane) {
         // A worker that gave its slot back takes one again, with its branch checked out, before it hears of the failure.
         let fresh = with_db(&db, |c| db::queue_item(c, item.id))?;
@@ -1341,7 +1338,7 @@ pub fn tick(brief: &str, text: &str) -> Result<String, String> {
 }
 
 /// The first message a worker restarted mid-work by `move_off_limits` gets.
-const CONTINUE: &str = "Your Claude account reached its usage limit, so Harness restarted you on another account. Continue the work where you stopped.";
+const CONTINUE: &str = prompts::text(include_str!("../../prompts/messages/continue.md"));
 
 /// Moves each running worker and conversation of a project on Automatic off an account at its usage limit, to the one
 /// `accounts::pick` gives: restarts its Claude in the same pane, resuming the same session. Run every minute (main.rs
