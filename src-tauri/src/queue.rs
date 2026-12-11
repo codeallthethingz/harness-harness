@@ -36,7 +36,11 @@ The brief:
 - files: the files the work will change, as paths from the project's folder, each followed by the part of it that \
 changes in brackets: the functions, components or blocks of styles, like `src/App.tsx (QueueRow, blockers)`. Empty \
 if you could not tell.
-- approach: how to do it, in short markdown: what to change in each file, and how to check it works.
+- approach: how to do it, in short markdown: what to change in each file, and how to check it works. For a large or \
+x-large item, list its pieces of work as task lines, `- [ ] <piece>`, each one a piece that can be pushed on its own, \
+each text different from the others; the worker ticks each box once it is pushed. Group the boxes under headings \
+(`### Phase 1: …`) only when the work has phases, each building on the one before. A paper cut or small item gets no \
+boxes.
 - persona: the persona that should do the work, from the list below, or an empty string for none.
 - model: the model to run it on, strongest first: fable, opus, sonnet, haiku. Start from the persona's own model, \
 then move it:
@@ -1144,12 +1148,12 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
 
     // The rules from Settings, then the project's, then the secrets rules and the worker's own.
     let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES, worker_cleanup_rules(item.model.as_deref()).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES, worker_tick_rules().trim(), worker_cleanup_rules(item.model.as_deref()).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
     let mut prompt = if merged {
         format!("Main checkout: {folder}\nThis item has no branch: work in the main checkout.\nReport file: {}\n", report.display())
     } else {
-        format!("Main checkout: {folder}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display())
+        format!("Main checkout: {folder}\nItem number: {id}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display())
     };
     if resumed {
         prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
@@ -1258,6 +1262,60 @@ fn worker_cleanup_rules(model: Option<&str>) -> String {
 scratchpad, then run `{exe} queue cleanup <file>`. It prints the new item's number.
 - If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
     )
+}
+
+/// The rule every worker gets after its own: how to tick a box of its item's checklist (main.rs `item_tick`).
+fn worker_tick_rules() -> String {
+    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
+    format!(
+        "## Ticking the brief's boxes
+- If the brief lists pieces of work as `- [ ]` boxes, tick each box once that piece is pushed: \
+`{exe} item tick <item number> \"<box text>\"`, with the item number your message gives. It ticks the one box whose text \
+matches and fails when none or several match. Never tick a box whose piece is not pushed.
+- If it fails with \"Could not\", run it again with the Bash sandbox turned off."
+    )
+}
+
+/// Ticks the one unchecked box (`- [ ] …` line) of `brief` whose text is `text`, or, when none is, the one that contains
+/// it: rewrites that line's `[ ]` to `[x]` and leaves every other character as it was. Err says why when no box or
+/// several match.
+pub fn tick(brief: &str, text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Give the text of the box to tick.".into());
+    }
+    let lines: Vec<&str> = brief.split_inclusive('\n').collect();
+    // Each box line's index, whether it is ticked, and its text.
+    let boxes: Vec<(usize, bool, &str)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let rest = l.trim_start().strip_prefix("- [")?;
+            let ticked = match rest.chars().next()? {
+                ' ' => false,
+                'x' | 'X' => true,
+                _ => return None,
+            };
+            Some((i, ticked, rest.get(2..)?.trim()))
+        })
+        .collect();
+    let open: Vec<&(usize, bool, &str)> = boxes.iter().filter(|b| !b.1).collect();
+    let exact: Vec<_> = open.iter().filter(|b| b.2 == text).collect();
+    let found: Vec<_> = if exact.is_empty() { open.iter().filter(|b| b.2.contains(text)).collect() } else { exact };
+    match found.as_slice() {
+        [b] => {
+            let mut out = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+            out[b.0] = out[b.0].replacen("- [ ]", "- [x]", 1);
+            Ok(out.concat())
+        }
+        [] if boxes.iter().any(|b| b.1 && b.2.contains(text)) => Err(format!("The box \"{text}\" is ticked already.")),
+        [] => Err(format!("No unticked box matches \"{text}\".")),
+        _ => Err(format!(
+            "{} unticked boxes match \"{text}\"; give more of the text: {}",
+            found.len(),
+            found.iter().map(|b| format!("\"{}\"", b.2)).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// The first message a worker restarted mid-work by `move_off_limits` gets.
@@ -1994,6 +2052,22 @@ mod tests {
         assert!(covers(&combined, "/repo", 328));
         assert!(!covers(&combined, "/repo", 330));
         assert!(!covers(&combined, "/other", 329));
+    }
+
+    #[test]
+    fn ticks_the_one_box_that_matches_and_nothing_else() {
+        let brief = "## Approach\n### Phase 1: base\n- [ ] Add the command\n- [ ] Add the command's tests\n  - [x] Done before\nText - [ ] not a box\n";
+        assert_eq!(
+            super::tick(brief, "Add the command").unwrap(),
+            "## Approach\n### Phase 1: base\n- [x] Add the command\n- [ ] Add the command's tests\n  - [x] Done before\nText - [ ] not a box\n"
+        );
+        assert_eq!(super::tick(brief, " tests ").unwrap(), brief.replacen("- [ ] Add the command's", "- [x] Add the command's", 1));
+        assert!(super::tick(brief, "Add the").unwrap_err().starts_with("2 unticked boxes match"));
+        assert_eq!(super::tick(brief, "Missing").unwrap_err(), "No unticked box matches \"Missing\".");
+        assert_eq!(super::tick(brief, "Done before").unwrap_err(), "The box \"Done before\" is ticked already.");
+        assert!(super::tick(brief, "").is_err());
+        // A file without a final newline keeps it that way.
+        assert_eq!(super::tick("- [ ] one", "one").unwrap(), "- [x] one");
     }
 
     #[test]
