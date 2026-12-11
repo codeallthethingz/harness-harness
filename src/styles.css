@@ -3352,7 +3352,8 @@ li.muted,
 }
 
 /* Copy buttons over the top and bottom right corners of an entry or a code block (.copy-box): on a desktop they
-   show while the pointer is over that box and not over a code block inside it; on a phone they are always there, faint. */
+   show half transparent while the pointer is over that box and not over a code block inside it, and turn solid under
+   the pointer; on a phone they are always there, faint. */
 .copy-box {
   position: relative;
 }
@@ -3392,8 +3393,12 @@ li.muted,
 
 @media (hover: hover) {
   .copy-box:hover:not(:has(.copy-box:hover)) > .log-copy {
-    opacity: 1;
+    opacity: 0.5;
     pointer-events: auto;
+  }
+
+  .copy-box:hover:not(:has(.copy-box:hover)) > .log-copy:hover {
+    opacity: 1;
   }
 }
 
