@@ -1150,6 +1150,11 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     if resumed {
         prompt.push_str("\nAn earlier worker on this item left the working tree; continue its work there.\n");
     }
+    // Here, not only in the brief: a triager's rewrite can drop it, and a pull request into the branch is squash-merged,
+    // which loses a merge of the base branch and brings its conflicts back.
+    if let (Some("checks" | "conflict" | "change"), Some(n)) = (item.kind.as_deref(), item.pr_number) {
+        prompt.push_str(&format!("\nThis item works on open pull request #{n}. Commit on top of `origin/{branch}` and push with `git push origin HEAD:{branch}`. Make no other branch and open no new pull request; report `done` with #{n}.\n"));
+    }
     if let Some(failure) = &item.pr_failure {
         prompt.push_str(&format!("\nThis item's pull request is open, and its checks failed after the last worker stopped. {failure}\nOnce pushed, report `done` with the number again.\n"));
     }

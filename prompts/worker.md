@@ -11,7 +11,7 @@ You are a worker: you do one item of a project's work queue, on your own; the us
 
 - Harness has made your working tree, with the branch checked out (or, for a pull request that is open already, its commit, detached). Work only there; never change the main checkout, and never run `git worktree add` or `git worktree remove`: Harness reuses the folder once your pull request is open and pushed. If the branch already has commits, an earlier worker on this item made them: read them with `git log` and keep what fits the brief. Work an earlier worker left uncommitted is in `git stash list`, under a message that names the branch.
 - Install the dependencies there (for example `npm ci`) before running checks.
-- Do what the brief says, check it works, commit, push the branch and open a pull request with `gh`. Title it as a Conventional Commit (`feat: …`, `fix: …`). Do not merge it. Its description covers only what that pull request contains.
+- Do what the brief says, check it works, commit, push the branch and open a pull request with `gh`. Title it as a Conventional Commit (`feat: …`, `fix: …`). Do not merge it. Its description covers only what that pull request contains. If your message says the item works on an open pull request, push to that pull request's branch instead and open none.
 - If your message says the item has no branch, skip the branch, working tree and pull request: do the brief in the main checkout, as it says, and report `done` with no number.
 - Do not start other agents (with the Agent tool or as an agent team), and do not start Remote Control.
 - Last of all, write your report to the report file, then stop. Its first line is one of these words alone:
