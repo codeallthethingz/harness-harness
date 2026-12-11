@@ -55,19 +55,40 @@ pub fn start(name: &str, folder: &str, account: &str, token: Option<&str>, comma
         return Err("This agent is running already.".into());
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    write_first_inbox(&dir, first)?;
+    let script = compose_claude_script(&dir, command)?;
+    let mut child = prepare_claude_process(&script, folder, account, token, &handle).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
+    std::fs::write(dir.join("pid"), child.id().to_string()).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("account"), account).map_err(|e| e.to_string())?;
+    // Reaped here, so an ended agent is not left a zombie that `alive` would count.
+    std::thread::spawn(move || child.wait());
+    Ok(handle)
+}
+
+/// Starts the inbox afresh: `initialize`, then `first` as a user message if given.
+fn write_first_inbox(dir: &Path, first: Option<&str>) -> Result<(), String> {
     let init = ClaudeInput::ControlRequest(ControlRequest { request_id: format!("initialize-{}", uuid::Uuid::new_v4()), request: ControlRequestPayload::Initialize(InitializeRequest { hooks: None }) });
     let mut inbox = line(&init)?;
     if let Some(text) = first {
         inbox += &line(&user_message(text, vec![]))?;
     }
-    std::fs::write(dir.join("inbox.jsonl"), inbox).map_err(|e| e.to_string())?;
-    let claude = command.strip_prefix("exec ").unwrap_or(command);
-    let claude = claude.strip_prefix("claude ").ok_or("The command does not start claude.")?;
-    let q = |f: &str| crate::tmux::shell_quote(&dir.join(f).to_string_lossy());
+    std::fs::write(dir.join("inbox.jsonl"), inbox).map_err(|e| e.to_string())
+}
+
+/// The shell script that feeds the inbox to `command`'s claude and appends its output to the outbox and stderr.log.
+fn compose_claude_script(dir: &Path, command: &str) -> Result<String, String> {
+    let without_exec = command.strip_prefix("exec ").unwrap_or(command);
+    let claude_args = without_exec.strip_prefix("claude ").ok_or("The command does not start claude.")?;
+    let quoted = |f: &str| crate::tmux::shell_quote(&dir.join(f).to_string_lossy());
     // When claude ends, `tail` would wait for the next line of the inbox: `kill 0` ends the whole group at once.
-    let script = format!("tail -n +1 -f {} | claude {} >> {} 2>> {}; kill -TERM 0", q("inbox.jsonl"), args(claude), q("outbox.jsonl"), q("stderr.log"));
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", &script])
+    Ok(format!("tail -n +1 -f {} | claude {} >> {} 2>> {}; kill -TERM 0", quoted("inbox.jsonl"), args(claude_args), quoted("outbox.jsonl"), quoted("stderr.log")))
+}
+
+/// `/bin/sh` running `script` in `folder` as a process group of its own, signed in with `token` (the main login when
+/// None).
+fn prepare_claude_process(script: &str, folder: &str, account: &str, token: Option<&str>, handle: &str) -> Command {
+    let mut process = Command::new("/bin/sh");
+    process.args(["-c", script])
         .current_dir(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -75,20 +96,15 @@ pub fn start(name: &str, folder: &str, account: &str, token: Option<&str>, comma
         .process_group(0)
         .env("HARNESS_ACCOUNT", account)
         // How `harness queue add` and the other commands find the item they run for (main.rs `caller_pane`).
-        .env("HARNESS_PANE", &handle)
+        .env("HARNESS_PANE", handle)
         .env_remove("TMUX_PANE")
         .env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", crate::tmux::AUTO_COMPACT_WINDOW)
         .env("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", crate::tmux::IDLE_COMPACT_MIN_TOKENS);
     match token {
-        Some(t) => cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t),
-        None => cmd.env_remove("CLAUDE_CODE_OAUTH_TOKEN"),
+        Some(t) => process.env("CLAUDE_CODE_OAUTH_TOKEN", t),
+        None => process.env_remove("CLAUDE_CODE_OAUTH_TOKEN"),
     };
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start claude: {e}"))?;
-    std::fs::write(dir.join("pid"), child.id().to_string()).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("account"), account).map_err(|e| e.to_string())?;
-    // Reaped here, so an ended agent is not left a zombie that `alive` would count.
-    std::thread::spawn(move || child.wait());
-    Ok(handle)
+    process
 }
 
 /// The arguments `claude` runs with: FLAGS, then the command's own.
@@ -563,10 +579,154 @@ mod tests {
         assert_eq!(out.messages.len(), 1);
     }
 
+    /// The data folder every test in this process shares (ROOT is set once), with a fake `claude` first on PATH that
+    /// records, in the folder it runs in, its arguments (`args`), environment (`env`) and first stdin line (`stdin`),
+    /// writes `out` and `err`, stays up while `stay` exists, writes `done`, then ends its process group (the
+    /// real one leaves `tail` waiting for the next inbox line).
+    fn data() -> &'static Path {
+        static DATA: OnceLock<PathBuf> = OnceLock::new();
+        DATA.get_or_init(|| {
+            let data = std::env::temp_dir().join(format!("harness-agent-tests-{}", std::process::id()));
+            let bin = data.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let fake = bin.join("claude");
+            std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\nenv > env\nhead -n 1 > stdin\necho out\necho err >&2\nwhile [ -e stay ]; do sleep 0.1; done\ntouch done\nkill -TERM 0\n").unwrap();
+            Command::new("chmod").arg("755").arg(&fake).status().unwrap();
+            std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()));
+            // Set in the app's own environment, so the agent's removing them shows.
+            std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "parent-token");
+            std::env::set_var("TMUX_PANE", "%9");
+            init(&data);
+            data
+        })
+    }
+
+    /// A fresh empty folder for an agent to run in.
+    fn folder(name: &str) -> PathBuf {
+        let folder = data().join("folders").join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn wait_for(what: &str, ok: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn read_to_string(path: impl AsRef<Path>) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn start_runs_claude_with_the_stream_json_flags_and_the_first_message_in_the_inbox() {
+        let folder = folder("first");
+        let handle = start("pin-first", &folder.to_string_lossy(), "work", Some("tok-1"), "exec claude --model opus", Some("Hello")).unwrap();
+        assert_eq!(handle, "json:pin-first");
+        wait_for("claude to end", || folder.join("done").exists());
+        stop(&handle).unwrap();
+        let agent = data().join("agents/pin-first");
+        let args: Vec<String> = read_to_string(folder.join("args")).lines().map(String::from).collect();
+        let want: Vec<String> = format!("{FLAGS} --permission-mode auto --model opus").split(' ').map(String::from).collect();
+        assert_eq!(args, want);
+        let inbox = read_to_string(agent.join("inbox.jsonl"));
+        let inbox: Vec<Value> = inbox.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox[0]["type"], "control_request");
+        assert_eq!(inbox[0]["request"]["subtype"], "initialize");
+        assert!(inbox[0]["request_id"].as_str().unwrap().starts_with("initialize-"));
+        assert_eq!(inbox[1], serde_json::to_value(user_message("Hello", vec![])).unwrap());
+        assert_eq!(serde_json::from_str::<Value>(&read_to_string(folder.join("stdin"))).unwrap(), inbox[0]);
+        assert_eq!(read_to_string(agent.join("outbox.jsonl")), "out\n");
+        assert_eq!(read_to_string(agent.join("stderr.log")), "err\n");
+        assert!(read_to_string(agent.join("pid")).parse::<i32>().unwrap() > 1);
+        assert_eq!(read_to_string(agent.join("account")), "work");
+        assert_eq!(account(&handle).as_deref(), Some("work"));
+        let env = read_to_string(folder.join("env"));
+        let env: HashMap<&str, &str> = env.lines().filter_map(|l| l.split_once('=')).collect();
+        assert_eq!(env.get("HARNESS_ACCOUNT"), Some(&"work"));
+        assert_eq!(env.get("HARNESS_PANE"), Some(&"json:pin-first"));
+        assert_eq!(env.get("TMUX_PANE"), None);
+        assert_eq!(env.get("CLAUDE_CODE_OAUTH_TOKEN"), Some(&"tok-1"));
+        assert_eq!(env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), Some(&crate::tmux::AUTO_COMPACT_WINDOW));
+        assert_eq!(env.get("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"), Some(&crate::tmux::IDLE_COMPACT_MIN_TOKENS));
+    }
+
+    #[test]
+    fn start_without_a_first_message_or_token_sends_only_initialize_and_drops_the_apps_token() {
+        let folder = folder("bare");
+        let agent = data().join("agents/pin-bare");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(agent.join("outbox.jsonl"), "old\n").unwrap();
+        let handle = start("pin-bare", &folder.to_string_lossy(), "main", None, "claude --permission-mode plan", None).unwrap();
+        wait_for("claude to end", || folder.join("done").exists());
+        stop(&handle).unwrap();
+        assert_eq!(read_to_string(folder.join("args")).lines().collect::<Vec<_>>().join(" "), format!("{FLAGS} --permission-mode plan"));
+        assert_eq!(read_to_string(agent.join("inbox.jsonl")).lines().count(), 1);
+        assert_eq!(read_to_string(agent.join("outbox.jsonl")), "old\nout\n");
+        let env = read_to_string(folder.join("env"));
+        assert!(!env.lines().any(|l| l.starts_with("CLAUDE_CODE_OAUTH_TOKEN=")), "{env}");
+    }
+
+    #[test]
+    fn start_refuses_an_agent_that_is_running_already() {
+        let folder = folder("twice");
+        std::fs::write(folder.join("stay"), "").unwrap();
+        let handle = start("pin-twice", &folder.to_string_lossy(), "main", None, "claude --model opus", Some("one")).unwrap();
+        wait_for("claude to start", || folder.join("stdin").exists());
+        let inbox = read_to_string(data().join("agents/pin-twice/inbox.jsonl"));
+        assert_eq!(start("pin-twice", &folder.to_string_lossy(), "main", None, "claude --model opus", Some("two")), Err("This agent is running already.".into()));
+        assert_eq!(read_to_string(data().join("agents/pin-twice/inbox.jsonl")), inbox);
+        stop(&handle).unwrap();
+        assert!(!alive(&handle));
+    }
+
+    #[test]
+    fn start_refuses_a_name_that_is_not_a_plain_folder_name() {
+        assert_eq!(start("../x", "/tmp", "main", None, "claude", None), Err("This is not an agent Harness runs.".into()));
+    }
+
+    #[test]
+    fn start_refuses_a_command_that_is_not_claude_after_writing_the_inbox() {
+        let folder = folder("ls");
+        assert_eq!(start("pin-ls", &folder.to_string_lossy(), "main", None, "exec ls -l", None), Err("The command does not start claude.".into()));
+        assert_eq!(start("pin-ls", &folder.to_string_lossy(), "main", None, "claudette", None), Err("The command does not start claude.".into()));
+        // A bare `claude`, with no arguments, is refused too.
+        assert_eq!(start("pin-ls", &folder.to_string_lossy(), "main", None, "claude", None), Err("The command does not start claude.".into()));
+        assert!(data().join("agents/pin-ls/inbox.jsonl").exists());
+        assert!(!data().join("agents/pin-ls/pid").exists());
+    }
+
+    #[test]
+    fn start_reports_a_folder_that_does_not_exist() {
+        let missing = data().join("folders/missing");
+        assert_eq!(start("pin-missing", &missing.to_string_lossy(), "main", None, "claude --model opus", None), Err("Could not start claude: No such file or directory (os error 2)".into()));
+        assert!(!data().join("agents/pin-missing/pid").exists());
+    }
+
+    #[test]
+    fn start_reports_each_file_it_cannot_write() {
+        let agents = data().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("pin-file"), "").unwrap();
+        assert_eq!(start("pin-file", "/tmp", "main", None, "claude", None), Err("File exists (os error 17)".into()));
+        for (name, blocked) in [("pin-inbox", "inbox.jsonl"), ("pin-pid", "pid"), ("pin-account", "account")] {
+            let folder = folder(name);
+            std::fs::create_dir_all(agents.join(name).join(blocked)).unwrap();
+            assert_eq!(start(name, &folder.to_string_lossy(), "main", None, "claude --model opus", None), Err("Is a directory (os error 21)".into()), "{blocked}");
+            wait_for("claude to end", || blocked == "inbox.jsonl" || folder.join("done").exists());
+        }
+    }
+
     #[test]
     fn only_plain_names_are_agents() {
-        init(Path::new("/data"));
-        assert_eq!(dir("json:queue-item-7").unwrap(), Path::new("/data/agents/queue-item-7"));
+        let agents = data().join("agents");
+        assert_eq!(dir("json:queue-item-7").unwrap(), agents.join("queue-item-7"));
         for bad in ["json:../x", "json:", "json:a/b", "%3", "json:A"] {
             assert!(dir(bad).is_err(), "{bad}");
         }
