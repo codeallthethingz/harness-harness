@@ -3439,7 +3439,7 @@ function SessionPanel({
                       <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
                       {(() => {
                         const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
-                        return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
+                        return verdict && <RobotHead title={`Would merge by itself: ${verdict.reason}`} />;
                       })()}
                       {ready(p) && <Dot kind="ready" />}{unread.has(unreadKey.pr(p.cwd, p.number)) && <Dot kind="unread" />}
                       {p.reviewer && <ReviewIcon />}
@@ -7216,7 +7216,7 @@ function QueueColumn({
           {/* Only Fable conversations get `harness queue cleanup`, the one way an item gets added_by. */}
           {(() => {
             const verdict = verdicts.find((v) => v.yes && v.number === item.pr_number && v.folder === item.pr_folder);
-            const why = [item.added_by && "Added by Fable", verdict && `Merges by itself: ${verdict.reason}`].filter(Boolean).join(". ");
+            const why = [item.added_by && "Added by Fable", verdict && `Would merge by itself: ${verdict.reason}`].filter(Boolean).join(". ");
             return why && <RobotHead title={why} />;
           })()}
           {itemTitle(item)}

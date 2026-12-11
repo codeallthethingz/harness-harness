@@ -509,11 +509,6 @@ pub fn save_verdict(conn: &Connection, folder: &str, number: i64, head: &str, ye
     .map_err(err)
 }
 
-/// A verdict that said yes is now no, for `why`, keeping its time.
-pub fn refuse_verdict(conn: &Connection, folder: &str, number: i64, why: &str) -> Result<(), String> {
-    conn.execute("UPDATE pr_verdicts SET yes = 0, reason = ?3 WHERE folder = ?1 AND number = ?2", params![folder, number, why]).map(drop).map_err(err)
-}
-
 pub fn delete_verdict(conn: &Connection, folder: &str, number: i64) -> Result<(), String> {
     conn.execute("DELETE FROM pr_verdicts WHERE folder = ?1 AND number = ?2", params![folder, number]).map(drop).map_err(err)
 }
@@ -1821,16 +1816,15 @@ mod tests {
     }
 
     #[test]
-    fn a_new_head_replaces_the_verdict_and_a_refusal_keeps_its_head() {
+    fn a_new_head_replaces_the_verdict() {
         let conn = open(":memory:").unwrap();
         save_verdict(&conn, "/r", 7, "aaa", true, "Small.").unwrap();
         save_verdict(&conn, "/r", 7, "bbb", false, "Schema.").unwrap();
         save_verdict(&conn, "/r", 8, "ccc", true, "Small.").unwrap();
-        refuse_verdict(&conn, "/r", 8, "Its checks failed.").unwrap();
         let mut v = verdicts(&conn).unwrap();
         v.sort_by_key(|v| v.number);
         let got: Vec<_> = v.iter().map(|v| (v.number, v.head.as_str(), v.yes, v.reason.as_str(), v.age < 5)).collect();
-        assert_eq!(got, [(7, "bbb", false, "Schema.", true), (8, "ccc", false, "Its checks failed.", true)]);
+        assert_eq!(got, [(7, "bbb", false, "Schema.", true), (8, "ccc", true, "Small.", true)]);
         delete_verdict(&conn, "/r", 7).unwrap();
         assert_eq!(verdicts(&conn).unwrap().len(), 1);
     }

@@ -1550,9 +1550,8 @@ const JUDGE_RULES: &str = prompts::text(include_str!("../../prompts/judge.md"));
 
 /// The judge's model.
 const JUDGE_MODEL: &str = "claude-fable-5-2";
-/// How long a pull request's head commit is open before it is judged, and how long a yes waits before the merge.
+/// How long a pull request's head commit is open before it is judged.
 const JUDGE_AFTER: Duration = Duration::from_secs(60);
-const MERGE_AFTER: i64 = 120;
 /// A diff longer than this is a no without asking the judge.
 const JUDGE_MAX_DIFF: usize = 200_000;
 
@@ -1560,8 +1559,8 @@ const JUDGE_MAX_DIFF: usize = 200_000;
 static FIRST_SEEN: LazyLock<Mutex<HashMap<(String, i64, String), Instant>>> = LazyLock::new(Mutex::default);
 
 /// One background loop, every 30 s: judges each open pull request the user wrote, in every folder of every project,
-/// once its head commit has been open a minute, and merges it 2 minutes after a yes. A push moves the head, which drops
-/// the verdict, so the new head is judged again. Judges run one at a time.
+/// once its head commit has been open a minute, and saves the verdict; it merges nothing. A push moves the head, which
+/// drops the verdict, so the new head is judged again. Judges run one at a time.
 pub fn judge_prs(app: AppHandle) {
     std::thread::spawn(move || loop {
         if let Err(e) = judge_step(&app) {
@@ -1598,7 +1597,6 @@ fn judge_step(app: &AppHandle) -> Result<(), String> {
                 }
                 let title = pr["title"].as_str().unwrap_or_default();
                 match verdicts.iter().find(|v| v.folder == folder && v.number == number && v.head == head) {
-                    Some(v) if v.yes && v.age >= MERGE_AFTER => merge_judged(app, folder, number, head)?,
                     Some(_) => {}
                     None if first.elapsed() >= JUDGE_AFTER => {
                         let (yes, reason) = judge(app, project, folder, number).unwrap_or_else(|e| (false, format!("The judge failed: {e}")));
@@ -1614,19 +1612,39 @@ fn judge_step(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Asks the judge (`JUDGE_RULES`) about pull request `number` in `folder`: whether it may merge by itself, and why.
+/// The newest merged pull request in `merged` (`gh pr list`, newest first) whose head branch or title names deklonk.
+fn deklonk_pr(merged: &Value) -> Option<&Value> {
+    let named = |p: &Value, k: &str| p[k].as_str().is_some_and(|s| s.to_lowercase().contains("deklonk"));
+    merged.as_array()?.iter().find(|p| named(p, "headRefName") || named(p, "title"))
+}
+
+/// Asks the judge (`JUDGE_RULES`) about pull request `number` in `folder`: whether it could merge by itself, and why.
+/// With no deklonk pull request merged into its branch, the answer is no without asking.
 fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> Result<(bool, String), String> {
     let cwd = Path::new(folder);
     let n = number.to_string();
-    let pr: Value = serde_json::from_str(&crate::git::run("gh", cwd, &["pr", "view", &n, "--json", "title,body"])?).map_err(|e| e.to_string())?;
+    let pr: Value = serde_json::from_str(&crate::git::run("gh", cwd, &["pr", "view", &n, "--json", "title,body,headRefName"])?).map_err(|e| e.to_string())?;
+    let branch = pr["headRefName"].as_str().unwrap_or_default();
+    let merged: Value = serde_json::from_str(&crate::git::run(
+        "gh",
+        cwd,
+        &["pr", "list", "--base", branch, "--state", "merged", "--json", "number,title,body,headRefName"],
+    )?)
+    .map_err(|e| e.to_string())?;
+    let Some(deklonk) = deklonk_pr(&merged) else {
+        return Ok((false, "No deklonk pull request merged into this branch.".into()));
+    };
     let diff = crate::git::run("gh", cwd, &["pr", "diff", &n])?;
     if diff.len() > JUDGE_MAX_DIFF {
         return Ok((false, "The diff is too long to merge without the user.".into()));
     }
     let message = format!(
-        "Pull request #{number}: {}\n\n## Description\n{}\n\n## Diff\n```diff\n{diff}\n```\n",
+        "Pull request #{number}: {}\n\n## Description\n{}\n\n## Deklonk pull request #{}: {}\n{}\n\n## Diff\n```diff\n{diff}\n```\n",
         pr["title"].as_str().unwrap_or_default(),
-        pr["body"].as_str().unwrap_or_default()
+        pr["body"].as_str().unwrap_or_default(),
+        deklonk["number"],
+        deklonk["title"].as_str().unwrap_or_default(),
+        deklonk["body"].as_str().unwrap_or_default()
     );
     let token = {
         let db = app.state::<Db>();
@@ -1670,49 +1688,27 @@ fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> R
     }
 }
 
-/// A pull request judged yes 2 minutes ago: merges it if it is still open at the head the judge read and its checks
-/// pass, or, where the repository requires it, turns on GitHub's auto-merge. Failed checks or a refused merge turn the
-/// verdict to no, so it stays for the user; checks still running wait for the next round.
-fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Result<(), String> {
-    let cwd = Path::new(folder);
-    let out = crate::git::run("gh", cwd, &["pr", "view", &number.to_string(), "--json", "state,title,headRefName,headRefOid,statusCheckRollup,autoMergeRequest"])?;
-    let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-    // Gone or pushed to: the next round drops the verdict.
-    if pr["state"] != "OPEN" || pr["headRefOid"] != head || !pr["autoMergeRequest"].is_null() {
-        return Ok(());
-    }
-    let db = app.state::<Db>();
-    let refuse = |why: &str| with_db(&db, |c| db::refuse_verdict(c, folder, number, why));
-    match crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"])["state"].as_str() {
-        Some("passed" | "none") => {}
-        Some("failed") => return refuse("Its checks failed."),
-        _ => return Ok(()),
-    }
-    let Ok(n) = u32::try_from(number) else { return refuse("Its number is out of range.") };
-    match crate::git::merge_pull_request(cwd, n, head) {
-        Ok(v) => {
-            let (title, branch) = (pr["title"].as_str().unwrap_or_default(), pr["headRefName"].as_str().unwrap_or_default());
-            eprintln!("judge: merged #{number} {title} in {folder}");
-            add_finishing(app, folder, "merged", number, title, branch, v["note"].as_str().unwrap_or_default())?;
-            for c in v["conflicts"].as_array().map_or(&[][..], |v| v) {
-                let s = |k: &str| c[k].as_str().unwrap_or_default();
-                add_finishing(app, folder, "conflict", c["number"].as_i64().unwrap_or_default(), s("title"), s("headRefName"), s("baseRefName"))?;
-            }
-            Ok(())
-        }
-        // A branch rule that wants more than passing checks: GitHub merges it once they are met.
-        Err(e) => crate::git::enable_auto_merge(cwd, n, head).or_else(|e2| refuse(&format!("{e} {e2}"))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, first_message, prompt_sections, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, deklonk_pr, first_message, prompt_sections, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::time::Instant;
     use crate::db::{self, QueueItem};
+
+    #[test]
+    fn deklonk_pr_picks_the_newest_named_by_branch_or_title() {
+        let merged = json!([
+            {"number": 9, "title": "fix: typo", "headRefName": "typo"},
+            {"number": 8, "title": "refactor: Split run", "headRefName": "Deklonk-run"},
+            {"number": 7, "title": "DEKLONK: older", "headRefName": "x"},
+        ]);
+        assert_eq!(deklonk_pr(&merged).map(|p| p["number"].clone()), Some(json!(8)));
+        assert_eq!(deklonk_pr(&json!([{"number": 7, "title": "a DEKLONK pass", "headRefName": "x"}])).map(|p| p["number"].clone()), Some(json!(7)));
+        assert!(deklonk_pr(&json!([{"number": 9, "title": "fix", "headRefName": "typo"}])).is_none());
+        assert!(deklonk_pr(&json!([])).is_none());
+    }
 
     #[test]
     fn prompt_sections_lists_the_sources_in_the_order_claude_code_reads_them() {
