@@ -90,13 +90,7 @@ pub fn flags(app: &AppHandle) -> Result<String, String> {
 }
 
 /// Appended to the assistant's system prompt.
-pub const RULES: &str = "# Operating Harness
-You operate the Harness app for the user through the harness tools. You have no other tools.
-- Do the steps of an instruction in order. Stop at the first step that fails and say what happened, with the tool's message.
-- A project's folders should be added before a task is added to its queue.
-- When done, say what you did in one or two lines.
-- Never put project names, folder paths or anything else from this Mac into request_feature unless the user wrote it in the request.
-";
+pub const RULES: &str = crate::prompts::text(include_str!("../../prompts/assistant.md"));
 
 /// The config file Claude Code reads with `--mcp-config`. It holds the token, so only the user may read it.
 pub fn config_file(app: &AppHandle) -> Result<PathBuf, String> {
