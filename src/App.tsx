@@ -1199,6 +1199,7 @@ function LogView({
   assistant,
   conversation,
   onTerminal,
+  handoff,
   terminal = false,
   onTranscript,
   itemId,
@@ -1212,6 +1213,9 @@ function LogView({
   // Shows the terminal of the agent's tmux pane below the bar, in place of the transcript (`terminal` while shown);
   // `onTranscript` hides it again.
   onTerminal?: (pane: string) => Promise<void>;
+  // A queue worker's or conversation's item, how its agent runs now (`json` or `terminal`) and its JSON agent's
+  // folder: for moving it into a terminal and back.
+  handoff?: { id: number; kind: string | null; folder: string | null };
   terminal?: boolean;
   onTranscript?: () => void;
   // The queue item the agent works on, for the Raw prompt tab; none for other agents.
@@ -1224,6 +1228,8 @@ function LogView({
   const [text, setText] = useDraft(project, `log:${sessionId}`);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  // While "Open in terminal" or "Back to JSON" runs.
+  const [switching, setSwitching] = useState(false);
   // Position in the sent messages while Up/Down recalls them (null = not recalling) and the draft to return to.
   const recall = useRef<number | null>(null);
   const draft = useRef("");
@@ -1363,6 +1369,38 @@ function LogView({
         {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
         {agent.tokens != null && <span className="persona">{Math.round(agent.tokens / 1000)}k</span>}
         {assistant?.bar}
+        {handoff && onTerminal && agent.pane?.startsWith("json:") && (
+          <button
+            className="close"
+            disabled={switching}
+            title="Stop it here and go on with the same session in a terminal"
+            onClick={() => {
+              setSwitching(true);
+              invoke<string>("open_in_terminal", { id: handoff.id })
+                .then(onTerminal)
+                .catch((e) => setSendError(String(e)))
+                .finally(() => setSwitching(false));
+            }}
+          >
+            Open in terminal
+          </button>
+        )}
+        {handoff?.kind === "terminal" && handoff.folder && agent.pane && !agent.pane.startsWith("json:") && (
+          <button
+            className="close"
+            disabled={switching}
+            title="Close its terminal and go on with the same session without one"
+            onClick={() => {
+              setSwitching(true);
+              invoke("back_to_json", { id: handoff.id })
+                .then(() => onTranscript?.())
+                .catch((e) => setSendError(String(e)))
+                .finally(() => setSwitching(false));
+            }}
+          >
+            Back to JSON
+          </button>
+        )}
         <label>
           Timestamps
           <input
@@ -1388,8 +1426,8 @@ function LogView({
             <button
               role="tab"
               aria-selected={shown === "terminal"}
-              disabled={!agent.pane}
-              title={agent.pane ? undefined : "This agent has no tmux pane"}
+              disabled={!agent.pane || agent.pane.startsWith("json:")}
+              title={!agent.pane ? "This agent has no tmux pane" : agent.pane.startsWith("json:") ? "This agent runs without a terminal" : undefined}
               onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
             >
               Terminal
@@ -1610,7 +1648,7 @@ function AssistantView({ session, error, onRetry, terminal, onTerminal }: {
           sessionId={state?.transcript ?? ""}
           transcript={state?.transcript ?? ""}
           agent={{ name: "Meta", working: !!state?.working, pane: state?.pane ?? null }}
-          assistant={{ intro: ASSISTANT_INTRO, notice, bar: session && state?.pane && showTerminal }}
+          assistant={{ intro: ASSISTANT_INTRO, notice, bar: session && state?.pane && !state.pane.startsWith("json:") && showTerminal }}
         />
       </div>
     </>
@@ -4393,6 +4431,8 @@ type Settings = {
   agents_at_once: number;
   // The --permission-mode workers and conversations start with; empty for Claude's default.
   permission_mode: string;
+  // How new workers and conversations run: "terminal" (in tmux) or "json" (claude -p, without a terminal).
+  agent_mode: string;
   // Saved at once by set_automatic, not with Save.
   automatic: boolean;
   default_rules: string;
@@ -4602,6 +4642,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           autoUpdate: s.auto_update,
           agentsAtOnce: s.agents_at_once,
           permissionMode: s.permission_mode,
+          agentMode: s.agent_mode,
           personas: s.personas.personas,
           newerPending: Object.keys(s.personas.newer),
         }).then(() => onSaved(s))
@@ -4749,6 +4790,26 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             </div>
             <p id="permission-mode-help" className="muted">
               The permission mode queue workers and conversations start in.
+            </p>
+            <div className="settings-row">
+              <label className="folders-location">
+                How new agents run{" "}
+                <select
+                  aria-describedby="agent-mode-help"
+                  disabled={!settings}
+                  value={settings?.agent_mode ?? "json"}
+                  onChange={(e) => settings && setSettings({ ...settings, agent_mode: e.target.value })}
+                >
+                  <option value="json">Without a terminal</option>
+                  <option value="terminal">In a terminal</option>
+                </select>
+              </label>
+            </div>
+            <p id="agent-mode-help" className="muted">
+              How queue workers, conversations and Meta started from now on run. Without a terminal, Claude Code runs in the
+              background, answers come from Harness's own question cards, and an agent stopped by a sleep or restart of
+              the Mac starts again by itself; "Open in terminal" on its page moves it into a terminal. In a terminal,
+              each has a tmux pane you can open.
             </p>
           </div>
           <div role="tabpanel" id={`${tabsId}-Accounts`} aria-labelledby={`${tabsId}-Accounts-tab`} hidden={tab !== "Accounts"}>
@@ -6716,6 +6777,10 @@ type QueueItem = {
   // The tokens its context holds, from its last turn.
   agent_tokens: number | null;
   worker_pane: string | null;
+  // How its agent runs now, `json` (without a terminal) or `terminal`, and its JSON agent's folder, kept while it
+  // runs in a terminal; null when nothing runs.
+  agent_kind: string | null;
+  agent_folder: string | null;
   worker_session_id: string | null;
   branch: string | null;
   worktree: string | null;
@@ -9654,6 +9719,7 @@ export default function App() {
           agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, model: openWorker.model, tokens: openWorker.agent_tokens, asked: openWorker.agent_asked ?? workerAsked }}
           conversation={openWorker.state === "talking"}
           onTerminal={showPane}
+          handoff={{ id: openWorker.id, kind: openWorker.agent_kind, folder: openWorker.agent_folder }}
           terminal={!!paneTerminal}
           onTranscript={() => setPaneTerminal(null)}
           itemId={openWorker.id}
