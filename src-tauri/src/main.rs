@@ -28,7 +28,8 @@ mod workspace;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use commands::files::{ignore_unhandled_keys};
+#[cfg(target_os = "macos")]
+use commands::files::ignore_unhandled_keys;
 use commands::prs::{all_folders};
 use commands::queue::{item_tick, queue_add, queue_cleanup, worktree_cli};
 use commands::settings::{AGENTS_FILE, data_dir, watch_usage};
