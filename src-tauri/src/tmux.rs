@@ -381,7 +381,7 @@ pub const DEFAULT_RULES: &str = r#"# How to work in this project
 - Keep pull request descriptions short: what changed and why, what was checked and how, and what was not checked.
 
 ## Working trees
-- Put working trees under `~/harness-harness/worktrees/<repository folder name>/<branch>`.
+- Work on a branch in a working tree that Harness gives you. A queue worker gets one when it starts. In a conversation, run `harness worktree <branch>` in the repository's folder: it prints the path. Never run `git worktree add` or `git worktree remove`.
 - Never remove a main checkout, and never use `--force` to remove a working tree with uncommitted changes.
 
 ## Reporting

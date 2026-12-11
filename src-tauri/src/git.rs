@@ -1002,8 +1002,15 @@ pub enum Checkout<'a> {
 /// Takes a slot of the pool in `root` (`agent-<n>`) for the repository at `cwd` and checks `checkout` out there; returns
 /// its path. A slot is free when `in_use` says no session holds it and no process runs in it (an Err counts as in
 /// use); among free ones, the one with the branch already checked out goes first. A free slot is cleared
-/// (`clear_slot`) before use. With none free, the pool grows by one.
-pub fn take_slot(cwd: &Path, root: &Path, in_use: &dyn Fn(&Path) -> Result<bool, String>, checkout: Checkout) -> Result<PathBuf, String> {
+/// (`clear_slot`) before use. With none free, the pool grows by one. `hold` records who holds the slot while the pool
+/// is still locked, so that `in_use` in the next take sees it.
+pub fn take_slot(
+    cwd: &Path,
+    root: &Path,
+    in_use: &dyn Fn(&Path) -> Result<bool, String>,
+    checkout: Checkout,
+    hold: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
     let _pool = lock_pool(root)?;
     let default = default_branch(cwd).ok_or("The repository has no `origin/HEAD`, so its default branch is unknown.")?;
     let _ = run("git", cwd, &["fetch", "--quiet", "origin", &default]);
@@ -1041,6 +1048,7 @@ pub fn take_slot(cwd: &Path, root: &Path, in_use: &dyn Fn(&Path) -> Result<bool,
             git(&["checkout", "--quiet", "--no-track", "-b", b, &from])?;
         }
     }
+    hold(&slot)?;
     Ok(slot)
 }
 
@@ -1426,7 +1434,7 @@ mod tests {
 
     /// A slot on branch `branch` with one commit pushed (`origin/<branch>` at its tip), as after a worker opened its pull request.
     fn pushed_slot(dir: &Path, root: &Path, branch: &str) -> PathBuf {
-        let slot = take_slot(dir, root, &|_| Ok(true), Checkout::Branch(branch)).unwrap();
+        let slot = take_slot(dir, root, &|_| Ok(true), Checkout::Branch(branch), &|_| Ok(())).unwrap();
         commit(&slot, &format!("{branch}.txt"), "work\n");
         git(&slot, &["update-ref", &format!("refs/remotes/origin/{branch}"), "HEAD"]);
         slot
@@ -1435,28 +1443,43 @@ mod tests {
     #[test]
     fn take_slot_grows_the_pool_then_reuses_a_free_slot() {
         let (dir, root) = slot_setup("slot-take");
-        let one = super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("one")).unwrap());
+        let one = super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("one"), &|_| Ok(())).unwrap());
         assert!(one.ends_with("agent-1"));
         assert_eq!(git(&one, &["branch", "--show-current"]), "one");
         // Held by a session: the pool grows.
         let held = one.clone();
-        let two = super::real(&take_slot(&dir, &root, &|p| Ok(super::real(p) == held), Checkout::Branch("two")).unwrap());
+        let two = super::real(&take_slot(&dir, &root, &|p| Ok(super::real(p) == held), Checkout::Branch("two"), &|_| Ok(())).unwrap());
         assert!(two.ends_with("agent-2"));
         // Both free: the first is reused, and its branch keeps its commit.
         commit(&one, "one.txt", "one\n");
-        let again = take_slot(&dir, &root, FREE, Checkout::Branch("three")).unwrap();
+        let again = take_slot(&dir, &root, FREE, Checkout::Branch("three"), &|_| Ok(())).unwrap();
         assert_eq!(super::real(&again), one);
         assert_eq!(git(&again, &["branch", "--show-current"]), "three");
         assert!(branch_exists(&dir, "one"));
         // A branch already in a free slot gets that slot.
-        assert_eq!(super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("two")).unwrap()), two);
+        assert_eq!(super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("two"), &|_| Ok(())).unwrap()), two);
+    }
+
+    #[test]
+    fn take_slot_records_the_hold_so_the_next_take_skips_the_slot() {
+        let (dir, root) = slot_setup("slot-hold");
+        let holds = std::cell::RefCell::new(Vec::new());
+        let in_use = |p: &Path| Ok(holds.borrow().contains(&super::real(p)));
+        let hold = |p: &Path| {
+            holds.borrow_mut().push(super::real(p));
+            Ok(())
+        };
+        let one = take_slot(&dir, &root, &in_use, Checkout::Branch("one"), &hold).unwrap();
+        let two = take_slot(&dir, &root, &in_use, Checkout::Branch("two"), &hold).unwrap();
+        assert_ne!(super::real(&one), super::real(&two));
+        assert_eq!(*holds.borrow(), [super::real(&one), super::real(&two)]);
     }
 
     #[test]
     fn take_slot_checks_out_a_pull_request_branch_detached() {
         let (dir, root) = slot_setup("slot-detached");
         git(&dir, &["update-ref", "refs/remotes/origin/pr", "main"]);
-        let slot = take_slot(&dir, &root, FREE, Checkout::Detached("pr")).unwrap();
+        let slot = take_slot(&dir, &root, FREE, Checkout::Detached("pr"), &|_| Ok(())).unwrap();
         assert_eq!(git(&slot, &["branch", "--show-current"]), "");
         assert!(!branch_exists(&dir, "pr"));
     }
@@ -1466,12 +1489,12 @@ mod tests {
         let (dir, root) = slot_setup("slot-dirty");
         commit(&dir, ".gitignore", "target\n");
         git(&dir, &["update-ref", "refs/remotes/origin/main", "main"]);
-        let slot = take_slot(&dir, &root, FREE, Checkout::Branch("left")).unwrap();
+        let slot = take_slot(&dir, &root, FREE, Checkout::Branch("left"), &|_| Ok(())).unwrap();
         std::fs::write(slot.join("a.txt"), "changed\n").unwrap();
         std::fs::write(slot.join("new.txt"), "new\n").unwrap();
         std::fs::create_dir_all(slot.join("target")).unwrap();
         std::fs::write(slot.join("target/build"), "x").unwrap();
-        assert_eq!(super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("next")).unwrap()), super::real(&slot));
+        assert_eq!(super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("next"), &|_| Ok(())).unwrap()), super::real(&slot));
         assert_eq!(git(&slot, &["status", "--porcelain"]), "");
         assert_eq!(std::fs::read_to_string(slot.join("a.txt")).unwrap(), "a\n");
         assert!(!slot.join("new.txt").exists());
@@ -1523,7 +1546,7 @@ mod tests {
     #[test]
     fn sweep_skips_a_slot() {
         let (dir, root) = slot_setup("sweep-slot");
-        let slot = take_slot(&dir, &root, FREE, Checkout::Branch("s")).unwrap();
+        let slot = take_slot(&dir, &root, FREE, Checkout::Branch("s"), &|_| Ok(())).unwrap();
         let notes = sweep_after(&dir, DAY, false, false);
         assert!(slot.exists() && branch_exists(&dir, "s"), "{notes:?}");
         assert!(!notes.iter().any(|n| n.contains("agent-1")), "{notes:?}");

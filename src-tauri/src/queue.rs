@@ -1040,7 +1040,6 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
             (None, Some(branch)) => {
                 let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
                 let slot = take_slot(app, folder, item, branch)?;
-                with_db(&db, |c| db::set_worktree(c, item.id, Some(&slot)))?;
                 format!(" Your working tree is now {slot}, with `{branch}` checked out; work only there.")
             }
             _ => String::new(),
@@ -1172,26 +1171,43 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     Ok(())
 }
 
-/// Takes a slot of the repository at `folder` for item `item` (git.rs `take_slot`) and checks `branch` out there: detached
-/// at GitHub's tip for a pull request's follow-up, which may find the branch checked out elsewhere. Call it holding
-/// `STARTING`, and record the path on the item before letting go, so no other start takes the same slot.
+/// Takes a slot of the repository at `folder` for item `item` (`take_slot_for`) and checks `branch` out there: detached
+/// at GitHub's tip for a pull request's follow-up, which may find the branch checked out elsewhere. Records the slot on
+/// the item before the pool lets go. Call it holding `STARTING`.
 fn take_slot(app: &AppHandle, folder: &str, item: &QueueItem, branch: &str) -> Result<String, String> {
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    // Slots held by items at work or waiting on their checks (until `release_slot` gives one back).
-    let held: Vec<PathBuf> = with_db(&app.state::<Db>(), db::all_queue_items)?
-        .into_iter()
-        .filter(|i| matches!(i.state.as_str(), "working" | "checks"))
-        .filter_map(|i| i.worktree.map(|w| real(Path::new(&w))))
-        .collect();
-    let processes = crate::git::process_folders();
-    let in_use = |p: &Path| if held.contains(&real(p)) { Ok(true) } else { processes.as_ref().map(|f| crate::git::runs_in(f, p)).map_err(Clone::clone) };
+    let db = app.state::<Db>();
     let checkout = if matches!(item.kind.as_deref(), Some("checks" | "conflict" | "change")) {
         crate::git::Checkout::Detached(branch)
     } else {
         crate::git::Checkout::Branch(branch)
     };
-    let root = home(app)?.join("harness-harness/worktrees").join(Path::new(folder).file_name().unwrap_or_default());
-    crate::git::take_slot(Path::new(folder), &root, &in_use, checkout).map(|p| p.to_string_lossy().into_owned())
+    take_slot_for(&home(app)?, folder, item.id, checkout, &|| with_db(&db, db::all_queue_items), &|slot| with_db(&db, |c| db::set_worktree(c, item.id, Some(slot))))
+}
+
+/// Takes a slot of the repository at `folder` (git.rs `take_slot`, in `~/harness-harness/worktrees/<folder name>`) for
+/// item `id`, a queue worker or a conversation (main.rs `harness worktree`), and returns its path. A slot is in use while
+/// another item that is queued, at work, waiting on its checks or talking holds it (`items`, read inside the pool's
+/// lock), or a process runs in it. `hold` records the slot on item `id`.
+pub fn take_slot_for(
+    home: &Path,
+    folder: &str,
+    id: i64,
+    checkout: crate::git::Checkout,
+    items: &dyn Fn() -> Result<Vec<QueueItem>, String>,
+    hold: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    let processes = crate::git::process_folders();
+    let in_use = |p: &Path| if held_by_another(&items()?, id, p) { Ok(true) } else { processes.as_ref().map(|f| crate::git::runs_in(f, p)).map_err(Clone::clone) };
+    let root = home.join("harness-harness/worktrees").join(Path::new(folder).file_name().unwrap_or_default());
+    crate::git::take_slot(Path::new(folder), &root, &in_use, checkout, &|p| hold(&p.to_string_lossy())).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Whether an item other than `id` that is queued, at work, waiting on its checks or talking holds the working tree `path`.
+fn held_by_another(items: &[QueueItem], id: i64, path: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    items.iter().any(|i| {
+        i.id != id && matches!(i.state.as_str(), "queued" | "working" | "checks" | "talking") && i.worktree.as_deref().is_some_and(|w| real(Path::new(w)) == real(path))
+    })
 }
 
 /// Gives back the slot `slot` of item `item`, waiting on the checks of its pull request in `folder` (`has_pr`: open or
@@ -1316,6 +1332,13 @@ Talk the question through with them; change files only when they ask you to.
 - Only when the user asks for something to go in the queue: write the item's text, as the user would write it, to a \
 file in your scratchpad, then run `{exe} queue add <file>`. It prints the item's number.
 - Then tell the user the item is proposed and waits for them in the project's queue, where they add or discard it.
+- If it fails with \"Could not open\", run it again with the Bash sandbox turned off.
+
+## Working trees
+- To change a repository's files on a branch, first run `{exe} worktree <branch>` in the repository's folder. It \
+checks the branch out in a working tree of Harness's pool, made from the default branch if the branch is new, and \
+prints its path. Work there, and tell a sub-agent you give the work to that path. Never run `git worktree add` or \
+`git worktree remove`: Harness reuses the folder once the branch's pull request is open and pushed.
 - If it fails with \"Could not open\", run it again with the Bash sandbox turned off.
 
 ## Sub-agents
@@ -1621,9 +1644,10 @@ fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
+    use std::path::Path;
     use std::time::Instant;
     use crate::db::{self, QueueItem};
 
@@ -1843,6 +1867,19 @@ mod tests {
         let projects = vec!["b".to_string()];
         let items = vec![item(1, "a", "queued"), item(2, "a", "working"), item(3, "b", "queued"), item(4, "b", "queued")];
         assert_eq!(to_start(&projects, &items, 2, false, &|_| true, &|_| Vec::new()), (vec![3], Some(("b".into(), 2))));
+    }
+
+    #[test]
+    fn a_slot_is_held_by_another_live_item_only() {
+        let at = |id, state: &str, w: &str| QueueItem { worktree: Some(w.into()), ..item(id, "p", state) };
+        let slot = Path::new("/nowhere/agent-1");
+        let items = [at(1, "talking", "/nowhere/agent-1"), at(2, "done", "/nowhere/agent-2"), at(3, "checks", "/nowhere/agent-3")];
+        assert!(held_by_another(&items, 9, slot));
+        // An item's own slot does not stop it from taking that slot again.
+        assert!(!held_by_another(&items, 1, slot));
+        // A finished item holds nothing.
+        assert!(!held_by_another(&items, 9, Path::new("/nowhere/agent-2")));
+        assert!(held_by_another(&items, 9, Path::new("/nowhere/agent-3")));
     }
 
     fn overnight(id: i64, project: &str, state: &str) -> QueueItem {
