@@ -917,19 +917,22 @@ async fn session_artifacts(app: AppHandle, cwd: String) -> Result<Vec<sessions::
 
 /// The tokens spent on the pull request whose branch is `path` (usePoll's name for it) in the repository at `cwd`, as
 /// `usage::pull_request_tokens` counts them, in the transcript folders of that repository, its working tree for the branch,
-/// and its project's first folder and own folder.
+/// and its project's first folder and own folder: the sessions of the queue workers on the branch, and what was written on
+/// the branch in the repository or its working trees.
 #[tauri::command]
 async fn pull_request_tokens(app: AppHandle, cwd: String, path: String) -> Result<[u64; 4], String> {
     let home = home(&app)?;
     let claude = home.join(".claude");
     let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false))?;
+    let sessions = with_db(&app.state::<Db>(), |c| db::branch_sessions(c, &path))?;
     tauri::async_runtime::spawn_blocking(move || {
         let tree = git::repo(Path::new(&cwd))?.worktrees.into_iter().find(|w| w.branch.as_ref() == Some(&path)).map(|w| w.path);
         let project = projects.iter().find(|p| p.folders.iter().any(|f| f.path == cwd));
         let own = project.map(|p| workspace::root(&home).join(&p.id).to_string_lossy().into_owned());
         let first = project.and_then(|p| p.folders.first()).map(|f| f.path.clone());
-        let dirs: Vec<PathBuf> = [Some(cwd.clone()), tree.clone(), first, own].into_iter().flatten().map(|f| sessions::records_dir(&claude, &f)).collect();
-        usage::pull_request_tokens(&app.state::<usage::TokenScans>(), &dirs, &cwd, &path, tree.as_deref())
+        let trees = home.join("harness-harness/worktrees").join(Path::new(&cwd).file_name().unwrap_or_default()).to_string_lossy().into_owned();
+        let dirs: Vec<PathBuf> = [Some(cwd.clone()), tree, first, own].into_iter().flatten().map(|f| sessions::records_dir(&claude, &f)).collect();
+        usage::pull_request_tokens(&app.state::<usage::TokenScans>(), &dirs, &cwd, &path, &trees, &sessions)
     })
     .await
     .map_err(|e| e.to_string())?
