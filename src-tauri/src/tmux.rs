@@ -376,10 +376,15 @@ pub fn pane_session(pane: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| out.status.success() && !s.is_empty())
 }
 
-/// Names of every tmux session; none when tmux is missing or no tmux server is running.
+/// Names of every tmux session of this build (a debug build's all start `harness-dev-`, see `start_worker`); none when
+/// tmux is missing or no tmux server is running.
 pub fn sessions() -> Vec<String> {
     match tmux(&["list-sessions", "-F", "#{session_name}"]) {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect(),
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|s| s.starts_with("harness-dev-") == cfg!(debug_assertions))
+            .map(String::from)
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -515,7 +520,7 @@ pub fn start_cloud(folder: &str, text: &str, account: &str, token: Option<&str>)
         return Err("This folder no longer exists.".into());
     }
     // tmux reads `.` and `:` in a target as window and pane separators.
-    let base: String = format!("harness-cloud-{}", path.file_name().unwrap_or_default().to_string_lossy())
+    let base: String = format!("{PREFIX}cloud-{}", path.file_name().unwrap_or_default().to_string_lossy())
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
@@ -544,6 +549,8 @@ pub fn start_cloud(folder: &str, text: &str, account: &str, token: Option<&str>)
 /// Starts a queue worker (queue.rs): `command` in a new detached session `name` in `folder`, on `account`, and
 /// returns its pane id. Unlike a cloud session's, no shell is left in the pane, so it closes when `claude` ends.
 pub fn start_worker(name: &str, folder: &str, account: &str, token: Option<&str>, command: &str) -> Result<String, String> {
+    // A debug build's workers get its prefix, so their names never meet the installed app's `queue-item-<id>`.
+    let name = &if cfg!(debug_assertions) { format!("{PREFIX}{name}") } else { name.to_string() };
     tmux_ok(&["new-session", "-d", "-s", name, "-c", folder])?;
     let target = format!("={name}:");
     let shell = default_shell();
@@ -565,8 +572,23 @@ pub fn restart(session: &str, pane: &str, account: &str, token: Option<&str>, co
     tmux_ok(&["respawn-pane", "-k", "-t", pane, &default_shell(), "-l", "-i", "-c", command])
 }
 
+#[cfg(debug_assertions)]
+macro_rules! prefix {
+    () => {
+        "harness-dev-"
+    };
+}
+#[cfg(not(debug_assertions))]
+macro_rules! prefix {
+    () => {
+        "harness-"
+    };
+}
+/// The start of this build's tmux session names; a debug build's differs, so it never lists or takes the installed
+/// app's sessions.
+pub const PREFIX: &str = prefix!();
 /// The assistant's tmux session (see `assistant`).
-pub const ASSISTANT: &str = "harness-assistant";
+pub const ASSISTANT: &str = concat!(prefix!(), "assistant");
 /// The session option holding the app start (`tools::Tools::start`) the assistant's Claude was started under.
 const ASSISTANT_START: &str = "@harness-assistant-start";
 
