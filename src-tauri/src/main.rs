@@ -977,8 +977,32 @@ async fn swept_pull_requests(cwd: String) -> Result<serde_json::Value, String> {
 
 // `number` is a u32, so anything but a whole number is refused before `gh` sees it.
 #[tauri::command]
-async fn pull_request_diff(cwd: String, number: u32) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || git::pull_request_diff(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
+async fn pull_request_diff(app: AppHandle, cwd: String, number: u32) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || fetch_pr_view(&app, &cwd, number)).await.map_err(|e| e.to_string())?
+}
+
+/// Fetches pull request `number` in `cwd` as `git::pull_request_diff` does and saves it for `saved_pull_request_diff`.
+/// A failed save is logged, not returned: the fetched view is still good.
+pub(crate) fn fetch_pr_view(app: &AppHandle, cwd: &str, number: u32) -> Result<serde_json::Value, String> {
+    let pr = git::pull_request_diff(Path::new(cwd), number)?;
+    if let Err(e) = with_db(&app.state::<Db>(), |c| db::save_pr_view(c, cwd, number.into(), &pr.to_string())) {
+        eprintln!("pull request #{number}: could not save its view: {e}");
+    }
+    Ok(pr)
+}
+
+/// Fetches and saves pull request `number`'s view on a thread of its own, so it opens at once later. Failures are
+/// ignored: the view fetches on open as well.
+pub(crate) fn prefetch_pr_view(app: &AppHandle, cwd: &str, number: u32) {
+    let (app, cwd) = (app.clone(), cwd.to_string());
+    std::thread::spawn(move || drop(fetch_pr_view(&app, &cwd, number)));
+}
+
+/// The view `pull_request_diff` last saved for pull request `number` in `cwd`, or null; never touches the network.
+#[tauri::command]
+fn saved_pull_request_diff(db: State<'_, Db>, cwd: String, number: u32) -> Result<Option<serde_json::Value>, String> {
+    let data = with_db(&db, |c| db::pr_view(c, &cwd, number.into()))?;
+    Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
 }
 
 #[tauri::command]
@@ -992,6 +1016,9 @@ async fn merge_pull_request(app: AppHandle, db: State<'_, Db>, cwd: String, numb
     tauri::async_runtime::spawn_blocking(move || {
         git::merge_pull_request(Path::new(&cwd), number, &head).map(|mut r| {
             pr_action(&app, &cwd, number.into(), "merge");
+            if let Err(e) = with_db(&app.state::<Db>(), |c| db::delete_pr_view(c, &cwd, number.into())) {
+                eprintln!("pull request #{number}: could not delete its saved view: {e}");
+            }
             r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
             r
         })
@@ -1040,6 +1067,9 @@ async fn update_and_merge(app: AppHandle, db: State<'_, Db>, cwd: String, number
         git::update_and_merge(Path::new(&cwd), number, &head).map(|mut r| {
             if r["state"] == "merged" {
                 pr_action(&app, &cwd, number.into(), "merge");
+                if let Err(e) = with_db(&app.state::<Db>(), |c| db::delete_pr_view(c, &cwd, number.into())) {
+                    eprintln!("pull request #{number}: could not delete its saved view: {e}");
+                }
                 r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
             }
             r
@@ -2052,6 +2082,7 @@ fn main() {
             swept_pull_requests,
             commented_pull_requests,
             pull_request_diff,
+            saved_pull_request_diff,
             pull_request_tokens,
             pull_request_image,
             pull_request_url,
