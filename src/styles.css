@@ -3067,6 +3067,19 @@ li.muted,
   padding: 0 8px;
 }
 
+/* A queue dragged narrow shows the grid at the dragged width: two columns, then one. */
+.queue.grid.fit {
+  width: var(--queue-w);
+}
+
+.queue.grid.fit .list {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.queue.grid.one-col .list {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .queue.grid .queue-item {
   margin: 0;
   padding: 4px;
@@ -3328,8 +3341,8 @@ body.resizing {
   cursor: col-resize;
 }
 
-/* The grid view keeps its fixed width. */
-.resize-handle:has(+ .queue.grid) {
+/* The chosen grid view keeps its fixed width. */
+.resize-handle:has(+ .queue.grid:not(.fit)) {
   display: none;
 }
 
