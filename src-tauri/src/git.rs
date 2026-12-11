@@ -884,13 +884,13 @@ fn free_worktrees_on(cwd: &Path, branch: &str, default: &str) -> Option<String> 
         .skip(1)
         .filter(|e| e.lines().any(|l| l == target))
         .filter_map(|e| e.lines().find_map(|l| l.strip_prefix("worktree ")))
-        .find_map(|path| free_worktree(cwd, path, default).err())
+        .find_map(|path| clear_or_remove_worktree(cwd, path, default).err())
         .map(|note| format!("{note} Its branch `{branch}` was kept."))
 }
 
 /// Frees the working tree at `path`: a slot is cleared to `origin/<default>` for the next session; any other is removed.
 /// Either is kept if it has uncommitted or untracked files.
-fn free_worktree(cwd: &Path, path: &str, default: &str) -> Result<(), String> {
+fn clear_or_remove_worktree(cwd: &Path, path: &str, default: &str) -> Result<(), String> {
     let dir = Path::new(path);
     if !is_slot(dir) {
         return remove_worktree(cwd, path);
