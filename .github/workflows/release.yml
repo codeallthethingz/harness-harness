@@ -148,7 +148,9 @@ jobs:
       - name: Rust tests
         if: github.event_name != 'push'
         working-directory: src-tauri
-        run: cargo test --target aarch64-apple-darwin
+        # Release mode with the feature tauri build turns on, so the tests reuse the compile above and the cached
+        # dependencies; a debug-mode test build has no cache and compiles every dependency (about 4 minutes).
+        run: cargo test --release --features tauri/custom-protocol --target aarch64-apple-darwin
 
       - name: Build the app and .dmg
         if: github.event_name == 'push' && steps.version.outputs.skip != 'true'
