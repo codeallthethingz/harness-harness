@@ -566,7 +566,8 @@ const TIMESTAMPS_KEY = "logTimestamps";
 
 // Tool name colour by family; anything else stays muted.
 const TOOL_FAMILY: Record<string, string> = {
-  Read: "file", Edit: "file", Write: "file", MultiEdit: "file", NotebookEdit: "file",
+  Read: "file",
+  Edit: "edit", Write: "edit", MultiEdit: "edit", NotebookEdit: "edit",
   Bash: "shell", BashOutput: "shell", KillShell: "shell", Monitor: "shell",
   Grep: "search", Glob: "search", WebSearch: "search", WebFetch: "search", ToolSearch: "search",
   Agent: "agent", Task: "agent", SendMessage: "agent", Skill: "agent", TaskCreate: "agent", TaskUpdate: "agent",
@@ -695,8 +696,12 @@ function Markdown({ text, html, cwd }: { text: string; html?: boolean; cwd?: str
 // The Assistant's tools by their own names, without the prefix Claude Code gives a tool server's tools.
 const toolName = (name: string) => name.replace(/^mcp__harness__/, "");
 
-// An entry's content never changes under its key, so a refresh re-parses only new entries.
-const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
+// A step box's letter: the tool's initial, and E for every kind of edit.
+const toolMark = (name: string) => (TOOL_FAMILY[name] === "edit" ? "E" : toolName(name)[0]);
+
+// An entry's content never changes under its key, so a refresh re-parses only new entries. `newest`: the log's last
+// tool call, the only one whose edit shows its diff; earlier edits stay one line.
+const LogEntry = memo(function LogEntry({ e, newest }: { e: Entry; newest?: boolean }) {
   switch (e.kind) {
     case "task":
     case "message": {
@@ -715,7 +720,7 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
       return (
         <div className="log-tool">
           <span className={`tool-name ${TOOL_FAMILY[e.name] ?? ""}`}>{toolName(e.name)}</span> {e.arg}
-          {e.diff && <LogDiff path={e.arg} hunks={e.diff} />}
+          {newest && e.diff && <LogDiff path={e.arg} hunks={e.diff} />}
         </div>
       );
     case "answered":
@@ -733,7 +738,7 @@ const LogEntry = memo(function LogEntry({ e }: { e: Entry }) {
     case "gap":
       return <div className="log-gap">…</div>;
   }
-}, (a, b) => a.e.key === b.e.key);
+}, (a, b) => a.e.key === b.e.key && a.newest === b.newest);
 
 // A research agent's task: the user's question first, then the rest of its brief.
 const Question = memo(function Question({ text }: { text: string }) {
@@ -1268,6 +1273,7 @@ function LogView({
     if (trail && e.kind === "tool" && Array.isArray(last)) last.push(e);
     else items.push(trail && e.kind === "tool" ? [e] : e);
   }
+  const newestTool = log?.filter((e) => e.kind === "tool").pop()?.key;
   const tail = items[items.length - 1];
   if (working && Array.isArray(tail)) items.push(tail.pop()!);
 
@@ -1380,8 +1386,8 @@ function LogView({
                 <div key={e[0].key} className="log-row">
                   <span className="log-steps">
                     {e.map((t) => (
-                      <span key={t.key} className="step" title={`${toolName(t.name)} ${t.arg}`}>
-                        {toolName(t.name)[0]}
+                      <span key={t.key} className={`step ${TOOL_FAMILY[t.name] ?? ""}`} title={`${toolName(t.name)} ${t.arg}`}>
+                        {toolMark(t.name)}
                       </span>
                     ))}
                   </span>
@@ -1396,7 +1402,7 @@ function LogView({
               <div key={e.key} className="log-row">
                 {times && e.time && <Time iso={e.time} />}
                 <CopyBox text={copy}>
-                  {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
+                  {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} newest={e.key === newestTool} />}
                 </CopyBox>
               </div>
             );
