@@ -688,8 +688,7 @@ span.name {
   color: var(--tree);
 }
 
-/* A working tree or context row's + that shows its files, and a folder's + or − in the file tree: in the row's left
-   padding, so the names line up with the rows that have none. */
+/* A folder's + or − in the file tree: in the row's left padding, so the names line up with the rows that have none. */
 .item .expand {
   flex: none;
   width: 10px;
@@ -698,6 +697,16 @@ span.name {
   color: var(--muted);
   line-height: 1;
   text-align: center;
+}
+
+/* A working tree or context row's name: it shows or hides the row's files. */
+.item button.toggle {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
 }
 
 /* A file tree's rows, one step further in per folder (a button row has 1px less, as its border takes it). */
@@ -791,6 +800,11 @@ span.name {
 button.item {
   width: 100%;
   padding: 0 15px 0 26px;
+}
+
+/* A file under a context name (App.tsx `fileBlocks`), one step in from it. */
+button.item.nested {
+  padding-left: 38px;
 }
 
 .item[aria-current="true"] {
@@ -2267,6 +2281,11 @@ li.muted,
   font-size: 14px;
 }
 
+/* 1.5 times the 420px of .connect. The max-width rules still shrink it on narrow windows. */
+.connect.about {
+  width: 630px;
+}
+
 /* While an update installs, a light band sweeps across "Harness <version>". */
 .about-open.busy {
   color: transparent;
@@ -2462,7 +2481,7 @@ li.muted,
 
 /* A context's name above its files in Important files. */
 .file-context {
-  padding: 4px 8px 0;
+  padding: 4px 16px 0 27px; /* in line with the heading's text */
   color: var(--muted);
   font-size: 0.8em;
 }
