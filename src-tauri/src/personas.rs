@@ -151,9 +151,11 @@ pub fn agents_json(personas: &[Persona]) -> String {
             }
             let mut tools: Vec<&str> = p.tools.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
             if !tools.is_empty() {
-                // A tools list is the agent's whole tool set; question blocks are always available.
-                if !tools.contains(&"AskUserQuestion") {
-                    tools.push("AskUserQuestion");
+                // A tools list is the agent's whole tool set; question blocks and skills are always available.
+                for t in ["AskUserQuestion", "Skill"] {
+                    if !tools.contains(&t) {
+                        tools.push(t);
+                    }
                 }
                 a["tools"] = tools.into();
             }
@@ -206,7 +208,7 @@ mod tests {
         let mut p = named("a", "Do it.");
         p.tools = "Bash, Read".into();
         let v: serde_json::Value = serde_json::from_str(&agents_json(&[p, named("b", "x")])).unwrap();
-        assert_eq!(v["a"], serde_json::json!({ "description": "d", "prompt": "Do it.", "tools": ["Bash", "Read", "AskUserQuestion"] }));
+        assert_eq!(v["a"], serde_json::json!({ "description": "d", "prompt": "Do it.", "tools": ["Bash", "Read", "AskUserQuestion", "Skill"] }));
         assert_eq!(v["b"], serde_json::json!({ "description": "d", "prompt": "x" }));
     }
 
@@ -215,7 +217,15 @@ mod tests {
         let mut p = named("a", "x");
         p.tools = "Bash, AskUserQuestion".into();
         let v: serde_json::Value = serde_json::from_str(&agents_json(&[p])).unwrap();
-        assert_eq!(v["a"]["tools"], serde_json::json!(["Bash", "AskUserQuestion"]));
+        assert_eq!(v["a"]["tools"], serde_json::json!(["Bash", "AskUserQuestion", "Skill"]));
+    }
+
+    #[test]
+    fn agents_json_does_not_add_skill_twice() {
+        let mut p = named("a", "x");
+        p.tools = "Bash, Skill".into();
+        let v: serde_json::Value = serde_json::from_str(&agents_json(&[p])).unwrap();
+        assert_eq!(v["a"]["tools"], serde_json::json!(["Bash", "Skill", "AskUserQuestion"]));
     }
 
     #[test]
