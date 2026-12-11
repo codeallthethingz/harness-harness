@@ -56,8 +56,8 @@ pub fn start(name: &str, folder: &str, account: &str, token: Option<&str>, comma
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     write_first_inbox(&dir, first)?;
-    let script = pipe_inbox_to_claude(&dir, command)?;
-    let mut child = claude_process(&script, folder, account, token, &handle).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
+    let script = compose_claude_script(&dir, command)?;
+    let mut child = prepare_claude_process(&script, folder, account, token, &handle).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
     std::fs::write(dir.join("pid"), child.id().to_string()).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("account"), account).map_err(|e| e.to_string())?;
     // Reaped here, so an ended agent is not left a zombie that `alive` would count.
@@ -76,19 +76,19 @@ fn write_first_inbox(dir: &Path, first: Option<&str>) -> Result<(), String> {
 }
 
 /// The shell script that feeds the inbox to `command`'s claude and appends its output to the outbox and stderr.log.
-fn pipe_inbox_to_claude(dir: &Path, command: &str) -> Result<String, String> {
-    let claude = command.strip_prefix("exec ").unwrap_or(command);
-    let claude = claude.strip_prefix("claude ").ok_or("The command does not start claude.")?;
-    let q = |f: &str| crate::tmux::shell_quote(&dir.join(f).to_string_lossy());
+fn compose_claude_script(dir: &Path, command: &str) -> Result<String, String> {
+    let without_exec = command.strip_prefix("exec ").unwrap_or(command);
+    let claude_args = without_exec.strip_prefix("claude ").ok_or("The command does not start claude.")?;
+    let quoted = |f: &str| crate::tmux::shell_quote(&dir.join(f).to_string_lossy());
     // When claude ends, `tail` would wait for the next line of the inbox: `kill 0` ends the whole group at once.
-    Ok(format!("tail -n +1 -f {} | claude {} >> {} 2>> {}; kill -TERM 0", q("inbox.jsonl"), args(claude), q("outbox.jsonl"), q("stderr.log")))
+    Ok(format!("tail -n +1 -f {} | claude {} >> {} 2>> {}; kill -TERM 0", quoted("inbox.jsonl"), args(claude_args), quoted("outbox.jsonl"), quoted("stderr.log")))
 }
 
 /// `/bin/sh` running `script` in `folder` as a process group of its own, signed in with `token` (the main login when
 /// None).
-fn claude_process(script: &str, folder: &str, account: &str, token: Option<&str>, handle: &str) -> Command {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", script])
+fn prepare_claude_process(script: &str, folder: &str, account: &str, token: Option<&str>, handle: &str) -> Command {
+    let mut process = Command::new("/bin/sh");
+    process.args(["-c", script])
         .current_dir(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -101,10 +101,10 @@ fn claude_process(script: &str, folder: &str, account: &str, token: Option<&str>
         .env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", crate::tmux::AUTO_COMPACT_WINDOW)
         .env("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", crate::tmux::IDLE_COMPACT_MIN_TOKENS);
     match token {
-        Some(t) => cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t),
-        None => cmd.env_remove("CLAUDE_CODE_OAUTH_TOKEN"),
+        Some(t) => process.env("CLAUDE_CODE_OAUTH_TOKEN", t),
+        None => process.env_remove("CLAUDE_CODE_OAUTH_TOKEN"),
     };
-    cmd
+    process
 }
 
 /// The arguments `claude` runs with: FLAGS, then the command's own.
