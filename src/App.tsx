@@ -69,7 +69,6 @@ type Session = {
   // Claude Code's own tmux pane (`%<number>`), where "Request changes" types; null outside tmux.
   tmuxPane: string | null;
   fable: boolean;
-  agents: Agent[];
   cold?: Cold | null;
 };
 
@@ -77,26 +76,16 @@ type Session = {
 // context: its next message re-sends all of them at the price of writing the cache again.
 type Cold = { minutes: number; tokens: number };
 
-type Agent = {
+// The agent a LogView shows: a queue worker, or the assistant.
+type LogAgent = {
   name: string;
   working: boolean;
-  closed?: boolean;
   // The model of its last assistant turn, and the tokens that turn sent; null with no transcript.
   model?: string | null;
   tokens?: number | null;
-  // Passed back to transcript_log to read the agent's transcript.
-  transcript?: string | null;
-  // While working: the working tree (or a folder in it) its transcript last named.
-  worktree?: string | null;
   // The agent's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
   pane?: string | null;
-  cold?: Cold | null;
-  // What it was last given to do, in a few words.
-  intent?: string | null;
-  // Its persona (coder, researcher, ...), from the agent type it was started with.
   persona?: string | null;
-  // Waiting on the user, as a session's `asking`.
-  asking?: boolean;
   asked?: Asked | null;
 };
 
@@ -114,12 +103,12 @@ type Asked = {
 // are the folders whose pull requests stand for the row.
 type Row = { key: string; project?: true; old?: Folder; cloud?: Folder; session?: Session; tmux: string | null; cwds: string[] };
 
-// What the main area shows: a row (by its key), or one of its session's agents by name, or one of
+// What the main area shows: a row (by its key), or one of
 // the pull requests of the repository at the folder `cwd` by number, or one of the Markdown files
 // of the folder `cwd`. `file` is an important file's absolute path and `label` its row label.
 // `tree`: `file` was picked in a file tree in the session panel, so it is read with read_file, not read_markdown.
 // `metrics`: the selected project's Metrics, shown in place of the queue.
-type View = { session: string; agent?: string; pr?: number; cwd?: string; file?: string; tree?: boolean; artifact?: string; label?: string; metrics?: boolean };
+type View = { session: string; pr?: number; cwd?: string; file?: string; tree?: boolean; artifact?: string; label?: string; metrics?: boolean };
 
 const baseName = (path: string) => path.split("/").pop() || path;
 
@@ -525,7 +514,7 @@ function Setup({ check }: { check: SetupCheck }) {
 
 // One piece of an agent's log, as `transcript_log` returns it.
 type Entry = { key: string; time: string | null } & (
-  | { kind: "task" | "message"; from: string | null; text: string }
+  | { kind: "task" | "message"; text: string }
   | { kind: "text"; text: string }
   | { kind: "tool"; name: string; arg: string; diff?: Hunk[]; result?: string }
   | { kind: "answered"; questions: { header: string; question: string; answer: string }[] }
@@ -709,7 +698,7 @@ const LogEntry = memo(function LogEntry({ e, newest }: { e: Entry; newest?: bool
       const { text, names } = splitImages(e.text);
       return (
         <div className="log-message">
-          <div className="log-from">{e.kind === "task" ? "Task" : "Message"}{e.from && ` from ${e.from}`}</div>
+          <div className="log-from">{e.kind === "task" ? "Task" : "Message"}</div>
           {text && <Markdown text={text} />}
           {names.length > 0 && <div className="log-images">{names.map((n) => <AttachmentImage key={n} name={n} />)}</div>}
         </div>
@@ -1218,7 +1207,7 @@ function LogView({
 }: {
   sessionId: string;
   transcript: string;
-  agent: Agent;
+  agent: LogAgent;
   assistant?: AssistantParts;
   conversation?: boolean;
   // Shows the terminal of the agent's tmux pane below the bar, in place of the transcript (`terminal` while shown);
@@ -1247,7 +1236,7 @@ function LogView({
   const pictures = useImages(box);
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // shortcut: same localStorage store as showClosed.
+  // shortcut: same localStorage store as the selection.
   const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
   const [trail, setTrail] = useTrail(project, `log:${sessionId}`);
   const [tab, setTab] = useState<"transcript" | "raw">("transcript");
@@ -1516,7 +1505,6 @@ function LogView({
         {assistant?.notice}
         {agent.pane || assistant ? (
           <div className="log-send">
-            {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
             {sendError && (
               <p id="log-send-error" className="error" role="alert">
                 {sendError}
@@ -1544,7 +1532,7 @@ function LogView({
                 onKeyDown={(e) => {
                   const up = e.key === "ArrowUp";
                   if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
-                    const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
+                    const sent = (log ?? []).flatMap((x) => (x.kind === "task" || x.kind === "message" ? [x.text] : []));
                     const at = recall.current;
                     const t = e.currentTarget;
                     const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
@@ -1569,9 +1557,7 @@ function LogView({
           </div>
         ) : (
           <p className="log-send muted">
-            {agent.closed
-              ? "This agent has closed, so messages cannot be sent to it."
-              : "This agent has no terminal of its own, so messages cannot be typed to it."}
+            This agent has no terminal of its own, so messages cannot be typed to it.
           </p>
         )}
       </div>
@@ -1818,8 +1804,8 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 // `cwd` is its repository's folder; `workers` are the queue's items with a worker, so a change goes to the one kept
 // for this pull request; `multi` names the repository wherever the number is shown, for a project with several folders.
-// `onAgent` opens an agent's pane, `onWorker` a queue worker's agent log, as the Agents list does.
-function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSent, onAgent, onWorker }: { project: string; cwd: string; number: number; workers: QueueItem[]; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void; onAgent: (name: string) => void; onWorker: (id: number) => void }) {
+// `onWorker` opens a queue worker's agent log, as the Agents list does.
+function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWorker }: { project: string; cwd: string; number: number; workers: QueueItem[]; multi: boolean; onMerged: () => void; onSent: () => void; onWorker: (id: number) => void }) {
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
   // Bumped to reload the pull request at once.
@@ -1860,7 +1846,6 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
   // The head commit conflicts were last asked to be resolved on, so one press sends one request per commit, and where it went.
   const [resolveAsked, setResolveAsked] = useState("");
   const [resolveSent, setResolveSent] = useState("");
-  const worktrees = useSyncExternalStore(subscribeWorktrees, () => worktreesOf)[cwd];
 
   // Three seconds on the merged screen, then back to the session's terminal.
   const merged = merge === "merged" || (pr !== null && typeof pr === "object" && pr.state === "MERGED");
@@ -1932,7 +1917,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
       : invoke("add_finishing_item", { cwd, kind: "change", number, title: pr.title, branch: pr.headRefName, note: instruction }).then(
           () => "Added to the front of the queue.",
         );
-  const busy = workOn(agents, workers, cwd, worktrees ?? [], pr.headRefName);
+  const busy = workOn(workers, pr.headRefName);
   const runs = (pr.checks.runs ?? []).filter((r) => r.result !== "skipped");
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
@@ -2200,12 +2185,12 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
                 ))}
             </div>
             {busy.map((w) => (
-              <div key={w.agent ?? `worker-${w.item}`} className="muted busy-row">
+              <div key={`worker-${w.item}`} className="muted busy-row">
                 <button
                   className="busy-icon"
-                  aria-label={w.agent ? `Open ${w.name}` : "Open the queue worker's log"}
+                  aria-label="Open the queue worker's log"
                   title={w.name}
-                  onClick={() => (w.agent ? onAgent(w.agent) : w.item !== undefined && onWorker(w.item))}
+                  onClick={() => onWorker(w.item)}
                 >
                   <AgentIcon />
                 </button>
@@ -2286,12 +2271,11 @@ const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
   <span className={kind === "unread" ? "dot unread" : "dot"} role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
 );
 
-// Keys of what can turn blue: a session row, an agent, a queue item, a queue worker's row under Agents, a pull
+// Keys of what can turn blue: a session row, a queue item, a queue worker's row under Agents, a pull
 // request row (`row` is a Row's key).
-// `soleTarget` in App reads the session, agent, item and worker keys back by splitting on the newlines.
+// `soleTarget` in App reads the session, item and worker keys back by splitting on the newlines.
 const unreadKey = {
   session: (row: string) => `s\n${row}`,
-  agent: (row: string, name: string) => `a\n${row}\n${name}`,
   item: (id: number) => `q\n${id}`,
   worker: (id: number) => `w\n${id}`,
   pr: (cwd: string, number: number) => `pr\n${cwd}\n${number}`,
@@ -2303,7 +2287,6 @@ function AgentLine({
   name,
   working,
   fable,
-  closed,
   intent,
   waiting,
   waitingLabel = "Waiting for an agent",
@@ -2314,7 +2297,11 @@ function AgentLine({
   kind,
   mark,
   dot,
-}: Pick<Agent, "name" | "working" | "closed" | "intent"> & {
+}: {
+  name: string;
+  working: boolean;
+  // What it is doing, in a few words; shown only while it works.
+  intent?: string;
   fable?: boolean;
   waiting?: boolean;
   // What the hourglass says it waits for.
@@ -2332,15 +2319,13 @@ function AgentLine({
 }) {
   return (
     <button
-      className={closed ? "line closed" : "line"}
+      className="line"
       aria-current={selected ? "true" : undefined}
       aria-expanded={expanded}
       onClick={onSelect}
     >
       {kind}
-      {mark ?? (closed ? (
-        <span className="ring" role="img" aria-label="Closed" />
-      ) : working ? (
+      {mark ?? (working ? (
         <span className="spinner" role="img" aria-label="Working" />
       ) : waiting ? (
         <span className="hourglass" role="img" aria-label={waitingLabel}>
@@ -2353,8 +2338,8 @@ function AgentLine({
         <span className="top">
           <span className="who">{name}</span>
         </span>
-        {/* An idle or closed agent's intent is stale, so the grey line shows only while it works. */}
-        {intent && working && !closed && (
+        {/* An idle agent's intent is stale, so the grey line shows only while it works. */}
+        {intent && working && (
           <span className="intent" title={intent}>
             {intent}
           </span>
@@ -2563,41 +2548,20 @@ const treeLabel = (w: Repo["worktrees"][number]) => (/^agent-\d+$/.test(baseName
 
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
 
-// The agents working in a linked working tree (never the repository's own folder `cwd`) that has
-// `branch` checked out: the folder their transcript last named is that tree or inside it.
-// shortcut: a slot of the pool can be retaken while an agent that named it for an earlier branch still works (a
-// conversation that moved to another slot), and that agent then counts toward the new branch; compare the time it named
-// the slot with the time the slot was taken if that shows up.
-const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
-  agents.filter(
-    (a) => a.working && !a.closed && worktrees.some((w) => w.path !== cwd && w.branch === branch && (a.worktree === w.path || a.worktree?.startsWith(w.path + "/"))),
-  );
-
-// Queue workers are their own Claude sessions, never in a session's agents: those whose item is on `branch`, whatever slot
-// of the pool holds it. "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the
+// The queue workers whose item is on `branch`, whatever slot of the pool holds it. "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the
 // Agents list shows.
 const workersOn = (workers: QueueItem[], branch: string) => workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch);
 
-// One row for each agent and queue worker working on a pull request's branch: who (`agent` names an agent,
-// `item` is a queue worker's item id) and `text`, what it is doing.
-type Work = { name: string; text: string; agent?: string; item?: number };
-const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string): Work[] => [
-  ...agentsOn(agents, cwd, worktrees, branch).map((a) => ({ name: a.name, text: a.intent ?? "", agent: a.name })),
-  ...workersOn(workers, branch).map((i) => ({ name: itemTitle(i), text: i.step ?? "", item: i.id })),
-];
+// One row for each queue worker working on a pull request's branch: who (`item` is its item id) and `text`, what it is doing.
+type Work = { name: string; text: string; item: number };
+const workOn = (workers: QueueItem[], branch: string): Work[] =>
+  workersOn(workers, branch).map((i) => ({ name: itemTitle(i), text: i.step ?? "", item: i.id }));
 
-// Each repository's working trees as the open session panel last polled them, so the pull request
-// page can call workOn without polling git a second time.
+// Each repository's working trees as the open session panel last polled them, so the project's ready count can tell
+// which pull requests are on a working tree without polling git a second time.
 let worktreesOf: Record<string, Repo["worktrees"]> = {};
-const worktreesListeners = new Set<() => void>();
 function setWorktrees(cwd: string, worktrees: Repo["worktrees"]) {
-  if (JSON.stringify(worktreesOf[cwd]) === JSON.stringify(worktrees)) return;
   worktreesOf = { ...worktreesOf, [cwd]: worktrees };
-  worktreesListeners.forEach((l) => l());
-}
-function subscribeWorktrees(l: () => void) {
-  worktreesListeners.add(l);
-  return () => worktreesListeners.delete(l);
 }
 type PullRequest = {
   number: number;
@@ -2905,14 +2869,11 @@ const queueConflicts = (cwd: string, conflicts: Conflict[] | undefined) => {
     void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: c.baseRefName }).catch(() => {});
 };
 
-// The idle sessions and agents of the last sessions poll, by pane, so every send button can warn without new props.
+// The idle sessions of the last sessions poll, by pane, so every send button can warn without new props.
 let coldPanes = new Map<string, Cold>();
 function noteCold(sessions: Session[]) {
   coldPanes = new Map(
-    sessions.flatMap((s) => [s, ...s.agents].flatMap((a) => {
-      const pane = "tmuxPane" in a ? a.tmuxPane : a.pane;
-      return pane && a.cold ? [[pane, a.cold] as const] : [];
-    })),
+    sessions.flatMap((s) => (s.tmuxPane && s.cold ? [[s.tmuxPane, s.cold] as const] : [])),
   );
 }
 function coldNote({ minutes, tokens }: Cold) {
@@ -3068,10 +3029,11 @@ function SecretSaved({ onClose }: { onClose: () => void }) {
 }
 
 
-// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no agent or queue worker working on it.
-// Running checks, failed checks, a conflict, a draft or an agent on it end it: there is nothing to act on.
-const readyToMerge = (p: PullRequest, agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"]) =>
-  !(p.checks.state === "failed" || p.checks.state === "pending" || p.isDraft || p.mergeable === "CONFLICTING" || workOn(agents, workers, cwd, worktrees, p.headRefName).length > 0);
+// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no queue worker working on it.
+// Running checks, failed checks, a conflict, a draft or a worker on it end it: there is nothing to act on.
+// notify.rs `ready_to_merge` mirrors this.
+const readyToMerge = (p: PullRequest, workers: QueueItem[]) =>
+  !(p.checks.state === "failed" || p.checks.state === "pending" || p.isDraft || p.mergeable === "CONFLICTING" || workersOn(workers, p.headRefName).length > 0);
 
 // A pull request with the folder of the repository it belongs to; numbers repeat across repositories.
 type FolderPr = PullRequest & { cwd: string };
@@ -3152,7 +3114,7 @@ function usePolls<T>(cmd: string, cwds: string[], open: boolean, ms: number) {
   return [results, fetches, inFlight > 0] as const;
 }
 
-// Slides open under the selected row: its session's agents, the project's folders (for the project row),
+// Slides open under the selected row: the project's queue workers, the project's folders (for the project row),
 // then, merged across `cwds`, the pull requests of their repositories, their Markdown and CLAUDE.md
 // files, the repositories' branches (less those with an open pull request) and linked working trees.
 // With more than one folder each row starts with its repository's folder name.
@@ -3167,7 +3129,6 @@ function SessionPanel({
   onRemoveFile,
   cwds,
   open,
-  showClosed,
   worktreePrsOnly,
   sessionsFetches,
   sessionsBusy,
@@ -3198,7 +3159,6 @@ function SessionPanel({
   onRemoveFile?: (path: string) => void;
   cwds: string[];
   open: boolean;
-  showClosed: boolean;
   worktreePrsOnly: boolean;
   sessionsFetches: number;
   sessionsBusy: boolean;
@@ -3342,8 +3302,6 @@ function SessionPanel({
     15000,
   );
   const artifacts = Array.isArray(artifactsResult) ? artifactsResult : [];
-  const allAgents = session?.agents ?? [];
-  const agents = showClosed ? allAgents : allAgents.filter((a) => !a.closed);
   const row = (key: string | number, label: ReactNode, title?: string, className = "item", mark?: ReactNode) => (
     <li key={key} className={className} title={title}>
       {mark}
@@ -3390,12 +3348,9 @@ function SessionPanel({
   const orderedPrs = nested?.map((n) => n.pr);
   const depthOf = (p: FolderPr) => nested?.find((n) => n.pr === p)?.depth ?? 0;
   useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
-  const agentsOnPr = (p: FolderPr) => {
-    const r = repoList.find((r) => r.cwd === p.cwd);
-    return r ? workOn(allAgents, workers, r.cwd, r.worktrees, p.headRefName) : [];
-  };
+  const agentsOnPr = (p: FolderPr) => workOn(workers, p.headRefName);
   const agentOn = (p: FolderPr) => agentsOnPr(p).length > 0;
-  const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, allAgents, workers, p.cwd, repoList.find((r) => r.cwd === p.cwd)?.worktrees ?? []);
+  const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, workers);
   const spinnerLabel = (p: FolderPr) => {
     const on = agentsOnPr(p);
     return on.length === 1 ? on[0].text || `${on[0].name} is working on this` : "Agents are working on this";
@@ -3570,8 +3525,7 @@ function SessionPanel({
           icon={<AgentIcon />}
           fetches={sessionsFetches}
           busy={sessionsBusy}
-          count={agents.length + workers.length}
-          alert={agents.some((a) => a.asking && !a.closed)}
+          count={workers.length}
         >
           <ul>
             {/* Queue workers, from Harness's own record of each item's pane and transcript. */}
@@ -3600,31 +3554,6 @@ function SessionPanel({
                     aria-label={w.state === "talking" ? `End the conversation ${w.label}` : `End the worker on ${w.label}`}
                     title={w.state === "talking" ? "End this conversation" : "End this worker; its item goes to Stopped"}
                     onClick={() => invoke("end_agent", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
-                  >
-                    <TrashIcon />
-                  </button>
-                )}
-              </li>
-            ))}
-            {agents.map((a, i) => (
-              <li key={i} className="agent-row">
-                <AgentLine
-                  {...a}
-                  kind={a.name.startsWith("research-") ? <ConversationIcon /> : <AgentIcon label="Worker" />}
-                  dot={<>{a.asking && !a.closed && <Dot kind="asking" />}{unread.has(unreadKey.agent(rowKey, a.name)) && <Dot kind="unread" />}</>}
-                  selected={view?.session === rowKey && view.agent === a.name}
-                  onSelect={() => {
-                    onView({ session: rowKey, agent: a.name });
-                    focusMessageBox();
-                  }}
-                />
-                {/* Only an agent in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
-                {a.pane && !a.closed && (
-                  <button
-                    className="remove"
-                    aria-label={`End ${a.name}`}
-                    title="End this agent"
-                    onClick={() => invoke("end_agent", { pane: a.pane }).catch((e) => console.error("Ending an agent:", e))}
                   >
                     <TrashIcon />
                   </button>
@@ -8329,11 +8258,9 @@ function ProjectRow({
   onAddCloud,
   onSettings,
   onMetrics,
-  showClosed,
   worktreePrsOnly,
   sessionsFetches,
   sessionsBusy,
-  onToggleClosed,
   onToggleAutomatic,
   productionQuality,
   accountTag,
@@ -8350,7 +8277,7 @@ function ProjectRow({
   dragClass?: string;
   view: View | null;
   onView: (v: View) => void;
-  // The selected project's queue items being worked on, listed under its agents.
+  // The selected project's queue items being worked on, listed under Agents.
   workers?: Worker[];
   openWorker?: number | null;
   onWorker?: (id: number) => void;
@@ -8376,11 +8303,9 @@ function ProjectRow({
   onAddCloud: () => void;
   onSettings: () => void;
   onMetrics: () => void;
-  showClosed: boolean;
   worktreePrsOnly: boolean;
   sessionsFetches: number;
   sessionsBusy: boolean;
-  onToggleClosed: () => void;
   onToggleAutomatic: () => void;
   productionQuality: boolean;
   // Short text and tooltip; see accountTag.
@@ -8654,18 +8579,6 @@ function ProjectRow({
             <hr />
             <button
               role="menuitemcheckbox"
-              aria-checked={showClosed}
-              tabIndex={-1}
-              onClick={(e) => {
-                onToggleClosed();
-                e.currentTarget.focus();
-              }}
-            >
-              Show recently closed agents
-              <span className="switch" aria-hidden="true" />
-            </button>
-            <button
-              role="menuitemcheckbox"
               aria-checked={project.automatic}
               tabIndex={-1}
               title="Move to the next Claude account when one reaches its usage limit"
@@ -8708,7 +8621,6 @@ function ProjectRow({
                     onRemoveFile={async (path) => setError(await onRemoveFile(path))}
                     cwds={r.cwds}
                     open={projectSelected}
-                    showClosed={showClosed}
                     worktreePrsOnly={worktreePrsOnly}
                     sessionsFetches={sessionsFetches}
                     sessionsBusy={sessionsBusy}
@@ -8726,7 +8638,7 @@ function ProjectRow({
                 ? s?.name ?? baseName(r.old.path)
                 : s?.name ?? (r.cloud ? (r.cloud.path ? `${baseName(r.cloud.path)} (cloud)` : "Cloud session") : "Untitled session");
             const open = !!s && projectSelected && view?.session === r.key && hidden !== view;
-            const selected = view?.session === r.key && !view.agent && view.pr === undefined && view.file === undefined && view.artifact === undefined;
+            const selected = view?.session === r.key && view.pr === undefined && view.file === undefined && view.artifact === undefined;
             return (
               <li key={r.key}>
                 <div className="row-line" title={(r.old ?? r.cloud)?.path || undefined}>
@@ -8734,8 +8646,7 @@ function ProjectRow({
                     name={name}
                     working={!!s?.working}
                     fable={!!s?.fable}
-                    waiting={s?.agents.some((a) => a.working && !a.closed)}
-                    mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
+                                        mark={s ? undefined : <span className="ring" role="img" aria-label={r.cloud ? "Cloud session" : r.tmux ? "Starting" : "Not running"} />}
                     dot={<>{s?.asking && <Dot kind="asking" />}{unread.has(unreadKey.session(r.key)) && <Dot kind="unread" />}</>}
                     selected={selected}
                     expanded={s ? open : undefined}
@@ -8755,7 +8666,6 @@ function ProjectRow({
                     rowKey={r.key}
                     cwds={r.cwds}
                     open={open}
-                    showClosed={showClosed}
                     worktreePrsOnly={worktreePrsOnly}
                     sessionsFetches={sessionsFetches}
                     sessionsBusy={sessionsBusy}
@@ -8781,10 +8691,6 @@ function ProjectRow({
   );
 }
 
-// shortcut: lives in the webview's localStorage, not the database, so it does not follow the
-// projects to another machine; move it into the projects table if that matters.
-// Each holds the ids of the projects with that "…" menu option turned on.
-const SHOW_CLOSED_KEY = "showClosed";
 // Where an older version kept the ids of the projects set to production quality, now in the database.
 const PRODUCTION_QUALITY_KEY = "productionQuality";
 
@@ -8796,7 +8702,8 @@ function readIds(key: string): string[] {
   }
 }
 
-// shortcut: same localStorage store as showClosed. A stale id needs no check: the selection is
+// shortcut: lives in the webview's localStorage, not the database, so it does not follow the
+// projects to another machine; move it into the projects table if that matters. A stale id needs no check: the selection is
 // looked up in the project and session lists on every render, so it simply matches nothing.
 const SELECTION_KEY = "selection";
 
@@ -8925,7 +8832,6 @@ export default function App() {
     };
   }, []);
   const [pairOpen, setPairOpen] = useState(false);
-  const [showClosed, setShowClosed] = useState(() => readIds(SHOW_CLOSED_KEY));
   // The Settings option "Only relevant pull requests"; on until the database answers, as when never saved.
   const [relevantPrsOnly, setRelevantPrsOnly] = useState(true);
   const [personas, setPersonas] = useState<Persona[] | null>(null);
@@ -9300,14 +9206,6 @@ export default function App() {
     }
   }
 
-  function toggleId(key: string, ids: string[], set: (ids: string[]) => void, id: string) {
-    const next = ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id];
-    set(next);
-    try {
-      localStorage.setItem(key, JSON.stringify(next));
-    } catch {}
-  }
-
   function stopCreating() {
     newFocus.arm();
     setCreating(false);
@@ -9427,7 +9325,6 @@ export default function App() {
     }
     setDialog(null);
     setSelectedId((s) => (s === id ? null : s));
-    if (showClosed.includes(id)) toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, id);
     await load();
     return null;
   }
@@ -9514,11 +9411,10 @@ export default function App() {
       );
     return [own, ...old, ...cloud, ...linked];
   }
-  // What the project's red count counts: each asking session and agent, as the view that opens it, and each pull
+  // What the project's red count counts: each asking session, as the view that opens it, and each pull
   // request ready to merge.
   const waitingTargets = (p: Project) => {
     const rows = projectRows(p).flatMap((r) => (r.session ? [{ key: r.key, session: r.session }] : []));
-    const agents = rows.flatMap((r) => r.session.agents);
     const cwds = [...new Set(projectRows(p).flatMap((r) => r.cwds))];
     const prs = cwds.flatMap((c) => {
       const list = (p.id === selectedId ? prCache.get(c) : undefined) ?? swept[c]?.prs ?? prCache.get(c) ?? [];
@@ -9526,14 +9422,11 @@ export default function App() {
       // As SessionPanel's `relevant`, less "commented on", which the sweep does not fetch.
       const involved = (pr: PullRequest) => pr.involved !== false || trees.some((w) => w.branch === pr.headRefName);
       return list
-        .filter((pr) => involved(pr) && readyToMerge(pr, agents, workers.filter((w) => w.project_id === p.id), c, trees))
+        .filter((pr) => involved(pr) && readyToMerge(pr, workers.filter((w) => w.project_id === p.id)))
         .map((pr): View => ({ session: "project", pr: pr.number, cwd: c }));
     });
     return {
-      questions: rows.flatMap((r): View[] => [
-        ...(r.session.asking ? [{ session: r.key }] : []),
-        ...r.session.agents.filter((a) => a.asking && !a.closed).map((a) => ({ session: r.key, agent: a.name })),
-      ]),
+      questions: rows.flatMap((r): View[] => (r.session.asking ? [{ session: r.key }] : [])),
       prs,
     };
   };
@@ -9549,15 +9442,15 @@ export default function App() {
     const blue = [...unread(p)].filter((k) => !k.startsWith("pr\n"));
     if (red.length === 1 && !blue.length) return red[0];
     if (blue.length !== 1 || red.length) return null;
-    const [kind, a, b] = blue[0].split("\n");
-    return kind === "s" ? { session: a } : kind === "a" ? { session: a, agent: b } : Number(a);
+    const [kind, a] = blue[0].split("\n");
+    return kind === "s" ? { session: a } : Number(a);
   };
-  // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session, agent or queue
+  // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session or queue
   // worker is 1 once it stops working (it has replied), a queue item `itemRank`.
   const ranks = (p: Project): [string, number][] => [
     ...projectRows(p).flatMap((r) =>
       r.session
-        ? [[unreadKey.session(r.key), r.session.working ? 0 : 1] as [string, number], ...r.session.agents.map((a): [string, number] => [unreadKey.agent(r.key, a.name), a.working ? 0 : 1])]
+        ? [[unreadKey.session(r.key), r.session.working ? 0 : 1] as [string, number]]
         : [],
     ),
     ...allQueue.filter((i) => i.project_id === p.id).map((i): [string, number] => [unreadKey.item(i.id), itemRank(i)]),
@@ -9598,12 +9491,11 @@ export default function App() {
       clearTimeout(timer);
     };
   }, []);
-  // What is open now is seen as it changes: the selected session, agent or pull request, and the open queue item.
+  // What is open now is seen as it changes: the selected session or pull request, and the open queue item.
   const opened = new Set<string>();
   if (briefId !== null) opened.add(unreadKey.item(briefId)).add(unreadKey.worker(briefId));
   if (selectedId && view) {
-    if (view.agent) opened.add(unreadKey.agent(view.session, view.agent));
-    else if (view.pr !== undefined)
+    if (view.pr !== undefined)
       allQueue.filter((i) => i.pr_number === view.pr && i.pr_folder === view.cwd).forEach((i) => opened.add(unreadKey.item(i.id)));
     else if (view.file === undefined && view.artifact === undefined) opened.add(unreadKey.session(view.session));
   }
@@ -9789,7 +9681,6 @@ export default function App() {
   const showPane = async (pane: string) => setPaneTerminal(await invoke<string>("show_pane", { pane }));
   // An agent's page: its transcript, or only its tab bar above its terminal (shown in .panes below).
   const agentPage = (log: ReactNode) => <div className={paneTerminal ? "pane bar-only" : "pane"}>{log}</div>;
-  const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
   // The project menu's Add items, shared with the buttons shown for an empty project.
   function adds(p: Project) {
     return {
@@ -9913,11 +9804,9 @@ export default function App() {
           cwd={view.cwd}
           number={view.pr}
           workers={projectWorkers}
-          agents={viewSession?.agents ?? []}
           multi={viewRow.cwds.length > 1}
           onMerged={showTerminal}
           onSent={showTerminal}
-          onAgent={(agent) => setView({ session: view.session, agent })}
           onWorker={(id) => {
             setBriefId(id);
             setShowBrief(false);
@@ -9926,23 +9815,11 @@ export default function App() {
       ) : (
         <p className="muted">This session is not running.</p>
       );
-    if (!view?.agent) {
-      if (viewRow.tmux) return null;
-      return viewSession ? (
-        <p className="muted">This session is not running inside tmux, so it cannot be shown here.</p>
-      ) : (
-        <p className="muted">This session is not running.</p>
-      );
-    }
-    if (!viewSession) return <p className="muted">This agent is no longer listed.</p>;
-    const key = `${viewSession.bridgeSessionId}/${view.agent}`;
-    if (!viewAgent) return <p className="muted">This agent is no longer listed.</p>;
-    if (viewAgent.transcript && viewSession.sessionId)
-      return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} terminal={!!paneTerminal} onTranscript={() => setPaneTerminal(null)} project={selected?.id} />);
-    return (
-      <p className="muted">
-        {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}
-      </p>
+    if (viewRow.tmux) return null;
+    return viewSession ? (
+      <p className="muted">This session is not running inside tmux, so it cannot be shown here.</p>
+    ) : (
+      <p className="muted">This session is not running.</p>
     );
   }
 
@@ -10106,11 +9983,9 @@ export default function App() {
                 setView({ session: view?.session ?? "project", metrics: true });
                 closeNav();
               }}
-              showClosed={showClosed.includes(p.id)}
               worktreePrsOnly={relevantPrsOnly}
               sessionsFetches={sessionsFetches}
               sessionsBusy={sessionsBusy}
-              onToggleClosed={() => toggleId(SHOW_CLOSED_KEY, showClosed, setShowClosed, p.id)}
               onToggleAutomatic={() =>
                 invoke("set_project_automatic", { id: p.id, on: !p.automatic }).then(
                   () => Promise.all([load(), loadTmux()]),
@@ -10195,7 +10070,6 @@ export default function App() {
             {view && viewRow && (
               <span className="muted">
                 {view.label ??
-                  view.agent ??
                   (view.pr !== undefined ? `Pull request #${view.pr}` : viewSession?.name ?? "Session")}
               </span>
             )}
@@ -10325,7 +10199,7 @@ export default function App() {
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
           {terminals.map((t) => (
-            <SessionTerminal key={t} tmuxSession={t} shown={!setup && (paneTerminal ? paneTerminal === t : briefId === null && viewRow?.tmux === t && !view?.agent && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !view?.metrics)} onLink={openTerminalLink} />
+            <SessionTerminal key={t} tmuxSession={t} shown={!setup && (paneTerminal ? paneTerminal === t : briefId === null && viewRow?.tmux === t && view?.pr === undefined && view?.file === undefined && view?.artifact === undefined && !view?.metrics)} onLink={openTerminalLink} />
           ))}
           {/* A queue worker or conversation runs in a tmux session of its own, which no row attaches. */}
           {paneTerminal && !terminals.includes(paneTerminal) && (

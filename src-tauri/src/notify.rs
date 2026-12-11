@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
-use crate::{db, git, sessions, with_db, Db};
+use crate::{db, git, with_db, Db};
 
 /// The setting for notifications on this Mac; on unless saved as "false".
 pub const MAC: &str = "notify_mac";
@@ -73,16 +73,13 @@ fn one_line(text: &str) -> String {
 }
 
 /// As App.tsx's `readyToMerge`: checks passed (or the repository has none), not a draft, no conflict with the default
-/// branch, and no agent working in a linked working tree (`trees`) that has its branch checked out. `busy` is the
-/// folders working agents last named, as App.tsx's `agentsOn` reads them.
-fn ready_to_merge(pr: &serde_json::Value, trees: &[git::Worktree], busy: &[String]) -> bool {
-    let branch = pr["headRefName"].as_str();
+/// branch, and no queue worker on its branch. `busy` is the branches of the project's queue workers, as App.tsx's
+/// `workersOn` reads them.
+fn ready_to_merge(pr: &serde_json::Value, busy: &[&str]) -> bool {
     matches!(pr["checks"]["state"].as_str(), Some("passed" | "none"))
         && pr["isDraft"] != true
         && pr["mergeable"] != "CONFLICTING"
-        && !trees.iter().any(|w| {
-            w.branch.as_deref() == branch && busy.iter().any(|a| *a == w.path || a.starts_with(&format!("{}/", w.path)))
-        })
+        && !pr["headRefName"].as_str().is_some_and(|b| busy.contains(&b))
 }
 
 /// Compares each running queue worker and conversation (working, checks or talking, with a pane) with `seen` (by item
@@ -120,7 +117,6 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(i64, String), bool>) -> HashM
 fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, bool>>) {
     let start = Instant::now();
     let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, false)).unwrap_or_default();
-    let claude = crate::home(app).ok().map(|h| h.join(".claude"));
     // (origin, a folder of it, its project); folders sharing a repository (worktrees, clones) count once.
     let mut repos: Vec<(String, &str, &db::Project)> = Vec::new();
     for p in &projects {
@@ -142,14 +138,16 @@ fn check_pull_requests(app: &AppHandle, seen: &mut HashMap<String, HashMap<u64, 
                 let known = seen.entry(repo.clone()).or_default();
                 let trees = git::repo(Path::new(folder)).map(|r| r.worktrees).unwrap_or_default();
                 // Read per repository, not per pass: the pass spreads over `PR_PASS`.
-                let busy: Vec<String> = claude
-                    .as_deref()
-                    .map(|c| sessions::list(c).iter().flat_map(|s| s.agent_worktrees().map(String::from).collect::<Vec<_>>()).collect())
-                    .unwrap_or_default();
+                let items = with_db(&app.state::<Db>(), db::all_queue_items).unwrap_or_default();
+                let busy: Vec<&str> = items
+                    .iter()
+                    .filter(|i| i.project_id == project.id && matches!(i.state.as_str(), "working" | "checks"))
+                    .filter_map(|i| i.branch.as_deref())
+                    .collect();
                 let checked_out = |pr: &serde_json::Value| trees.iter().any(|w| w.branch.is_some() && w.branch.as_deref() == pr["headRefName"].as_str());
                 for pr in prs.as_array().into_iter().flatten().filter(|pr| pr["involved"] == true || checked_out(pr)) {
                     let Some(n) = pr["number"].as_u64() else { continue };
-                    let ready = ready_to_merge(pr, &trees, &busy);
+                    let ready = ready_to_merge(pr, &busy);
                     let was = known.insert(n, ready);
                     // New since the app started: save its view now, so it opens at once when clicked.
                     if !first && was.is_none() {
@@ -180,4 +178,16 @@ fn pull_requests(folder: &str) -> Result<serde_json::Value, String> {
 fn origin(folder: &str) -> Option<String> {
     let out = Command::new("git").args(["remote", "get-url", "origin"]).current_dir(folder).stdin(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pull_request_with_a_queue_worker_on_its_branch_is_not_ready() {
+        let pr = serde_json::json!({"headRefName": "q1-fix", "checks": {"state": "passed"}, "isDraft": false, "mergeable": "MERGEABLE"});
+        assert!(ready_to_merge(&pr, &["other"]));
+        assert!(!ready_to_merge(&pr, &["other", "q1-fix"]));
+    }
 }
