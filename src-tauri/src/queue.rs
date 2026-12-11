@@ -61,7 +61,6 @@ const CHECKS: &str = prompts::text(include_str!("../../prompts/briefs/checks.md"
 const CONFLICT: &str = prompts::text(include_str!("../../prompts/briefs/conflict.md"));
 const CHANGE: &str = prompts::text(include_str!("../../prompts/briefs/change.md"));
 const CHANGE_SAME_PR: &str = prompts::text(include_str!("../../prompts/briefs/change-same-pr.md"));
-const CHANGE_TICKET: &str = prompts::text(include_str!("../../prompts/briefs/change-ticket.md"));
 const DEKLONK: &str = prompts::text(include_str!("../../prompts/briefs/deklonk.md"));
 
 /// What Harness's own clean-up of pull request `pr` did, for its brief.
@@ -126,18 +125,10 @@ fn conflict_brief(number: i64, title: &str, branch: &str, base: &str) -> String 
     prompts::fill(CONFLICT, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("base", base), ("detached", &detached(branch))])
 }
 
-/// What the item's worker does to make the change `instruction` on pull request `number`. When the pull request's
-/// ticket still has unticked boxes (`ticket`: its number and those boxes' texts), the change is later work on it, so it
-/// gets a new pull request into `branch`; otherwise it goes on the same pull request.
-fn change_brief(number: i64, title: &str, branch: &str, instruction: &str, ticket: Option<(i64, &[&str])>) -> String {
+/// What the item's worker does to make the change `instruction` on pull request `number`: it goes on the same pull request.
+fn change_brief(number: i64, title: &str, branch: &str, instruction: &str) -> String {
     let number = number.to_string();
-    let how = match ticket {
-        Some((id, boxes)) if !boxes.is_empty() => {
-            let list: String = boxes.iter().map(|b| format!("- {b}\n")).collect();
-            prompts::fill(CHANGE_TICKET, &[("ticket", &id.to_string()), ("queue", QUEUE_LINK), ("boxes", &list), ("branch", branch)])
-        }
-        _ => prompts::fill(CHANGE_SAME_PR, &[("number", &number), ("branch", branch)]),
-    };
+    let how = prompts::fill(CHANGE_SAME_PR, &[("number", &number), ("branch", branch)]);
     prompts::fill(CHANGE, &[("number", &number), ("title", title), ("instruction", instruction), ("detached", &detached(branch)), ("how", &how)])
 }
 
@@ -174,10 +165,7 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
         // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
         "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus"),
         "change" => {
-            // The ticket is the first item that had this pull request: the one that opened it.
-            let ticket = with_db(&db, |c| db::item_for_pr(c, folder, number))?.map(|id| (id, brief(app, id)));
-            let ticket = ticket.as_ref().map(|(id, b)| (*id, unchecked_boxes(b)));
-            (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note, ticket.as_ref().map(|(id, b)| (*id, b.as_slice()))), "opus")
+            (format!("Pull request #{number}: {note}"), change_brief(number, title, branch, note), "opus")
         }
         "deklonk" => (format!("Run /deklonk on pull request #{number}: {title}"), deklonk_brief(number, title, branch), "opus"),
         _ => return Err(format!("No item is added for {kind}.")),
@@ -1087,7 +1075,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     if let Some(slot) = item.worktree.as_deref().filter(|w| crate::git::is_slot(Path::new(w))) {
         release_slot(app, folder, item, slot, matches!(pr["state"].as_str(), Some("OPEN" | "MERGED")))?;
     }
-    // A worker that opened a pull request of its own from another's branch (`change_brief`) has it from now on.
+    // A worker that opened a pull request of its own from another's branch has it from now on.
     if let Some(head_branch) = pr["headRefName"].as_str().filter(|b| !b.is_empty() && item.branch.as_deref() != Some(b)) {
         with_db(&db, |c| db::set_branch(c, item.id, head_branch))?;
     }
@@ -1099,8 +1087,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     }
     let pane = item.worker_pane.clone().unwrap_or_default();
     let passed = matches!(checks["state"].as_str(), Some("passed" | "none"));
-    // Later boxes get pull requests of their own (`change_brief`); the ticket waits for them in the working section. So
-    // does a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
+    // A ticket with unticked boxes waits in the working section. So does a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
     let waits = || -> Result<bool, String> {
         Ok(item.kind.as_deref() == Some("deklonk") || with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_some() || !unchecked_boxes(&brief(app, item.id)).is_empty())
     };
@@ -2367,19 +2354,12 @@ mod tests {
     }
 
     #[test]
-    fn a_change_on_a_ticket_with_unticked_boxes_gets_its_own_pull_request() {
+    fn a_change_goes_on_the_same_pull_request() {
+        let same = super::change_brief(7, "Title", "feat-a", "Fix the label");
+        assert!(same.contains("git push origin HEAD:feat-a") && same.contains("gh pr edit 7") && same.contains("Open no new pull request"));
+        assert!(!same.contains("gh pr create"));
         let ticket = "## Approach\n- [x] Part one\n- [ ] Part two\n  - [ ] Part three\n";
-        let open = super::unchecked_boxes(ticket);
-        assert_eq!(open, ["Part two", "Part three"]);
-        let new = super::change_brief(7, "Title", "feat-a", "Do part two", Some((283, &open)));
-        assert!(new.contains("ticket [#283](https://harness.invalid/queue/283)") && new.contains("- Part two\n- Part three\n"));
-        assert!(new.contains("gh pr create --base feat-a") && new.contains("item tick 283"));
-        assert!(!new.contains("Open no new pull request") && !new.contains("- [ ]"));
-        for ticket in [None, Some((283, &[][..]))] {
-            let same = super::change_brief(7, "Title", "feat-a", "Fix the label", ticket);
-            assert!(same.contains("git push origin HEAD:feat-a") && same.contains("gh pr edit 7") && same.contains("Open no new pull request"));
-            assert!(!same.contains("gh pr create"));
-        }
+        assert_eq!(super::unchecked_boxes(ticket), ["Part two", "Part three"]);
         assert!(super::unchecked_boxes("## Approach\nNo boxes.\n").is_empty());
     }
 
