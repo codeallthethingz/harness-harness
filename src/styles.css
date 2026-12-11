@@ -1269,6 +1269,17 @@ li.muted,
 /* GitHub task lists: remark-gfm draws a disabled checkbox; drop the bullet beside it. */
 .md .task-list-item {
   list-style: none;
+  position: relative;
+}
+
+/* The global input rule is full width; lift the box out of the flow into the list's left padding. */
+.md .task-list-item input[type="checkbox"] {
+  position: absolute;
+  left: -22px;
+  top: 0.25em;
+  width: auto;
+  margin: 0;
+  padding: 0;
 }
 
 .md blockquote {
