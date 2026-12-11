@@ -1557,7 +1557,7 @@ function LogView({
           </div>
         ) : (
           <p className="log-send muted">
-            This agent has no terminal of its own, so messages cannot be typed to it.
+            This agent has ended.
           </p>
         )}
       </div>
@@ -2582,7 +2582,7 @@ const deklonkOn = (workers: QueueItem[], branch: string) => workersOn(workers, b
 // One row for each queue worker working on a pull request's branch: who (`item` is its item id) and `text`, what it is doing.
 type Work = { name: string; text: string; item: number };
 const workOn = (workers: QueueItem[], branch: string): Work[] =>
-  workersOn(workers, branch).map((i) => ({ name: itemTitle(i), text: i.step ?? "", item: i.id }));
+  workersOn(workers, branch).filter((i) => i.worker_pane).map((i) => ({ name: itemTitle(i), text: i.step ?? "", item: i.id }));
 
 // Each repository's working trees as the open session panel last polled them, so the project's ready count can tell
 // which pull requests are on a working tree without polling git a second time.
@@ -3375,6 +3375,8 @@ function SessionPanel({
   const orderedPrs = nested?.map((n) => n.pr);
   const depthOf = (p: FolderPr) => nested?.find((n) => n.pr === p)?.depth ?? 0;
   useEffect(() => repoList.forEach((r) => setWorktrees(r.cwd, r.worktrees)), [repos]);
+  // An item waiting on checks whose worker Harness closed has no agent to show or message.
+  const running = workers.filter((w) => w.worker_pane);
   const agentsOnPr = (p: FolderPr) => workOn(workers, p.headRefName);
   const agentOn = (p: FolderPr) => agentsOnPr(p).length > 0;
   const ready = (p: FolderPr) => relevant(p) && readyToMerge(p, workers);
@@ -3507,7 +3509,7 @@ function SessionPanel({
                       <span className="label">{`${pre(p.cwd)}#${p.number} ${p.headRefName}`}</span>
                       {(() => {
                         const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
-                        return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
+                        return verdict && <RobotHead title={`Would merge by itself: ${verdict.reason}`} />;
                       })()}
                       {(() => {
                         const deklonk = deklonkOn(workers, p.headRefName);
@@ -3559,11 +3561,11 @@ function SessionPanel({
           icon={<AgentIcon />}
           fetches={sessionsFetches}
           busy={sessionsBusy}
-          count={workers.length}
+          count={running.length}
         >
           <ul>
             {/* Queue workers, from Harness's own record of each item's pane and transcript. */}
-            {workers.map((w) => (
+            {running.map((w) => (
               <li key={`worker-${w.id}`} className="agent-row">
                 <AgentLine
                   name={w.label}
@@ -6948,8 +6950,8 @@ function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { pr
   talk ||= act;
   const [text, setText] = useDraft(project, act ? "act" : talk ? "talk" : "item");
   const [sending, setSending] = useState(false);
-  // The first model is the one a conversation starts on when none is sent.
-  const [model, setModel] = useState(MODELS[0]);
+  // A conversation starts on Opus unless another model is picked.
+  const [model, setModel] = useState("opus");
   const pictures = useImages(box);
   const canAdd = (!!text.trim() || pictures.ready) && !pictures.uploading && !sending;
   useEffect(() => dialog.current?.showModal(), []);
@@ -6957,7 +6959,7 @@ function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { pr
   async function add() {
     if (!canAdd) return;
     setSending(true);
-    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])), talk && model !== MODELS[0] ? model : undefined)) (setText(""), dialog.current?.close());
+    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])), talk ? model : undefined)) (setText(""), dialog.current?.close());
     else setSending(false);
   }
 
@@ -6985,11 +6987,13 @@ function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { pr
       <div className="add-image-row">
         <AddImageButton state={pictures} disabled={sending} />
         {talk && (
-          <select aria-label="Model" value={model} disabled={sending} onChange={(e) => setModel(e.target.value)}>
+          <div className="model-toggle" role="radiogroup" aria-label="Model">
             {MODELS.map((m) => (
-              <option key={m}>{m}</option>
+              <button key={m} type="button" role="radio" aria-checked={model === m} disabled={sending} onClick={() => setModel(m)}>
+                {m[0].toUpperCase() + m.slice(1)}
+              </button>
             ))}
-          </select>
+          </div>
         )}
       </div>
       {error && !sending && (
@@ -7338,7 +7342,7 @@ function QueueColumn({
           {/* Only Fable conversations get `harness queue cleanup`, the one way an item gets added_by. */}
           {(() => {
             const verdict = verdicts.find((v) => v.yes && v.number === item.pr_number && v.folder === item.pr_folder);
-            const why = [item.added_by && "Added by Fable", verdict && `Merges by itself: ${verdict.reason}`].filter(Boolean).join(". ");
+            const why = [item.added_by && "Added by Fable", verdict && `Would merge by itself: ${verdict.reason}`].filter(Boolean).join(". ");
             return why && <RobotHead title={why} />;
           })()}
           {itemTitle(item)}
@@ -9511,7 +9515,7 @@ export default function App() {
         : [],
     ),
     ...allQueue.filter((i) => i.project_id === p.id).map((i): [string, number] => [unreadKey.item(i.id), itemRank(i)]),
-    ...workers.filter((i) => i.project_id === p.id).map((i): [string, number] => [unreadKey.worker(i.id), i.agent_working ? 0 : 1]),
+    ...workers.filter((i) => i.project_id === p.id && i.worker_pane).map((i): [string, number] => [unreadKey.worker(i.id), i.agent_working ? 0 : 1]),
   ];
   const allRanks = active.flatMap(ranks);
   // The rank the user last saw of each key, stored so what changed while the app was closed is still blue. A key seen
