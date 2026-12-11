@@ -7621,6 +7621,7 @@ type Metrics = {
   tools: ToolCount[];
   spawned: { before_pr?: number; follow_up?: number };
   models: string[];
+  daily: { day: string; finished: number; queued: number }[];
 };
 
 const timeLabels: [string, string][] = [
@@ -7713,6 +7714,34 @@ function Bars({ rows, open }: { rows: (Slice & { text: string })[]; open: (key: 
         </li>
       ))}
     </ul>
+  );
+}
+
+// One vertical bar per day, sized to the largest value, with the first and last days under it; a bar opens that day's items.
+function Timeline({ days, value, text, series, open }: { days: Metrics["daily"]; value: (d: Metrics["daily"][number]) => number; text: (n: number) => string; series: number; open: (key: string, label: string) => void }) {
+  const max = Math.max(...days.map(value), 0);
+  return (
+    <div className="metrics-timeline">
+      <span className="metrics-timeline-max">{text(max)}</span>
+      {/* One unit of width per day; the bars stretch to the card. */}
+      <svg viewBox={`0 0 ${days.length} 100`} preserveAspectRatio="none">
+        {days.map((d, i) => {
+          const v = value(d);
+          const label = `${d.day}: ${text(v)}`;
+          return (
+            <g key={d.day} aria-label={label} {...press(() => open(`day:${d.day}`, `Finished ${d.day}`))}>
+              <rect x={i} y={0} width={1} height={100} className="metrics-timeline-hit" />
+              <rect x={i + 0.1} y={100 - (max ? (v / max) * 100 : 0)} width={0.8} height={max ? (v / max) * 100 : 0} style={{ fill: `var(--series-${series})` }} />
+              <title>{label}</title>
+            </g>
+          );
+        })}
+      </svg>
+      <div className="metrics-timeline-axis">
+        <span>{days[0].day}</span>
+        {days.length > 1 && <span>{days[days.length - 1].day}</span>}
+      </div>
+    </div>
   );
 }
 
@@ -7842,6 +7871,14 @@ function MetricsPane({ project, onClose }: { project: Project; onClose: () => vo
                   return { key: `time:${k}`, label, value: t, text: `${span(t)} · ${span(per(t))} per item` };
                 })}
               />
+            </div>
+            <div className="metrics-card wide">
+              <h3>Completed per day</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.finished} text={num} series={1} open={open} />}
+            </div>
+            <div className="metrics-card wide">
+              <h3>Time in queue per day</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.queued} text={span} series={2} open={open} />}
             </div>
             <div className="metrics-card">
               <h3>Your touch points</h3>
