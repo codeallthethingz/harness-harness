@@ -2538,6 +2538,8 @@ type PullRequest = {
   // Both missing from lists stored by an older version of the app. mergeable: MERGEABLE, CONFLICTING or UNKNOWN.
   isDraft?: boolean;
   mergeable?: string;
+  // BLOCKED once checks pass means a required review or branch rule; missing from older lists.
+  mergeStateStatus?: string;
 };
 
 // The state of a pull request's CI checks, in the agent marks' column; a blank of the same width
@@ -2545,7 +2547,7 @@ type PullRequest = {
 // Pull requests shown before the "N more…" button.
 const PR_ROWS = 5;
 
-function ChecksMark({ checks, conflict, gap }: { checks: PullRequest["checks"]; conflict: boolean; gap: boolean }) {
+function ChecksMark({ checks, conflict, gap, locked = false }: { checks: PullRequest["checks"]; conflict: boolean; gap: boolean; locked?: boolean }) {
   if (conflict) {
     const label = checks.state === "failed" ? `Has conflicts. Checks failed: ${checks.failing.join(", ")}` : "Has conflicts";
     return (
@@ -2560,7 +2562,7 @@ function ChecksMark({ checks, conflict, gap }: { checks: PullRequest["checks"]; 
   if (checks.state === "none") return gap ? <span className="mark" /> : null;
   const passed = checks.state === "passed";
   const label = passed ? "Checks passed" : `Checks failed: ${checks.failing.join(", ")}`;
-  return (
+  const mark = (
     <svg
       className={passed ? "mark passed" : "mark failed"}
       viewBox="0 0 12 12"
@@ -2575,6 +2577,17 @@ function ChecksMark({ checks, conflict, gap }: { checks: PullRequest["checks"]; 
       <title>{label}</title>
       {passed ? <path d="M2 6.5l2.8 2.8L10 3" /> : <path d="M6 1.5L11 10.5H1zM6 5v2.3M6 9h0" />}
     </svg>
+  );
+  if (!(passed && locked)) return mark;
+  const lockLabel = "Checks passed. Merge blocked by a required review or branch rule";
+  return (
+    <>
+      {mark}
+      <svg className="mark passed" viewBox="0 0 12 12" role="img" aria-label={lockLabel} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <title>{lockLabel}</title>
+        <path d="M3 5.5h6v5H3zM4.5 5.5V4a1.5 1.5 0 0 1 3 0v1.5" />
+      </svg>
+    </>
   );
 }
 
@@ -3425,7 +3438,7 @@ function SessionPanel({
                       {agentOn(p) && p.checks.state !== "pending" ? (
                         <span className="spinner" role="img" aria-label={spinnerLabel(p)} title={spinnerLabel(p)} />
                       ) : (
-                        <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} />
+                        <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} locked={p.mergeStateStatus === "BLOCKED"} />
                       )}
                       <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
                       {(() => {
