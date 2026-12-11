@@ -6801,11 +6801,13 @@ type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean
 const TALK_HINT = "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it.";
 
 // Adds an item at the bottom of a project's queue, where a triager then writes its brief; with talk, starts a conversation instead.
-function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
+function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[], model?: string) => Promise<boolean>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useDraft(project, talk ? "talk" : "item");
   const [sending, setSending] = useState(false);
+  // The first model is the one a conversation starts on when none is sent.
+  const [model, setModel] = useState(MODELS[0]);
   const pictures = useImages(box);
   const canAdd = (!!text.trim() || pictures.ready) && !pictures.uploading && !sending;
   useEffect(() => dialog.current?.showModal(), []);
@@ -6813,7 +6815,7 @@ function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project
   async function add() {
     if (!canAdd) return;
     setSending(true);
-    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])))) (setText(""), dialog.current?.close());
+    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])), talk && model !== MODELS[0] ? model : undefined)) (setText(""), dialog.current?.close());
     else setSending(false);
   }
 
@@ -6838,7 +6840,16 @@ function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project
         onChange={(e) => setText(e.target.value)}
         onPaste={pictures.onPaste}
       />
-      <AddImageButton state={pictures} disabled={sending} />
+      <div className="add-image-row">
+        <AddImageButton state={pictures} disabled={sending} />
+        {talk && (
+          <select aria-label="Model" value={model} disabled={sending} onChange={(e) => setModel(e.target.value)}>
+            {MODELS.map((m) => (
+              <option key={m}>{m}</option>
+            ))}
+          </select>
+        )}
+      </div>
       {error && !sending && (
         <p className="error" role="alert">
           Not added: {error} Your text is kept.
@@ -9221,9 +9232,9 @@ export default function App() {
     if (err) return setLoadError(err);
   }
   // Starts a conversation agent in its own tmux session, outside the queue, and opens its page.
-  async function startConversation(p: Project, text: string, images: string[]) {
+  async function startConversation(p: Project, text: string, images: string[], model?: string) {
     try {
-      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
+      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images, model });
       setQueueError(null);
       setAllQueue((w) => [...w, item]);
       setBriefId(item.id);
@@ -9804,8 +9815,8 @@ export default function App() {
           name={context.name}
           talk={newItemOpen === "talk"}
           error={queueError}
-          onAdd={async (text, images) => {
-            if (newItemOpen === "talk") return startConversation(context, text, images);
+          onAdd={async (text, images, model) => {
+            if (newItemOpen === "talk") return startConversation(context, text, images, model);
             const ok = await queueCall("add_queue_item", { project: context.id, text, images });
             if (ok) {
               if (queueLayout.matches) openQueue();
