@@ -1677,7 +1677,8 @@ pub fn requeue_checks(conn: &Connection, id: i64, head: &str, failure: &str) -> 
     .map_err(err)
 }
 
-/// A merged pull request a `merged` item cleans up after; `note` is what Harness's own clean-up left undone.
+/// A pull request a `merged` item cleans up after (`note`: what Harness's own clean-up left undone), or a `conflict` item
+/// resolves the conflicts of (`note`: its base branch).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MergedPr {
     pub number: i64,
@@ -1702,7 +1703,7 @@ pub struct NewFinishing<'a> {
     pub folder: &'a str,
     /// Set for an item that goes through triage first, as its triager's session; None queues it as written.
     pub triager: Option<&'a str>,
-    /// For a `merged` item, the pull request it cleans up after.
+    /// For a `merged` or `conflict` item, its pull request.
     pub merged: Option<&'a MergedPr>,
 }
 
@@ -1743,7 +1744,7 @@ pub fn add_finishing_item(conn: &Connection, n: &NewFinishing) -> Result<i64, St
     Ok(id)
 }
 
-/// Sets the text, brief text and pull requests of a `merged` item that has not started; false when it has (or is gone),
+/// Sets the text, brief text and pull requests of a `merged` or `conflict` item that has not started; false when it has (or is gone),
 /// so a worker that started in between keeps the item it was given.
 pub fn update_merged_item(conn: &Connection, id: i64, text: &str, prs: &[MergedPr]) -> Result<bool, String> {
     let prs = serde_json::to_string(prs).map_err(|e| e.to_string())?;

@@ -121,9 +121,13 @@ fn checks_brief(number: i64, title: &str, branch: &str, failing: &str) -> String
     prompts::fill(CHECKS, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("failing", failing), ("detached", &detached(branch))])
 }
 
-/// What the item's worker does to resolve the conflicts of pull request `number` with its base branch `base`.
-fn conflict_brief(number: i64, title: &str, branch: &str, base: &str) -> String {
-    prompts::fill(CONFLICT, &[("number", &number.to_string()), ("title", title), ("branch", branch), ("base", base), ("detached", &detached(branch))])
+/// What a `conflict` item's worker does to resolve the conflicts of the pull requests `prs` with their base branches
+/// (each one's `note`), one after another, starting from the first one's branch, which the working tree has checked out.
+fn conflict_brief(prs: &[db::MergedPr]) -> String {
+    let list: String = prs.iter().map(|pr| format!("- #{} ({}): branch `{}`, base branch `{}`\n", pr.number, pr.title, pr.branch, pr.note)).collect();
+    let first = prs.first().map_or("", |pr| pr.branch.as_str());
+    let number = prs.first().map_or(String::new(), |pr| pr.number.to_string());
+    prompts::fill(CONFLICT, &[("list", &list), ("number", &number), ("detached", &detached(first))])
 }
 
 /// What the item's worker does to make the change `instruction` on pull request `number`. When the pull request's
@@ -160,7 +164,24 @@ fn unchecked_boxes(brief: &str) -> Vec<&str> {
 /// ever, archived or not); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
 /// project's, when an item for the same pull request and event exists, or, for checks and conflicts, when any item has the pull
 /// request or its branch (a worker kept for it gets a checks failure from `check_pr`). Every `change` is added.
+/// A conflict also finds the rest: every other open pull request of the user's that conflicts joins the same item.
 pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
+    // Read before the first add, which wakes the queue, so the rest join before its worker can start. A few seconds old
+    // will do: the conflicts a merge finds come in one after another, right after `update_open` read them.
+    let rest = if kind == "conflict" { crate::git::conflicting_open(Path::new(folder), Duration::from_secs(10)) } else { Vec::new() };
+    add_one(app, folder, kind, number, title, branch, note)?;
+    for pr in &rest {
+        let s = |k: &str| pr[k].as_str().unwrap_or_default();
+        match pr["number"].as_i64() {
+            Some(n) if n != number => add_one(app, folder, kind, n, s("title"), s("headRefName"), s("baseRefName"))?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `add_finishing` for the one pull request `number`.
+fn add_one(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, branch: &str, note: &str) -> Result<(), String> {
     let db = app.state::<Db>();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
@@ -168,11 +189,14 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     let into_branch = if kind == "merged" { side_base(folder, number) } else { None };
     let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string(), into_branch };
     let (text, md, model) = match kind {
-        "merged" => (merged_text(std::slice::from_ref(&pr)), merged_brief(folder, std::slice::from_ref(&pr)), "sonnet"),
+        "merged" | "conflict" => (
+            prs_text(kind, std::slice::from_ref(&pr)),
+            joined_brief(kind, folder, std::slice::from_ref(&pr)),
+            // Opus for a conflict: it is resolved by reading what both sides meant.
+            if kind == "merged" { "sonnet" } else { "opus" },
+        ),
         // Opus, not sonnet: the cause of a failed check is not known yet.
         "checks" => (format!("Fix the failed checks of pull request #{number}: {title}"), checks_brief(number, title, branch, note), "opus"),
-        // Opus, not sonnet: a conflict is resolved by reading what both sides meant.
-        "conflict" => (format!("Resolve the conflicts of pull request #{number}: {title}"), conflict_brief(number, title, branch, note), "opus"),
         "change" => {
             // The ticket is the first item that had this pull request: the one that opened it.
             let ticket = with_db(&db, |c| db::item_for_pr(c, folder, number))?.map(|id| (id, brief(app, id)));
@@ -201,16 +225,11 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
         if taken || kind == "deklonk" && deklonked()? {
             return Ok(None);
         }
-        // One clean-up per repository while it waits: a merge joins the queued one instead of adding another. Items
-        // from before `merged_prs` lack the title and branch to rebuild their brief, so they are not joined.
-        let waiting = items.iter().find(|i| {
-            i.kind.as_deref() == Some("merged") && i.pr_folder.as_deref() == Some(folder) && i.state == "queued" && i.worker_pane.is_none() && !i.merged_prs.is_empty()
-        });
-        if let (true, Some(waiting)) = (kind == "merged", waiting) {
+        if let Some(waiting) = waiting(&items, kind, folder) {
             let prs = [waiting.merged_prs.as_slice(), std::slice::from_ref(&pr)].concat();
             // False when its worker started in between: then the pull request gets an item of its own below.
-            if db::update_merged_item(c, waiting.id, &merged_text(&prs), &prs)? {
-                return Ok(Some((waiting.id, merged_brief(folder, &prs))));
+            if db::update_merged_item(c, waiting.id, &prs_text(kind, &prs), &prs)? {
+                return Ok(Some((waiting.id, joined_brief(kind, folder, &prs))));
             }
         }
         let at = front_position(&items.iter().map(|i| (i.position, i.kind.is_some())).collect::<Vec<_>>());
@@ -225,7 +244,7 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
             number,
             folder,
             triager: triager.as_deref(),
-            merged: (kind == "merged").then_some(&pr),
+            merged: matches!(kind, "merged" | "conflict").then_some(&pr),
         };
         db::add_finishing_item(c, &item).map(|id| Some((id, md.clone())))
     })?;
@@ -241,12 +260,32 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     Ok(())
 }
 
-/// The text of a `merged` item cleaning up after `prs`.
-fn merged_text(prs: &[db::MergedPr]) -> String {
+/// One item per repository while it waits, for a clean-up or a conflict: a pull request of `kind` (`merged` or
+/// `conflict`) joins the queued one in `folder` whose worker has not started. Items from before `merged_prs` lack the
+/// title and branch to rebuild their brief, so they are not joined.
+fn waiting<'a>(items: &'a [QueueItem], kind: &str, folder: &str) -> Option<&'a QueueItem> {
+    items.iter().find(|i| {
+        matches!(kind, "merged" | "conflict")
+            && i.kind.as_deref() == Some(kind)
+            && i.pr_folder.as_deref() == Some(folder)
+            && i.state == "queued"
+            && i.worker_pane.is_none()
+            && !i.merged_prs.is_empty()
+    })
+}
+
+/// The brief of a `merged` or `conflict` item for the pull requests `prs` in `folder`.
+fn joined_brief(kind: &str, folder: &str, prs: &[db::MergedPr]) -> String {
+    if kind == "conflict" { conflict_brief(prs) } else { merged_brief(folder, prs) }
+}
+
+/// The text of a `merged` item cleaning up after `prs`, or of a `conflict` item resolving theirs.
+fn prs_text(kind: &str, prs: &[db::MergedPr]) -> String {
+    let what = if kind == "conflict" { "Resolve the conflicts of" } else { "Clean up after merged" };
     match prs {
-        [pr] => format!("Clean up after merged pull request #{}: {}", pr.number, pr.title),
+        [pr] => format!("{what} pull request #{}: {}", pr.number, pr.title),
         _ => format!(
-            "Clean up after merged pull requests {}: {}",
+            "{what} pull requests {}: {}",
             prs.iter().map(|p| format!("#{}", p.number)).collect::<Vec<_>>().join(", "),
             prs.iter().map(|p| p.title.as_str()).collect::<Vec<_>>().join("; ")
         ),
@@ -1936,7 +1975,7 @@ fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, conflict_brief, merged_brief, prs_text, waiting, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
@@ -2332,7 +2371,46 @@ mod tests {
         assert!(brief.contains("7. Update the main checkout") && !brief.contains("tag") && !brief.contains("release"));
         let one = merged_brief("/repo", &[merged(328, "fix-a")]);
         assert!(one.contains("Pull request #328 (Title 328, branch `fix-a`)") && one.contains("4. Update the main checkout") && !one.contains("tag"));
-        assert_eq!(merged_text(&[merged(328, "a"), merged(329, "b")]), "Clean up after merged pull requests #328, #329: Title 328; Title 329");
+        assert_eq!(prs_text("merged", &[merged(328, "a"), merged(329, "b")]), "Clean up after merged pull requests #328, #329: Title 328; Title 329");
+    }
+
+    fn conflicting(number: i64, branch: &str) -> db::MergedPr {
+        db::MergedPr { note: "main".into(), ..merged(number, branch) }
+    }
+
+    #[test]
+    fn one_conflict_item_waits_per_repository() {
+        let waiting_item = |id, kind: &str, state, folder: &str, pane: Option<&str>| QueueItem {
+            kind: Some(kind.into()),
+            pr_folder: Some(folder.into()),
+            worker_pane: pane.map(Into::into),
+            merged_prs: vec![conflicting(id, "b")],
+            ..item(id, "a", state)
+        };
+        let items = vec![
+            waiting_item(1, "conflict", "working", "/r", Some("%1")),
+            waiting_item(2, "merged", "queued", "/r", None),
+            waiting_item(3, "conflict", "queued", "/other", None),
+            waiting_item(4, "conflict", "queued", "/r", None),
+        ];
+        assert_eq!(waiting(&items, "conflict", "/r").map(|i| i.id), Some(4));
+        assert_eq!(waiting(&items, "merged", "/r").map(|i| i.id), Some(2));
+        // Once its worker started, a new conflict gets an item of its own; checks are never joined.
+        assert_eq!(waiting(&items[..3], "conflict", "/r").map(|i| i.id), None);
+        assert_eq!(waiting(&items, "checks", "/r").map(|i| i.id), None);
+    }
+
+    #[test]
+    fn a_combined_conflict_item_names_each_pull_request() {
+        let prs = [conflicting(328, "fix-a"), db::MergedPr { note: "fix-a".into(), ..conflicting(329, "feat-b") }];
+        let brief = conflict_brief(&prs);
+        assert!(brief.contains("- #328 (Title 328): branch `fix-a`, base branch `main`"));
+        assert!(brief.contains("- #329 (Title 329): branch `feat-b`, base branch `fix-a`"));
+        assert!(brief.contains("`origin/fix-a` checked out") && brief.contains("report `done` with #328"));
+        assert_eq!(prs_text("conflict", &prs), "Resolve the conflicts of pull requests #328, #329: Title 328; Title 329");
+        assert_eq!(prs_text("conflict", &prs[..1]), "Resolve the conflicts of pull request #328: Title 328");
+        let combined = QueueItem { kind: Some("conflict".into()), pr_number: Some(328), pr_folder: Some("/repo".into()), merged_prs: prs.to_vec(), ..item(1, "p", "queued") };
+        assert!(covers(&combined, "/repo", 329));
     }
 
     #[test]

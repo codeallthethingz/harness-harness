@@ -688,6 +688,13 @@ fn sort_open<'a>(prs: &'a [Value], base: &str) -> (Vec<&'a Value>, Vec<&'a Value
     sorted
 }
 
+/// The open pull requests the `gh` user wrote that conflict with their base branch, whatever it is, as `pull_requests`
+/// gives them (an answer up to `max_age` old will do); none when `gh` cannot say. Updates nothing.
+pub fn conflicting_open(cwd: &Path, max_age: Duration) -> Vec<Value> {
+    let prs = pull_requests_within(cwd, max_age).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    prs.into_iter().filter(|p| p["mine"] == true && p["mergeable"] == "CONFLICTING").collect()
+}
+
 /// After a merge into `base`: merges `base` into each other open pull request on it that the `gh` user wrote, on GitHub
 /// (`update_pull_request_branch`), then fast-forwards a clean local working tree that has its branch checked out. One
 /// GitHub has not worked out yet is read again once after a few seconds, then left for the next merge. Returns the
