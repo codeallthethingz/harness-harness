@@ -1899,8 +1899,8 @@ fn set_queue_item_overnight(db: State<Db>, id: i64, on: bool) -> Result<(), Stri
     Ok(())
 }
 
-/// Adds an item at the front of a project's queue for pull request `number` in folder `cwd`: `kind` `merged` cleans
-/// up after its merge, `checks` fixes its failed checks, `change` makes the change `note` asks for (queue.rs `add_finishing`).
+/// Adds an item at the front of a project's queue for pull request `number` in folder `cwd`: `kind` `checks`
+/// fixes its failed checks, `conflict` resolves its conflicts, `change` makes the change `note` asks for (queue.rs `add_finishing`).
 #[tauri::command]
 async fn add_finishing_item(app: AppHandle, cwd: String, kind: String, number: i64, title: String, branch: String, note: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
