@@ -4144,19 +4144,29 @@ function FindBar({ focus, onClose }: { focus: number; onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [ranges, setRanges] = useState<Range[]>([]);
   const [current, setCurrent] = useState(-1);
+  const highlight = useRef<Highlight | null>(null);
+  // Empty the Highlight before removing it, so the yellow goes even if WebKit misses the removal alone.
+  const clearMarks = () => {
+    highlight.current?.clear();
+    highlight.current = null;
+    CSS.highlights.delete("find");
+  };
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
   }, [focus]);
   useEffect(() => {
     if (!query) {
-      CSS.highlights.delete("find");
+      clearMarks();
       setRanges([]);
       return;
     }
+    let stopped = false;
     const run = () => {
+      if (stopped) return;
       const found = findRanges(query, barRef.current!);
-      CSS.highlights.set("find", new Highlight(...found));
+      highlight.current = new Highlight(...found);
+      CSS.highlights.set("find", highlight.current);
       setRanges(found);
     };
     run();
@@ -4170,11 +4180,12 @@ function FindBar({ focus, onClose }: { focus: number; onClose: () => void }) {
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     return () => {
+      stopped = true;
       observer.disconnect();
       clearTimeout(timer);
     };
   }, [query]);
-  useEffect(() => () => void CSS.highlights.delete("find"), []);
+  useEffect(() => clearMarks, []);
   const step = (by: number) => {
     if (!ranges.length) return;
     const i = (current + by + ranges.length) % ranges.length;
