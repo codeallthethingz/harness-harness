@@ -413,9 +413,9 @@ fn intent_of(lines: &[Value], max: usize) -> Option<String> {
 }
 
 /// Whether the session `id` in `dir` is mid-turn, whether its last turn asks the user something, and its unanswered
-/// AskUserQuestion; false, false and None with no transcript.
-pub fn turn(dir: &Path, id: &str) -> (bool, bool, Option<Asked>) {
-    read_transcript(dir, id).map_or((false, false, None), |(_, working, asking, _, asked, ..)| (working, asking, asked))
+/// AskUserQuestion, and the tokens its context holds; false, false, None and None with no transcript.
+pub fn turn(dir: &Path, id: &str) -> (bool, bool, Option<Asked>, Option<u64>) {
+    read_transcript(dir, id).map_or((false, false, None, None), |(_, working, asking, _, asked, _, _, tokens)| (working, asking, asked, tokens))
 }
 
 /// Where Claude Code keeps the transcripts of conversations run in `folder`: a folder named by its path with each
@@ -1333,7 +1333,7 @@ mod tests {
         ];
         let text: String = records.iter().map(|r| format!("{r}\n")).collect();
         std::fs::write(dir.join("s.jsonl"), text).unwrap();
-        let (_, asking, asked) = turn(&dir, "s");
+        let (_, asking, asked, _) = turn(&dir, "s");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(asking);
         let asked = asked.unwrap();
