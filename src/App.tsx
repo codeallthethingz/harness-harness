@@ -7054,6 +7054,7 @@ function QueueColumn({
   error,
   personas,
   phone,
+  width,
   open,
   ahead,
   paused,
@@ -7092,6 +7093,8 @@ function QueueColumn({
   onDelete: (item: QueueItem) => void;
   onPr: (number: number, cwd: string) => void;
   onNewItem: () => void;
+  // The dragged desktop width, or null where the queue is an overlay.
+  width: number | null;
 }) {
   // The item being dragged and where it would land: before the row `before`, or at the bottom of section `to`.
   const [drag, setDrag] = useState<{ id: number; before: number | null; to: string } | null>(null);
@@ -7101,7 +7104,9 @@ function QueueColumn({
   useEffect(() => localStorage.setItem("queueView", gridOn ? "grid" : "list"), [gridOn]);
   const [archive, setArchive] = useState(false);
   useEffect(() => void (target && setArchive(true)), [target]);
-  const grid = gridOn && !archive;
+  // A narrow queue shows the grid without saving it, so the saved view returns when it is widened.
+  const fit = width !== null && width < QUEUE_BREAKS.grid;
+  const grid = (gridOn || fit) && !archive;
   const verdicts = useVerdicts();
   const dragged = useRef(false);
   const listEl = useRef<HTMLElement>(null);
@@ -7333,7 +7338,7 @@ function QueueColumn({
     <aside
       id="queue"
       ref={listEl}
-      className={grid ? "queue grid" : "queue"}
+      className={["queue", grid && "grid", grid && fit && "fit", grid && width !== null && width < QUEUE_BREAKS.oneCol && "one-col"].filter(Boolean).join(" ")}
       aria-label={`Queue of ${name}`}
       tabIndex={-1}
       // Pointer events, not HTML drag and drop: Tauri's window takes drag events for dropped files. Mouse only.
@@ -7621,6 +7626,7 @@ type Metrics = {
   tools: ToolCount[];
   spawned: { before_pr?: number; follow_up?: number };
   models: string[];
+  daily: { day: string; finished: number; queued: number }[];
 };
 
 const timeLabels: [string, string][] = [
@@ -7713,6 +7719,34 @@ function Bars({ rows, open }: { rows: (Slice & { text: string })[]; open: (key: 
         </li>
       ))}
     </ul>
+  );
+}
+
+// One vertical bar per day, sized to the largest value, with the first and last days under it; a bar opens that day's items.
+function Timeline({ days, value, text, series, open }: { days: Metrics["daily"]; value: (d: Metrics["daily"][number]) => number; text: (n: number) => string; series: number; open: (key: string, label: string) => void }) {
+  const max = Math.max(...days.map(value), 0);
+  return (
+    <div className="metrics-timeline">
+      <span className="metrics-timeline-max">{text(max)}</span>
+      {/* One unit of width per day; the bars stretch to the card. */}
+      <svg viewBox={`0 0 ${days.length} 100`} preserveAspectRatio="none">
+        {days.map((d, i) => {
+          const v = value(d);
+          const label = `${d.day}: ${text(v)}`;
+          return (
+            <g key={d.day} aria-label={label} {...press(() => open(`day:${d.day}`, `Finished ${d.day}`))}>
+              <rect x={i} y={0} width={1} height={100} className="metrics-timeline-hit" />
+              <rect x={i + 0.1} y={100 - (max ? (v / max) * 100 : 0)} width={0.8} height={max ? (v / max) * 100 : 0} style={{ fill: `var(--series-${series})` }} />
+              <title>{label}</title>
+            </g>
+          );
+        })}
+      </svg>
+      <div className="metrics-timeline-axis">
+        <span>{days[0].day}</span>
+        {days.length > 1 && <span>{days[days.length - 1].day}</span>}
+      </div>
+    </div>
   );
 }
 
@@ -7842,6 +7876,14 @@ function MetricsPane({ project, onClose }: { project: Project; onClose: () => vo
                   return { key: `time:${k}`, label, value: t, text: `${span(t)} · ${span(per(t))} per item` };
                 })}
               />
+            </div>
+            <div className="metrics-card wide">
+              <h3>Completed per day</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.finished} text={num} series={1} open={open} />}
+            </div>
+            <div className="metrics-card wide">
+              <h3>Time in queue per day</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.queued} text={span} series={2} open={open} />}
             </div>
             <div className="metrics-card">
               <h3>Your touch points</h3>
@@ -8706,6 +8748,8 @@ function readSelection(): { project: string | null; view: View | null } {
 const phoneLayout = matchMedia("(max-width: 700px)");
 // Up to this width (see styles.css) the queue is a drawer from the right, opened from the main area's top bar.
 const queueLayout = matchMedia("(max-width: 1100px)");
+// Desktop queue widths below which it shows the grid, then one column, then hides (closing when let go).
+const QUEUE_BREAKS = { grid: 380, oneCol: 260, hide: 160 };
 
 // On the desktop, type to the selected agent at once; a phone would open its keyboard.
 function focusMessageBox() {
@@ -8847,7 +8891,7 @@ export default function App() {
   // The queue drawer of narrow windows, from the right; a history entry like the sidebar drawer's, so Back closes it.
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueAdded, setQueueAdded] = useState(0);
-  // Desktop widths of the sidebar and the queue, dragged by their edges; a queue dragged under 80px closes (width 0).
+  // Desktop widths of the sidebar and the queue, dragged by their edges; a queue dragged under QUEUE_BREAKS.hide closes (width 0).
   const [sidebarWidth, setSidebarWidth] = useState(() => Number(localStorage.getItem("sidebarWidth")) || 260);
   const [queueWidth, setQueueWidth] = useState(() => Number(localStorage.getItem("queueWidth") ?? 500));
   useEffect(() => localStorage.setItem("sidebarWidth", String(sidebarWidth)), [sidebarWidth]);
@@ -9834,7 +9878,7 @@ export default function App() {
 
   return (
     <div
-      className={["app", navOpen && "nav-open", queueOpen && "queue-open", queueWidth === 0 && "queue-closed"].filter(Boolean).join(" ")}
+      className={["app", navOpen && "nav-open", queueOpen && "queue-open", queueWidth < QUEUE_BREAKS.hide && "queue-closed"].filter(Boolean).join(" ")}
       style={{ "--sidebar-w": `${sidebarWidth}px`, "--queue-w": `${queueWidth}px` } as CSSProperties}
     >
       <aside
@@ -10222,8 +10266,9 @@ export default function App() {
       {context && !setup && !metricsShown && (
         <>
           {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
+          {/* min 1, not 0: the handle stays mounted while a drag hides the queue, so the drag can widen it again. */}
           {queueWidth > 0 && (
-            <ResizeHandle label="Queue width" side="right" value={queueWidth} min={0} max={750} set={setQueueWidth} done={() => setQueueWidth((w) => (w < 80 ? 0 : w))} />
+            <ResizeHandle label="Queue width" side="right" value={queueWidth} min={1} max={750} set={setQueueWidth} done={() => setQueueWidth((w) => (w < QUEUE_BREAKS.hide ? 0 : w))} />
           )}
           <QueueColumn
             project={context.id}
@@ -10232,6 +10277,7 @@ export default function App() {
             error={queueError ?? queueListError}
             personas={personas}
             phone={phoneLayout.matches}
+            width={queueLayout.matches ? null : queueWidth}
             open={briefId}
             ahead={queueAhead}
             paused={queuePaused}
