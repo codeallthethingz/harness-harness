@@ -527,6 +527,7 @@ fn model_unavailable(error: &str) -> bool {
 const TRIAGE_REPORT: &str = prompts::text(include_str!("../../prompts/messages/triage-report.md"));
 const TRIAGE_NOTE: &str = prompts::text(include_str!("../../prompts/messages/triage-note.md"));
 const TRIAGE_FOLLOW_UP: &str = prompts::text(include_str!("../../prompts/messages/triage-follow-up.md"));
+const TRIAGE_AGENT_WRITTEN: &str = prompts::text(include_str!("../../prompts/messages/triage-agent-written.md"));
 
 /// What varies from run to run, after the fixed opening: the item, its images, and on a revision the note and the
 /// current brief. The rest of the queue is left out, so no brief copies what blocks it; `to_start` works that out.
@@ -557,6 +558,10 @@ fn message(app: &AppHandle, item: &QueueItem) -> String {
     } else if item.kind.is_some() {
         m.push('\n');
         m.push_str(&prompts::fill(TRIAGE_FOLLOW_UP, &[("current", &current())]));
+    }
+    if item.agent_written {
+        m.push('\n');
+        m.push_str(TRIAGE_AGENT_WRITTEN);
     }
     m
 }
@@ -2109,6 +2114,7 @@ mod tests {
             agent_kind: None,
             agent_folder: None,
             name: None,
+            agent_written: false,
             step: None,
             agent_working: false,
             agent_asking: false,

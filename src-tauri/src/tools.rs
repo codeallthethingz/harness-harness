@@ -383,7 +383,7 @@ async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<String, String
             let p = project(app, args)?;
             let task = text(args, "text", MAX_TEXT)?;
             let cmd = if name == "add_task" { "add_queue_item" } else { "start_conversation" };
-            command(app, cmd, json!({ "project": p.id, "text": task, "images": [] })).await?;
+            command(app, cmd, json!({ "project": p.id, "text": task, "images": [], "agentWritten": true })).await?;
             Ok(String::from(if name == "add_task" { "Added to the queue." } else { "Started the conversation." }))
         }
         "unarchive_project" | "archive_project" => {
