@@ -118,11 +118,11 @@ pub fn list(claude: &Path) -> Vec<Session> {
 
 /// Whether `s` is a running project session: Remote Control on or a Harness cloud session, and not the assistant.
 fn is_project_session(s: &Session) -> bool {
-    // `harness-cloud-` is the prefix `tmux::start_cloud` gives a cloud session's tmux session.
+    // `<tmux::PREFIX>cloud-` is the prefix `tmux::start_cloud` gives a cloud session's tmux session.
     let harness = |prefix: &str| s.tmux.as_deref().is_some_and(|t| t.starts_with(prefix));
     // The assistant is never a project's session, even with Remote Control on.
     let assistant = s.tmux.as_deref().is_some_and(|t| t.split(':').next() == Some(crate::tmux::ASSISTANT));
-    (s.bridge_session_id.is_some() || harness("harness-cloud-")) && !assistant && is_running(s.pid)
+    (s.bridge_session_id.is_some() || harness(&format!("{}cloud-", crate::tmux::PREFIX))) && !assistant && is_running(s.pid)
 }
 
 /// Fills in `s`'s tmux names, its state from its transcript and any question on screen.
@@ -1112,12 +1112,12 @@ mod tests {
         std::fs::create_dir_all(&sessions).unwrap();
         let session = |file: &str, v: Value| std::fs::write(sessions.join(file), v.to_string()).unwrap();
         session("live.json", serde_json::json!({"pid": me, "bridgeSessionId": "b1", "name": "live", "cwd": "/w", "sessionId": "S1", "tmux": "proj:@1.%999901"}));
-        session("cloud.json", serde_json::json!({"pid": me, "name": "cloud", "cwd": "/c", "sessionId": "S2", "tmux": "harness-cloud-7:@2.%999902"}));
+        session("cloud.json", serde_json::json!({"pid": me, "name": "cloud", "cwd": "/c", "sessionId": "S2", "tmux": format!("{}cloud-7:@2.%999902", crate::tmux::PREFIX)}));
         session("plain.json", serde_json::json!({"pid": me, "bridgeSessionId": "b3", "name": "plain", "cwd": "/p", "tmux": "proj:@1"}));
         session("asker.json", serde_json::json!({"pid": me, "bridgeSessionId": "b4", "name": "asker", "cwd": "/a", "sessionId": "S3"}));
         // Only the assistant's own tmux session is left out, not one whose name starts the same.
-        session("near.json", serde_json::json!({"pid": me, "bridgeSessionId": "b5", "name": "near", "cwd": "/n", "sessionId": "S4", "tmux": "harness-assistant-2:@1.%999903"}));
-        session("assistant.json", serde_json::json!({"pid": me, "bridgeSessionId": "b6", "name": "assistant", "cwd": "/", "tmux": "harness-assistant:@1.%999904"}));
+        session("near.json", serde_json::json!({"pid": me, "bridgeSessionId": "b5", "name": "near", "cwd": "/n", "sessionId": "S4", "tmux": format!("{}-2:@1.%999903", crate::tmux::ASSISTANT)}));
+        session("assistant.json", serde_json::json!({"pid": me, "bridgeSessionId": "b6", "name": "assistant", "cwd": "/", "tmux": format!("{}:@1.%999904", crate::tmux::ASSISTANT)}));
         session("dead.json", serde_json::json!({"pid": 99_999_999, "bridgeSessionId": "b7", "name": "dead", "cwd": "/"}));
         session("local.json", serde_json::json!({"pid": me, "name": "local", "cwd": "/", "tmux": "other:@1.%999905"}));
         session("named-cloud.json", serde_json::json!({"pid": me, "name": "named-cloud", "cwd": "/", "tmux": "x-harness-cloud-1:@1.%999906"}));
@@ -1172,13 +1172,13 @@ mod tests {
         assert_eq!(asker["cold"], serde_json::json!({"minutes": 120, "tokens": 150_000}));
 
         let (near, _) = &got["near"];
-        assert_eq!((&near["working"], &near["asking"], &near["tmuxSession"]), (&serde_json::json!(true), &serde_json::json!(false), &serde_json::json!("harness-assistant-2")));
+        assert_eq!((&near["working"], &near["asking"], &near["tmuxSession"]), (&serde_json::json!(true), &serde_json::json!(false), &serde_json::json!(format!("{}-2", crate::tmux::ASSISTANT))));
 
         // A cloud session has no Remote Control id, and this one no transcript yet.
         let (cloud, question) = &got["cloud"];
         assert_eq!(question, &None);
         assert_eq!(cloud, &serde_json::json!({"pid": std::process::id(), "bridgeSessionId": null, "name": "cloud", "cwd": "/c", "sessionId": "S2",
-            "tmuxSession": "harness-cloud-7", "tmuxPane": "%999902", "working": false, "asking": false, "asked": null, "fable": false, "cold": null}));
+            "tmuxSession": format!("{}cloud-7", crate::tmux::PREFIX), "tmuxPane": "%999902", "working": false, "asking": false, "asked": null, "fable": false, "cold": null}));
 
         // A tmux name with no pane part gives the session but no pane.
         let (plain, _) = &got["plain"];
