@@ -2445,6 +2445,13 @@ li.muted,
   margin: 4px 0 0;
 }
 
+/* A context's name above its files in Important files. */
+.file-context {
+  padding: 4px 8px 0;
+  color: var(--muted);
+  font-size: 0.8em;
+}
+
 /* Add an important file's rows are buttons, so the keyboard can step into folders. */
 .file-options li {
   padding: 0;

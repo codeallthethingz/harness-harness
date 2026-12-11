@@ -3246,11 +3246,18 @@ function SessionPanel({
   const files = cwds
     .flatMap((cwd) => {
       const f = filesBy[cwd];
-      return Array.isArray(f) ? f.map((e) => ({ ...e, cwd, label: e.path.startsWith(cwd + "/") ? `${pre(cwd)}${e.label}` : e.label })) : [];
+      return Array.isArray(f) ? f.map((e) => ({ ...e, cwd, })) : [];
     })
     .filter((f, i, all) => all.findIndex((g) => g.path === f.path) === i);
   // A file the folders already list (the global CLAUDE.md, a top-level .md) shows once, as theirs.
-  const addedRows = (addedFiles ?? []).filter((path) => !files.some((f) => f.path === path)).map((path) => ({ path, label: baseName(path) }));
+  const addedRows = (addedFiles ?? []).filter((path) => !files.some((f) => f.path === path)).map((path) => ({ path, label: baseName(path), cwd: cwds.find((c) => path.startsWith(c + "/")) }));
+  // With several contexts the files sit under a heading per context; the rest (the global CLAUDE.md) go last, unheaded.
+  const fileBlocks = multi
+    ? [
+        ...cwds.map((c) => ({ heading: baseName(c), found: files.filter((f) => f.cwd === c && f.path.startsWith(c + "/")), added: addedRows.filter((f) => f.cwd === c) })),
+        { heading: "", found: files.filter((f) => !f.path.startsWith(f.cwd + "/")), added: addedRows.filter((f) => !f.cwd) },
+      ].filter((b) => b.found.length + b.added.length > 0)
+    : [{ heading: "", found: files, added: addedRows }];
   // Relaxed: a first scan reads the whole transcript, and artifacts are published rarely.
   const [artifactsResult, artifactsFetches, artifactsBusy] = usePoll<{ title: string; url: string }[]>(
     "session_artifacts",
@@ -3581,7 +3588,13 @@ function SessionPanel({
           }
         >
           <ul>
-            {files.map((f) => (
+            {fileBlocks.flatMap((b) => [
+              b.heading && (
+                <li key={`h${b.heading}`} className="file-context">
+                  {b.heading}
+                </li>
+              ),
+              ...b.found.map((f) => (
               <li key={f.path} title={f.path}>
                 <button
                   className="item file"
@@ -3591,13 +3604,13 @@ function SessionPanel({
                   <span className="label">{f.label}</span>
                 </button>
               </li>
-            ))}
-            {addedRows.map((f) => (
+              )),
+              ...b.added.map((f) => (
               <li key={f.path} className="artifact-row" title={f.path}>
                 <button
                   className="item file"
                   aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
-                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: cwds[0] })}
+                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd ?? cwds[0] })}
                 >
                   <span className="label">{f.label}</span>
                 </button>
@@ -3610,7 +3623,8 @@ function SessionPanel({
                   <TrashIcon />
                 </button>
               </li>
-            ))}
+              )),
+            ])}
           </ul>
         </Group>
         <Group project={project} text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy} count={Array.isArray(artifactsResult) ? artifacts.length : undefined}>
