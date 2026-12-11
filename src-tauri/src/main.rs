@@ -1677,9 +1677,9 @@ fn start_triager(app: &AppHandle, id: i64, session: &str) -> Result<(), String> 
 }
 
 /// Adds an item at the bottom of the project's queue and starts its triager. `images` are paths `save_attachment`
-/// returned.
+/// returned; `agent_written` is set by the orchestrator's `add_task`.
 #[tauri::command]
-async fn add_queue_item(app: AppHandle, project: String, text: String, images: Vec<String>) -> Result<(), String> {
+async fn add_queue_item(app: AppHandle, project: String, text: String, images: Vec<String>, agent_written: Option<bool>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         if text.trim().is_empty() && images.is_empty() {
             return Err("Write what the work is, or add an image.".to_string());
@@ -1688,7 +1688,7 @@ async fn add_queue_item(app: AppHandle, project: String, text: String, images: V
             return Err("An image of this item is no longer on the Mac. Remove it and add it again.".into());
         }
         let session = uuid::Uuid::new_v4().to_string();
-        let item = with_db(&app.state::<Db>(), |c| db::add_queue_item(c, &project, text.trim(), &images, &session))?;
+        let item = with_db(&app.state::<Db>(), |c| db::add_queue_item(c, &project, text.trim(), &images, &session, agent_written.unwrap_or(false)))?;
         with_db(&app.state::<Db>(), |c| db::add_event(c, item.id, "action", Some("add")))?;
         start_triager(&app, item.id, &session)
     })
