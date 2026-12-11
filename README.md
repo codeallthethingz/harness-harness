@@ -212,7 +212,7 @@ with "Add repository…" are cloned into the project folder.
   the queue; its page opens by itself.
 - Contexts: the project's folders.
 - Open pull requests with their CI state and marks for your reviews and comments.
-- Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered.
+- Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered. With several folders they are grouped under a heading per folder.
 - Local branches and linked git working trees.
 - With several folders, each of these lists covers all of them, and each row starts with its
   repository's folder name. Pull requests of different repositories on the same branch are shown
