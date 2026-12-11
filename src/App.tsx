@@ -597,11 +597,9 @@ const MD_COMPONENTS: Components = {
     const code = node?.children[0];
     const text = (code?.type === "element" && code.children[0]?.type === "text" ? code.children[0].value : "").replace(/\n$/, "");
     return (
-      <div className={`copy-box${text.includes("\n") ? " tall" : ""}`}>
-        <CopyButton text={text} pos="top" />
-        <CopyButton text={text} pos="bottom" />
+      <CopyBox text={text}>
         <pre>{children}</pre>
-      </div>
+      </CopyBox>
     );
   },
   img: ({ alt }) => <>{alt}</>,
@@ -791,6 +789,27 @@ function CopyAddressButton({ path }: { path: string }) {
     >
       <CopyIcon done={done} />
     </button>
+  );
+}
+
+// A box at least this tall (px) gets a second copy button at its bottom; a shorter one has them too close together.
+const TALL_BOX_PX = 120;
+
+// One transcript entry or code block with its copy buttons; `tall` follows the rendered height, which changes as the entry grows or the pane resizes.
+function CopyBox({ text, children }: { text?: string | null; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = ref.current!;
+    const ro = new ResizeObserver(() => el.classList.toggle("tall", el.offsetHeight >= TALL_BOX_PX));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return (
+    <div className="copy-box" ref={ref}>
+      {text != null && <CopyButton text={text} pos="top" />}
+      {text != null && <CopyButton text={text} pos="bottom" />}
+      {children}
+    </div>
   );
 }
 
@@ -1366,11 +1385,9 @@ function LogView({
             return (
               <div key={e.key} className="log-row">
                 {times && e.time && <Time iso={e.time} />}
-                <div className={`copy-box${copy && /\n/.test(copy) ? " tall" : ""}`}>
-                  {copy != null && <CopyButton text={copy} pos="top" />}
-                  {copy != null && <CopyButton text={copy} pos="bottom" />}
+                <CopyBox text={copy}>
                   {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} />}
-                </div>
+                </CopyBox>
               </div>
             );
           })
@@ -4149,19 +4166,29 @@ function FindBar({ focus, onClose }: { focus: number; onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [ranges, setRanges] = useState<Range[]>([]);
   const [current, setCurrent] = useState(-1);
+  const highlight = useRef<Highlight | null>(null);
+  // Empty the Highlight before removing it, so the yellow goes even if WebKit misses the removal alone.
+  const clearMarks = () => {
+    highlight.current?.clear();
+    highlight.current = null;
+    CSS.highlights.delete("find");
+  };
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
   }, [focus]);
   useEffect(() => {
     if (!query) {
-      CSS.highlights.delete("find");
+      clearMarks();
       setRanges([]);
       return;
     }
+    let stopped = false;
     const run = () => {
+      if (stopped) return;
       const found = findRanges(query, barRef.current!);
-      CSS.highlights.set("find", new Highlight(...found));
+      highlight.current = new Highlight(...found);
+      CSS.highlights.set("find", highlight.current);
       setRanges(found);
     };
     run();
@@ -4175,11 +4202,12 @@ function FindBar({ focus, onClose }: { focus: number; onClose: () => void }) {
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     return () => {
+      stopped = true;
       observer.disconnect();
       clearTimeout(timer);
     };
   }, [query]);
-  useEffect(() => () => void CSS.highlights.delete("find"), []);
+  useEffect(() => clearMarks, []);
   const step = (by: number) => {
     if (!ranges.length) return;
     const i = (current + by + ranges.length) % ranges.length;

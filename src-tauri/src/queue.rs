@@ -1062,7 +1062,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
     let session_id = uuid::Uuid::new_v4().to_string();
     let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
-    let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), model)?;
+    let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), model, false)?;
     // The prompt file is removed once read; `--add-dir` takes every word after it, so it comes last.
     command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
     if !merged {
@@ -1125,7 +1125,7 @@ pub fn move_off_limits(app: &AppHandle) -> Result<(), String> {
         let token = accounts::token_for(&next)?;
         let rules = data_dir(app)?.join(format!("worker-rules-{}.md", item.id));
         let model = item.model.as_deref().filter(|m| tmux::MODELS.contains(m));
-        let mut command = claude_command(app, session_id, &rules, item.persona.as_deref(), model)?.replacen("--session-id", "--resume", 1);
+        let mut command = claude_command(app, session_id, &rules, item.persona.as_deref(), model, item.state == "talking")?.replacen("--session-id", "--resume", 1);
         // Only a worker cut off mid-work is told to go on; one waiting for its checks or for the user waits on.
         if item.state == "working" && !report_path(app, item.id)?.exists() {
             command += &format!(" {}", tmux::shell_quote(CONTINUE));
@@ -1141,8 +1141,9 @@ pub fn move_off_limits(app: &AppHandle) -> Result<(), String> {
 }
 
 /// The `claude` command a worker or a conversation starts with, before its first message: its session, the agents
-/// file, the usage settings, its rules, its persona (if it still exists), its model and the permission mode from Settings.
-fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Option<&str>, model: Option<&str>) -> Result<String, String> {
+/// file, the usage settings, the Harness tools for a conversation (`tools`), its rules, its persona (if it still exists),
+/// its model and the permission mode from Settings.
+fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Option<&str>, model: Option<&str>, tools: bool) -> Result<String, String> {
     let db = app.state::<Db>();
     let data = data_dir(app)?;
     let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
@@ -1150,10 +1151,12 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
     // An absolute path in a rule starts with `//`.
     let mut settings: serde_json::Value = serde_json::from_str(&crate::usage::settings(&data.join("usage"))?).map_err(|e| e.to_string())?;
     settings["permissions"] = serde_json::json!({ "allow": [format!("Read(/{}/**)", data.join("attachments").to_string_lossy())] });
+    // The tools' flags come before another option: `--mcp-config` and `--allowedTools` take every word up to the next one.
     let mut command = format!(
-        "exec claude --session-id {session_id} --agents \"$(cat {})\" --settings {} --append-system-prompt-file {}",
+        "exec claude --session-id {session_id} --agents \"$(cat {})\" --settings {}{} --append-system-prompt-file {}",
         q(&data.join(crate::AGENTS_FILE)),
         tmux::shell_quote(&settings.to_string()),
+        if tools { crate::tools::flags(app)? } else { String::new() },
         q(rules),
     );
     if let Some(p) = persona.filter(|p| !p.is_empty() && with_db(&db, personas::load).is_ok_and(|s| s.personas.iter().any(|x| x.name == *p))) {
@@ -1171,8 +1174,9 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
 
 /// The rules a conversation gets after the Settings rules, the project's and the secrets rules: how to talk, and how
 /// to propose a queue item (`harness queue add`, main.rs `queue_add`), and on Fable how to add a cleanup item without
-/// the user (`harness queue cleanup`, main.rs `queue_cleanup`).
-fn conversation_rules(fable: bool) -> String {
+/// the user (`harness queue cleanup`, main.rs `queue_cleanup`). With `tools`, how to operate Harness for project
+/// `project` through the Harness tools (tools.rs).
+fn conversation_rules(fable: bool, tools: bool, project: &str) -> String {
     let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
     let rules = format!(
         "You are in a conversation with the user, started from Harness outside the work queue. \
@@ -1182,8 +1186,23 @@ Talk the question through with them; change files only when they ask you to.
 - Only when the user asks for something to go in the queue: write the item's text, as the user would write it, to a \
 file in your scratchpad, then run `{exe} queue add <file>`. It prints the item's number.
 - Then tell the user the item is proposed and waits for them in the project's queue, where they add or discard it.
-- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
+- If it fails with \"Could not open\", run it again with the Bash sandbox turned off.
+
+## Sub-agents
+- To resume a sub-agent you started earlier, after it finished or stopped, send it a message with SendMessage to its \
+agent id. Harness shows it again under Sub-agents while it works."
     );
+    let operate = format!(
+        "
+
+## Operating Harness
+- The harness tools (mcp__harness__*) operate the Harness app: list projects and their queues, move a task to \
+another project, put a task on hold or back in the queue, pause or resume a project's queue, set a project to \
+production quality, add tasks and folders. Use them only when the user asks.
+- This conversation's project has the id {project}; \"the queue\" means its queue unless the user names another.
+- A tool that fails gives its reason; tell the user, with that reason."
+    );
+    let rules = if tools { rules + &operate } else { rules };
     let cleanup = format!(
         "
 
@@ -1230,7 +1249,7 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
     let token = accounts::token_for(&account)?;
 
     let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), conversation_rules(tmux::MODELS[m] == "fable").trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), conversation_rules(tmux::MODELS[m] == "fable", app.try_state::<crate::tools::Tools>().is_some(), &project.id).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The conversation has no rules.")?;
     let mut prompt = item.text.trim().to_string();
     if !item.images.is_empty() {
@@ -1244,7 +1263,7 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
 
     let q = |p: &std::path::Path| tmux::shell_quote(&p.to_string_lossy());
     let session_id = uuid::Uuid::new_v4().to_string();
-    let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), Some(tmux::MODELS[m]))?;
+    let mut command = claude_command(app, &session_id, &rules, item.persona.as_deref(), Some(tmux::MODELS[m]), true)?;
     if m + 1 < tmux::MODELS.len() {
         command += &format!(" --fallback-model {}", tmux::MODELS[m + 1..].join(","));
     }
