@@ -3349,12 +3349,12 @@ function SessionPanel({
   );
   // Working tree and context rows whose file tree is shown, by path.
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const expandButton = (path: string) => {
+  const expandLabel = (path: string, name: ReactNode) => {
     const on = expanded.has(path);
     const label = `${on ? "Hide" : "Show"} the files in ${baseName(path)}`;
     return (
       <button
-        className="expand"
+        className="label toggle"
         aria-expanded={on}
         aria-label={label}
         title={label}
@@ -3363,7 +3363,7 @@ function SessionPanel({
           setExpanded(toggled(expanded, path));
         }}
       >
-        {on ? "−" : "+"}
+        {name}
       </button>
     );
   };
@@ -3381,7 +3381,12 @@ function SessionPanel({
     );
   const worktreeCount = repoList.reduce((n, r) => n + r.worktrees.length, 0);
   const treeRows = repoList.flatMap((r) =>
-    r.worktrees.flatMap((w) => [row(w.path, `${pre(r.cwd)}${treeLabel(w)}`, w.path, "item tree", expandButton(w.path)), fileTree(w.path)]),
+    r.worktrees.flatMap((w) => [
+      <li key={w.path} className="item tree" title={w.path}>
+        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w)}`)}
+      </li>,
+      fileTree(w.path),
+    ]),
   );
 
   return (
@@ -3560,8 +3565,7 @@ function SessionPanel({
                 const label = `Remove ${name} from this project's contexts (the folder stays on disk)`;
                 return [
                   <li key={f} className="item tree" title={f}>
-                    {expandButton(f)}
-                    <span className="label">{name}</span>
+                    {expandLabel(f, name)}
                     <button className="remove" aria-label={label} title={label} onClick={() => onRemoveFolder?.(f)}>
                       <TrashIcon />
                     </button>
