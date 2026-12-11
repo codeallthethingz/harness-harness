@@ -42,17 +42,17 @@ async function sendableImage(file: File): Promise<Blob> {
 }
 
 // Null when every file fits in the room left; otherwise what was left out.
-const overLimitNote = (count: number, room: number) =>
+const describeOverLimit = (count: number, room: number) =>
   count > room ? `A message can carry at most ${MAX_IMAGES} images${room > 0 ? `; only the first ${room} were added` : ""}.` : null;
 
 // Shows the image as soon as it can be drawn, then reports its saved path, or why it could not be added.
-function uploadImage(file: File, update: (change: Partial<Image>) => void) {
+function uploadImage(file: File, patchImage: (change: Partial<Image>) => void) {
   sendableImage(file)
     .then(async (blob) => {
-      update({ url: URL.createObjectURL(blob) });
-      update({ path: await saveImage(blob) });
+      patchImage({ url: URL.createObjectURL(blob) });
+      patchImage({ path: await saveImage(blob) });
     })
-    .catch((e) => update({ error: String(e) }));
+    .catch((e) => patchImage({ error: String(e) }));
 }
 
 const revokePreviews = (images: Image[]) => images.forEach((i) => i.url && URL.revokeObjectURL(i.url));
@@ -64,7 +64,7 @@ function useImages(box: RefObject<HTMLTextAreaElement | null>) {
   function add(files: File[]) {
     box.current?.focus();
     const room = MAX_IMAGES - images.length;
-    setNote(overLimitNote(files.length, room));
+    setNote(describeOverLimit(files.length, room));
     for (const file of files.slice(0, Math.max(room, 0))) {
       const id = ++imageIds;
       setImages((list) => [...list, { id, name: file.name || "Pasted image" }]);
