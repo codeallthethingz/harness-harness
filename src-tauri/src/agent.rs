@@ -65,7 +65,7 @@ pub fn start(name: &str, folder: &str, account: &str, token: Option<&str>, comma
     let claude = claude.strip_prefix("claude ").ok_or("The command does not start claude.")?;
     let q = |f: &str| crate::tmux::shell_quote(&dir.join(f).to_string_lossy());
     // When claude ends, `tail` would wait for the next line of the inbox: `kill 0` ends the whole group at once.
-    let script = format!("tail -n +1 -f {} | claude {FLAGS} {claude} >> {} 2>> {}; kill -TERM 0", q("inbox.jsonl"), q("outbox.jsonl"), q("stderr.log"));
+    let script = format!("tail -n +1 -f {} | claude {} >> {} 2>> {}; kill -TERM 0", q("inbox.jsonl"), args(claude), q("outbox.jsonl"), q("stderr.log"));
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", &script])
         .current_dir(folder)
@@ -89,6 +89,12 @@ pub fn start(name: &str, folder: &str, account: &str, token: Option<&str>, comma
     // Reaped here, so an ended agent is not left a zombie that `alive` would count.
     std::thread::spawn(move || child.wait());
     Ok(handle)
+}
+
+/// The arguments `claude` runs with: FLAGS, then the command's own.
+/// `-p` starts in `default` mode, which sends every tool call to the card; the terminal's mode with none set is `auto`.
+fn args(claude: &str) -> String {
+    if claude.contains("--permission-mode") { format!("{FLAGS} {claude}") } else { format!("{FLAGS} --permission-mode auto {claude}") }
 }
 
 /// The account agent `handle` was last started on.
@@ -465,6 +471,12 @@ mod tests {
 
     fn answer(picks: &[u8], text: Option<&str>, multi: bool) -> crate::tmux::Answer {
         serde_json::from_value(json!({ "picks": picks, "text": text, "multi": multi })).unwrap()
+    }
+
+    #[test]
+    fn an_agent_starts_in_auto_mode_unless_settings_name_a_mode() {
+        assert_eq!(args("--model opus"), format!("{FLAGS} --permission-mode auto --model opus"));
+        assert_eq!(args("--model opus --permission-mode acceptEdits"), format!("{FLAGS} --model opus --permission-mode acceptEdits"));
     }
 
     #[test]
