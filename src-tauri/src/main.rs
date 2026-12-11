@@ -2097,7 +2097,14 @@ fn main() {
             // Working trees left from merges while the app was closed; on a thread, as it fetches and asks GitHub.
             // shortcut: its lines go to stderr only, as no notice exists before a window shows; after a merge they join the merge note.
             let folders = all_folders(&app.state::<Db>());
-            std::thread::spawn(move || git::sweep(&folders).iter().for_each(|l| eprintln!("{l}")));
+            let items = with_db(&app.state::<Db>(), db::all_queue_items).unwrap_or_default();
+            let home_dir = home(app.handle());
+            std::thread::spawn(move || {
+                if let Ok(h) = home_dir {
+                    queue::rename_old_slots(&h, &folders, &items);
+                }
+                git::sweep(&folders).iter().for_each(|l| eprintln!("{l}"));
+            });
             app.manage(Terminals::default());
             app.manage(sessions::ArtifactScans::default());
             app.manage(usage::TokenScans::default());

@@ -149,8 +149,13 @@ with "Add repository…" are cloned into the project folder.
 - A project with nothing in it shows the four Add buttons in the main area.
 - Switches in the same menu, per project: "Show recently closed agents", "Only Relevant PRs", and
   Prototype / Production.
-- Production (💪 on the project) adds rules to the project's sessions: run `/deklonk` on new code,
-  terse pull request descriptions, and screenshots of interface changes.
+- Production (💪 on the project) adds rules to the project's sessions: terse pull request descriptions
+  and screenshots of interface changes. When a queue item's pull request opens, Harness adds a deklonk
+  ticket for it at the top of the queue. The ticket goes through triage, runs `/deklonk` on the files the
+  pull request changed, and opens its own pull request into that pull request's branch. The first pull
+  request shows as waiting on the ticket, with no Merge button, until the ticket's pull request has merged.
+  Tickets Harness adds itself (failed checks, conflicts, changes asked for on a pull request, merge
+  clean-ups and deklonk) get no deklonk ticket.
   Harness installs the `/deklonk` skill into `~/.claude/skills` when it starts, unless a copy is already
   there. The skill needs two command-line tools, `crapper` and `mutator`, and asks before installing them.
 - Selecting a project opens its queue. The panel under the project lists its workers, pull requests,
