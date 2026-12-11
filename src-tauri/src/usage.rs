@@ -183,10 +183,11 @@ pub fn shares(dir: &Path, scans: &mut HashMap<PathBuf, Scan>, projects: &[(Strin
         .collect()
 }
 
-/// The transcripts in Claude Code's folder `dir`, agents' included, written within `max_age` seconds.
+/// The transcripts in Claude Code's folder `dir`, those in `subagents` folders included, written within `max_age` seconds.
 fn transcripts(dir: &Path, max_age: u64) -> Vec<PathBuf> {
     let list = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
-    // `subagents` is Claude Code's own name for the folder of a session's agents.
+    // `subagents` is Claude Code's folder for the agents a session starts with its Agent tool. Harness no longer starts
+    // or shows them, but older transcripts and sessions started outside Harness still have one, and their tokens count.
     let agents = list(dir).filter(|p| p.is_dir()).flat_map(|p| list(&p.join("subagents")));
     list(dir)
         .chain(agents)
@@ -272,11 +273,11 @@ pub fn pull_request_tokens(scans: &TokenScans, dirs: &[PathBuf], repo: &str, bra
     Ok(counted.values().fold([0; 4], |a, t| std::array::from_fn(|i| a[i] + t[i])))
 }
 
-/// The session a transcript belongs to: its name, or for an agent's (`<session>/subagents/<agent>.jsonl`) its
-/// session's.
+/// The session a transcript belongs to: its name, or for one in a `subagents` folder (`<session>/subagents/<agent>.jsonl`,
+/// from an older transcript or a session started outside Harness) its session's.
 fn session_of(path: &Path) -> Option<&str> {
     let parent = path.parent()?;
-    // `subagents` is Claude Code's own name for the folder of a session's agents.
+    // `subagents` is Claude Code's folder for the agents a session starts with its Agent tool.
     let file = if parent.file_name()? == "subagents" { parent.parent()? } else { path };
     file.file_stem()?.to_str()
 }
