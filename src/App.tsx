@@ -1226,6 +1226,9 @@ function LogView({
   const [text, setText] = useDraft(project, `log:${sessionId}`);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  // Position in the sent messages while Up/Down recalls them (null = not recalling) and the draft to return to.
+  const recall = useRef<number | null>(null);
+  const draft = useRef("");
   const pictures = useImages(box);
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1311,6 +1314,7 @@ function LogView({
       else if (await confirmCold(pane)) {
         await invoke("send_to_pane", { pane, text: withImages(text, pictures.images) });
         setText("");
+        recall.current = null;
         pictures.clear();
         atBottom.current = true;
         if (el.current) el.current.scrollTop = el.current.scrollHeight;
@@ -1450,9 +1454,26 @@ function LogView({
               spellCheck
               autoCorrect="on"
               autoCapitalize="sentences"
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                recall.current = null;
+                setText(e.target.value);
+              }}
               onPaste={pictures.onPaste}
               onKeyDown={(e) => {
+                const up = e.key === "ArrowUp";
+                if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
+                  const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
+                  const at = recall.current;
+                  const t = e.currentTarget;
+                  const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
+                  const placed = up ? !text.slice(0, t.selectionStart).includes("\n") : !text.slice(t.selectionEnd).includes("\n");
+                  if (next !== null && next >= 0 && placed) {
+                    e.preventDefault();
+                    if (at === null) draft.current = text;
+                    recall.current = next < sent.length ? next : null;
+                    setText(next < sent.length ? sent[next] : draft.current);
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
                   send();
