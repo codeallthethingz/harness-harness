@@ -219,6 +219,10 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE queue_tool_calls (item_id INTEGER NOT NULL, role TEXT NOT NULL, attempt INTEGER NOT NULL, tool TEXT NOT NULL,
         program TEXT NOT NULL, calls INTEGER NOT NULL);
     CREATE INDEX queue_tool_calls_item ON queue_tool_calls (item_id);",
+    // Agents run as `claude -p` (agent.rs), by handle: where reading their outbox resumes, and the permission and
+    // question requests already answered, so none shows twice.
+    "CREATE TABLE agent_outboxes (handle TEXT PRIMARY KEY, offset INTEGER NOT NULL);
+    CREATE TABLE agent_answered (handle TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (handle, request_id));",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -464,6 +468,33 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Stri
     )
     .map(drop)
     .map_err(err)
+}
+
+/// Agent `handle`'s outbox offset and the ids of its requests already answered.
+pub fn agent_state(conn: &Connection, handle: &str) -> Result<(u64, std::collections::HashSet<String>), String> {
+    let offset: i64 = conn.query_row("SELECT offset FROM agent_outboxes WHERE handle = ?1", [handle], |r| r.get(0)).optional().map_err(err)?.unwrap_or(0);
+    let mut stmt = conn.prepare("SELECT request_id FROM agent_answered WHERE handle = ?1").map_err(err)?;
+    let answered = stmt.query_map([handle], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    Ok((offset as u64, answered))
+}
+
+pub fn set_agent_offset(conn: &Connection, handle: &str, offset: u64) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO agent_outboxes (handle, offset) VALUES (?1, ?2) ON CONFLICT (handle) DO UPDATE SET offset = ?2",
+        params![handle, offset as i64],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
+pub fn agent_answered(conn: &Connection, handle: &str, request_id: &str) -> Result<(), String> {
+    conn.execute("INSERT OR IGNORE INTO agent_answered (handle, request_id) VALUES (?1, ?2)", params![handle, request_id]).map(drop).map_err(err)
+}
+
+/// Starts agent `handle`'s record afresh at outbox offset `offset`, with nothing answered.
+pub fn reset_agent(conn: &Connection, handle: &str, offset: u64) -> Result<(), String> {
+    conn.execute("DELETE FROM agent_answered WHERE handle = ?1", [handle]).map_err(err)?;
+    set_agent_offset(conn, handle, offset)
 }
 
 /// Deletes saved rules written for the Orchestrator older versions started, so `tmux::DEFAULT_RULES` applies.

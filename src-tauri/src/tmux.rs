@@ -1,5 +1,8 @@
 //! Starting queue workers, conversations, the assistant and cloud sessions in tmux sessions, reading and typing into
 //! their panes, and listing tmux sessions. No Tauri.
+//!
+//! This is the terminal path. An agent started as `claude -p` with stream-json (agent.rs, a `json:` handle) has no
+//! screen: the functions marked "Terminal path" read or type into a pane, and are never called for one.
 
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -51,7 +54,11 @@ fn tmux_ok(args: &[&str]) -> Result<(), String> {
 /// It reads the file in the background, so the text and Enter wait until the screen shows an `[Image #…]` marker
 /// for each image; an Enter before that submits the text alone and leaves the image in the input.
 /// Changes no other tmux state: no pane is selected, resized or zoomed.
+/// A `json:` agent gets one user message in its inbox instead (agent.rs).
 pub fn send(pane: &str, images: &[String], text: &str) -> Result<(), String> {
+    if crate::agent::is_json(pane) {
+        return crate::agent::send(pane, images, text);
+    }
     check_pane(pane)?;
     let markers = || screen_lines(pane).map(|l| l.iter().map(|l| l.matches("[Image #").count()).sum::<usize>());
     let before = if images.is_empty() { 0 } else { markers()? };
@@ -73,7 +80,11 @@ pub fn send(pane: &str, images: &[String], text: &str) -> Result<(), String> {
 
 /// Presses Escape in the tmux pane `pane`, which stops the task Claude Code is running there.
 /// Changes no other tmux state.
+/// A `json:` agent gets an `interrupt` control request instead.
 pub fn interrupt(pane: &str) -> Result<(), String> {
+    if crate::agent::is_json(pane) {
+        return crate::agent::interrupt(pane);
+    }
     check_pane(pane)?;
     tmux_ok(&["send-keys", "-t", pane, "Escape"])
 }
@@ -82,11 +93,11 @@ pub fn interrupt(pane: &str) -> Result<(), String> {
 /// number of its "Type something." line with `text`.
 #[derive(serde::Deserialize)]
 pub struct Answer {
-    picks: Vec<u8>,
+    pub(crate) picks: Vec<u8>,
     #[serde(default)]
-    text: Option<String>,
+    pub(crate) text: Option<String>,
     #[serde(default)]
-    multi: bool,
+    pub(crate) multi: bool,
     /// For a dialog read from the screen (`sessions::Asked::screen`): the pick is reached with Down or Up and pressed with Enter.
     #[serde(default)]
     screen: bool,
@@ -155,6 +166,7 @@ fn check_pane(pane: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Terminal path: reads the pane's screen; a `json:` agent answers this from its outbox (agent.rs).
 /// Whether the tmux pane `pane` (`%<number>`) shows one of Claude Code's choice prompts, a question or a
 /// permission prompt, where typed text and Enter would answer it. An error when the pane is gone.
 /// shortcut: read from the screen: a selected choice (`❯ `, numbered or not, with no rule line below it, as the input box has) with "Esc to cancel" or "Esc to exit" in
@@ -180,6 +192,7 @@ fn footer(lines: &[String]) -> Option<usize> {
     lines[from..].iter().position(|l| l.contains("Esc to cancel") || l.contains("Esc to exit")).map(|i| from + i)
 }
 
+/// Terminal path: reads the pane's screen; a `json:` agent answers this from its outbox (agent.rs).
 /// The dialog showing in `pane` (see `prompting`), as `dialog` reads it; None when there is none.
 pub fn screen_dialog(pane: &str) -> Result<Option<(String, Vec<String>, usize)>, String> {
     screen_lines(pane).map(|l| dialog(&l))
@@ -250,6 +263,7 @@ fn trusted(mut config: serde_json::Value, dir: &str) -> Option<serde_json::Value
     Some(config)
 }
 
+/// Terminal path: reads the pane's screen; a `json:` agent answers this from its outbox (agent.rs).
 /// Whether the pane shows any selected numbered choice (`❯ 1.`): stricter than `prompting`, for the assistant, whose
 /// terminal is hidden, so Claude Code's first-start prompts (trusting the folder, signing in) count too.
 pub fn choosing(pane: &str) -> Result<bool, String> {
@@ -265,6 +279,7 @@ fn choice(lines: &[String]) -> bool {
     })
 }
 
+/// Terminal path: reads the pane's screen; a `json:` agent answers this from its outbox (agent.rs).
 /// The shell command a Claude Code pane shows running, cut to what fits on its screen line.
 pub fn running_command(pane: &str) -> Option<String> {
     running(&screen_lines(pane).ok()?)
@@ -282,6 +297,7 @@ fn running(lines: &[String]) -> Option<String> {
     Some(command.trim_start().strip_prefix("$ ")?.trim().to_string())
 }
 
+/// Terminal path: reads the pane's screen; a `json:` agent answers this from its outbox (agent.rs).
 /// The non-empty lines of the pane's screen, trimmed.
 pub fn screen_lines(pane: &str) -> Result<Vec<String>, String> {
     check_pane(pane)?;
@@ -333,7 +349,11 @@ pub fn kill(name: &str) {
 }
 
 /// Closes the tmux pane `pane` (`%<number>`), which ends the program in it at once; nothing is typed into it.
+/// A `json:` agent's process group is ended instead.
 pub fn kill_pane(pane: &str) -> Result<(), String> {
+    if crate::agent::is_json(pane) {
+        return crate::agent::stop(pane);
+    }
     check_pane(pane)?;
     tmux_ok(&["kill-pane", "-t", pane])
 }
@@ -341,6 +361,9 @@ pub fn kill_pane(pane: &str) -> Result<(), String> {
 /// Makes tmux pane `pane` (`%<number>`) the current pane of its window, and that window the current one of its
 /// session, so a terminal attached to the session shows it. Returns the session's name.
 pub fn show_pane(pane: &str) -> Result<String, String> {
+    if crate::agent::is_json(pane) {
+        return Err("This agent runs without a terminal.".into());
+    }
     check_pane(pane)?;
     tmux_ok(&["select-window", "-t", pane])?;
     tmux_ok(&["select-pane", "-t", pane])?;
@@ -437,11 +460,11 @@ pub fn slug(name: &str) -> String {
 
 /// Claude Code compacts a conversation once its context reaches this many tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
 /// which beats the user's settings and `--autocompact`).
-const AUTO_COMPACT_WINDOW: &str = "150000";
+pub(crate) const AUTO_COMPACT_WINDOW: &str = "150000";
 /// Above this many tokens Claude Code compacts a conversation left idle for about an hour, before its prompt cache
 /// expires, so the next message does not re-send the whole context (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`; 100000 is
 /// the lowest it takes).
-const IDLE_COMPACT_MIN_TOKENS: &str = "100000";
+pub(crate) const IDLE_COMPACT_MIN_TOKENS: &str = "100000";
 
 /// Sets the session's own environment (never the global one, so other sessions do not get it): `HARNESS_ACCOUNT`,
 /// `CLAUDE_CODE_OAUTH_TOKEN` for a saved account or none for the main login, and the compaction thresholds above.

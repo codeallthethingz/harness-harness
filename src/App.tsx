@@ -1355,8 +1355,8 @@ function LogView({
         {onTerminal && (
           <button
             className="close"
-            disabled={!agent.pane}
-            title={agent.pane ? undefined : "This agent has no tmux pane"}
+            disabled={!agent.pane || agent.pane.startsWith("json:")}
+            title={!agent.pane ? "This agent has no tmux pane" : agent.pane.startsWith("json:") ? "This agent runs without a terminal" : undefined}
             onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
           >
             Show terminal
@@ -4380,6 +4380,8 @@ type Settings = {
   agents_at_once: number;
   // The --permission-mode workers and conversations start with; empty for Claude's default.
   permission_mode: string;
+  // How new workers and conversations run: "terminal" (in tmux) or "json" (claude -p, without a terminal).
+  agent_mode: string;
   // Saved at once by set_automatic, not with Save.
   automatic: boolean;
   default_rules: string;
@@ -4588,6 +4590,7 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
           autoUpdate: s.auto_update,
           agentsAtOnce: s.agents_at_once,
           permissionMode: s.permission_mode,
+          agentMode: s.agent_mode,
           personas: s.personas.personas,
           newerPending: Object.keys(s.personas.newer),
         }).then(() => onSaved(s))
@@ -4735,6 +4738,25 @@ function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s
             </div>
             <p id="permission-mode-help" className="muted">
               The permission mode queue workers and conversations start in.
+            </p>
+            <div className="settings-row">
+              <label className="folders-location">
+                How new agents run{" "}
+                <select
+                  aria-describedby="agent-mode-help"
+                  disabled={!settings}
+                  value={settings?.agent_mode ?? "terminal"}
+                  onChange={(e) => settings && setSettings({ ...settings, agent_mode: e.target.value })}
+                >
+                  <option value="terminal">In a terminal</option>
+                  <option value="json">Without a terminal</option>
+                </select>
+              </label>
+            </div>
+            <p id="agent-mode-help" className="muted">
+              How queue workers and conversations started from now on run. In a terminal, each has a tmux pane you can
+              open. Without a terminal, Claude Code runs in the background, answers come from Harness's own question
+              cards, and an agent stopped by a restart of the Mac starts again when Harness opens.
             </p>
           </div>
           <div role="tabpanel" id={`${tabsId}-Accounts`} aria-labelledby={`${tabsId}-Accounts-tab`} hidden={tab !== "Accounts"}>

@@ -2,6 +2,7 @@
 compile_error!("Harness does not support Windows.");
 
 mod accounts;
+mod agent;
 mod attachments;
 mod db;
 mod files;
@@ -238,6 +239,8 @@ struct Settings {
     agents_at_once: usize,
     /// The `--permission-mode` workers and conversations start with (one of PERMISSION_MODES), or empty for none.
     permission_mode: String,
+    /// How new workers and conversations run: `terminal` (in tmux) or `json` (`claude -p`, agent.rs).
+    agent_mode: String,
     /// The app-wide Automatic switch (`db::AUTOMATIC`), saved by `set_automatic`, not `save_settings`.
     automatic: bool,
     default_rules: &'static str,
@@ -249,6 +252,9 @@ struct Settings {
 /// The setting key of Settings' permission mode, and the modes `claude --permission-mode` accepts.
 const PERMISSION_MODE: &str = "permission_mode";
 const PERMISSION_MODES: &[&str] = &["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"];
+/// The setting key of how new agents run, and its values.
+const AGENT_MODE: &str = "agent_mode";
+const AGENT_MODES: &[&str] = &["terminal", "json"];
 
 fn read_settings(c: &Connection) -> Result<Settings, String> {
     Ok(Settings {
@@ -265,6 +271,8 @@ fn read_settings(c: &Connection) -> Result<Settings, String> {
         agents_at_once: queue::agents_at_once(c)?,
         // Never saved: empty, Claude Code's default.
         permission_mode: db::get_setting(c, PERMISSION_MODE)?.unwrap_or_default(),
+        // Never saved: in a terminal.
+        agent_mode: db::get_setting(c, AGENT_MODE)?.filter(|m| AGENT_MODES.contains(&m.as_str())).unwrap_or_else(|| "terminal".into()),
         // Never saved: on.
         automatic: db::get_setting(c, db::AUTOMATIC)?.as_deref() != Some("false"),
         default_rules: tmux::DEFAULT_RULES,
@@ -291,6 +299,7 @@ fn save_settings(
     auto_update: bool,
     agents_at_once: usize,
     permission_mode: String,
+    agent_mode: String,
     personas: Vec<personas::Persona>,
     // The newer defaults the user has not yet chosen for, by persona name.
     newer_pending: Vec<String>,
@@ -305,6 +314,9 @@ fn save_settings(
     if !permission_mode.is_empty() && !PERMISSION_MODES.contains(&permission_mode.as_str()) {
         return Err(format!("Unknown permission mode {permission_mode}."));
     }
+    if !AGENT_MODES.contains(&agent_mode.as_str()) {
+        return Err(format!("Unknown agent mode {agent_mode}."));
+    }
     std::fs::write(data_dir(&app)?.join(AGENTS_FILE), personas::agents_json(&personas)).map_err(|e| format!("Could not save the personas file: {e}"))?;
     tmux::write_rules(&data_dir(&app)?, "rules.md", &rules)?;
     with_db(&db, |c| {
@@ -316,7 +328,8 @@ fn save_settings(
         db::set_setting(c, notify::MAC, &notify_mac.to_string())?;
         db::set_setting(c, update::AUTO, &auto_update.to_string())?;
         db::set_setting(c, queue::AGENTS_AT_ONCE, &agents_at_once.to_string())?;
-        db::set_setting(c, PERMISSION_MODE, &permission_mode)
+        db::set_setting(c, PERMISSION_MODE, &permission_mode)?;
+        db::set_setting(c, AGENT_MODE, &agent_mode)
     })?;
     queue::nudge();
     Ok(())
@@ -901,7 +914,12 @@ async fn assistant_state(app: AppHandle) -> Result<Option<sessions::Assistant>, 
 #[tauri::command]
 fn transcript_log(app: AppHandle, session_id: String, transcript: String, pane: Option<String>) -> Result<Vec<sessions::Entry>, String> {
     let running = pane.as_deref().and_then(tmux::running_command);
-    sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript, running.as_deref())
+    let mut log = sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript, running.as_deref())?;
+    // shortcut: these go after the transcript's entries, not at their place in it; give them times if order matters.
+    if let Some(p) = pane.filter(|p| agent::is_json(p) && transcript == session_id) {
+        log.extend(sessions::raw_entries(&agent::unknown(&p)));
+    }
+    Ok(log)
 }
 
 // usePoll names its one argument `cwd`; here it is the session id. On a blocking thread, as a first scan reads megabytes.
@@ -1336,7 +1354,11 @@ async fn show_pane(pane: String) -> Result<String, String> {
 #[tauri::command]
 async fn answer_question(app: AppHandle, pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        tmux::answer(&pane, &answers)?;
+        if agent::is_json(&pane) {
+            with_db(&app.state::<Db>(), |c| agent::answer(c, &pane, &answers))?;
+        } else {
+            tmux::answer(&pane, &answers)?;
+        }
         pane_action(&app, &pane, "answer");
         Ok(())
     })
@@ -1346,14 +1368,28 @@ async fn answer_question(app: AppHandle, pane: String, answers: Vec<tmux::Answer
 
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
 #[tauri::command]
-async fn pane_prompting(pane: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || tmux::prompting(&pane)).await.map_err(|e| e.to_string())?
+async fn pane_prompting(app: AppHandle, pane: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if agent::is_json(&pane) {
+            return with_db(&app.state::<Db>(), |c| agent::pending(c, &pane)).map(|r| !r.is_empty());
+        }
+        tmux::prompting(&pane)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The Claude Code dialog showing in a queue worker's or conversation's tmux pane (`%<number>`), if any; see `sessions::on_screen`.
 #[tauri::command]
-async fn pane_dialog(pane: String) -> Result<Option<sessions::Asked>, String> {
-    tauri::async_runtime::spawn_blocking(move || sessions::on_screen(Some(&pane))).await.map_err(|e| e.to_string())
+async fn pane_dialog(app: AppHandle, pane: String) -> Result<Option<sessions::Asked>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if agent::is_json(&pane) {
+            return with_db(&app.state::<Db>(), |c| agent::pending(c, &pane)).ok().and_then(|r| r.first().map(agent::asked));
+        }
+        sessions::on_screen(Some(&pane))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1842,7 +1878,14 @@ fn set_queue_item(db: State<Db>, id: i64, field: String, value: String) -> Resul
         if !known {
             return Err(format!("There is no {field} named {value}."));
         }
-        db::set_queue_choice(c, id, &field, &value)
+        db::set_queue_choice(c, id, &field, &value)?;
+        // A worker running without a terminal changes model now; one in a terminal keeps it until its next start.
+        if field == "model" && !value.is_empty() {
+            if let Some(pane) = db::queue_item(c, id)?.worker_pane.filter(|p| agent::is_json(p) && agent::alive(p)) {
+                let _ = agent::set_model(&pane, &value);
+            }
+        }
+        Ok(())
     })
 }
 
@@ -1937,6 +1980,7 @@ fn main() {
             ignore_unhandled_keys();
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            agent::init(&dir);
             let conn = db::open(dir.join("harness.db"))?;
             db::forget_orchestrator_rules(&conn)?;
             // Best effort: a folder that cannot be made must not stop the app from starting.

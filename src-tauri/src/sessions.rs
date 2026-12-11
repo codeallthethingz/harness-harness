@@ -470,6 +470,15 @@ struct Answered {
 /// What an agent was asked, what it said and the tools it called, from the transcript at
 /// `<session's projects/ child>/<transcript>.jsonl`: its task, then the end of the transcript.
 /// `running`: the shell command the agent's tmux pane shows running, added as its last call until the transcript has it.
+/// Log entries for messages Claude Code sent that Harness has no reading for, each shown as its raw JSON.
+pub fn raw_entries(values: &[Value]) -> Vec<Entry> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Entry { key: format!("raw-{i}"), time: None, kind: Kind::Text { text: format!("```json\n{}\n```", serde_json::to_string_pretty(v).unwrap_or_default()) } })
+        .collect()
+}
+
 pub fn transcript_log(claude: &Path, session_id: &str, transcript: &str, running: Option<&str>) -> Result<Vec<Entry>, String> {
     // Both come from the front end; keep them to plain names so the path stays inside projects/.
     if !safe_name(session_id) || !transcript.split('/').all(safe_name) {
@@ -1249,13 +1258,14 @@ fn was_interrupted(log: &Path) -> bool {
     })
 }
 
-/// Pane ids of every tmux pane, or None if tmux could not be asked.
+/// Pane ids of every tmux pane (none when no tmux server runs, as when every agent runs without a terminal),
+/// or None if tmux could not be asked.
 pub fn live_panes() -> Option<HashSet<String>> {
-    let out = Command::new("tmux")
-        .args(["list-panes", "-a", "-F", "#{pane_id}"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = Command::new("tmux").args(["list-panes", "-a", "-F", "#{pane_id}"]).output().ok()?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && (err.contains("no server running") || err.contains("error connecting to")) {
+        return Some(HashSet::new());
+    }
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect())
