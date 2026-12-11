@@ -219,6 +219,9 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE queue_tool_calls (item_id INTEGER NOT NULL, role TEXT NOT NULL, attempt INTEGER NOT NULL, tool TEXT NOT NULL,
         program TEXT NOT NULL, calls INTEGER NOT NULL);
     CREATE INDEX queue_tool_calls_item ON queue_tool_calls (item_id);",
+    // The last pull request view fetched (`git::pull_request_diff`'s JSON as text), shown at once when the view opens.
+    "CREATE TABLE pr_views (folder TEXT NOT NULL, number INTEGER NOT NULL, data TEXT NOT NULL, fetched_at TEXT NOT NULL,
+        PRIMARY KEY (folder, number));",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -513,6 +516,24 @@ pub fn refuse_verdict(conn: &Connection, folder: &str, number: i64, why: &str) -
 
 pub fn delete_verdict(conn: &Connection, folder: &str, number: i64) -> Result<(), String> {
     conn.execute("DELETE FROM pr_verdicts WHERE folder = ?1 AND number = ?2", params![folder, number]).map(drop).map_err(err)
+}
+
+/// Saves a pull request view, replacing the last one saved for it.
+pub fn save_pr_view(conn: &Connection, folder: &str, number: i64, data: &str) -> Result<(), String> {
+    conn.execute(
+        &format!("INSERT OR REPLACE INTO pr_views (folder, number, data, fetched_at) VALUES (?1, ?2, ?3, {NOW})"),
+        params![folder, number, data],
+    )
+    .map(drop)
+    .map_err(err)
+}
+
+pub fn pr_view(conn: &Connection, folder: &str, number: i64) -> Result<Option<String>, String> {
+    conn.query_row("SELECT data FROM pr_views WHERE folder = ?1 AND number = ?2", params![folder, number], |r| r.get(0)).optional().map_err(err)
+}
+
+pub fn delete_pr_view(conn: &Connection, folder: &str, number: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM pr_views WHERE folder = ?1 AND number = ?2", params![folder, number]).map(drop).map_err(err)
 }
 
 /// A phone that turned on notifications, as the Pair phone dialog lists it: no endpoint or keys.
@@ -1764,6 +1785,19 @@ mod tests {
         assert_eq!(got, [(7, "bbb", false, "Schema.", true), (8, "ccc", false, "Its checks failed.", true)]);
         delete_verdict(&conn, "/r", 7).unwrap();
         assert_eq!(verdicts(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_saved_pr_view_is_replaced_by_the_next_and_deleted() {
+        let conn = open(":memory:").unwrap();
+        assert_eq!(pr_view(&conn, "/r", 7).unwrap(), None);
+        save_pr_view(&conn, "/r", 7, "{\"a\":1}").unwrap();
+        save_pr_view(&conn, "/r", 7, "{\"a\":2}").unwrap();
+        save_pr_view(&conn, "/s", 7, "{\"a\":3}").unwrap();
+        assert_eq!(pr_view(&conn, "/r", 7).unwrap().as_deref(), Some("{\"a\":2}"));
+        delete_pr_view(&conn, "/r", 7).unwrap();
+        assert_eq!(pr_view(&conn, "/r", 7).unwrap(), None);
+        assert!(pr_view(&conn, "/s", 7).unwrap().is_some());
     }
 
     #[test]
