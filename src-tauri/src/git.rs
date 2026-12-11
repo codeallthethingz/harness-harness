@@ -922,9 +922,49 @@ pub fn main_checkout(path: &Path) -> Option<String> {
     Some(Path::new(common.trim()).parent()?.to_string_lossy().into_owned())
 }
 
-/// Whether `path` is a slot of the pool (`take_slot`): its folder is named `agent-<n>`.
+/// Whether `path` is a slot of the pool (`take_slot`): its folder is named `wt-<n>`, or `agent-<n>` as before (`old_slot`).
 pub fn is_slot(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("agent-")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    ["wt-", "agent-"].iter().filter_map(|p| name.strip_prefix(p)).any(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether the slot at `path` still has the pool's old name, `agent-<n>`, and is to be renamed `wt-<m>` once free.
+fn old_slot(path: &Path) -> bool {
+    is_slot(path) && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agent-"))
+}
+
+/// The lowest `wt-<n>` in `root` that is neither on disk nor a slot git lists.
+fn next_slot(root: &Path, slots: &[(PathBuf, Option<String>)]) -> PathBuf {
+    (1..).map(|n| root.join(format!("wt-{n}"))).find(|p| !p.exists() && !slots.iter().any(|(s, _)| s == p)).unwrap_or_default()
+}
+
+/// Renames the slot at `slot` in `root` to the lowest free `wt-<n>` with `git worktree move`, which keeps its build
+/// folders. Call it holding the pool's lock.
+fn rename_slot(cwd: &Path, root: &Path, slot: &Path) -> Result<PathBuf, String> {
+    let to = next_slot(root, &slots(cwd, root)?);
+    run("git", cwd, &["worktree", "move", &slot.to_string_lossy(), &to.to_string_lossy()])?;
+    Ok(to)
+}
+
+/// Renames every free slot of the pool in `root` still named `agent-<n>` (`old_slot`) to `wt-<m>`; `in_use` as in
+/// `take_slot`. Call it holding the pool's lock.
+fn rename_free_slots(cwd: &Path, root: &Path, in_use: &dyn Fn(&Path) -> Result<bool, String>) {
+    for (path, _) in slots(cwd, root).unwrap_or_default() {
+        if old_slot(&path) && path.is_dir() && in_use(&path) == Ok(false) {
+            if let Err(e) = rename_slot(cwd, root, &path) {
+                eprintln!("Could not rename the working tree {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+/// `rename_free_slots` for the pool of the repository at `cwd` in `root`, if it has one; for the app's start.
+pub fn rename_old_slots(cwd: &Path, root: &Path, in_use: &dyn Fn(&Path) -> Result<bool, String>) {
+    if root.is_dir() {
+        if let Ok(_pool) = lock_pool(root) {
+            rename_free_slots(cwd, root, in_use);
+        }
+    }
 }
 
 /// The slots of the repository at `cwd` in `root` (`~/harness-harness/worktrees/<repository>`), with the branch each
@@ -987,7 +1027,7 @@ pub enum Checkout<'a> {
     Detached(&'a str),
 }
 
-/// Takes a slot of the pool in `root` (`agent-<n>`) for the repository at `cwd` and checks `checkout` out there; returns
+/// Takes a slot of the pool in `root` (`wt-<n>`) for the repository at `cwd` and checks `checkout` out there; returns
 /// its path. A slot is free when `in_use` says no session holds it and no process runs in it (an Err counts as in
 /// use); among free ones, the one with the branch already checked out goes first. A free slot is cleared
 /// (`clear_slot`) before use. With none free, the pool grows by one. `hold` records who holds the slot while the pool
@@ -1003,6 +1043,7 @@ pub fn take_slot(
     let default = default_branch(cwd).ok_or("The repository has no `origin/HEAD`, so its default branch is unknown.")?;
     let _ = run("git", cwd, &["fetch", "--quiet", "origin", &default]);
     let base = format!("origin/{default}");
+    rename_free_slots(cwd, root, in_use);
     let slots = slots(cwd, root)?;
     let wanted = match checkout {
         Checkout::Branch(b) => Some(b),
@@ -1015,7 +1056,7 @@ pub fn take_slot(
             path.clone()
         }
         None => {
-            let path = (1..).map(|n| root.join(format!("agent-{n}"))).find(|p| !p.exists() && !slots.iter().any(|(s, _)| s == p)).unwrap_or_default();
+            let path = next_slot(root, &slots);
             run("git", cwd, &["worktree", "add", "--quiet", "--detach", &path.to_string_lossy(), &base])?;
             path
         }
@@ -1067,7 +1108,12 @@ pub fn release_slot(cwd: &Path, slot: &Path, branch: &str, limit: usize, has_pr:
         // Ignored files (build folders) do not stop `git worktree remove`.
         return remove_worktree(cwd, &slot.to_string_lossy());
     }
-    clear_slot(slot, &format!("origin/{default}"))
+    clear_slot(slot, &format!("origin/{default}"))?;
+    // Given back, it is free: an old `agent-<n>` slot takes its new name now. Best effort; the next take tries again.
+    if old_slot(slot) {
+        let _ = rename_slot(cwd, root, slot);
+    }
+    Ok(())
 }
 
 /// Whether merging `tip` into `base` would change nothing: everything on `tip` is already in `base`.
@@ -1441,12 +1487,12 @@ mod tests {
     fn take_slot_grows_the_pool_then_reuses_a_free_slot() {
         let (dir, root) = slot_setup("slot-take");
         let one = super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("one"), &|_| Ok(())).unwrap());
-        assert!(one.ends_with("agent-1"));
+        assert!(one.ends_with("wt-1"));
         assert_eq!(git(&one, &["branch", "--show-current"]), "one");
         // Held by a session: the pool grows.
         let held = one.clone();
         let two = super::real(&take_slot(&dir, &root, &|p| Ok(super::real(p) == held), Checkout::Branch("two"), &|_| Ok(())).unwrap());
-        assert!(two.ends_with("agent-2"));
+        assert!(two.ends_with("wt-2"));
         // Both free: the first is reused, and its branch keeps its commit.
         commit(&one, "one.txt", "one\n");
         let again = take_slot(&dir, &root, FREE, Checkout::Branch("three"), &|_| Ok(())).unwrap();
@@ -1455,6 +1501,24 @@ mod tests {
         assert!(branch_exists(&dir, "one"));
         // A branch already in a free slot gets that slot.
         assert_eq!(super::real(&take_slot(&dir, &root, FREE, Checkout::Branch("two"), &|_| Ok(())).unwrap()), two);
+    }
+
+    #[test]
+    fn old_agent_slots_are_renamed_when_free_or_given_back() {
+        let (dir, root) = slot_setup("slot-rename");
+        std::fs::create_dir_all(&root).unwrap();
+        let (free, held) = (root.join("agent-1"), root.join("agent-2"));
+        git(&dir, &["worktree", "add", "-q", "--detach", free.to_str().unwrap(), "main"]);
+        git(&dir, &["worktree", "add", "-q", "-b", "b2", held.to_str().unwrap(), "main"]);
+        git(&held, &["update-ref", "refs/remotes/origin/b2", "HEAD"]);
+        let held_real = super::real(&held);
+        // A take renames the free one and may then use it; the held one keeps its name.
+        let one = take_slot(&dir, &root, &|p| Ok(super::real(p) == held_real), Checkout::Branch("one"), &|_| Ok(())).unwrap();
+        assert!(one.ends_with("wt-1") && !free.exists(), "{one:?}");
+        assert!(held.exists());
+        // Given back, the held one takes the next free name.
+        assert_eq!(release_slot(&dir, &held, "b2", 5, true, FREE), Ok(()));
+        assert!(!held.exists() && root.join("wt-2").is_dir());
     }
 
     #[test]
@@ -1526,7 +1590,7 @@ mod tests {
         git(&dir, &["update-ref", "refs/remotes/origin/main", "main"]);
         let one = pushed_slot(&dir, &root, "b1");
         let two = pushed_slot(&dir, &root, "b2");
-        assert!(two.ends_with("agent-2"));
+        assert!(two.ends_with("wt-2"));
         for s in [&one, &two] {
             std::fs::create_dir_all(s.join("target")).unwrap();
             std::fs::write(s.join("target/build"), "x").unwrap();
@@ -1546,7 +1610,7 @@ mod tests {
         let slot = take_slot(&dir, &root, FREE, Checkout::Branch("s"), &|_| Ok(())).unwrap();
         let notes = sweep_after(&dir, DAY, false, false);
         assert!(slot.exists() && branch_exists(&dir, "s"), "{notes:?}");
-        assert!(!notes.iter().any(|n| n.contains("agent-1")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("wt-1")), "{notes:?}");
     }
 
     #[test]
@@ -1923,7 +1987,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
     #[test]
     fn clean_up_clears_a_clean_slot_on_the_branch_and_keeps_a_dirty_one() {
         let (dir, head) = merged("slot");
-        let slot = dir.parent().unwrap().join("agent-1");
+        let slot = dir.parent().unwrap().join("wt-1");
         git(&dir, &["worktree", "add", "-q", slot.to_str().unwrap(), "b"]);
         assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, true), Vec::<String>::new());
         assert_eq!(git(&slot, &["rev-parse", "HEAD"]), git(&dir, &["rev-parse", "origin/main"]));
