@@ -7519,6 +7519,255 @@ function ToolCounts({ project, models }: { project: string; models: string[] }) 
   );
 }
 
+type Metrics = {
+  items: number;
+  finished: number;
+  discarded: number;
+  conversations: number;
+  times: Record<string, number>;
+  touches: { kind: string; count: number; items: number }[];
+  tokens: { model: string; input: number; output: number; cache_read: number; cache_write: number }[];
+  tools: ToolCount[];
+  spawned: { before_pr?: number; follow_up?: number };
+  models: string[];
+};
+
+const timeLabels: [string, string][] = [
+  ["queued", "Through the queue"],
+  ["working", "Working"],
+  ["total", "Total to complete"],
+  ["agent", "Agent"],
+  ["waiting", "Waiting for you"],
+  ["questions", "Questions answered"],
+  ["checks", "GitHub Actions"],
+  ["conflict", "Resolving conflicts"],
+];
+
+// A project's archived items in figures, narrowed by filters; each figure opens the archived items behind it.
+function MetricsPane({ project, onClose }: { project: Project; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [filters, setFilters] = useState({ from: "", to: "", mode: "", model: "", kind: "" });
+  const [m, setM] = useState<Metrics | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [figure, setFigure] = useState<string | null>(null);
+  const [list, setList] = useState<ArchivedItem[] | null>(null);
+  const args = { project: project.id, filters: Object.fromEntries(Object.entries(filters).map(([k, v]) => [k, v || null])) };
+
+  useEffect(() => dialog.current?.showModal(), []);
+  useEffect(() => {
+    let live = true;
+    invoke<Metrics>("project_metrics", args).then(
+      (r) => live && (setM(r), setError(null)),
+      (e) => live && setError(String(e)),
+    );
+    return () => void (live = false);
+  }, [project.id, filters]);
+
+  async function open(key: string, label: string) {
+    setFigure(label);
+    setList(null);
+    try {
+      setList(await invoke<ArchivedItem[]>("metric_items", { ...args, figure: key }));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  const set = (k: keyof typeof filters) => (e: { target: { value: string } }) => setFilters({ ...filters, [k]: e.target.value });
+  const fig = (key: string, label: string, text: string | number) => (
+    <button type="button" className="metrics-figure" onClick={() => open(key, label)}>
+      {text}
+    </button>
+  );
+  const per = (n: number) => (m?.items ? n / m.items : 0);
+  const num = (n: number) => n.toLocaleString();
+
+  return (
+    <dialog ref={dialog} className="connect metrics" aria-labelledby="metrics-title" onClose={onClose}>
+      <h2 id="metrics-title">{project.name} metrics</h2>
+      <div className="queue-archive-filters">
+        <input type="date" aria-label="Archived from" value={filters.from} onChange={set("from")} />
+        <input type="date" aria-label="Archived until" value={filters.to} onChange={set("to")} />
+        <select aria-label="Mode" value={filters.mode} onChange={set("mode")}>
+          <option value="">Any mode</option>
+          <option value="production">Production</option>
+          <option value="prototype">Prototype</option>
+        </select>
+        <select aria-label="Model" value={filters.model} onChange={set("model")}>
+          <option value="">Any model</option>
+          {m?.models.map((x) => (
+            <option key={x}>{x}</option>
+          ))}
+        </select>
+        <select aria-label="Items or conversations" value={filters.kind} onChange={set("kind")}>
+          <option value="">Items and conversations</option>
+          <option value="items">Items</option>
+          <option value="conversations">Conversations</option>
+        </select>
+      </div>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {figure ? (
+        <>
+          <p>
+            <button type="button" onClick={() => setFigure(null)}>
+              ← Back
+            </button>{" "}
+            {figure}
+            {list && `: ${plural(list.length, "item", "items")}`}
+          </p>
+          {list?.length === 0 && <p className="muted">No archived items.</p>}
+          <ol className="list">
+            {list?.map((i) => (
+              <li key={i.id} className="queue-archive-item">
+                <ArchiveRow i={i} />
+              </li>
+            ))}
+          </ol>
+        </>
+      ) : (
+        m && (
+          <div className="metrics-body">
+            <p>
+              Finished {fig("finished", "Finished", m.finished)} · Discarded {fig("discarded", "Discarded", m.discarded)} · Conversations{" "}
+              {fig("conversations", "Conversations", m.conversations)}
+            </p>
+            <h3>Times</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Total</th>
+                  <th>Average</th>
+                </tr>
+              </thead>
+              <tbody>
+                {timeLabels.map(([k, label]) => (
+                  <tr key={k}>
+                    <td>{label}</td>
+                    <td>{fig(`time:${k}`, label, span(m.times[k] ?? 0))}</td>
+                    <td>{span(per(m.times[k] ?? 0))}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <h3>Your touch points</h3>
+            {m.touches.length === 0 ? (
+              <p className="muted">None recorded.</p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Kind</th>
+                    <th>Count</th>
+                    <th>Per item</th>
+                    <th>Items</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {m.touches.map((t) => (
+                    <tr key={t.kind}>
+                      <td>{t.kind || "other"}</td>
+                      <td>{t.count}</td>
+                      <td>{per(t.count).toFixed(1)}</td>
+                      <td>{fig(`touch:${t.kind}`, `Touch points: ${t.kind || "other"}`, t.items)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            <h3>Tokens</h3>
+            {m.tokens.length === 0 ? (
+              <p className="muted">None recorded.</p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>Input</th>
+                    <th>Output</th>
+                    <th>Cache read</th>
+                    <th>Cache write</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {m.tokens.map((t) => (
+                    <tr key={t.model}>
+                      <td>{fig(`model:${t.model}`, `Model: ${t.model || "unknown"}`, t.model || "unknown")}</td>
+                      <td>{num(t.input)}</td>
+                      <td>{num(t.output)}</td>
+                      <td>{num(t.cache_read)}</td>
+                      <td>{num(t.cache_write)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            <h3>Tool calls</h3>
+            {m.tools.length === 0 ? (
+              <p className="muted">None recorded.</p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Tool</th>
+                    <th>Calls</th>
+                    <th>Items</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {m.tools.map((r) => {
+                    const name = r.program ? `${r.tool}: ${r.program}` : r.tool;
+                    return (
+                      <tr key={`${r.tool} ${r.program}`}>
+                        <td>{name}</td>
+                        <td>{num(r.calls)}</td>
+                        <td>{fig(`tool:${r.tool}:${r.program}`, `Tool: ${name}`, r.items)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+            <h3>Tickets spawned</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>When</th>
+                  <th>Count</th>
+                  <th>Per item</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(
+                  [
+                    ["before_pr", "Before the pull request"],
+                    ["follow_up", "Follow-up"],
+                  ] as const
+                ).map(([k, label]) => (
+                  <tr key={k}>
+                    <td>{label}</td>
+                    <td>{fig(`spawned:${k}`, `Spawned: ${label}`, m.spawned[k] ?? 0)}</td>
+                    <td>{per(m.spawned[k] ?? 0).toFixed(1)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      )}
+      <div className="settings-row settings-actions">
+        <button type="button" className="close" onClick={() => dialog.current?.close()}>
+          Close
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 // One archived item: what it was, how and when it ended, its times, and its report when opened.
 function ArchiveRow({ i }: { i: ArchivedItem }) {
   return (
@@ -7819,6 +8068,7 @@ function ProjectRow({
   onConnect,
   onAddCloud,
   onSettings,
+  onMetrics,
   showClosed,
   worktreePrsOnly,
   sessionsFetches,
@@ -7865,6 +8115,7 @@ function ProjectRow({
   onConnect: () => void;
   onAddCloud: () => void;
   onSettings: () => void;
+  onMetrics: () => void;
   showClosed: boolean;
   worktreePrsOnly: boolean;
   sessionsFetches: number;
@@ -8106,6 +8357,16 @@ function ProjectRow({
               }}
             >
               Add Claude cloud session…
+            </button>
+            <button
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => {
+                setMenuOpen(false);
+                onMetrics();
+              }}
+            >
+              Metrics…
             </button>
             <button
               role="menuitem"
@@ -8366,7 +8627,7 @@ export default function App() {
   const sessionsBusy = sessionsDone < sessionsFetches;
   const [tmuxSessions, setTmuxSessions] = useState<string[]>([]);
   // The project whose "Add repository…", Remote Control, cloud session, project settings or delete dialog is open.
-  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "file" | "connect" | "cloud" | "settings" | "delete" | "archive"; id: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "repo" | "folder" | "file" | "connect" | "cloud" | "settings" | "metrics" | "delete" | "archive"; id: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 0 while the find bar is closed; otherwise counts Cmd/Ctrl+F presses.
   const [findFocus, setFindFocus] = useState(0);
@@ -9558,6 +9819,7 @@ export default function App() {
                 }
               }}
               onSettings={() => setDialog({ kind: "settings", id: p.id })}
+              onMetrics={() => setDialog({ kind: "metrics", id: p.id })}
               showClosed={showClosed.includes(p.id)}
               worktreePrsOnly={relevantPrsOnly}
               sessionsFetches={sessionsFetches}
@@ -9736,6 +9998,7 @@ export default function App() {
             onClose={closeDialog}
           />
         )}
+        {dialog?.kind === "metrics" && dialogProject && <MetricsPane project={dialogProject} onClose={closeDialog} />}
         {dialog?.kind === "settings" && dialogProject && (
           <ProjectSettingsDialog
             project={dialogProject}

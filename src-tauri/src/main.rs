@@ -1472,6 +1472,18 @@ fn list_archived_queue(db: State<Db>, project: String, deleted: bool) -> Result<
     with_db(&db, |c| db::archived_queue_items(c, &project, deleted))
 }
 
+/// The project's archived items in figures, narrowed by `filters` (`db::project_metrics`).
+#[tauri::command]
+fn project_metrics(db: State<Db>, project: String, filters: db::MetricFilters) -> Result<db::Metrics, String> {
+    with_db(&db, |c| db::project_metrics(c, &project, &filters))
+}
+
+/// The archived items behind one figure of `project_metrics` (`db::metric_items`).
+#[tauri::command]
+fn metric_items(db: State<Db>, project: String, filters: db::MetricFilters, figure: String) -> Result<Vec<db::Archived>, String> {
+    with_db(&db, |c| db::metric_items(c, &project, &filters, &figure))
+}
+
 /// The project's archived items' tool calls by tool, narrowed by mode, model and archive dates (`db::tool_counts`).
 #[tauri::command]
 fn queue_tool_counts(db: State<Db>, project: String, mode: Option<String>, model: Option<String>, from: Option<String>, to: Option<String>) -> Result<Vec<db::ToolCount>, String> {
@@ -2115,6 +2127,8 @@ fn main() {
             delete_queue_item,
             list_archived_queue,
             queue_tool_counts,
+            project_metrics,
+            metric_items,
             add_finishing_item,
             queue_brief,
             queue_image,
