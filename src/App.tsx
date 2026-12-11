@@ -1741,7 +1741,17 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
   // Bumped to reload the pull request at once.
   const [reload, setReload] = useState(0);
-  const [pr] = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 30000, number, undefined, reload);
+  const [fetched] = usePoll<PullRequestDiff>("pull_request_diff", cwd, true, merge === "waiting" ? 5000 : 30000, number, undefined, reload);
+  // The view saved by the last fetch (src-tauri/src/db.rs `pr_views`), shown until this one's first fetch answers.
+  const [saved, setSaved] = useState<PullRequestDiff | null>(null);
+  useEffect(() => {
+    invoke<PullRequestDiff | null>("saved_pull_request_diff", { cwd, number }).then(setSaved, () => {});
+  }, [cwd, number]);
+  // A failed fetch keeps the last good view on screen, with the error above it.
+  const lastGood = useRef<PullRequestDiff | null>(null);
+  if (fetched !== null && typeof fetched === "object") lastGood.current = fetched;
+  const pr = lastGood.current ?? saved ?? fetched;
+  const refreshError = typeof fetched === "string" && pr !== fetched ? fetched : null;
   // Input, output, cache read and cache write tokens of the sessions that worked on the branch (src-tauri/src/usage.rs).
   const branch = pr !== null && typeof pr === "object" ? pr.headRefName : "";
   const [tokens] = usePoll<[number, number, number, number]>("pull_request_tokens", cwd, branch !== "", 30000, undefined, branch);
@@ -2056,6 +2066,7 @@ function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSe
           {mergeError && <p className="error">{mergeError}</p>}
           {approveError && <p className="error">{approveError}</p>}
           {openError && <p className="error">{openError}</p>}
+          {refreshError && <p className="error">Could not refresh this pull request: {refreshError}</p>}
           <div className="pr-meta">
             <div className="pr-facts">
               {pr.url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\//)?.slice(1).map((repo) => (

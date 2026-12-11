@@ -1090,6 +1090,10 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
         return Ok(());
     }
+    // A pull request just opened: save its view now, so it opens at once when clicked.
+    if item.pr_url.is_none() {
+        crate::prefetch_pr_view(app, folder, number as u32);
+    }
     if checks["state"] != "failed" || item.checks_head.as_deref() == Some(head) {
         if item.pr_url.as_deref() != Some(url) {
             with_db(&db, |c| db::saw_checks(c, item.id, url, item.checks_head.as_deref().unwrap_or_default()))?;
