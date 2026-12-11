@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { byMinor } from "./settings";
+import { byMinor } from "./about";
 
 it("folds patches into their minor, newest first, keeping group order", () => {
   const out = byMinor([
