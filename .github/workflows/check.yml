@@ -29,8 +29,8 @@ jobs:
       - run: npm test
 
   rust:
-    # The Rust tests on Linux, where a runner is free at once; release.yml compiles and tests the same code on macOS.
-    # The macOS-only code is not compiled here.
+    # The only Rust compile and tests on a pull request, on Linux where a runner is free at once. The macOS-only code
+    # (#[cfg(target_os = "macos")]) is first compiled by the release build on main.
     name: Rust tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 30

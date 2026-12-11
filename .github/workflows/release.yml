@@ -5,89 +5,28 @@ name: Release
 # a breaking change (a "!" before the colon, or BREAKING CHANGE in a message) gives a minor bump below 1.0.0 and fails the
 # run at 1.0.0 or above, for the owner to decide. The tag this run creates with its own token starts no second run.
 # A tag v<major>.<minor>.<patch> pushed by hand releases that commit as that version.
-# A push to main first waits (gate job) until no other job in this repository runs or queues on a macOS runner, or until 30
-# minutes have passed since the latest release, so a release does not take a Mac runner from other work for long.
-# A pull request that changes the Rust code or how the app is built or bundled only compiles the app, with the same release
-# compile but no .app, .dmg or upload: nothing else compiles the Rust code on a pull request.
+# Pull requests compile and test the Rust code on Linux (check.yml); this is the only workflow that uses a macOS runner.
 on:
   push:
     tags: ['v*.*.*']
     branches: [main]
     # No path filter: a change only in src/ is released too.
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - src-tauri/tauri.conf.json
-      - src-tauri/Cargo.toml
-      - src-tauri/Cargo.lock
-      - src-tauri/build.rs
-      - src-tauri/src/**
 
 permissions: {}
 
 # Every push (main or tag) shares one group, so releases run one at a time and in order. GitHub keeps one running and one
 # waiting run per group and cancels an older waiting run when a newer one queues; that loses no release, because the
-# waiting run's version is computed when it starts, from every commit title since the latest tag. A run waiting in its gate
-# job holds the group too; a newer push still replaces the run queued behind it, so no release is lost.
+# waiting run's version is computed when it starts, from every commit title since the latest tag.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || 'release' }}
-  # A pull request's newer push replaces its older run; a release run is never cut off halfway.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: release
+  # A release run is never cut off halfway.
+  cancel-in-progress: false
 
 jobs:
-  gate:
-    name: Wait for macOS runners
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    # Above the 30 minutes after which the gate always passes.
-    timeout-minutes: 40
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      # shortcut: github.token sees only this repository's runs, so macOS jobs elsewhere in the account are not counted;
-      # counting them needs a PAT secret with access to those repositories.
-      - name: Wait until no other macOS job runs or 30 minutes have passed since the latest release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          while true; do
-            if ! released=$(gh api "repos/$GH_REPO/releases/latest" --jq .created_at 2>/dev/null); then
-              echo "::notice::No release yet; not waiting."
-              exit 0
-            fi
-            age=$(( ($(date +%s) - $(date -d "$released" +%s)) / 60 ))
-            if [ "$age" -ge 30 ]; then
-              echo "::notice::The latest release was created $age minutes ago (30 or more); not waiting."
-              exit 0
-            fi
-            busy=0
-            for status in in_progress queued; do
-              for id in $(gh api --paginate "repos/$GH_REPO/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[].id'); do
-                [ "$id" = "$GITHUB_RUN_ID" ] && continue
-                n=$(gh api --paginate "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" \
-                  --jq '[.jobs[] | select((.status == "in_progress" or .status == "queued") and any(.labels[]; startswith("macos")))] | length' \
-                  | awk '{s += $1} END {print s + 0}')
-                busy=$((busy + n))
-              done
-            done
-            if [ "$busy" -eq 0 ]; then
-              echo "::notice::No other macOS job is running or queued."
-              exit 0
-            fi
-            echo "$busy other macOS job(s) running or queued; the latest release was $age minutes ago. Checking again in 60 s."
-            sleep 60
-          done
-
   build:
-    # A push bundles the .dmg; a pull request only compiles. A push whose commit is already released skips every step after
-    # Version and ends in seconds, but the job name cannot read a step's output, so it still reads "Build .dmg".
-    name: ${{ github.event_name == 'push' && 'Build .dmg' || 'Compile' }}
+    # A push whose commit is already released skips every step after Version and ends in seconds.
+    name: Build .dmg
     # macos-15 is an Apple Silicon (arm64) image; named instead of macos-latest so the image only changes when we change it.
-    # Runs after the gate on a push to main, and straight away when the gate is skipped (tags and pull requests).
-    needs: gate
-    if: always() && (needs.gate.result == 'success' || needs.gate.result == 'skipped')
     runs-on: macos-15
     timeout-minutes: 45
     permissions:
@@ -105,14 +44,9 @@ jobs:
       - name: Version
         id: version
         env:
-          EVENT: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           TAG: ${{ github.ref_name }}
         run: |
-          if [ "$EVENT" = pull_request ]; then
-            echo "version=0.0.0" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           if [ "$REF_TYPE" = tag ]; then
             if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
               echo "::error::Tag '$TAG' is not v<major>.<minor>.<patch>, for example v0.2.0. Delete it and push a tag in that form."
@@ -170,9 +104,7 @@ jobs:
       # The key holds the toolchain version, so a new stable never reuses objects built by the old one. A Cargo.lock change
       # restores the closest older cache and saves a new one; an unchanged key is never overwritten.
       # GitHub deletes caches unused for 7 days or past 10 GB per repository; the next run then builds from scratch.
-      # Only a push to main saves (the step at the end of the job). Every run reads main's caches: a pull request, a tag and
-      # main itself. So no release is built from objects a pull request wrote, and a pull request that changes Cargo.lock
-      # leaves no copy of its own counting toward the 10 GB.
+      # Only a push to main saves (the step at the end of the job); a tag's run reads main's caches.
       # shortcut: objects of dependencies dropped from Cargo.lock carry over into each new cache; if the cache nears a few GB,
       # add a cargo-sweep step or bump the key prefix to start over.
       - name: Rust build cache
@@ -191,20 +123,8 @@ jobs:
       - run: rm -rf src-tauri/target/aarch64-apple-darwin/release/bundle
         if: steps.version.outputs.skip != 'true'
 
-      - name: Compile the app
-        if: github.event_name != 'push'
-        # The same release compile as the .dmg build below, so it reads the same cached objects.
-        run: npx tauri build --target aarch64-apple-darwin --no-bundle --ci
-
-      - name: Rust tests
-        if: github.event_name != 'push'
-        working-directory: src-tauri
-        # Release mode with the feature tauri build turns on, so the tests reuse the compile above and the cached
-        # dependencies; a debug-mode test build has no cache and compiles every dependency (about 4 minutes).
-        run: cargo test --release --features tauri/custom-protocol --target aarch64-apple-darwin
-
       - name: Build the app and .dmg
-        if: github.event_name == 'push' && steps.version.outputs.skip != 'true'
+        if: steps.version.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           # "-" is an ad-hoc signature: no certificate, but Apple Silicon refuses to run unsigned code at all.
@@ -212,7 +132,7 @@ jobs:
         run: npx tauri build --target aarch64-apple-darwin --bundles dmg --ci --config "{\"version\":\"$VERSION\"}"
 
       - name: Check the app inside the .dmg
-        if: github.event_name == 'push' && steps.version.outputs.skip != 'true'
+        if: steps.version.outputs.skip != 'true'
         run: |
           dmg=$(ls src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)
           ls -lh "$dmg"
@@ -226,7 +146,7 @@ jobs:
           hdiutil detach /tmp/harness-dmg
 
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'push' && steps.version.outputs.skip != 'true'
+        if: steps.version.outputs.skip != 'true'
         with:
           name: dmg
           path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
@@ -252,7 +172,7 @@ jobs:
   release:
     name: Publish release
     needs: build
-    if: github.event_name == 'push' && needs.build.outputs.skip != 'true'
+    if: needs.build.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
