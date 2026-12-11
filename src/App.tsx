@@ -5054,12 +5054,14 @@ function PhoneNotifications() {
 // the Take a break dialog. Closing that dialog starts the run again from there.
 const HANDS_ON_KEY = "handsOnMinutes";
 const BREAK_KEY = "breakTaken";
+const BREAK_ANSWERS_KEY = "breakAnswers"; // { took, skipped }: how the dialog was answered; Esc counts as neither
 const BREAK_GAP = 5;
 const BREAK_AFTER = 120;
 const handsOn = (() => {
   const minute = () => Math.floor(Date.now() / 60_000);
   let minutes: number[] = JSON.parse(localStorage.getItem(HANDS_ON_KEY) || "[]");
   let breakTaken = Number(localStorage.getItem(BREAK_KEY)) || 0;
+  let answers: { took: number; skipped: number } = { took: 0, skipped: 0, ...JSON.parse(localStorage.getItem(BREAK_ANSWERS_KEY) || "{}") };
   const listeners = new Set<() => void>();
   return {
     subscribe: (l: () => void) => (listeners.add(l), () => void listeners.delete(l)),
@@ -5082,6 +5084,13 @@ const handsOn = (() => {
       breakTaken = minute();
       localStorage.setItem(BREAK_KEY, String(breakTaken));
     },
+    answers: () => answers,
+    answer(took: boolean) {
+      const key = took ? "took" : "skipped";
+      answers = { ...answers, [key]: answers[key] + 1 };
+      localStorage.setItem(BREAK_ANSWERS_KEY, JSON.stringify(answers));
+      listeners.forEach((l) => l());
+    },
   };
 })();
 
@@ -5090,6 +5099,8 @@ const handsOn = (() => {
 function HandsOnTime() {
   const minutes = useSyncExternalStore(handsOn.subscribe, handsOn.get);
   const n = minutes.filter((m) => m > Date.now() / 60_000 - 600).length;
+  const answers = handsOn.answers();
+  const answered = answers.took + answers.skipped;
   const text = n >= 60 ? `${Math.floor(n / 60)} h ${n % 60} min` : `${n} min`;
   // One bar per clock hour, the current one last. shortcut: the store keeps 600 minutes, so the oldest bar can be short.
   const thisHour = Math.floor(Date.now() / 3_600_000);
@@ -5110,6 +5121,11 @@ function HandsOnTime() {
           </div>
         ))}
       </div>
+      {answered > 0 && (
+        <div>
+          Break reminders: took {answers.took} of {answered}
+        </div>
+      )}
     </div>
   );
 }
@@ -5127,8 +5143,26 @@ function BreakAlert() {
       <h2 id="break-title">Take a break</h2>
       <p>You have been using Harness for {BREAK_AFTER / 60} hours without a pause of more than {BREAK_GAP} minutes.</p>
       <div className="settings-row settings-actions">
-        <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
-          OK
+        <button
+          type="button"
+          className="close"
+          onClick={() => {
+            handsOn.answer(false);
+            dialog.current?.close();
+          }}
+        >
+          Not now, I'm in the zone!
+        </button>
+        <button
+          type="button"
+          className="close"
+          data-primary
+          onClick={() => {
+            handsOn.answer(true);
+            dialog.current?.close();
+          }}
+        >
+          I took a break, thank you!
         </button>
       </div>
     </dialog>
