@@ -563,7 +563,7 @@ async fn restart_to_update(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || update::install(&app)).await.map_err(|e| e.to_string())?
 }
 
-/// Quits and opens Harness again, from the About dialog; tmux sessions and Orchestrators keep running, as on an update.
+/// Quits and opens Harness again, from the About dialog; tmux sessions and the agents in them keep running, as on an update.
 #[tauri::command]
 fn restart_app(app: AppHandle) -> Result<(), String> {
     update::restart(&app)
