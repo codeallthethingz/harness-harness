@@ -1182,6 +1182,21 @@ li.muted,
   margin-top: 6px;
 }
 
+/* NewItemDialog: the image button at the left, a conversation's model picker at the right, centred on one line. */
+.add-image-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ask .add-image-row {
+  margin-top: 6px;
+}
+
+.ask .add-image-row > .add-image {
+  margin-top: 0;
+}
+
 /* A pull request's description sits outside .log, so its code is listed beside the log's. */
 .log code,
 .log pre,
