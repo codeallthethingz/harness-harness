@@ -1452,50 +1452,17 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
 /// the user (`harness queue cleanup`, main.rs `queue_cleanup`). With `tools`, how to operate Harness for project
 /// `project` through the Harness tools (tools.rs).
 fn conversation_rules(fable: bool, tools: bool, project: &str) -> String {
-    let exe = std::env::current_exe().map(|e| tmux::shell_quote(&e.to_string_lossy())).unwrap_or_else(|_| "harness".into());
-    let rules = format!(
-        "You are in a conversation with the user, started from Harness outside the work queue. \
-Talk the question through with them; change files only when they ask you to.
-
-## Proposing a queue item
-- Only when the user asks for something to go in the queue: write the item's text, as the user would write it, to a \
-file in your scratchpad, then run `{exe} queue add <file>`. It prints the item's number.
-- Then tell the user the item is proposed and waits for them in the project's queue, where they add or discard it.
-- If it fails with \"Could not open\", run it again with the Bash sandbox turned off.
-
-## Working trees
-- To change a repository's files on a branch, first run `{exe} worktree <branch>` in the repository's folder. It \
-checks the branch out in a working tree of Harness's pool, made from the default branch if the branch is new, and \
-prints its path. Work there, and tell an agent you give the work to that path. Never run `git worktree add` or \
-`git worktree remove`: Harness reuses the folder once the branch's pull request is open and pushed.
-- If it fails with \"Could not open\", run it again with the Bash sandbox turned off.
-
-## Agents
-- To resume an agent you started earlier, after it finished or stopped, send it a message with SendMessage to its \
-agent id. Harness shows it again under Agents while it works."
-    );
-    let operate = format!(
-        "
-
-## Operating Harness
-- The harness tools (mcp__harness__*) operate the Harness app: list projects and their queues, move a task to \
-another project, put a task on hold or back in the queue, pause or resume a project's queue, set a project to \
-production quality, add tasks and folders. Use them only when the user asks.
-- This conversation's project has the id {project}; \"the queue\" means its queue unless the user names another.
-- A tool that fails gives its reason; tell the user, with that reason."
-    );
-    let rules = if tools { rules + &operate } else { rules };
-    let cleanup = format!(
-        "
-
-## Adding a cleanup item
-- When you notice small cleanup work (dead code, a stale comment, a misleading name, a small inconsistency), you may \
-add it to the queue without asking: write what to clean up and where to a file in your scratchpad, then run \
-`{exe} queue cleanup <file>`. It goes in as a chore, through triage like any other item. Tell the user you added it.
-- Anything larger than small cleanup, or anything the user should decide, goes through `queue add` instead.
-- If it fails with \"Could not open\", run it again with the Bash sandbox turned off."
-    );
-    if fable { rules + &cleanup } else { rules }
+    let harness = prompts::harness();
+    let mut rules = prompts::fill(prompts::text(include_str!("../../prompts/conversation.md")), &[("harness", &harness)]);
+    if tools {
+        rules += "\n\n";
+        rules += &prompts::fill(prompts::text(include_str!("../../prompts/conversation-harness.md")), &[("project", project)]);
+    }
+    if fable {
+        rules += "\n\n";
+        rules += &prompts::fill(prompts::text(include_str!("../../prompts/conversation-cleanup.md")), &[("harness", &harness)]);
+    }
+    rules
 }
 
 /// The persona a conversation runs as, and the other one the user may start it as instead.
