@@ -3662,6 +3662,48 @@ type Submit = (name: string) => Promise<string | null>;
 
 // Ref callback that focuses its element the next time it mounts after arm(),
 // so focus lands somewhere sensible when an inline field or menu closes.
+// A drag handle on the edge between two panes; side says which side of the handle the resized pane is on.
+// The pane's width is the pointer's distance from the window edge on that side. done runs when a drag or key press ends.
+function ResizeHandle({ label, side, value, min, max, set, done }: {
+  label: string;
+  side: "left" | "right";
+  value: number;
+  min: number;
+  max: number;
+  set: (width: number) => void;
+  done?: () => void;
+}) {
+  const clamp = (w: number) => Math.min(max, Math.max(min, Math.round(w)));
+  return (
+    <div
+      className={`resize-handle ${side}`}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-valuenow={value}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      tabIndex={0}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        document.body.classList.add("resizing");
+      }}
+      onPointerMove={(e) =>
+        e.currentTarget.hasPointerCapture(e.pointerId) && set(clamp(side === "left" ? e.clientX : innerWidth - e.clientX))
+      }
+      onLostPointerCapture={() => (document.body.classList.remove("resizing"), done?.())}
+      onKeyDown={(e) => {
+        const step = { ArrowRight: 10, ArrowLeft: -10 }[e.key];
+        if (!step) return;
+        e.preventDefault();
+        set(clamp(value + (side === "left" ? step : -step)));
+        done?.();
+      }}
+    />
+  );
+}
+
 function useRefocus() {
   const armed = useRef(false);
   return {
@@ -8761,6 +8803,11 @@ export default function App() {
   // The queue drawer of narrow windows, from the right; a history entry like the sidebar drawer's, so Back closes it.
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueAdded, setQueueAdded] = useState(0);
+  // Desktop widths of the sidebar and the queue, dragged by their edges; a queue dragged under 80px closes (width 0).
+  const [sidebarWidth, setSidebarWidth] = useState(() => Number(localStorage.getItem("sidebarWidth")) || 260);
+  const [queueWidth, setQueueWidth] = useState(() => Number(localStorage.getItem("queueWidth") ?? 500));
+  useEffect(() => localStorage.setItem("sidebarWidth", String(sidebarWidth)), [sidebarWidth]);
+  useEffect(() => localStorage.setItem("queueWidth", String(queueWidth)), [queueWidth]);
   const queueNow = useRef(queueOpen);
   queueNow.current = queueOpen;
   const entry = useRef(0);
@@ -9750,7 +9797,10 @@ export default function App() {
   }
 
   return (
-    <div className={["app", navOpen && "nav-open", queueOpen && "queue-open"].filter(Boolean).join(" ")}>
+    <div
+      className={["app", navOpen && "nav-open", queueOpen && "queue-open", queueWidth === 0 && "queue-closed"].filter(Boolean).join(" ")}
+      style={{ "--sidebar-w": `${sidebarWidth}px`, "--queue-w": `${queueWidth}px` } as CSSProperties}
+    >
       <aside
         id="nav"
         className={setupLocked ? "sidebar setup-locked" : "sidebar"}
@@ -9977,6 +10027,7 @@ export default function App() {
         {!isRemote && <BreakAlert />}
         <Updates />
       </aside>
+      <ResizeHandle label="Sidebar width" side="left" value={sidebarWidth} min={260} max={520} set={setSidebarWidth} />
       {navOpen && <div className="nav-backdrop" onClick={closeNav} />}
       <main className="main">
         <div className="main-bar">
@@ -10011,7 +10062,7 @@ export default function App() {
             </>
           )}
           {context && !setupLocked && !metricsShown && (
-            <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
+            <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={() => (queueLayout.matches ? openQueue() : setQueueWidth(500))}>
               <QueueIcon />
               {context.queue > 0 && <span className="queue-count">{context.queue}</span>}
             </button>
@@ -10135,6 +10186,9 @@ export default function App() {
       {context && !setup && !metricsShown && (
         <>
           {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
+          {queueWidth > 0 && (
+            <ResizeHandle label="Queue width" side="right" value={queueWidth} min={0} max={750} set={setQueueWidth} done={() => setQueueWidth((w) => (w < 80 ? 0 : w))} />
+          )}
           <QueueColumn
             project={context.id}
             name={context.name}
