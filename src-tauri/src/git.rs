@@ -64,7 +64,7 @@ pub fn default_branch(cwd: &Path) -> Option<String> {
         .and_then(|r| r.trim().strip_prefix("origin/").map(String::from))
 }
 
-/// Open pull requests as `gh` returns them (number, title, headRefName, headRefOid, baseRefName, url, isDraft, mergeable), with `checks` in
+/// Open pull requests as `gh` returns them (number, title, headRefName, headRefOid, baseRefName, url, isDraft, mergeable, mergeStateStatus), with `checks` in
 /// place of gh's statusCheckRollup, `reviewer`: whether the `gh` user is asked to review it or has reviewed it,
 /// `mine`: whether they wrote it, and `involved`: either (all false if the login can't be read).
 /// At most 30 s old, for the page; see `pull_requests_within`.
@@ -80,7 +80,7 @@ pub fn pull_requests_within(cwd: &Path, max_age: Duration) -> Result<Value, Stri
 }
 
 fn fetch_pull_requests(cwd: &Path) -> Result<Value, String> {
-    let fields = "number,title,headRefName,headRefOid,baseRefName,url,isDraft,mergeable,statusCheckRollup,author,reviewRequests,latestReviews";
+    let fields = "number,title,headRefName,headRefOid,baseRefName,url,isDraft,mergeable,mergeStateStatus,statusCheckRollup,author,reviewRequests,latestReviews";
     // shortcut: at most 200 open pull requests (35 take about 3 s and 120 KB); page if a repository has more.
     let out = run("gh", cwd, &["pr", "list", "--state", "open", "--limit", "200", "--json", fields])?;
     let mut prs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
