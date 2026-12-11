@@ -18,6 +18,7 @@ const DEFAULTS: &[&str] = &[
     include_str!("../../personas/coder.md"),
     include_str!("../../personas/simple-coder.md"),
     include_str!("../../personas/researcher.md"),
+    include_str!("../../personas/actor.md"),
 ];
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
@@ -199,7 +200,7 @@ mod tests {
     #[test]
     fn defaults_parse_and_validate() {
         let all = defaults();
-        assert_eq!(all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["coder", "simple-coder", "researcher"]);
+        assert_eq!(all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["coder", "simple-coder", "researcher", "actor"]);
         validate(&all, crate::tmux::MODELS).unwrap();
     }
 

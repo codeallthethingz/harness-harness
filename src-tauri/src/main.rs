@@ -576,7 +576,7 @@ async fn restart_to_update(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || update::install(&app)).await.map_err(|e| e.to_string())?
 }
 
-/// Quits and opens Harness again, from the About dialog; tmux sessions and Orchestrators keep running, as on an update.
+/// Quits and opens Harness again, from the About dialog; tmux sessions and the agents in them keep running, as on an update.
 #[tauri::command]
 fn restart_app(app: AppHandle) -> Result<(), String> {
     update::restart(&app)
@@ -756,7 +756,7 @@ fn save_seen(db: State<Db>, changed: std::collections::BTreeMap<String, u8>) -> 
     })
 }
 
-/// A key holds a session id, a tmux session or a sub-agent name; ranks run 0 to 2 (itemRank in App.tsx).
+/// A key holds a session id, a tmux session or an agent name; ranks run 0 to 2 (itemRank in App.tsx).
 fn check_seen(changed: &std::collections::BTreeMap<String, u8>) -> Result<(), String> {
     if changed.iter().any(|(k, &r)| k.is_empty() || k.len() > 1000 || r > 2) {
         return Err("Each seen key must be 1 to 1000 bytes, and each rank 0 to 2.".into());
@@ -995,8 +995,32 @@ async fn swept_pull_requests(cwd: String) -> Result<serde_json::Value, String> {
 
 // `number` is a u32, so anything but a whole number is refused before `gh` sees it.
 #[tauri::command]
-async fn pull_request_diff(cwd: String, number: u32) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || git::pull_request_diff(Path::new(&cwd), number)).await.map_err(|e| e.to_string())?
+async fn pull_request_diff(app: AppHandle, cwd: String, number: u32) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || fetch_pr_view(&app, &cwd, number)).await.map_err(|e| e.to_string())?
+}
+
+/// Fetches pull request `number` in `cwd` as `git::pull_request_diff` does and saves it for `saved_pull_request_diff`.
+/// A failed save is logged, not returned: the fetched view is still good.
+pub(crate) fn fetch_pr_view(app: &AppHandle, cwd: &str, number: u32) -> Result<serde_json::Value, String> {
+    let pr = git::pull_request_diff(Path::new(cwd), number)?;
+    if let Err(e) = with_db(&app.state::<Db>(), |c| db::save_pr_view(c, cwd, number.into(), &pr.to_string())) {
+        eprintln!("pull request #{number}: could not save its view: {e}");
+    }
+    Ok(pr)
+}
+
+/// Fetches and saves pull request `number`'s view on a thread of its own, so it opens at once later. Failures are
+/// ignored: the view fetches on open as well.
+pub(crate) fn prefetch_pr_view(app: &AppHandle, cwd: &str, number: u32) {
+    let (app, cwd) = (app.clone(), cwd.to_string());
+    std::thread::spawn(move || drop(fetch_pr_view(&app, &cwd, number)));
+}
+
+/// The view `pull_request_diff` last saved for pull request `number` in `cwd`, or null; never touches the network.
+#[tauri::command]
+fn saved_pull_request_diff(db: State<'_, Db>, cwd: String, number: u32) -> Result<Option<serde_json::Value>, String> {
+    let data = with_db(&db, |c| db::pr_view(c, &cwd, number.into()))?;
+    Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
 }
 
 #[tauri::command]
@@ -1010,6 +1034,9 @@ async fn merge_pull_request(app: AppHandle, db: State<'_, Db>, cwd: String, numb
     tauri::async_runtime::spawn_blocking(move || {
         git::merge_pull_request(Path::new(&cwd), number, &head).map(|mut r| {
             pr_action(&app, &cwd, number.into(), "merge");
+            if let Err(e) = with_db(&app.state::<Db>(), |c| db::delete_pr_view(c, &cwd, number.into())) {
+                eprintln!("pull request #{number}: could not delete its saved view: {e}");
+            }
             r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
             r
         })
@@ -1058,6 +1085,9 @@ async fn update_and_merge(app: AppHandle, db: State<'_, Db>, cwd: String, number
         git::update_and_merge(Path::new(&cwd), number, &head).map(|mut r| {
             if r["state"] == "merged" {
                 pr_action(&app, &cwd, number.into(), "merge");
+                if let Err(e) = with_db(&app.state::<Db>(), |c| db::delete_pr_view(c, &cwd, number.into())) {
+                    eprintln!("pull request #{number}: could not delete its saved view: {e}");
+                }
                 r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
             }
             r
@@ -1065,11 +1095,6 @@ async fn update_and_merge(app: AppHandle, db: State<'_, Db>, cwd: String, number
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn only_default_merged(cwd: String, number: u32, ready: String, head: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || git::only_default_merged(Path::new(&cwd), number, &ready, &head)).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1309,10 +1334,10 @@ fn send_message(app: &AppHandle, pane: &str, text: &str) -> Result<(), String> {
     tmux::send(pane, &images, &text)
 }
 
-/// Ends the queue worker, conversation or teammate in tmux pane `pane` by closing the pane: no message is sent, so it
+/// Ends the queue worker, conversation or agent in tmux pane `pane` by closing the pane: no message is sent, so it
 /// spends no tokens. Any other pane is refused.
 #[tauri::command]
-async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
+async fn end_agent(app: AppHandle, pane: String) -> Result<(), String> {
     let claude = home(&app)?.join(".claude");
     tauri::async_runtime::spawn_blocking(move || {
         // A queue worker's item goes to Stopped, so it does not start again until the user says; a worker kept while
@@ -1334,8 +1359,8 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
             queue::remove_worker_files(&app, item.id);
             return tmux::kill_pane(&pane);
         }
-        if !sessions::is_teammate_pane(&claude, &pane) {
-            return Err("That pane is not a sub-agent's.".into());
+        if !sessions::is_agent_pane(&claude, &pane) {
+            return Err("That pane is not an agent's.".into());
         }
         tmux::kill_pane(&pane)
     })
@@ -1350,7 +1375,7 @@ async fn show_pane(pane: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || tmux::show_pane(&pane)).await.map_err(|e| e.to_string())?
 }
 
-/// Answers the AskUserQuestion showing in a teammate's own tmux pane (`%<number>`); see `tmux::answer`.
+/// Answers the AskUserQuestion showing in an agent's own tmux pane (`%<number>`); see `tmux::answer`.
 #[tauri::command]
 async fn answer_question(app: AppHandle, pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1508,6 +1533,18 @@ fn list_archived_queue(db: State<Db>, project: String, deleted: bool) -> Result<
     with_db(&db, |c| db::archived_queue_items(c, &project, deleted))
 }
 
+/// The project's archived items in figures, narrowed by `filters` (`db::project_metrics`).
+#[tauri::command]
+fn project_metrics(db: State<Db>, project: String, filters: db::MetricFilters) -> Result<db::Metrics, String> {
+    with_db(&db, |c| db::project_metrics(c, &project, &filters))
+}
+
+/// The archived items behind one figure of `project_metrics` (`db::metric_items`).
+#[tauri::command]
+fn metric_items(db: State<Db>, project: String, filters: db::MetricFilters, figure: String) -> Result<Vec<db::Archived>, String> {
+    with_db(&db, |c| db::metric_items(c, &project, &filters, &figure))
+}
+
 /// The project's archived items' tool calls by tool, narrowed by mode, model and archive dates (`db::tool_counts`).
 #[tauri::command]
 fn queue_tool_counts(db: State<Db>, project: String, mode: Option<String>, model: Option<String>, from: Option<String>, to: Option<String>) -> Result<Vec<db::ToolCount>, String> {
@@ -1521,9 +1558,9 @@ async fn list_all_queue(app: AppHandle) -> Result<Vec<db::QueueItem>, String> {
 }
 
 /// Starts a conversation in the project, outside the queue, whose first message is `text` with `images` (paths
-/// `save_attachment` returned); returns its row, which list_all_queue lists.
+/// `save_attachment` returned), as `persona` (the researcher when None); returns its row, which list_all_queue lists.
 #[tauri::command]
-async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>, model: Option<String>) -> Result<db::QueueItem, String> {
+async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>, model: Option<String>, persona: Option<String>) -> Result<db::QueueItem, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if text.trim().is_empty() && images.is_empty() {
             return Err("Write what you want to talk about, or add an image.".to_string());
@@ -1531,7 +1568,7 @@ async fn start_conversation(app: AppHandle, project: String, text: String, image
         if !images.iter().all(|i| attachments::is_saved(&app, i)) {
             return Err("An image is no longer on the Mac. Remove it and add it again.".into());
         }
-        queue::start_conversation(&app, &project, text.trim(), &images, model.as_deref())
+        queue::start_conversation(&app, &project, text.trim(), &images, model.as_deref(), persona.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1693,11 +1730,11 @@ fn app_db() -> Result<Connection, String> {
     db::open_existing(&path).map_err(|e| format!("Could not open {}: {e}", path.display()))
 }
 
-/// `harness worktree <branch>`, run by a conversation or its sub-agents in a repository's folder: takes a slot of that
+/// `harness worktree <branch>`, run by a conversation or its agents in a repository's folder: takes a slot of that
 /// repository's pool (queue.rs `take_slot_for`) with `<branch>` checked out, made from the default branch if it does
 /// not exist, records it on the conversation found from `$TMUX_PANE`, and returns its path.
 // shortcut: a conversation holds one slot; a second `harness worktree` moves its hold to the new one, so the first can
-// be taken while its sub-agent still works there. Store several per item if conversations run parallel sub-agents.
+// be taken while its agent still works there. Store several per item if conversations run parallel agents.
 fn worktree_cli(args: &[String]) -> Result<String, String> {
     let [branch] = args else { return Err("Usage: harness worktree <branch>".into()) };
     let pane = std::env::var("TMUX_PANE").map_err(|_| "Not in a tmux pane: only a Harness conversation can take a working tree.".to_string())?;
@@ -1709,8 +1746,7 @@ fn worktree_cli(args: &[String]) -> Result<String, String> {
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     // The main checkout, also when run inside a linked working tree, so the pool is the repository's.
-    let common = git::run("git", &cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|_| format!("{} is not in a git repository.", cwd.display()))?;
-    let folder = Path::new(common.trim()).parent().ok_or("The repository has no folder.")?.to_string_lossy().into_owned();
+    let folder = git::main_checkout(&cwd).ok_or_else(|| format!("{} is not in a git repository.", cwd.display()))?;
     let home = std::env::var("HOME").map_err(|_| "HOME is not set.".to_string())?;
     queue::take_slot_for(Path::new(&home), &folder, item.id, git::Checkout::Branch(branch), &|| db::all_queue_items(&conn), &|slot| db::set_worktree(&conn, item.id, Some(slot)))
 }
@@ -2096,6 +2132,7 @@ fn main() {
             swept_pull_requests,
             commented_pull_requests,
             pull_request_diff,
+            saved_pull_request_diff,
             pull_request_tokens,
             pull_request_image,
             pull_request_url,
@@ -2107,7 +2144,6 @@ fn main() {
             ready_pull_request,
             update_and_merge,
             update_pull_request_branch,
-            only_default_merged,
             enable_auto_merge,
             disable_auto_merge,
             clean_up_merged,
@@ -2126,7 +2162,7 @@ fn main() {
             pane_prompting,
             pane_dialog,
             answer_question,
-            end_teammate,
+            end_agent,
             show_pane,
             open_terminal,
             write_terminal,
@@ -2160,6 +2196,8 @@ fn main() {
             delete_queue_item,
             list_archived_queue,
             queue_tool_counts,
+            project_metrics,
+            metric_items,
             add_finishing_item,
             queue_brief,
             queue_image,
@@ -2199,7 +2237,7 @@ mod tests {
     #[test]
     fn collapsed_groups_have_no_count_limit() {
         // The panel stores `<project id>/` plus `<project id>/<group>` for each of its 8 groups, and "/".
-        let groups = ["", "Workers", "Pull requests", "Sub-agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
+        let groups = ["", "Workers", "Pull requests", "Agents", "Contexts", "Important files", "Artifacts", "Branches", "Working trees"];
         let mut all = vec!["/".to_string()];
         for p in 0..200 {
             let id = format!("{p:08}-0000-0000-0000-000000000000");
