@@ -1607,7 +1607,7 @@ async fn list_all_queue(app: AppHandle) -> Result<Vec<db::QueueItem>, String> {
 }
 
 /// Starts a conversation in the project, outside the queue, whose first message is `text` with `images` (paths
-/// `save_attachment` returned), as `persona` (the researcher when None); returns its row, which list_all_queue lists.
+/// `save_attachment` returned), as the chat persona (`persona` may be None); returns its row, which list_all_queue lists.
 #[tauri::command]
 async fn start_conversation(app: AppHandle, project: String, text: String, images: Vec<String>, model: Option<String>, persona: Option<String>) -> Result<db::QueueItem, String> {
     tauri::async_runtime::spawn_blocking(move || {

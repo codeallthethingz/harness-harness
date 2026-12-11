@@ -2423,7 +2423,7 @@ const AgentIcon = ({ label }: { label?: string }) => (
 );
 
 const ConversationIcon = () => (
-  <Icon label="Research">
+  <Icon label="Chat">
     <path d="M1.5 2.5h9v5.5H6l-2.5 2v-2h-2z" />
   </Icon>
 );
@@ -6578,20 +6578,17 @@ function QualityLabel({ production }: { production: boolean }) {
   );
 }
 
-// onTalk and onAct: open the New research and New action dialogs.
-type AskProps = { onTalk: () => void; onAct: () => void; production: boolean; onToggleProduction: () => void };
+// onTalk: opens the New chat dialog.
+type AskProps = { onTalk: () => void; production: boolean; onToggleProduction: () => void };
 
-// The selected project's name, its Research and Action buttons and the Production switch, over every view of the
+// The selected project's name, its Chat button and the Production switch, over every view of the
 // project (the phone layout hides all three for AskMenu).
-function AskControls({ name, onTalk, onAct, production, onToggleProduction }: AskProps & { name: string }) {
+function AskControls({ name, onTalk, production, onToggleProduction }: AskProps & { name: string }) {
   return (
-    <div className="ask-bar" role="group" aria-label="Research or action">
+    <div className="ask-bar" role="group" aria-label="Chat and production quality">
       <strong className="ask-project">{name}</strong>
       <button className="ask-open" title={TALK_HINT} onClick={onTalk}>
-        Research
-      </button>
-      <button className="ask-open" title={ACT_HINT} onClick={onAct}>
-        Action
+        Chat
       </button>
       <div className="quality-row">
         <button role="switch" className="quality-switch" aria-checked={production} aria-label="Production quality" aria-describedby="quality-help-bar" onClick={onToggleProduction}>
@@ -6775,7 +6772,7 @@ type QueueItem = {
   // "working": a worker (its own Claude Code in tmux pane `worker_pane`) is doing the brief;
   // "work_failed": its worker failed to start or stopped without a report too often, `error` says why;
   // "stopped": the user ended its worker; "checks": its pull request is open and its worker is kept while the checks run;
-  // "talking": a conversation from the Research or Action button, never in the queue;
+  // "talking": a conversation from the Chat button, never in the queue;
   // "proposed": a conversation proposed it, and nothing happens until the user adds or discards it.
   state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "proposed";
   text: string;
@@ -6911,12 +6908,9 @@ const QUEUE_LABEL: Record<QueueItem["state"], string> = {
   checks: "Checks running",
   work_failed: "Work failed",
   stopped: "Stopped",
-  talking: "Research",
+  talking: "Chat",
   proposed: "Proposed",
 };
-
-// An item's state as shown: an Action conversation (persona "actor") says Action, not Research.
-const stateLabel = (i: QueueItem) => (i.state === "talking" && i.persona === "actor" ? "Action" : QUEUE_LABEL[i.state]);
 
 // What a row and the brief's heading call an item: the triager's description, else the start of the user's text.
 // An item whose worker runs: working, or kept while its pull request's checks run.
@@ -6926,16 +6920,14 @@ const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "I
 
 type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean>;
 
-const TALK_HINT = "A conversation with its own Claude, outside the queue, that reads and searches but changes no files. It is listed under Agents until you end it.";
-const ACT_HINT = "A conversation with its own Claude, outside the queue, that may edit files, run commands, commit and open pull requests. It is listed under Agents until you end it.";
+const TALK_HINT = "A conversation with its own Claude, outside the queue, that answers your questions and, when you ask, edits files, runs commands, commits and opens pull requests. It is listed under Agents until you end it.";
 
 // Adds an item at the bottom of a project's queue, where a triager then writes its brief; with talk, starts a
-// research conversation instead, and with act an action one.
-function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; act?: boolean; error: string | null; onAdd: (text: string, images: string[], model?: string) => Promise<boolean>; onClose: () => void }) {
+// chat instead.
+function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[], model?: string) => Promise<boolean>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
-  talk ||= act;
-  const [text, setText] = useDraft(project, act ? "act" : talk ? "talk" : "item");
+  const [text, setText] = useDraft(project, talk ? "talk" : "item");
   const [sending, setSending] = useState(false);
   // The first model is the one a conversation starts on when none is sent.
   const [model, setModel] = useState(MODELS[0]);
@@ -6957,13 +6949,13 @@ function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { pr
       aria-labelledby="new-item-title"
       onClose={onClose}
     >
-      <h2 id="new-item-title">{act ? "New action" : talk ? "New research" : "New item"}</h2>
-      <p className="muted">{talk ? `${act ? ACT_HINT : TALK_HINT} It works in ${name}.` : `Added to the bottom of the queue of ${name}. Harness then reads a little of the code and writes a brief for it.`}</p>
+      <h2 id="new-item-title">{talk ? "New chat" : "New item"}</h2>
+      <p className="muted">{talk ? `${TALK_HINT} It works in ${name}.` : `Added to the bottom of the queue of ${name}. Harness then reads a little of the code and writes a brief for it.`}</p>
       <ImageField state={pictures} disabled={sending} />
       <textarea
         ref={box}
         aria-labelledby="new-item-title"
-        placeholder={act ? "What should be done?" : talk ? "What do you want to talk through?" : "What should be done?"}
+        placeholder={talk ? "What do you want to ask, or get done?" : "What should be done?"}
         value={text}
         readOnly={sending}
         autoFocus
@@ -7236,7 +7228,7 @@ function QueueColumn({
         {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
         #{item.id}{" "}
         {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
-        {item.state === "queued" && held !== item.id && item.wait ? `Paused for analysis for ${item.wait} s` : stateLabel(item)}
+        {item.state === "queued" && held !== item.id && item.wait ? `Paused for analysis for ${item.wait} s` : QUEUE_LABEL[item.state]}
         {item.state === "queued" && held === item.id && ": held while selected"}
         {item.state === "triaging" && item.step && <span className="queue-step">: {item.step}</span>}
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
@@ -7253,7 +7245,7 @@ function QueueColumn({
           data-id={item.id}
           data-to={into ? to : undefined}
           data-movable={movable || undefined}
-          title={[`#${item.id}`, unread.has(unreadKey.item(item.id)) && "Unread", stateLabel(item), item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
+          title={[`#${item.id}`, unread.has(unreadKey.item(item.id)) && "Unread", QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
           onClick={() => (hasWorker(item) ? onOpen(item.id, true) : onOpen(item.id))}
         >
           {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
@@ -8009,7 +8001,7 @@ function ArchiveRow({ i }: { i: ArchivedItem }) {
     <details data-id={i.id}>
       <summary>
         <span className="queue-archive-title">
-          #{i.id} {i.kind === "conversation" && <span className="queue-archive-tag">{i.persona === "actor" ? "Action" : "Research"}</span>}
+          #{i.id} {i.kind === "conversation" && <span className="queue-archive-tag">Chat</span>}
           {i.deleted && <span className="queue-archive-tag">Discarded</span>}
           {i.spawn_kind && (
             <span className="queue-archive-tag">
@@ -8174,7 +8166,7 @@ function BriefView({
       <h2>{itemTitle(item)}</h2>
       <p className={`queue-state ${item.state}`}>
         {item.state === "triaging" && <span className="spinner" aria-hidden="true" />}
-        {stateLabel(item)}
+        {QUEUE_LABEL[item.state]}
         {item.state === "triaging" && item.step && `: ${item.step}`}
         {item.category && <span className={`queue-kind kind-${item.category}`}>{CATEGORY_LABEL[item.category]}</span>}
         {item.overnight && <span className="queue-kind kind-overnight">Overnight</span>}
@@ -9022,10 +9014,9 @@ export default function App() {
   const [queueAhead, setQueueAhead] = useState<[string, number] | null>(null);
   const [queuePaused, setQueuePaused] = useState(false);
   const [queueLimit, setQueueLimit] = useState<[number, number] | null>(null);
-  const [newItemOpen, setNewItemOpen] = useState<"item" | "talk" | "action" | null>(null);
+  const [newItemOpen, setNewItemOpen] = useState<"item" | "talk" | null>(null);
   const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
-  const openAction = () => (setQueueError(null), setNewItemOpen("action"));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<ArchiveTarget | null>(null);
   // The brief a queue item link in a terminal opens once its project is selected; otherwise a project or view change closes the brief.
@@ -9707,10 +9698,10 @@ export default function App() {
     // shortcut: workers already running keep the rules they started with; tell them if a mid-task switch matters.
     if (err) return setLoadError(err);
   }
-  // Starts a conversation agent in its own tmux session, outside the queue, and opens its page; persona "actor" for Action.
-  async function startConversation(p: Project, text: string, images: string[], model?: string, persona?: string) {
+  // Starts a conversation agent in its own tmux session, outside the queue, and opens its page.
+  async function startConversation(p: Project, text: string, images: string[], model?: string) {
     try {
-      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images, model, persona });
+      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images, model });
       setQueueError(null);
       setAllQueue((w) => [...w, item]);
       setBriefId(item.id);
@@ -10125,7 +10116,7 @@ export default function App() {
               <button className="bar-new" aria-label="New item" title="New item" onClick={openNewItem}>
                 <PlusIcon />
               </button>
-              <button className="bar-talk" aria-label="New research" title="New research" onClick={openTalk}>
+              <button className="bar-talk" aria-label="New chat" title="New chat" onClick={openTalk}>
                 <TalkIcon />
               </button>
               <AskMenu production={context.production} onToggleProduction={() => toggleQuality(context)} />
@@ -10219,7 +10210,6 @@ export default function App() {
           <AskControls
             name={context.name}
             onTalk={openTalk}
-            onAct={openAction}
             production={context.production}
             onToggleProduction={() => toggleQuality(context)}
           />
@@ -10294,11 +10284,9 @@ export default function App() {
           project={context.id}
           name={context.name}
           talk={newItemOpen === "talk"}
-          act={newItemOpen === "action"}
           error={queueError}
           onAdd={async (text, images, model) => {
             if (newItemOpen === "talk") return startConversation(context, text, images, model);
-            if (newItemOpen === "action") return startConversation(context, text, images, model, "actor");
             const ok = await queueCall("add_queue_item", { project: context.id, text, images });
             if (ok) {
               if (queueLayout.matches) openQueue();

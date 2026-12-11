@@ -24,7 +24,7 @@ Every session Harness shows is a Claude Code session. These tables list only wha
 | After a merge, a task at the front of the project's queue that finishes the clean-up and makes the release | ✅ | 🟡 |
 | The local branches and linked working trees of all of a project's repositories in one list under the project, leaving out the default branch and any branch already listed as a pull request | ✅ | — |
 | The `CLAUDE.md` and other Markdown files that steer a project's agents, in one list next to its sessions, so you can review them often | ✅ | 🟡 |
-| A New item button that adds an item to the project's queue, and a Conversation button that starts a research agent, with the conversation's draft kept through a reload | ✅ | 🟡 |
+| A New item button that adds an item to the project's queue, and a Chat button that starts a conversation, with the conversation's draft kept through a reload | ✅ | 🟡 |
 | A research agent's page as a conversation: its question, its answers and your messages, with a message field | ✅ | 🟡 |
 | A Production switch per project that sends code review rules to its running sessions and adds them to new ones | ✅ | 🟡 |
 | Several Claude accounts; on Automatic, a project's session moves to the next account at a usage limit, in the same conversation, and back once the first has usage again | ✅ | 🟡 |
