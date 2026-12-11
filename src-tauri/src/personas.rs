@@ -1,7 +1,7 @@
 //! Personas: the agent types queue workers and conversations run as (queue.rs). Each is a Claude Code agent definition
 //! (name, description, model, a short tool list, and instructions that replace the default system prompt), so an
 //! agent starts with a much smaller context than one with every tool. The defaults are the files in
-//! `personas/` in this repository, copied into the settings table at first start; the table holds the user's edits.
+//! `prompts/personas/` in this repository, copied into the settings table at first start; the table holds the user's edits.
 //! The JSON for `claude --agents` is written to the data folder, where each worker's command reads it.
 //! No Tauri.
 
@@ -15,10 +15,10 @@ use crate::db;
 const KEY: &str = "persona_store";
 
 const DEFAULTS: &[&str] = &[
-    include_str!("../../personas/coder.md"),
-    include_str!("../../personas/simple-coder.md"),
-    include_str!("../../personas/researcher.md"),
-    include_str!("../../personas/actor.md"),
+    include_str!("../../prompts/personas/coder.md"),
+    include_str!("../../prompts/personas/simple-coder.md"),
+    include_str!("../../prompts/personas/researcher.md"),
+    include_str!("../../prompts/personas/actor.md"),
 ];
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]

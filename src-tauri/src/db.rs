@@ -1107,6 +1107,44 @@ pub struct Metrics {
     pub spawned: std::collections::BTreeMap<String, i64>,
     /// Every model the project's archived sessions ran on, for the model filter.
     pub models: Vec<String>,
+    /// The figures by archive day, every day from the first to the last.
+    pub daily: Vec<DayFigures>,
+}
+
+/// One archive day (`YYYY-MM-DD`, UTC): items finished, and their average seconds through the queue and in GitHub Actions.
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub struct DayFigures {
+    pub day: String,
+    pub finished: i64,
+    pub queued: f64,
+    pub checks: f64,
+}
+
+/// The archive day (`YYYY-MM-DD`) of an item, from `archived_at` as `NOW` writes it.
+fn archive_day(a: &Archived) -> &str {
+    a.item.archived_at.as_deref().map_or("", |t| t.get(..10).unwrap_or(t))
+}
+
+/// `kept`'s finished items by archive day, with the days between that have none as zeros.
+fn daily_figures(conn: &Connection, kept: &[Archived]) -> Result<Vec<DayFigures>, String> {
+    let mut days: std::collections::BTreeMap<String, DayFigures> = std::collections::BTreeMap::new();
+    for a in kept.iter().filter(|a| a.item.kind.as_deref() != Some("conversation")) {
+        let d = days.entry(archive_day(a).into()).or_default();
+        d.finished += 1;
+        d.queued += a.times.queued;
+        d.checks += a.times.checks;
+    }
+    let (Some(first), Some(last)) = (days.keys().next().cloned(), days.keys().next_back().cloned()) else { return Ok(vec![]) };
+    let mut stmt = conn.prepare("WITH RECURSIVE d(day) AS (SELECT ?1 UNION ALL SELECT date(day, '+1 day') FROM d WHERE day < ?2) SELECT day FROM d").map_err(err)?;
+    let all: Vec<String> = stmt.query_map([&first, &last], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    Ok(all
+        .into_iter()
+        .map(|day| {
+            let d = days.remove(&day).unwrap_or_default();
+            let avg = |sum: f64| if d.finished > 0 { sum / d.finished as f64 } else { 0.0 };
+            DayFigures { queued: avg(d.queued), checks: avg(d.checks), finished: d.finished, day }
+        })
+        .collect())
 }
 
 /// An archived item's times by figure: through the queue, working, total, agent, waiting for the user, questions
@@ -1142,6 +1180,7 @@ pub fn project_metrics(conn: &Connection, project: &str, f: &MetricFilters) -> R
             *m.times.entry(k.into()).or_default() += v;
         }
     }
+    m.daily = daily_figures(conn, &kept)?;
     (m.finished, m.discarded, m.conversations) = metric_rows(
         conn,
         project,
@@ -1198,12 +1237,16 @@ pub fn project_metrics(conn: &Connection, project: &str, f: &MetricFilters) -> R
 }
 
 /// The archived items behind one figure of `project_metrics`, newest first: `finished`, `discarded`, `conversations`,
-/// `time:<figure>` (the items it is not zero for), `touch:<kind>`, `model:<model>`, `tool:<tool>:<program>` or
+/// `time:<figure>` (the items it is not zero for), `day:<YYYY-MM-DD>` (the items finished that day), `touch:<kind>`, `model:<model>`, `tool:<tool>:<program>` or
 /// `spawned:<spawn type>`.
 pub fn metric_items(conn: &Connection, project: &str, f: &MetricFilters, figure: &str) -> Result<Vec<Archived>, String> {
     let (kind, arg) = figure.split_once(':').unwrap_or((figure, ""));
     if kind == "time" {
         return Ok(kept_items(conn, project, f)?.into_iter().filter(|a| time_figures(a).iter().any(|(k, v)| *k == arg && *v > 0.0)).collect());
+    }
+    if kind == "day" {
+        let finished = |a: &Archived| a.item.kind.as_deref() != Some("conversation") && archive_day(a) == arg;
+        return Ok(kept_items(conn, project, f)?.into_iter().filter(finished).collect());
     }
     let sql = match kind {
         "finished" => "SELECT id FROM sel WHERE deleted = 0 AND kind IS NOT 'conversation'",
@@ -2040,6 +2083,32 @@ mod tests {
         assert_eq!((ids("discarded"), ids("touch:answer"), ids("spawned:before_pr")), (vec![gone], vec![a], vec![b]));
         assert_eq!(ids("tool:Bash:git").len(), 2);
         assert_eq!(ids("time:agent").len(), 2);
+    }
+
+    #[test]
+    fn daily_figures_count_finished_items_by_archive_day_with_gaps_as_zeros() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let ids: Vec<i64> = (0..3).map(|i| add_queue_item(&conn, &p.id, &i.to_string(), &[], "s").unwrap().id).collect();
+        for &id in &ids {
+            archive_queue_item(&conn, id, false).unwrap();
+        }
+        for (id, day) in ids.iter().zip(["2026-01-01T10:00:00.000Z", "2026-01-01T23:00:00.000Z", "2026-01-03T01:00:00.000Z"]) {
+            conn.execute("UPDATE queue_items SET archived_at = ?2 WHERE id = ?1", params![id, day]).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO queue_events VALUES (?1, '2026-01-01T10:00:00.000Z', 'checks_run', '{\"head\":\"h\",\"passed\":true,\"started\":\"2026-01-01T09:00:00Z\",\"finished\":\"2026-01-01T09:01:00Z\"}')",
+            [ids[0]],
+        )
+        .unwrap();
+        let daily = project_metrics(&conn, &p.id, &MetricFilters::default()).unwrap().daily;
+        let days: Vec<(String, i64)> = daily.iter().map(|d| (d.day.clone(), d.finished)).collect();
+        assert_eq!(days, [("2026-01-01".into(), 2), ("2026-01-02".into(), 0), ("2026-01-03".into(), 1)]);
+        // 60 s of checks across the two items finished on the first day.
+        assert_eq!(daily.iter().map(|d| d.checks).collect::<Vec<_>>(), [30.0, 0.0, 0.0]);
+        assert_eq!(metric_items(&conn, &p.id, &MetricFilters::default(), "day:2026-01-01").unwrap().len(), 2);
+        let to = MetricFilters { to: Some("2026-01-02".into()), ..Default::default() };
+        assert_eq!(project_metrics(&conn, &p.id, &to).unwrap().daily.len(), 1);
     }
 
     #[test]

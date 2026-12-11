@@ -1210,6 +1210,9 @@ function LogView({
   assistant,
   conversation,
   onTerminal,
+  terminal = false,
+  onTranscript,
+  itemId,
   project = null,
 }: {
   sessionId: string;
@@ -1217,8 +1220,13 @@ function LogView({
   agent: Agent;
   assistant?: AssistantParts;
   conversation?: boolean;
-  // Shows the terminal of the agent's tmux pane in place of the transcript.
+  // Shows the terminal of the agent's tmux pane below the bar, in place of the transcript (`terminal` while shown);
+  // `onTranscript` hides it again.
   onTerminal?: (pane: string) => Promise<void>;
+  terminal?: boolean;
+  onTranscript?: () => void;
+  // The queue item the agent works on, for the Raw prompt tab; none for other agents.
+  itemId?: number;
   // Where the unsent text is saved; none for the assistant.
   project?: string | null;
 }) {
@@ -1236,6 +1244,19 @@ function LogView({
   // shortcut: same localStorage store as showClosed.
   const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
   const [trail, setTrail] = useTrail(project, `log:${sessionId}`);
+  const [tab, setTab] = useState<"transcript" | "raw">("transcript");
+  const shown = terminal ? "terminal" : tab;
+  const [raw, setRaw] = useState<string | null>(null);
+  const [rawError, setRawError] = useState<string | null>(null);
+  useEffect(() => {
+    if (shown !== "raw" || itemId === undefined) return;
+    setRawError(null);
+    invoke<string>("raw_prompt", { itemId }).then(setRaw, (e) => setRawError(String(e)));
+  }, [shown, itemId]);
+  const pick = (t: "transcript" | "raw") => {
+    setTab(t);
+    onTranscript?.();
+  };
 
   useEffect(() => {
     // The Assistant before its first message: no transcript yet.
@@ -1353,16 +1374,6 @@ function LogView({
         {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
         {agent.tokens != null && <span className="persona">{Math.round(agent.tokens / 1000)}k</span>}
         {assistant?.bar}
-        {onTerminal && (
-          <button
-            className="close"
-            disabled={!agent.pane || agent.pane.startsWith("json:")}
-            title={!agent.pane ? "This agent has no tmux pane" : agent.pane.startsWith("json:") ? "This agent runs without a terminal" : undefined}
-            onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
-          >
-            Show terminal
-          </button>
-        )}
         <label>
           Timestamps
           <input
@@ -1380,119 +1391,152 @@ function LogView({
           Trail
           <input type="checkbox" role="switch" className="switch" checked={trail} onChange={(e) => setTrail(e.target.checked)} />
         </label>
-      </div>
-      {error && <p className="error">{error}</p>}
-      <div
-        ref={el}
-        className={times ? "log timed" : "log"}
-        tabIndex={0}
-        aria-label="Agent transcript"
-        onScroll={(e) => {
-          const p = e.currentTarget;
-          atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
-        }}
-      >
-        {items.length
-          ? items.map((e, i) => {
-            if (Array.isArray(e))
-              return e.length ? (
-                <div key={e[0].key} className="log-row">
-                  <span className="log-steps">
-                    {e.map((t) => (
-                      <span key={t.key} className={`step ${TOOL_FAMILY[t.name] ?? ""}`} title={`${toolName(t.name)} ${t.arg}`}>
-                        {toolMark(t.name)}
-                      </span>
-                    ))}
-                  </span>
-                </div>
-              ) : null;
-            const copy =
-              e.kind === "gap" ? null
-              : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
-              : e.kind === "answered" ? e.questions.map((q) => `${q.question}\n${q.answer}`).join("\n\n")
-              : e.text;
-            return (
-              <div key={e.key} className="log-row">
-                {times && e.time && <Time iso={e.time} />}
-                <CopyBox text={copy}>
-                  {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} newest={e.key === newestTool} />}
-                </CopyBox>
-              </div>
-            );
-          })
-          : (assistant?.intro ?? "No messages yet.")}
-        {agent.asked && (
-          <div className="log-row">
-            <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
-          </div>
-        )}
-        {working && !agent.asked && (
-          <div className="log-row" aria-live="off">
-            <span className="spinner" role="img" aria-label="Working" />
-          </div>
-        )}
-      </div>
-      {assistant?.notice}
-      {agent.pane || assistant ? (
-        <div className="log-send">
-          {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
-          {sendError && (
-            <p id="log-send-error" className="error" role="alert">
-              {sendError}
-            </p>
-          )}
-          <ImageField state={pictures} disabled={sending} />
-          <div className="log-send-row">
-            <AddImageButton state={pictures} disabled={sending} />
-            <textarea
-              ref={box}
-              rows={1}
-              aria-label={`Message to ${agent.name}`}
-              aria-describedby={sendError ? "log-send-error" : undefined}
-              autoFocus={!!assistant}
-              value={text}
-              readOnly={sending}
-              spellCheck
-              autoCorrect="on"
-              autoCapitalize="sentences"
-              onChange={(e) => {
-                recall.current = null;
-                setText(e.target.value);
-              }}
-              onPaste={pictures.onPaste}
-              onKeyDown={(e) => {
-                const up = e.key === "ArrowUp";
-                if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
-                  const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
-                  const at = recall.current;
-                  const t = e.currentTarget;
-                  const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
-                  const placed = up ? !text.slice(0, t.selectionStart).includes("\n") : !text.slice(t.selectionEnd).includes("\n");
-                  if (next !== null && next >= 0 && placed) {
-                    e.preventDefault();
-                    if (at === null) draft.current = text;
-                    recall.current = next < sent.length ? next : null;
-                    setText(next < sent.length ? sent[next] : draft.current);
-                  }
-                }
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
-            />
-            <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
-              {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
+        {onTerminal && (
+          <span className="log-tabs" role="tablist" aria-label="Agent view">
+            <button role="tab" aria-selected={shown === "transcript"} onClick={() => pick("transcript")}>
+              Transcript
             </button>
-          </div>
+            <button
+              role="tab"
+              aria-selected={shown === "terminal"}
+              disabled={!agent.pane || agent.pane.startsWith("json:")}
+              title={!agent.pane ? "This agent has no tmux pane" : agent.pane.startsWith("json:") ? "This agent runs without a terminal" : undefined}
+              onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
+            >
+              Terminal
+            </button>
+            {itemId !== undefined && (
+              <button role="tab" aria-selected={shown === "raw"} onClick={() => pick("raw")}>
+                Raw prompt
+              </button>
+            )}
+          </span>
+        )}
+      </div>
+      {shown === "raw" && (
+        <div className="log raw-prompt" tabIndex={0} aria-label="Raw prompt">
+          {rawError ? <p className="error">{rawError}</p> : raw === null ? <p className="muted">Loading…</p> : (
+            <CopyBox text={raw}>
+              <pre>{raw}</pre>
+            </CopyBox>
+          )}
         </div>
-      ) : (
-        <p className="log-send muted">
-          {agent.closed
-            ? "This agent has closed, so messages cannot be sent to it."
-            : "This agent has no terminal of its own, so messages cannot be typed to it."}
-        </p>
       )}
+      {/* Hidden, not unmounted, behind the other tabs, so the log keeps its place and the box its text. */}
+      <div className="pane" hidden={shown !== "transcript"}>
+        {error && <p className="error">{error}</p>}
+        <div
+          ref={el}
+          className={times ? "log timed" : "log"}
+          tabIndex={0}
+          aria-label="Agent transcript"
+          onScroll={(e) => {
+            const p = e.currentTarget;
+            atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
+          }}
+        >
+          {items.length
+            ? items.map((e, i) => {
+              if (Array.isArray(e))
+                return e.length ? (
+                  <div key={e[0].key} className="log-row">
+                    <span className="log-steps">
+                      {e.map((t) => (
+                        <span key={t.key} className={`step ${TOOL_FAMILY[t.name] ?? ""}`} title={`${toolName(t.name)} ${t.arg}`}>
+                          {toolMark(t.name)}
+                        </span>
+                      ))}
+                    </span>
+                  </div>
+                ) : null;
+              const copy =
+                e.kind === "gap" ? null
+                : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
+                : e.kind === "answered" ? e.questions.map((q) => `${q.question}\n${q.answer}`).join("\n\n")
+                : e.text;
+              return (
+                <div key={e.key} className="log-row">
+                  {times && e.time && <Time iso={e.time} />}
+                  <CopyBox text={copy}>
+                    {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} newest={e.key === newestTool} />}
+                  </CopyBox>
+                </div>
+              );
+            })
+            : (assistant?.intro ?? "No messages yet.")}
+          {agent.asked && (
+            <div className="log-row">
+              <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
+            </div>
+          )}
+          {working && !agent.asked && (
+            <div className="log-row" aria-live="off">
+              <span className="spinner" role="img" aria-label="Working" />
+            </div>
+          )}
+        </div>
+        {assistant?.notice}
+        {agent.pane || assistant ? (
+          <div className="log-send">
+            {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
+            {sendError && (
+              <p id="log-send-error" className="error" role="alert">
+                {sendError}
+              </p>
+            )}
+            <ImageField state={pictures} disabled={sending} />
+            <div className="log-send-row">
+              <AddImageButton state={pictures} disabled={sending} />
+              <textarea
+                ref={box}
+                rows={1}
+                aria-label={`Message to ${agent.name}`}
+                aria-describedby={sendError ? "log-send-error" : undefined}
+                autoFocus={!!assistant}
+                value={text}
+                readOnly={sending}
+                spellCheck
+                autoCorrect="on"
+                autoCapitalize="sentences"
+                onChange={(e) => {
+                  recall.current = null;
+                  setText(e.target.value);
+                }}
+                onPaste={pictures.onPaste}
+                onKeyDown={(e) => {
+                  const up = e.key === "ArrowUp";
+                  if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
+                    const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
+                    const at = recall.current;
+                    const t = e.currentTarget;
+                    const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
+                    const placed = up ? !text.slice(0, t.selectionStart).includes("\n") : !text.slice(t.selectionEnd).includes("\n");
+                    if (next !== null && next >= 0 && placed) {
+                      e.preventDefault();
+                      if (at === null) draft.current = text;
+                      recall.current = next < sent.length ? next : null;
+                      setText(next < sent.length ? sent[next] : draft.current);
+                    }
+                  }
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    send();
+                  }
+                }}
+              />
+              <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
+                {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p className="log-send muted">
+            {agent.closed
+              ? "This agent has closed, so messages cannot be sent to it."
+              : "This agent has no terminal of its own, so messages cannot be typed to it."}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
@@ -3662,6 +3706,48 @@ type Submit = (name: string) => Promise<string | null>;
 
 // Ref callback that focuses its element the next time it mounts after arm(),
 // so focus lands somewhere sensible when an inline field or menu closes.
+// A drag handle on the edge between two panes; side says which side of the handle the resized pane is on.
+// The pane's width is the pointer's distance from the window edge on that side. done runs when a drag or key press ends.
+function ResizeHandle({ label, side, value, min, max, set, done }: {
+  label: string;
+  side: "left" | "right";
+  value: number;
+  min: number;
+  max: number;
+  set: (width: number) => void;
+  done?: () => void;
+}) {
+  const clamp = (w: number) => Math.min(max, Math.max(min, Math.round(w)));
+  return (
+    <div
+      className={`resize-handle ${side}`}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-valuenow={value}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      tabIndex={0}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        document.body.classList.add("resizing");
+      }}
+      onPointerMove={(e) =>
+        e.currentTarget.hasPointerCapture(e.pointerId) && set(clamp(side === "left" ? e.clientX : innerWidth - e.clientX))
+      }
+      onLostPointerCapture={() => (document.body.classList.remove("resizing"), done?.())}
+      onKeyDown={(e) => {
+        const step = { ArrowRight: 10, ArrowLeft: -10 }[e.key];
+        if (!step) return;
+        e.preventDefault();
+        set(clamp(value + (side === "left" ? step : -step)));
+        done?.();
+      }}
+    />
+  );
+}
+
 function useRefocus() {
   const armed = useRef(false);
   return {
@@ -6990,6 +7076,7 @@ function QueueColumn({
   error,
   personas,
   phone,
+  width,
   open,
   ahead,
   paused,
@@ -7028,6 +7115,8 @@ function QueueColumn({
   onDelete: (item: QueueItem) => void;
   onPr: (number: number, cwd: string) => void;
   onNewItem: () => void;
+  // The dragged desktop width, or null where the queue is an overlay.
+  width: number | null;
 }) {
   // The item being dragged and where it would land: before the row `before`, or at the bottom of section `to`.
   const [drag, setDrag] = useState<{ id: number; before: number | null; to: string } | null>(null);
@@ -7037,7 +7126,9 @@ function QueueColumn({
   useEffect(() => localStorage.setItem("queueView", gridOn ? "grid" : "list"), [gridOn]);
   const [archive, setArchive] = useState(false);
   useEffect(() => void (target && setArchive(true)), [target]);
-  const grid = gridOn && !archive;
+  // A narrow queue shows the grid without saving it, so the saved view returns when it is widened.
+  const fit = width !== null && width < QUEUE_BREAKS.grid;
+  const grid = (gridOn || fit) && !archive;
   const verdicts = useVerdicts();
   const dragged = useRef(false);
   const listEl = useRef<HTMLElement>(null);
@@ -7269,7 +7360,7 @@ function QueueColumn({
     <aside
       id="queue"
       ref={listEl}
-      className={grid ? "queue grid" : "queue"}
+      className={["queue", grid && "grid", grid && fit && "fit", grid && width !== null && width < QUEUE_BREAKS.oneCol && "one-col"].filter(Boolean).join(" ")}
       aria-label={`Queue of ${name}`}
       tabIndex={-1}
       // Pointer events, not HTML drag and drop: Tauri's window takes drag events for dropped files. Mouse only.
@@ -7557,6 +7648,7 @@ type Metrics = {
   tools: ToolCount[];
   spawned: { before_pr?: number; follow_up?: number };
   models: string[];
+  daily: { day: string; finished: number; queued: number; checks: number }[];
 };
 
 const timeLabels: [string, string][] = [
@@ -7649,6 +7741,34 @@ function Bars({ rows, open }: { rows: (Slice & { text: string })[]; open: (key: 
         </li>
       ))}
     </ul>
+  );
+}
+
+// One vertical bar per day, sized to the largest value, with the first and last days under it; a bar opens that day's items.
+function Timeline({ days, value, text, series, open }: { days: Metrics["daily"]; value: (d: Metrics["daily"][number]) => number; text: (n: number) => string; series: number; open: (key: string, label: string) => void }) {
+  const max = Math.max(...days.map(value), 0);
+  return (
+    <div className="metrics-timeline">
+      <span className="metrics-timeline-max">{text(max)}</span>
+      {/* One unit of width per day; the bars stretch to the card. */}
+      <svg viewBox={`0 0 ${days.length} 100`} preserveAspectRatio="none">
+        {days.map((d, i) => {
+          const v = value(d);
+          const label = `${d.day}: ${text(v)}`;
+          return (
+            <g key={d.day} aria-label={label} {...press(() => open(`day:${d.day}`, `Finished ${d.day}`))}>
+              <rect x={i} y={0} width={1} height={100} className="metrics-timeline-hit" />
+              <rect x={i + 0.1} y={100 - (max ? (v / max) * 100 : 0)} width={0.8} height={max ? (v / max) * 100 : 0} style={{ fill: `var(--series-${series})` }} />
+              <title>{label}</title>
+            </g>
+          );
+        })}
+      </svg>
+      <div className="metrics-timeline-axis">
+        <span>{days[0].day}</span>
+        {days.length > 1 && <span>{days[days.length - 1].day}</span>}
+      </div>
+    </div>
   );
 }
 
@@ -7778,6 +7898,18 @@ function MetricsPane({ project, onClose }: { project: Project; onClose: () => vo
                   return { key: `time:${k}`, label, value: t, text: `${span(t)} · ${span(per(t))} per item` };
                 })}
               />
+            </div>
+            <div className="metrics-card wide">
+              <h3>Completed per day</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.finished} text={num} series={1} open={open} />}
+            </div>
+            <div className="metrics-card wide">
+              <h3>Time in queue per day</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.queued} text={span} series={2} open={open} />}
+            </div>
+            <div className="metrics-card wide">
+              <h3>GitHub Actions time per pull request</h3>
+              {m.daily.length === 0 ? none : <Timeline days={m.daily} value={(d) => d.checks} text={span} series={3} open={open} />}
             </div>
             <div className="metrics-card">
               <h3>Your touch points</h3>
@@ -8642,6 +8774,8 @@ function readSelection(): { project: string | null; view: View | null } {
 const phoneLayout = matchMedia("(max-width: 700px)");
 // Up to this width (see styles.css) the queue is a drawer from the right, opened from the main area's top bar.
 const queueLayout = matchMedia("(max-width: 1100px)");
+// Desktop queue widths below which it shows the grid, then one column, then hides (closing when let go).
+const QUEUE_BREAKS = { grid: 380, oneCol: 260, hide: 160 };
 
 // On the desktop, type to the selected agent at once; a phone would open its keyboard.
 function focusMessageBox() {
@@ -8783,6 +8917,11 @@ export default function App() {
   // The queue drawer of narrow windows, from the right; a history entry like the sidebar drawer's, so Back closes it.
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueAdded, setQueueAdded] = useState(0);
+  // Desktop widths of the sidebar and the queue, dragged by their edges; a queue dragged under QUEUE_BREAKS.hide closes (width 0).
+  const [sidebarWidth, setSidebarWidth] = useState(() => Number(localStorage.getItem("sidebarWidth")) || 260);
+  const [queueWidth, setQueueWidth] = useState(() => Number(localStorage.getItem("queueWidth") ?? 500));
+  useEffect(() => localStorage.setItem("sidebarWidth", String(sidebarWidth)), [sidebarWidth]);
+  useEffect(() => localStorage.setItem("queueWidth", String(queueWidth)), [queueWidth]);
   const queueNow = useRef(queueOpen);
   queueNow.current = queueOpen;
   const entry = useRef(0);
@@ -9601,23 +9740,12 @@ export default function App() {
       return false;
     }
   }
-  // The tmux session shown in place of an agent's transcript (its "Show terminal"); null shows the transcript.
+  // The tmux session shown below an agent's tab bar (its Terminal tab); null shows the transcript.
   const [paneTerminal, setPaneTerminal] = useState<string | null>(null);
   useEffect(() => setPaneTerminal(null), [view, briefId, showBrief, selectedId]);
   const showPane = async (pane: string) => setPaneTerminal(await invoke<string>("show_pane", { pane }));
-  // An agent's page: its transcript, or its terminal (shown in .panes below) with a button back, as AssistantView.
-  const agentPage = (log: ReactNode) => (
-    <>
-      {paneTerminal && (
-        <div className="log-bar">
-          <button className="close" onClick={() => setPaneTerminal(null)}>Back to conversation</button>
-        </div>
-      )}
-      <div className="pane" hidden={!!paneTerminal}>
-        {log}
-      </div>
-    </>
-  );
+  // An agent's page: its transcript, or only its tab bar above its terminal (shown in .panes below).
+  const agentPage = (log: ReactNode) => <div className={paneTerminal ? "pane bar-only" : "pane"}>{log}</div>;
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
   // The project menu's Add items, shared with the buttons shown for an empty project.
   function adds(p: Project) {
@@ -9657,6 +9785,9 @@ export default function App() {
           agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, model: openWorker.model, tokens: openWorker.agent_tokens, asked: openWorker.agent_asked ?? workerAsked }}
           conversation={openWorker.state === "talking"}
           onTerminal={showPane}
+          terminal={!!paneTerminal}
+          onTranscript={() => setPaneTerminal(null)}
+          itemId={openWorker.id}
           project={openWorker.project_id}
         />
       );
@@ -9763,7 +9894,7 @@ export default function App() {
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
     if (!viewAgent) return <p className="muted">This agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
-      return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} project={selected?.id} />);
+      return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} terminal={!!paneTerminal} onTranscript={() => setPaneTerminal(null)} project={selected?.id} />);
     return (
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}
@@ -9772,7 +9903,10 @@ export default function App() {
   }
 
   return (
-    <div className={["app", navOpen && "nav-open", queueOpen && "queue-open"].filter(Boolean).join(" ")}>
+    <div
+      className={["app", navOpen && "nav-open", queueOpen && "queue-open", queueWidth < QUEUE_BREAKS.hide && "queue-closed"].filter(Boolean).join(" ")}
+      style={{ "--sidebar-w": `${sidebarWidth}px`, "--queue-w": `${queueWidth}px` } as CSSProperties}
+    >
       <aside
         id="nav"
         className={setupLocked ? "sidebar setup-locked" : "sidebar"}
@@ -9999,6 +10133,7 @@ export default function App() {
         {!isRemote && <BreakAlert />}
         <Updates />
       </aside>
+      <ResizeHandle label="Sidebar width" side="left" value={sidebarWidth} min={260} max={520} set={setSidebarWidth} />
       {navOpen && <div className="nav-backdrop" onClick={closeNav} />}
       <main className="main">
         <div className="main-bar">
@@ -10033,7 +10168,7 @@ export default function App() {
             </>
           )}
           {context && !setupLocked && !metricsShown && (
-            <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={openQueue}>
+            <button className="queue-open-button" aria-label={`Queue of ${context.name}`} aria-controls="queue" aria-expanded={queueOpen} onClick={() => (queueLayout.matches ? openQueue() : setQueueWidth(500))}>
               <QueueIcon />
               {context.queue > 0 && <span className="queue-count">{context.queue}</span>}
             </button>
@@ -10157,6 +10292,10 @@ export default function App() {
       {context && !setup && !metricsShown && (
         <>
           {queueOpen && <div className="queue-backdrop" onClick={closeQueue} />}
+          {/* min 1, not 0: the handle stays mounted while a drag hides the queue, so the drag can widen it again. */}
+          {queueWidth > 0 && (
+            <ResizeHandle label="Queue width" side="right" value={queueWidth} min={1} max={750} set={setQueueWidth} done={() => setQueueWidth((w) => (w < QUEUE_BREAKS.hide ? 0 : w))} />
+          )}
           <QueueColumn
             project={context.id}
             name={context.name}
@@ -10164,6 +10303,7 @@ export default function App() {
             error={queueError ?? queueListError}
             personas={personas}
             phone={phoneLayout.matches}
+            width={queueLayout.matches ? null : queueWidth}
             open={briefId}
             ahead={queueAhead}
             paused={queuePaused}
