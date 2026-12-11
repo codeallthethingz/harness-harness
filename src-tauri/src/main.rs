@@ -984,16 +984,35 @@ async fn pull_request_image(cwd: String, url: String) -> Result<String, String> 
 }
 
 #[tauri::command]
-async fn merge_pull_request(db: State<'_, Db>, cwd: String, number: u32, head: String) -> Result<serde_json::Value, String> {
+async fn merge_pull_request(app: AppHandle, db: State<'_, Db>, cwd: String, number: u32, head: String) -> Result<serde_json::Value, String> {
     let folders = all_folders(&db);
     tauri::async_runtime::spawn_blocking(move || {
         git::merge_pull_request(Path::new(&cwd), number, &head).map(|mut r| {
+            pr_action(&app, &cwd, number.into(), "merge");
             r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
             r
         })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Records what the user did to pull request `number` in `cwd` on the queue item that opened it, if one did.
+fn pr_action(app: &AppHandle, cwd: &str, number: i64, action: &str) {
+    let recorded = with_db(&app.state::<Db>(), |c| match db::item_for_pr(c, cwd, number)? {
+        Some(id) => db::add_event(c, id, "action", Some(action)),
+        None => Ok(()),
+    });
+    if let Err(e) = recorded {
+        eprintln!("queue: pull request #{number}: {e}");
+    }
+}
+
+/// Records what the user did to the queue item or conversation in tmux pane `pane`, if one runs there.
+fn pane_action(app: &AppHandle, pane: &str, action: &str) {
+    if let Err(e) = with_db(&app.state::<Db>(), |c| db::pane_action(c, pane, action)) {
+        eprintln!("queue: pane {pane}: {e}");
+    }
 }
 
 /// Every folder of every project, archived ones too, for `git::sweep`. Empty if the database cannot be read.
@@ -1012,11 +1031,12 @@ async fn ready_pull_request(cwd: String, number: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn update_and_merge(db: State<'_, Db>, cwd: String, number: u32, head: String) -> Result<serde_json::Value, String> {
+async fn update_and_merge(app: AppHandle, db: State<'_, Db>, cwd: String, number: u32, head: String) -> Result<serde_json::Value, String> {
     let folders = all_folders(&db);
     tauri::async_runtime::spawn_blocking(move || {
         git::update_and_merge(Path::new(&cwd), number, &head).map(|mut r| {
             if r["state"] == "merged" {
+                pr_action(&app, &cwd, number.into(), "merge");
                 r["note"] = swept(r["note"].as_str().unwrap_or(""), &folders).into();
             }
             r
@@ -1246,7 +1266,13 @@ async fn read_attachment(app: AppHandle, name: String) -> Result<String, String>
 /// Types `text` into a session's own tmux pane (`%<number>`) and presses Enter.
 #[tauri::command]
 async fn send_to_pane(app: AppHandle, pane: String, text: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || send_message(&app, &pane, &text)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        send_message(&app, &pane, &text)?;
+        pane_action(&app, &pane, "message");
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Presses Escape in a session's own tmux pane, to stop the task it is running.
@@ -1272,14 +1298,18 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
         // its checks run just closes, and the item waits on the checks.
         let db = app.state::<Db>();
         if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| matches!(i.state.as_str(), "working" | "checks") && i.worker_pane.as_deref() == Some(pane.as_str())) {
+            with_db(&db, |c| db::add_event(c, item.id, "action", Some("stop")))?;
             with_db(&db, |c| db::stop_work(c, item.id))?;
+            queue::record_usage(&app, &item);
             queue::remove_worker_files(&app, item.id);
             queue::nudge();
             return tmux::kill_pane(&pane);
         }
         // A conversation ends with its pane.
         if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| i.state == "talking" && i.worker_pane.as_deref() == Some(pane.as_str())) {
-            with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+            with_db(&db, |c| db::add_event(c, item.id, "action", Some("end")))?;
+            queue::record_usage(&app, &item);
+            with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
             queue::remove_worker_files(&app, item.id);
             return tmux::kill_pane(&pane);
         }
@@ -1301,8 +1331,14 @@ async fn show_pane(pane: String) -> Result<String, String> {
 
 /// Answers the AskUserQuestion showing in a teammate's own tmux pane (`%<number>`); see `tmux::answer`.
 #[tauri::command]
-async fn answer_question(pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || tmux::answer(&pane, &answers)).await.map_err(|e| e.to_string())?
+async fn answer_question(app: AppHandle, pane: String, answers: Vec<tmux::Answer>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        tmux::answer(&pane, &answers)?;
+        pane_action(&app, &pane, "answer");
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Whether a session's own tmux pane (`%<number>`) shows a question or permission prompt; only the answer leaves the Mac.
@@ -1427,6 +1463,18 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
     tauri::async_runtime::spawn_blocking(move || queue::list(&app, &project)).await.map_err(|e| e.to_string())?
 }
 
+/// The project's archived items and conversations, newest first; discarded ones too with `deleted`.
+#[tauri::command]
+fn list_archived_queue(db: State<Db>, project: String, deleted: bool) -> Result<Vec<db::Archived>, String> {
+    with_db(&db, |c| db::archived_queue_items(c, &project, deleted))
+}
+
+/// The project's archived items' tool calls by tool, narrowed by mode, model and archive dates (`db::tool_counts`).
+#[tauri::command]
+fn queue_tool_counts(db: State<Db>, project: String, mode: Option<String>, model: Option<String>, from: Option<String>, to: Option<String>) -> Result<Vec<db::ToolCount>, String> {
+    with_db(&db, |c| db::tool_counts(c, &project, mode.as_deref(), model.as_deref(), from.as_deref(), to.as_deref()))
+}
+
 /// Every project's queue items and conversations; the page takes its workers from them and marks the unseen ones blue.
 #[tauri::command]
 async fn list_all_queue(app: AppHandle) -> Result<Vec<db::QueueItem>, String> {
@@ -1510,6 +1558,7 @@ async fn add_queue_item(app: AppHandle, project: String, text: String, images: V
         }
         let session = uuid::Uuid::new_v4().to_string();
         let item = with_db(&app.state::<Db>(), |c| db::add_queue_item(c, &project, text.trim(), &images, &session))?;
+        with_db(&app.state::<Db>(), |c| db::add_event(c, item.id, "action", Some("add")))?;
         start_triager(&app, item.id, &session)
     })
     .await
@@ -1522,6 +1571,7 @@ async fn confirm_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let session = uuid::Uuid::new_v4().to_string();
         with_db(&app.state::<Db>(), |c| db::confirm_proposed(c, id, &session))?;
+        with_db(&app.state::<Db>(), |c| db::add_event(c, id, "action", Some("accept")))?;
         start_triager(&app, id, &session)
     })
     .await
@@ -1533,7 +1583,15 @@ async fn confirm_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
 fn queue_add(args: &[String]) -> Result<i64, String> {
     let (conn, text) = queue_cli(args, "add")?;
     let (project, ..) = conversation(&conn)?;
-    db::add_proposed_queue_item(&conn, &project, &text)
+    let id = db::add_proposed_queue_item(&conn, &project, &text)?;
+    spawned_by_pane(&conn, id, "proposed")?;
+    Ok(id)
+}
+
+/// Marks item `id` as spawned by the conversation or worker in this tmux pane (`$TMUX_PANE`), as `kind`.
+fn spawned_by_pane(conn: &Connection, id: i64, kind: &str) -> Result<(), String> {
+    let pane = std::env::var("TMUX_PANE").unwrap_or_default();
+    db::pane_item(conn, &pane)?.map_or(Ok(()), |parent| db::set_spawn(conn, id, parent, kind))
 }
 
 /// `harness queue cleanup <file>`, run by a conversation or a queue worker on Fable: adds the file's text to the
@@ -1545,7 +1603,9 @@ fn queue_cleanup(args: &[String]) -> Result<i64, String> {
     let (project, model, first_line) = db::cleanup_caller(&conn, &pane)?
         .ok_or("This pane is not a Harness conversation or a queue worker at work: only those can add a cleanup item.")?;
     cleanup_allowed(model.as_deref())?;
-    db::add_cleanup_item(&conn, &project, &text, &first_line)
+    let id = db::add_cleanup_item(&conn, &project, &text, &first_line)?;
+    spawned_by_pane(&conn, id, "cleanup")?;
+    Ok(id)
 }
 
 /// Only a conversation or a queue worker Harness started on Fable may queue without the user; the model is the one Harness recorded at
@@ -1589,6 +1649,7 @@ async fn retry_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let session = uuid::Uuid::new_v4().to_string();
         with_db(&app.state::<Db>(), |c| db::start_triage(c, id, &session, None))?;
+        with_db(&app.state::<Db>(), |c| db::add_event(c, id, "action", Some("restart")))?;
         start_triager(&app, id, &session)
     })
     .await
@@ -1599,6 +1660,7 @@ async fn retry_queue_item(app: AppHandle, id: i64) -> Result<(), String> {
 #[tauri::command]
 fn retry_work(db: State<Db>, id: i64) -> Result<(), String> {
     with_db(&db, |c| db::retry_work(c, id))?;
+    with_db(&db, |c| db::add_event(c, id, "action", Some("restart")))?;
     queue::nudge();
     Ok(())
 }
@@ -1612,6 +1674,7 @@ async fn revise_queue_item(app: AppHandle, id: i64, note: String) -> Result<(), 
         }
         let session = uuid::Uuid::new_v4().to_string();
         with_db(&app.state::<Db>(), |c| db::start_triage(c, id, &session, Some(note.trim())))?;
+        with_db(&app.state::<Db>(), |c| db::add_event(c, id, "action", Some("message")))?;
         start_triager(&app, id, &session)
     })
     .await
@@ -1666,14 +1729,22 @@ fn set_queue_item_overnight(db: State<Db>, id: i64, on: bool) -> Result<(), Stri
 /// up after its merge, `checks` fixes its failed checks, `change` makes the change `note` asks for (queue.rs `add_finishing`).
 #[tauri::command]
 async fn add_finishing_item(app: AppHandle, cwd: String, kind: String, number: i64, title: String, branch: String, note: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || queue::add_finishing(&app, &cwd, &kind, number, &title, &branch, &note)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        queue::add_finishing(&app, &cwd, &kind, number, &title, &branch, &note)?;
+        // A requested change, a checks fix or a conflict fix touches the item that opened the pull request.
+        pr_action(&app, &cwd, number, if kind == "change" { "request change" } else { &kind });
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-/// Deletes an item, closing its worker if it has one.
+/// Discards an item: archives it as deleted, closing its worker if it has one. The name stays for older phone clients.
 #[tauri::command]
 fn delete_queue_item(app: AppHandle, db: State<Db>, id: i64) -> Result<(), String> {
     let pane = with_db(&db, |c| db::queue_item(c, id))?.worker_pane;
-    with_db(&db, |c| db::delete_queue_item(c, id))?;
+    with_db(&db, |c| db::add_event(c, id, "action", Some("discard")))?;
+    with_db(&db, |c| db::archive_queue_item(c, id, true))?;
     if let Some(p) = pane {
         let _ = tmux::kill_pane(&p);
     }
@@ -1980,6 +2051,8 @@ fn main() {
             start_queue_item_now,
             set_queue_item_overnight,
             delete_queue_item,
+            list_archived_queue,
+            queue_tool_counts,
             add_finishing_item,
             queue_brief,
             queue_image,

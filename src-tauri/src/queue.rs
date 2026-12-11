@@ -498,6 +498,7 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
                 r => break r,
             }
         };
+        save_usage(&app, id, "triager", &transcript);
         if let Err(e) = result {
             let _ = with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, &triager_session_id, &e));
         }
@@ -842,13 +843,18 @@ fn step(app: &AppHandle) -> Result<(), String> {
         crate::start_triager(app, id, &session)?;
     }
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
+    let claude = home(app)?.join(".claude");
     for item in with_db(&db, db::all_queue_items)? {
+        if let Err(e) = note_question(app, &claude, &projects, &item) {
+            eprintln!("queue: item {}: {e}", item.id);
+        }
         match item.state.as_str() {
             "working" => check_worker(app, &projects, &item, &live)?,
             // A conversation whose pane closed has ended.
             "talking" if !item.worker_pane.as_ref().is_some_and(|p| live.contains(p)) && !STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id) => {
                 remove_worker_files(app, item.id);
-                with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+                record_usage(app, &item);
+                with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
             }
             "checks" => {
                 if let Err(e) = check_pr(app, &item, &live) {
@@ -879,6 +885,41 @@ fn step(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Records when a running worker or conversation starts and stops waiting on a question to the user.
+fn note_question(app: &AppHandle, claude: &Path, projects: &[db::Project], item: &QueueItem) -> Result<(), String> {
+    let (true, Some(s), Some(p)) = (matches!(item.state.as_str(), "working" | "checks" | "talking"), &item.worker_session_id, projects.iter().find(|p| p.id == item.project_id)) else {
+        return Ok(());
+    };
+    let asking = sessions::turn(&sessions::records_dir(claude, &main_folder(app, p)?), s).1;
+    let db = app.state::<Db>();
+    let asked = with_db(&db, |c| db::last_event(c, item.id, &["asked", "answered"]))?.as_deref() == Some("asked");
+    if asking != asked {
+        with_db(&db, |c| db::add_event(c, item.id, if asking { "asked" } else { "answered" }, None))?;
+    }
+    Ok(())
+}
+
+/// Saves what the session whose transcript is `transcript` (`<session>.jsonl`) used for item `id`, as `role`. A failure
+/// is only logged: usage is a record of the work, not part of it.
+fn save_usage(app: &AppHandle, id: i64, role: &str, transcript: &Path) {
+    let (true, Some(dir), Some(session)) = (transcript.exists(), transcript.parent(), transcript.file_stem().and_then(|s| s.to_str())) else { return };
+    let u = sessions::usage(dir, session);
+    if let Err(e) = with_db(&app.state::<Db>(), |c| db::save_usage(c, id, role, session, &u)) {
+        eprintln!("queue: item {id}: usage: {e}");
+    }
+}
+
+/// Saves what the worker or conversation of `item` has used so far; called as each of its sessions ends.
+// shortcut: a conversation that fell back to another model keeps only its last session; save each if that matters.
+pub fn record_usage(app: &AppHandle, item: &QueueItem) {
+    let Some(session) = &item.worker_session_id else { return };
+    let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, true)).unwrap_or_default();
+    let (Some(p), Ok(home)) = (projects.iter().find(|p| p.id == item.project_id), home(app)) else { return };
+    let Ok(folder) = main_folder(app, p) else { return };
+    let role = if item.kind.as_deref() == Some("conversation") { "conversation" } else { "worker" };
+    save_usage(app, item.id, role, &sessions::records_dir(&home.join(".claude"), &folder).join(format!("{session}.jsonl")));
+}
+
 fn report_path(app: &AppHandle, id: i64) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.join("queue-reports").join(format!("{id}.md")))
 }
@@ -906,14 +947,19 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
     let Ok(report) = std::fs::read_to_string(&path) else {
         if !live.contains(&pane) {
             remove_worker_files(app, item.id);
+            record_usage(app, item);
             let error = "The worker stopped without writing its report, twice. Its page shows how far it got.";
             with_db(&db, |c| db::fail_work(c, item.id, "working", error))?;
         }
         return Ok(());
     };
     let _ = std::fs::remove_file(&path);
-    remove_worker_files(app, item.id);
+    record_usage(app, item);
     let done = report.lines().next().is_some_and(|l| l.trim() == "done");
+    if done {
+        with_db(&db, |c| db::save_report(c, item.id, report.trim()))?;
+    }
+    remove_worker_files(app, item.id);
     let folder = item.pr_folder.clone().or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
     if let (true, Some(number), Some(folder)) = (done, report_pr(&report), folder) {
         with_db(&db, |c| db::await_checks(c, item.id, number, &folder))?;
@@ -921,11 +967,12 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
     }
     let _ = tmux::kill_pane(&pane);
     if done {
-        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
         remove_brief(app, item.id);
         return Ok(());
     }
     let session = uuid::Uuid::new_v4().to_string();
+    with_db(&db, |c| db::add_event(c, item.id, "report", None))?;
     with_db(&db, |c| db::report_work(c, item.id, &session, report.trim()))?;
     crate::start_triager(app, item.id, &session)
 }
@@ -947,18 +994,28 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     }
     let (Some(number), Some(folder)) = (item.pr_number, item.pr_folder.as_deref()) else { return Ok(()) };
     let n = number.to_string();
-    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefOid,statusCheckRollup"])?;
+    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,headRefOid,statusCheckRollup,mergeable"])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let head = pr["headRefOid"].as_str().unwrap_or_default();
     let url = pr["url"].as_str().unwrap_or_default();
     let checks = crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"]);
     let db = app.state::<Db>();
+    let conflict = pr["mergeable"] == "CONFLICTING";
+    if conflict != (with_db(&db, |c| db::last_event(c, item.id, &["conflict", "conflict_cleared"]))?.as_deref() == Some("conflict")) {
+        with_db(&db, |c| db::add_event(c, item.id, if conflict { "conflict" } else { "conflict_cleared" }, None))?;
+    }
+    if matches!(checks["state"].as_str(), Some("passed" | "failed")) {
+        if let Err(e) = record_checks_run(app, folder, item.id, head) {
+            eprintln!("queue: item {}: checks: {e}", item.id);
+        }
+    }
     let pane = item.worker_pane.clone().unwrap_or_default();
     if pr["state"] != "OPEN" || matches!(checks["state"].as_str(), Some("passed" | "none")) {
         if !pane.is_empty() {
             let _ = tmux::kill_pane(&pane);
         }
-        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        record_usage(app, item);
+        with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
         remove_brief(app, item.id);
         CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
         return Ok(());
@@ -980,10 +1037,36 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         tmux::send(&pane, &[], &format!("{failure} Do not write the report again."))?;
         with_db(&db, |c| db::saw_checks(c, item.id, url, head))?;
     } else {
+        record_usage(app, item);
         with_db(&db, |c| db::requeue_checks(c, item.id, head, &failure))?;
         nudge();
     }
     Ok(())
+}
+
+/// Records, once per head commit, the GitHub check runs on `head` of item `id`'s pull request in `folder`.
+fn record_checks_run(app: &AppHandle, folder: &str, id: i64, head: &str) -> Result<(), String> {
+    let db = app.state::<Db>();
+    if head.is_empty() || with_db(&db, |c| db::has_checks_run(c, id, head))? {
+        return Ok(());
+    }
+    // `gh api`, not `gh pr checks`, which exits non-zero when a check failed.
+    let api = format!("repos/{{owner}}/{{repo}}/commits/{head}/check-runs?per_page=100");
+    let out = crate::git::run("gh", Path::new(folder), &["api", &api, "--jq", ".check_runs"])?;
+    let runs: Vec<Value> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    if let Some(run) = checks_run(head, &runs) {
+        with_db(&db, |c| db::add_event(c, id, "checks_run", Some(&run.to_string())))?;
+    }
+    Ok(())
+}
+
+/// A head commit's check runs as one `{head, started, finished, passed}`: the first start, the last finish, and
+/// whether every run passed. None while any run is unfinished, or with none.
+fn checks_run(head: &str, runs: &[Value]) -> Option<Value> {
+    let times = |k: &str| runs.iter().map(|r| r[k].as_str()).collect::<Option<Vec<_>>>();
+    let (started, finished) = (times("started_at")?, times("completed_at")?);
+    let passed = runs.iter().all(|r| matches!(r["conclusion"].as_str(), Some("success" | "neutral" | "skipped")));
+    Some(serde_json::json!({ "head": head, "started": started.iter().min()?, "finished": finished.iter().max()?, "passed": passed }))
 }
 
 /// Starts a worker for a queued item: `claude` with the item's persona and model, in the project's main folder, in a
@@ -1227,11 +1310,12 @@ static STARTING_TALKS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLoc
 pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String]) -> Result<QueueItem, String> {
     let db = app.state::<Db>();
     let item = with_db(&db, |c| db::add_conversation(c, project, text, images, CONVERSATION_PERSONA))?;
+    with_db(&db, |c| db::add_event(c, item.id, "action", Some("add")))?;
     STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).insert(item.id);
     if let Err(e) = talk(app, item.id, 0) {
         STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
         remove_worker_files(app, item.id);
-        with_db(&db, |c| db::delete_queue_item(c, item.id))?;
+        with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
         return Err(e);
     }
     with_db(&db, |c| db::queue_item(c, item.id))
@@ -1490,7 +1574,8 @@ fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, front_position, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
     use crate::db::{self, QueueItem};
@@ -1530,6 +1615,13 @@ mod tests {
             added_by: None,
             overnight: false,
             merged_prs: vec![],
+            archived_at: None,
+            deleted: false,
+            mode: None,
+            group_id: None,
+            parent_id: None,
+            spawn_type: None,
+            spawn_kind: None,
             step: None,
             agent_working: false,
             agent_asking: false,
@@ -1800,4 +1892,17 @@ mod tests {
         assert!(!model_unavailable("The triager failed: it returned no brief"));
         assert!(!model_unavailable("The triager stopped: it gave no answer"));
     }
+
+    #[test]
+    fn a_heads_check_runs_count_once_all_have_finished() {
+        let run = |a: &str, b: Option<&str>, c: &str| json!({ "started_at": a, "completed_at": b, "conclusion": c });
+        let done = [run("2026-01-01T10:01:00Z", Some("2026-01-01T10:09:00Z"), "success"), run("2026-01-01T10:00:00Z", Some("2026-01-01T10:05:00Z"), "failure")];
+        assert_eq!(
+            checks_run("h", &done),
+            Some(json!({ "head": "h", "started": "2026-01-01T10:00:00Z", "finished": "2026-01-01T10:09:00Z", "passed": false }))
+        );
+        assert_eq!(checks_run("h", &[run("2026-01-01T10:00:00Z", None, "")]), None);
+        assert_eq!(checks_run("h", &[]), None);
+    }
+
 }
