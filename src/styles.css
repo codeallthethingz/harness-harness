@@ -693,6 +693,17 @@ span.name {
   color: var(--tree);
 }
 
+/* A working tree under the agent that holds it, while Working trees is collapsed. */
+.item.nested-tree {
+  padding-left: 39px;
+}
+
+/* A working tree row sliding between its group and its agent. */
+::view-transition-group(*) {
+  animation-duration: 0.25s;
+  animation-timing-function: ease-in-out;
+}
+
 /* A folder's + or − in the file tree: in the row's left padding, so the names line up with the rows that have none. */
 .item .expand {
   flex: none;
@@ -919,6 +930,12 @@ button.item.nested {
   }
 
   .wave span {
+    animation: none;
+  }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
     animation: none;
   }
 }

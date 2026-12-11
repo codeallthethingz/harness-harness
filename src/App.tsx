@@ -5,7 +5,7 @@ import { CopyIcon } from "./CopyIcon";
 import { Terminal, type ILinkProvider, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
@@ -2581,6 +2581,8 @@ const BranchIcon = () => (
 );
 
 // Whether a working tree is a slot of the pool: `wt-<n>`, or `agent-<n>` until renamed (git.rs `is_slot`).
+// A working tree row's view-transition-name, the same in its group and under its agent.
+const moveName = (path: string) => `tree-${path.replace(/[^\w-]/g, "_")}`;
 const isSlot = (path: string) => /^(wt|agent)-\d+$/.test(baseName(path));
 
 // A slot of the pool as its folder's name and the branch of `holder`, the queue item that holds it (its recorded
@@ -2771,7 +2773,10 @@ const collapsedReady = invoke<string[] | null>("get_collapsed_groups").then(
 // Waits for the database's list, so a click before it answers cannot save a list missing the saved entries.
 async function toggleCollapsed(name: string) {
   if (!(await collapsedReady)) return;
-  setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
+  const change = () => setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
+  // Working tree rows move between their group and their agents; the shared view-transition-name animates the move.
+  if (name.endsWith("/Working trees") && document.startViewTransition) document.startViewTransition(() => flushSync(change));
+  else change();
   saveCollapsed();
 }
 // A new project shows its Pull requests, Agents and Contexts; its other groups start collapsed.
@@ -3471,11 +3476,13 @@ function SessionPanel({
   const holder = (path: string) => workers.find((i) => i.worktree === path);
   const listedTrees = (r: (typeof repoList)[number]) => r.worktrees.filter((w) => !isSlot(w.path) || holder(w.path));
   const worktreeCount = repoList.reduce((n, r) => n + listedTrees(r).length, 0);
+  // While Working trees is collapsed, each held tree shows under its agent instead.
+  const treesShut = useSyncExternalStore(subscribeCollapsed, () => collapsed.includes(`${project}/Working trees`));
   const treeRows = repoList.flatMap((r) =>
     [
       ...(multi && listedTrees(r).length ? [<li key={"th" + r.cwd} className="file-context">{baseName(r.cwd)}</li>] : []),
       ...listedTrees(r).flatMap((w) => [
-        <li key={w.path} className={multi ? "item tree nested" : "item tree"} title={w.path}>
+        <li key={w.path} className={multi ? "item tree nested" : "item tree"} title={w.path} style={{ viewTransitionName: moveName(w.path) }}>
           {expandLabel(w.path, treeLabel(w, holder(w.path)))}
         </li>,
         fileTree(w.path),
@@ -3605,7 +3612,8 @@ function SessionPanel({
           <ul>
             {/* Queue workers, from Harness's own record of each item's pane and transcript. */}
             {running.map((w) => (
-              <li key={`worker-${w.id}`} className="agent-row">
+              <Fragment key={`worker-${w.id}`}>
+              <li className="agent-row">
                 <AgentLine
                   name={w.label}
                   intent={w.step ?? undefined}
@@ -3634,6 +3642,15 @@ function SessionPanel({
                   </button>
                 )}
               </li>
+              {treesShut &&
+                w.worktree &&
+                repoList.some((r) => listedTrees(r).some((t) => t.path === w.worktree)) && [
+                  <li key="tree" className="item tree nested-tree" title={w.worktree} style={{ viewTransitionName: moveName(w.worktree) }}>
+                    {expandLabel(w.worktree, baseName(w.worktree))}
+                  </li>,
+                  fileTree(w.worktree),
+                ]}
+              </Fragment>
             ))}
           </ul>
         </Group>
