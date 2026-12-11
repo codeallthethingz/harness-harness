@@ -2550,9 +2550,14 @@ const BranchIcon = () => (
   </Icon>
 );
 
-// A slot of the pool (`agent-<n>`, as git.rs's `is_slot`) by the branch it holds, or "free" when detached; any other
-// working tree by its folder's name.
-const treeLabel = (w: Repo["worktrees"][number]) => (/^agent-\d+$/.test(baseName(w.path)) ? (w.branch ?? "free") : baseName(w.path));
+// Whether a working tree is a slot of the pool: `wt-<n>`, or `agent-<n>` until renamed (git.rs `is_slot`).
+const isSlot = (path: string) => /^(wt|agent)-\d+$/.test(baseName(path));
+
+// A slot of the pool as its folder's name and the branch of `holder`, the queue item that holds it (its recorded
+// branch, also while the slot is detached), or for a conversation the branch checked out there; any other working
+// tree by its folder's name.
+const treeLabel = (w: Repo["worktrees"][number], holder?: QueueItem) =>
+  isSlot(w.path) ? `${baseName(w.path)} ${(holder?.state !== "talking" && holder?.branch) || w.branch || "detached"}` : baseName(w.path);
 
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
 
@@ -3421,11 +3426,14 @@ function SessionPanel({
         />
       </li>
     );
-  const worktreeCount = repoList.reduce((n, r) => n + r.worktrees.length, 0);
+  // A free slot of the pool stays on disk for its build folders but is not listed; a held one shows its holder's branch.
+  const holder = (path: string) => workers.find((i) => i.worktree === path);
+  const listedTrees = (r: (typeof repoList)[number]) => r.worktrees.filter((w) => !isSlot(w.path) || holder(w.path));
+  const worktreeCount = repoList.reduce((n, r) => n + listedTrees(r).length, 0);
   const treeRows = repoList.flatMap((r) =>
-    r.worktrees.flatMap((w) => [
+    listedTrees(r).flatMap((w) => [
       <li key={w.path} className="item tree" title={w.path}>
-        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w)}`)}
+        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w, holder(w.path))}`)}
       </li>,
       fileTree(w.path),
     ]),
@@ -3485,7 +3493,7 @@ function SessionPanel({
                       ) : (
                         <ChecksMark checks={p.checks} conflict={p.mergeable === "CONFLICTING"} gap={markGap} locked={p.mergeStateStatus === "BLOCKED"} />
                       )}
-                      <span className="label">{`${pre(p.cwd)}#${p.number} ${p.title}`}</span>
+                      <span className="label">{`${pre(p.cwd)}#${p.number} ${p.headRefName}`}</span>
                       {(() => {
                         const verdict = verdicts.find((v) => v.yes && v.folder === p.cwd && v.number === p.number && v.head === p.headRefOid);
                         return verdict && <RobotHead title={`Merges by itself: ${verdict.reason}`} />;
@@ -6772,6 +6780,8 @@ type QueueItem = {
   state: "triaging" | "queued" | "hold" | "failed" | "working" | "checks" | "work_failed" | "stopped" | "talking" | "proposed";
   text: string;
   images: string[];
+  // The triager's short name, like "add per-day charts"; its branch is made from it. Null for items triaged before it.
+  name: string | null;
   description: string | null;
   persona: string | null;
   model: string | null;
@@ -9076,7 +9086,7 @@ export default function App() {
     };
   }, [workerPane]);
   const projectWorkers = workers.filter((w) => w.project_id === selectedId);
-  const workerRows: Worker[] = workers.filter((w) => w.project_id === contextId).map((w) => ({ ...w, label: itemTitle(w) }));
+  const workerRows: Worker[] = workers.filter((w) => w.project_id === contextId).map((w) => ({ ...w, label: (w.state !== "talking" && w.branch) || itemTitle(w) }));
   // Runs a queue command, then loads the queue again; false, with the error shown, if it failed.
   const queueCall: QueueCall = async (cmd, args) => {
     try {
