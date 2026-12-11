@@ -111,15 +111,17 @@ same data as an installed Harness on the same computer.
 
 ## Releasing
 
-To publish version 0.4.0, from an up-to-date `main`:
+Every push to `main` publishes a release. GitHub Actions picks the next version from the commit
+titles since the latest tag (a `feat` gives a minor bump, anything else a patch; a breaking change
+gives a minor bump below 1.0.0 and stops the run at 1.0.0 or above), builds
+`Harness_<version>_aarch64.dmg` (Apple Silicon only), tags the commit and attaches the `.dmg` to a
+new release on this repository's [Releases page](https://github.com/codeallthethingz/harness-harness/releases).
+
+To publish a chosen version by hand, for example 1.0.0, from an up-to-date `main`:
 
 ```sh
-git tag v0.4.0 && git push origin v0.4.0
+git tag v1.0.0 && git push origin v1.0.0
 ```
-
-GitHub Actions builds `Harness_0.4.0_aarch64.dmg` (Apple Silicon only) and attaches it to a new
-release on this repository's [Releases page](https://github.com/codeallthethingz/harness-harness/releases).
-The version comes from the tag; nothing needs editing first.
 
 ## Where the data lives
 

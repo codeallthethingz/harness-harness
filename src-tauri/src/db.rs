@@ -1357,7 +1357,7 @@ pub struct MergedPr {
     pub title: String,
     pub branch: String,
     pub note: String,
-    /// The branch it merged into when that is another pull request's, not the default branch: nothing is released.
+    /// The branch it merged into when that is another pull request's, not the default branch: the main checkout is not updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub into_branch: Option<String>,
 }

@@ -118,7 +118,7 @@ fn merged_note(pr: &db::MergedPr) -> String {
 }
 
 /// What a `merged` item's worker does after the pull requests `prs` in `folder` merged: the clean-up steps once per
-/// pull request, then one update of the main checkout and one release, for those that merged into the default branch.
+/// pull request, then one update of the main checkout, if any of them merged into the default branch.
 fn merged_brief(folder: &str, prs: &[db::MergedPr]) -> String {
     let steps = |pr: &db::MergedPr, first: usize| {
         let (number, branch) = (pr.number, &pr.branch);
@@ -133,9 +133,9 @@ compare the branch tip with the pull request's `headRefOid`; if the branch has c
             first + 2
         )
     };
-    // A merge into another pull request's branch changes nothing on the default branch, so it sets off no release.
-    let released: Vec<String> = prs.iter().filter(|pr| pr.into_branch.is_none()).map(|pr| pr.number.to_string()).collect();
-    let then = if released.is_empty() { "" } else { ", then update the main checkout and release once" };
+    // A merge into another pull request's branch changes nothing on the default branch, so the main checkout stays as it is.
+    let to_default = prs.iter().any(|pr| pr.into_branch.is_none());
+    let then = if to_default { ", then update the main checkout once" } else { "" };
     let (intro, clean, last) = match prs {
         [pr] => (
             format!("Pull request #{} ({}, branch `{}`) in `{folder}` was merged. {}", pr.number, pr.title, pr.branch, merged_note(pr)),
@@ -148,29 +148,21 @@ compare the branch tip with the pull request's `headRefOid`; if the branch has c
             (format!("These pull requests in `{folder}` were merged:\n{list}\nDo the first three steps for each of them{then}."), each, prs.len() * 3 + 1)
         }
     };
-    if released.is_empty() {
+    if !to_default {
         return format!(
-            "## Files\n\n## Approach\n{intro}\n\n{clean}\nNothing merged into the default branch: do not update the main checkout and do not release.\n\n\
+            "## Files\n\n## Approach\n{intro}\n\n{clean}\nNothing merged into the default branch: do not update the main checkout.\n\n\
 Report `done` with no number, listing what each step did.\n"
         );
     }
-    let numbers = released.join(", ");
-    let bump = if released.len() > 1 { " with the largest version bump any of these pull requests calls for," } else { "" };
     format!(
         "## Files\n\n## Approach\n{intro}\n\n{clean}\
-{last}. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\
-{}. Read the project's instructions (CLAUDE.md and AGENTS.md in the main checkout). If they say to release after a merge, do it as they say \
-(choose the version,{bump} tag the default branch, push the tag), then watch the release run to its end with `gh run watch` and give its result \
-in your report. If they say nothing about releases, skip this step. Skip it too when the latest tag (`git tag --sort=-v:refname | head -1`) \
-already contains the merge commit (`gh pr view <number> --json mergeCommit`) of every pull request ({numbers}): \
-`git merge-base --is-ancestor <merge commit> <tag>` succeeds for each; say so in the report.\n\n\
-Report `done` with no number, listing what each step did.\n",
-        last + 1
+{last}. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\n\
+Report `done` with no number, listing what each step did.\n"
     )
 }
 
 /// The branch pull request `number` in `folder` merged into, when that is not the default branch (another pull
-/// request's). None when it is the default branch, or when `gh` or git cannot say: then it is released as before.
+/// request's). None when it is the default branch, or when `gh` or git cannot say: then the main checkout is updated as before.
 fn side_base(folder: &str, number: i64) -> Option<String> {
     let cwd = Path::new(folder);
     let default = crate::git::default_branch(cwd)?;
@@ -244,7 +236,7 @@ fn unchecked_boxes(brief: &str) -> Vec<&str> {
 
 /// Adds an item at the front of the queue of the project with folder `folder`, for pull request `number` there (a
 /// `change` goes through triage there first, which holds back the items below it: see `to_start`):
-/// `kind` is `merged` (clean up and release), `checks` (fix its failed checks, `note` naming them), `conflict` (merge
+/// `kind` is `merged` (clean up), `checks` (fix its failed checks, `note` naming them), `conflict` (merge
 /// its base branch `note` in and resolve the conflicts), `change` (make the
 /// change `note` asks for); for a merge, `note` is what Harness's clean-up left. Nothing is added when the folder is no
 /// project's, when an item for the same pull request and event exists, or, for checks and conflicts, when any item has the pull
@@ -2054,28 +2046,24 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_into_another_pull_requests_branch_starts_no_release() {
+    fn a_merge_into_another_pull_requests_branch_leaves_the_main_checkout() {
         let side = db::MergedPr { into_branch: Some("feat-a".into()), ..merged(330, "feat-a-2") };
         let brief = merged_brief("/repo", std::slice::from_ref(&side));
         assert!(brief.contains("git branch -D feat-a-2") && brief.contains("merged into `feat-a`"));
-        assert!(!brief.contains("tag the default branch") && !brief.contains("git merge --ff-only"));
-        assert!(brief.contains("do not release"));
-        // Beside one into the default branch, only that one is released.
+        assert!(!brief.contains("git merge --ff-only") && brief.contains("do not update the main checkout"));
+        // Beside one into the default branch, the main checkout is updated once.
         let mixed = merged_brief("/repo", &[merged(328, "fix-a"), side]);
-        assert_eq!(mixed.matches("tag the default branch").count(), 1);
-        assert!(mixed.contains("every pull request (328)") && !mixed.contains("largest"));
+        assert_eq!(mixed.matches("git merge --ff-only").count(), 1);
     }
 
     #[test]
-    fn a_combined_clean_up_names_each_branch_and_updates_and_releases_once() {
+    fn a_combined_clean_up_names_each_branch_and_updates_once() {
         let brief = merged_brief("/repo", &[merged(328, "fix-a"), merged(329, "feat-b")]);
         assert!(brief.contains("git branch -D fix-a") && brief.contains("git branch -D feat-b"));
         assert_eq!(brief.matches("git merge --ff-only").count(), 1);
-        assert_eq!(brief.matches("tag the default branch").count(), 1);
-        assert!(brief.contains("7. Update the main checkout") && brief.contains("largest version bump"));
-        assert!(brief.contains("git merge-base --is-ancestor"));
+        assert!(brief.contains("7. Update the main checkout") && !brief.contains("tag") && !brief.contains("release"));
         let one = merged_brief("/repo", &[merged(328, "fix-a")]);
-        assert!(one.contains("Pull request #328 (Title 328, branch `fix-a`)") && one.contains("4. Update the main checkout") && !one.contains("largest"));
+        assert!(one.contains("Pull request #328 (Title 328, branch `fix-a`)") && one.contains("4. Update the main checkout") && !one.contains("tag"));
         assert_eq!(merged_text(&[merged(328, "a"), merged(329, "b")]), "Clean up after merged pull requests #328, #329: Title 328; Title 329");
     }
 
