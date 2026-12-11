@@ -21,7 +21,7 @@ Every session Harness shows is a Claude Code session. These tables list only wha
 | LGTM: approve a pull request on GitHub, adding yourself as a reviewer first if needed | ✅ | — |
 | A Resolve conflicts button that hands a pull request's conflicts to the worker on it, or to a new task at the front of the queue | ✅ | 🟡 |
 | After a merge, including one made on GitHub, the branch deleted on GitHub and locally, its working tree removed and the local default branch brought up to date | ✅ | 🟡 |
-| After a merge, a task at the front of the project's queue that finishes the clean-up and makes the release | ✅ | 🟡 |
+| After a merge, each clean-up step that failed and why, shown in the pull request view or the Pull requests list | ✅ | 🟡 |
 | The local branches and linked working trees of all of a project's repositories in one list under the project, leaving out the default branch and any branch already listed as a pull request | ✅ | — |
 | The `CLAUDE.md` and other Markdown files that steer a project's agents, in one list next to its sessions, so you can review them often | ✅ | 🟡 |
 | A New item button that adds an item to the project's queue, and a Conversation button that starts a research agent, with the conversation's draft kept through a reload | ✅ | 🟡 |
@@ -106,8 +106,8 @@ The first build takes several minutes. To keep a development build running in th
 instead, run `./start.sh`; `./start.sh stop` stops it. It starts `cargo tauri dev` again whenever
 the app quits, and rebuilds after a build that failed once a file in `src-tauri` changes. Only one
 copy runs at a time, and its output goes to `$TMPDIR/harness-dev.log`. For a release bundle run `cargo tauri build` (output in
-`src-tauri/target/release/bundle/`). A development build never updates itself, and it uses the
-same data as an installed Harness on the same computer.
+`src-tauri/target/release/bundle/`). A development build never updates itself. It keeps its data in
+`dev.harness.desktop.dev` and its tmux sessions under `harness-dev-`, separate from the installed app.
 
 ## Releasing
 
@@ -154,8 +154,8 @@ with "Add repository…" are cloned into the project folder.
   ticket for it at the top of the queue. The ticket goes through triage, runs `/deklonk` on the files the
   pull request changed, and opens its own pull request into that pull request's branch. The first pull
   request shows as waiting on the ticket, with no Merge button, until the ticket's pull request has merged.
-  Tickets Harness adds itself (failed checks, conflicts, changes asked for on a pull request, merge
-  clean-ups and deklonk) get no deklonk ticket.
+  Tickets Harness adds itself (failed checks, conflicts, changes asked for on a pull request, and
+  deklonk) get no deklonk ticket.
   Harness installs the `/deklonk` skill into `~/.claude/skills` when it starts, unless a copy is already
   there. The skill needs two command-line tools, `crapper` and `mutator`, and asks before installing them.
 - Selecting a project opens its queue. The panel under the project lists its workers, pull requests,
@@ -252,8 +252,9 @@ with "Add repository…" are cloned into the project folder.
 - **After a merge**, including one made outside the app, it fast-forwards the local default branch,
   deletes the merged branch on GitHub and locally, and removes its working tree, leaving any of them
   that has changes the merge does not contain.
-- **After a merge** of a pull request you wrote or review it adds a task at the front of the project's
-  queue that finishes the clean-up and makes the release if the project's instructions ask for one.
+- **After a merge** Harness does this clean-up itself and starts no agent for it. Each step it could
+  not do shows with the reason: after the Merge button, on the merged pull request's page until you
+  close it; after a merge made elsewhere, in the Pull requests list until you dismiss it.
 - **Flipping Prototype / Production** applies to workers started after the flip; running workers keep
   their rules.
 - **Move to CLAUDE.md** adds a task to the queue that moves the instructions into `CLAUDE.md`.
