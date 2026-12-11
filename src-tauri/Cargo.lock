@@ -655,6 +655,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "claude-codes"
+version = "2.1.346"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bcb9e941bcb02f49c666e07a051eaae25eaf0cb6a8b4d31a5a449b05f6f05ba"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1892,6 +1905,7 @@ name = "harness"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "claude-codes",
  "ct-codecs",
  "libc",
  "openssl",

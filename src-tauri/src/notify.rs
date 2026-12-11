@@ -91,7 +91,12 @@ fn check_sessions(app: &AppHandle, seen: &HashMap<(i64, String), bool>) -> HashM
     };
     for item in items.iter().filter(|i| matches!(i.state.as_str(), "working" | "checks" | "talking")) {
         let (Some(pane), Some(p)) = (&item.worker_pane, projects.iter().find(|p| p.id == item.project_id)) else { continue };
-        let Ok(asking) = crate::tmux::prompting(pane) else { continue };
+        let asking = if crate::agent::is_json(pane) {
+            with_db(&app.state::<Db>(), |c| crate::agent::pending(c, pane)).map(|r| !r.is_empty())
+        } else {
+            crate::tmux::prompting(pane)
+        };
+        let Ok(asking) = asking else { continue };
         let key = (item.id, pane.clone());
         if starts_asking(seen.get(&key).copied(), asking) {
             let what = one_line(item.description.as_deref().unwrap_or(&item.text));
