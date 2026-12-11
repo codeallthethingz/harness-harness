@@ -470,6 +470,7 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Stri
 }
 
 /// Deletes saved rules written for the Orchestrator older versions started, so `tmux::DEFAULT_RULES` applies.
+// Kept: the releases before v0.95.0 are still downloadable, and one can update straight to the newest.
 pub fn forget_orchestrator_rules(conn: &Connection) -> Result<(), String> {
     conn.execute("DELETE FROM settings WHERE key = 'rules' AND instr(value, 'You are the Orchestrator') > 0", [])
         .map(drop)
