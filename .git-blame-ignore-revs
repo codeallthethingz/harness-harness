@@ -1,2 +1,5 @@
 # refactor: split App.tsx into modules (moved code only)
 046a0c1f3884be70379aa4a1fab1ce93c5df86b3
+
+# refactor: split settings.tsx into phone, about and accounts (moved code only)
+1b33f22d7de7bb0f9610ddebace86534026310e1
