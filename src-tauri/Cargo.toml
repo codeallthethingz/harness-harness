@@ -23,5 +23,7 @@ libc = "0.2"
 web-push = { version = "0.11.0", default-features = false }
 # Base64url for the VAPID key; already a dependency of web-push.
 ct-codecs = "1"
+# Typed Claude Code stream-json messages for agents run with `claude -p` (agent.rs); types only, no client.
+claude-codes = { version = "=2.1.346", default-features = false, features = ["types"] }
 # web-push encrypts with OpenSSL (through `ece`): built into the app, as a Mac has no OpenSSL library to link to.
 openssl = { version = "0.10", features = ["vendored"] }
