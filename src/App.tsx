@@ -1210,6 +1210,9 @@ function LogView({
   assistant,
   conversation,
   onTerminal,
+  terminal = false,
+  onTranscript,
+  itemId,
   project = null,
 }: {
   sessionId: string;
@@ -1217,8 +1220,13 @@ function LogView({
   agent: Agent;
   assistant?: AssistantParts;
   conversation?: boolean;
-  // Shows the terminal of the agent's tmux pane in place of the transcript.
+  // Shows the terminal of the agent's tmux pane below the bar, in place of the transcript (`terminal` while shown);
+  // `onTranscript` hides it again.
   onTerminal?: (pane: string) => Promise<void>;
+  terminal?: boolean;
+  onTranscript?: () => void;
+  // The queue item the agent works on, for the Raw prompt tab; none for other agents.
+  itemId?: number;
   // Where the unsent text is saved; none for the assistant.
   project?: string | null;
 }) {
@@ -1236,6 +1244,19 @@ function LogView({
   // shortcut: same localStorage store as showClosed.
   const [times, setTimes] = useState<boolean>(() => JSON.parse(localStorage.getItem(TIMESTAMPS_KEY) ?? "false"));
   const [trail, setTrail] = useTrail(project, `log:${sessionId}`);
+  const [tab, setTab] = useState<"transcript" | "raw">("transcript");
+  const shown = terminal ? "terminal" : tab;
+  const [raw, setRaw] = useState<string | null>(null);
+  const [rawError, setRawError] = useState<string | null>(null);
+  useEffect(() => {
+    if (shown !== "raw" || itemId === undefined) return;
+    setRawError(null);
+    invoke<string>("raw_prompt", { itemId }).then(setRaw, (e) => setRawError(String(e)));
+  }, [shown, itemId]);
+  const pick = (t: "transcript" | "raw") => {
+    setTab(t);
+    onTranscript?.();
+  };
 
   useEffect(() => {
     // The Assistant before its first message: no transcript yet.
@@ -1353,16 +1374,6 @@ function LogView({
         {agent.model && <span className="persona">{agent.model.replace(/^claude-/, "")}</span>}
         {agent.tokens != null && <span className="persona">{Math.round(agent.tokens / 1000)}k</span>}
         {assistant?.bar}
-        {onTerminal && (
-          <button
-            className="close"
-            disabled={!agent.pane}
-            title={agent.pane ? undefined : "This agent has no tmux pane"}
-            onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
-          >
-            Show terminal
-          </button>
-        )}
         <label>
           Timestamps
           <input
@@ -1380,119 +1391,152 @@ function LogView({
           Trail
           <input type="checkbox" role="switch" className="switch" checked={trail} onChange={(e) => setTrail(e.target.checked)} />
         </label>
-      </div>
-      {error && <p className="error">{error}</p>}
-      <div
-        ref={el}
-        className={times ? "log timed" : "log"}
-        tabIndex={0}
-        aria-label="Agent transcript"
-        onScroll={(e) => {
-          const p = e.currentTarget;
-          atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
-        }}
-      >
-        {items.length
-          ? items.map((e, i) => {
-            if (Array.isArray(e))
-              return e.length ? (
-                <div key={e[0].key} className="log-row">
-                  <span className="log-steps">
-                    {e.map((t) => (
-                      <span key={t.key} className={`step ${TOOL_FAMILY[t.name] ?? ""}`} title={`${toolName(t.name)} ${t.arg}`}>
-                        {toolMark(t.name)}
-                      </span>
-                    ))}
-                  </span>
-                </div>
-              ) : null;
-            const copy =
-              e.kind === "gap" ? null
-              : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
-              : e.kind === "answered" ? e.questions.map((q) => `${q.question}\n${q.answer}`).join("\n\n")
-              : e.text;
-            return (
-              <div key={e.key} className="log-row">
-                {times && e.time && <Time iso={e.time} />}
-                <CopyBox text={copy}>
-                  {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} newest={e.key === newestTool} />}
-                </CopyBox>
-              </div>
-            );
-          })
-          : (assistant?.intro ?? "No messages yet.")}
-        {agent.asked && (
-          <div className="log-row">
-            <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
-          </div>
-        )}
-        {working && !agent.asked && (
-          <div className="log-row" aria-live="off">
-            <span className="spinner" role="img" aria-label="Working" />
-          </div>
-        )}
-      </div>
-      {assistant?.notice}
-      {agent.pane || assistant ? (
-        <div className="log-send">
-          {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
-          {sendError && (
-            <p id="log-send-error" className="error" role="alert">
-              {sendError}
-            </p>
-          )}
-          <ImageField state={pictures} disabled={sending} />
-          <div className="log-send-row">
-            <AddImageButton state={pictures} disabled={sending} />
-            <textarea
-              ref={box}
-              rows={1}
-              aria-label={`Message to ${agent.name}`}
-              aria-describedby={sendError ? "log-send-error" : undefined}
-              autoFocus={!!assistant}
-              value={text}
-              readOnly={sending}
-              spellCheck
-              autoCorrect="on"
-              autoCapitalize="sentences"
-              onChange={(e) => {
-                recall.current = null;
-                setText(e.target.value);
-              }}
-              onPaste={pictures.onPaste}
-              onKeyDown={(e) => {
-                const up = e.key === "ArrowUp";
-                if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
-                  const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
-                  const at = recall.current;
-                  const t = e.currentTarget;
-                  const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
-                  const placed = up ? !text.slice(0, t.selectionStart).includes("\n") : !text.slice(t.selectionEnd).includes("\n");
-                  if (next !== null && next >= 0 && placed) {
-                    e.preventDefault();
-                    if (at === null) draft.current = text;
-                    recall.current = next < sent.length ? next : null;
-                    setText(next < sent.length ? sent[next] : draft.current);
-                  }
-                }
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
-            />
-            <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
-              {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
+        {onTerminal && (
+          <span className="log-tabs" role="tablist" aria-label="Agent view">
+            <button role="tab" aria-selected={shown === "transcript"} onClick={() => pick("transcript")}>
+              Transcript
             </button>
-          </div>
+            <button
+              role="tab"
+              aria-selected={shown === "terminal"}
+              disabled={!agent.pane}
+              title={agent.pane ? undefined : "This agent has no tmux pane"}
+              onClick={() => agent.pane && onTerminal(agent.pane).catch((e) => setSendError(String(e)))}
+            >
+              Terminal
+            </button>
+            {itemId !== undefined && (
+              <button role="tab" aria-selected={shown === "raw"} onClick={() => pick("raw")}>
+                Raw prompt
+              </button>
+            )}
+          </span>
+        )}
+      </div>
+      {shown === "raw" && (
+        <div className="log raw-prompt" tabIndex={0} aria-label="Raw prompt">
+          {rawError ? <p className="error">{rawError}</p> : raw === null ? <p className="muted">Loading…</p> : (
+            <CopyBox text={raw}>
+              <pre>{raw}</pre>
+            </CopyBox>
+          )}
         </div>
-      ) : (
-        <p className="log-send muted">
-          {agent.closed
-            ? "This agent has closed, so messages cannot be sent to it."
-            : "This agent has no terminal of its own, so messages cannot be typed to it."}
-        </p>
       )}
+      {/* Hidden, not unmounted, behind the other tabs, so the log keeps its place and the box its text. */}
+      <div className="pane" hidden={shown !== "transcript"}>
+        {error && <p className="error">{error}</p>}
+        <div
+          ref={el}
+          className={times ? "log timed" : "log"}
+          tabIndex={0}
+          aria-label="Agent transcript"
+          onScroll={(e) => {
+            const p = e.currentTarget;
+            atBottom.current = p.scrollHeight - p.scrollTop - p.clientHeight < 8;
+          }}
+        >
+          {items.length
+            ? items.map((e, i) => {
+              if (Array.isArray(e))
+                return e.length ? (
+                  <div key={e[0].key} className="log-row">
+                    <span className="log-steps">
+                      {e.map((t) => (
+                        <span key={t.key} className={`step ${TOOL_FAMILY[t.name] ?? ""}`} title={`${toolName(t.name)} ${t.arg}`}>
+                          {toolMark(t.name)}
+                        </span>
+                      ))}
+                    </span>
+                  </div>
+                ) : null;
+              const copy =
+                e.kind === "gap" ? null
+                : e.kind === "tool" ? `${toolName(e.name)} ${e.arg}`
+                : e.kind === "answered" ? e.questions.map((q) => `${q.question}\n${q.answer}`).join("\n\n")
+                : e.text;
+              return (
+                <div key={e.key} className="log-row">
+                  {times && e.time && <Time iso={e.time} />}
+                  <CopyBox text={copy}>
+                    {research && !assistant && !conversation && i === 0 && (e.kind === "task" || e.kind === "message") ? <Question text={e.text} /> : <LogEntry e={e} newest={e.key === newestTool} />}
+                  </CopyBox>
+                </div>
+              );
+            })
+            : (assistant?.intro ?? "No messages yet.")}
+          {agent.asked && (
+            <div className="log-row">
+              <AskCard key={agent.asked.time || agent.asked.questions[0]?.question} asked={agent.asked} pane={agent.pane} />
+            </div>
+          )}
+          {working && !agent.asked && (
+            <div className="log-row" aria-live="off">
+              <span className="spinner" role="img" aria-label="Working" />
+            </div>
+          )}
+        </div>
+        {assistant?.notice}
+        {agent.pane || assistant ? (
+          <div className="log-send">
+            {agent.cold && <p className="muted">{coldNote(agent.cold)}</p>}
+            {sendError && (
+              <p id="log-send-error" className="error" role="alert">
+                {sendError}
+              </p>
+            )}
+            <ImageField state={pictures} disabled={sending} />
+            <div className="log-send-row">
+              <AddImageButton state={pictures} disabled={sending} />
+              <textarea
+                ref={box}
+                rows={1}
+                aria-label={`Message to ${agent.name}`}
+                aria-describedby={sendError ? "log-send-error" : undefined}
+                autoFocus={!!assistant}
+                value={text}
+                readOnly={sending}
+                spellCheck
+                autoCorrect="on"
+                autoCapitalize="sentences"
+                onChange={(e) => {
+                  recall.current = null;
+                  setText(e.target.value);
+                }}
+                onPaste={pictures.onPaste}
+                onKeyDown={(e) => {
+                  const up = e.key === "ArrowUp";
+                  if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
+                    const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
+                    const at = recall.current;
+                    const t = e.currentTarget;
+                    const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
+                    const placed = up ? !text.slice(0, t.selectionStart).includes("\n") : !text.slice(t.selectionEnd).includes("\n");
+                    if (next !== null && next >= 0 && placed) {
+                      e.preventDefault();
+                      if (at === null) draft.current = text;
+                      recall.current = next < sent.length ? next : null;
+                      setText(next < sent.length ? sent[next] : draft.current);
+                    }
+                  }
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    send();
+                  }
+                }}
+              />
+              <button className="close" disabled={!agent.pane || (!text.trim() && !pictures.ready) || pictures.uploading || sending} onClick={send}>
+                {sending ? "Sending…" : pictures.uploading ? "Uploading…" : "Send"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p className="log-send muted">
+            {agent.closed
+              ? "This agent has closed, so messages cannot be sent to it."
+              : "This agent has no terminal of its own, so messages cannot be typed to it."}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
@@ -9626,23 +9670,12 @@ export default function App() {
       return false;
     }
   }
-  // The tmux session shown in place of an agent's transcript (its "Show terminal"); null shows the transcript.
+  // The tmux session shown below an agent's tab bar (its Terminal tab); null shows the transcript.
   const [paneTerminal, setPaneTerminal] = useState<string | null>(null);
   useEffect(() => setPaneTerminal(null), [view, briefId, showBrief, selectedId]);
   const showPane = async (pane: string) => setPaneTerminal(await invoke<string>("show_pane", { pane }));
-  // An agent's page: its transcript, or its terminal (shown in .panes below) with a button back, as AssistantView.
-  const agentPage = (log: ReactNode) => (
-    <>
-      {paneTerminal && (
-        <div className="log-bar">
-          <button className="close" onClick={() => setPaneTerminal(null)}>Back to conversation</button>
-        </div>
-      )}
-      <div className="pane" hidden={!!paneTerminal}>
-        {log}
-      </div>
-    </>
-  );
+  // An agent's page: its transcript, or only its tab bar above its terminal (shown in .panes below).
+  const agentPage = (log: ReactNode) => <div className={paneTerminal ? "pane bar-only" : "pane"}>{log}</div>;
   const viewAgent = view?.agent === undefined ? undefined : viewSession?.agents.find((a) => a.name === view.agent);
   // The project menu's Add items, shared with the buttons shown for an empty project.
   function adds(p: Project) {
@@ -9682,6 +9715,9 @@ export default function App() {
           agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, model: openWorker.model, tokens: openWorker.agent_tokens, asked: openWorker.agent_asked ?? workerAsked }}
           conversation={openWorker.state === "talking"}
           onTerminal={showPane}
+          terminal={!!paneTerminal}
+          onTranscript={() => setPaneTerminal(null)}
+          itemId={openWorker.id}
           project={openWorker.project_id}
         />
       );
@@ -9788,7 +9824,7 @@ export default function App() {
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
     if (!viewAgent) return <p className="muted">This agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
-      return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} project={selected?.id} />);
+      return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} terminal={!!paneTerminal} onTranscript={() => setPaneTerminal(null)} project={selected?.id} />);
     return (
       <p className="muted">
         {viewAgent.closed ? "This agent has closed and left no transcript." : "This agent's transcript was not found."}

@@ -1399,6 +1399,7 @@ li.muted,
 /* Above the log, so it stays put while the log scrolls. */
 .log-bar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
   gap: 12px;
@@ -1410,6 +1411,7 @@ li.muted,
 
 .log-bar .persona {
   margin-right: auto;
+  white-space: nowrap;
 }
 
 .log-bar label {
@@ -1417,6 +1419,34 @@ li.muted,
   align-items: center;
   gap: 6px;
   white-space: nowrap;
+}
+
+/* Transcript | Terminal | Raw prompt, at the bar's right end; the selected tab in the accent, as .settings-tabs. */
+.log-tabs {
+  display: inline-flex;
+  flex: none;
+  gap: 4px;
+}
+
+.log-tabs [role="tab"] {
+  white-space: nowrap;
+  padding: 2px 8px;
+  font-size: 12px;
+  border-color: var(--border);
+}
+
+.log-tabs [aria-selected="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* The page's tab bar alone, above the agent's terminal. */
+.pane.bar-only {
+  flex: none;
+}
+
+.raw-prompt pre {
+  white-space: pre-wrap;
 }
 
 /* An on/off switch on a checkbox with role="switch", or drawn (aria-hidden) inside a menu item

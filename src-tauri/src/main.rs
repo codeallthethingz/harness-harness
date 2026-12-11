@@ -904,6 +904,12 @@ fn transcript_log(app: AppHandle, session_id: String, transcript: String, pane: 
     sessions::transcript_log(&home(&app)?.join(".claude"), &session_id, &transcript, running.as_deref())
 }
 
+/// What queue item `item_id`'s agent was started with, for its Raw prompt tab (queue.rs `raw_prompt`).
+#[tauri::command]
+fn raw_prompt(app: AppHandle, item_id: i64) -> Result<String, String> {
+    queue::raw_prompt(&app, item_id)
+}
+
 // usePoll names its one argument `cwd`; here it is the session id. On a blocking thread, as a first scan reads megabytes.
 #[tauri::command]
 async fn session_artifacts(app: AppHandle, cwd: String) -> Result<Vec<sessions::Artifact>, String> {
@@ -2079,6 +2085,7 @@ fn main() {
             tmux_sessions,
             list_remote_sessions,
             transcript_log,
+            raw_prompt,
             assistant_state,
             session_artifacts,
             git_repo,

@@ -972,7 +972,82 @@ pub fn remove_worker_files(app: &AppHandle, id: i64) {
     if let Ok(data) = data_dir(app) {
         let _ = std::fs::remove_file(data.join("queue-prompts").join(format!("{id}.md")));
         let _ = std::fs::remove_file(data.join(format!("worker-rules-{id}.md")));
+        let _ = std::fs::remove_file(data.join(format!("launch-{id}.sh")));
     }
+}
+
+/// Saves the command line item `id`'s `claude` was last started or resumed with, for its Raw prompt tab (`raw_prompt`).
+fn save_launch(data: &Path, id: i64, command: &str) -> Result<(), String> {
+    std::fs::write(data.join(format!("launch-{id}.sh")), format!("{command}\n")).map_err(|e| format!("Could not save the launch command: {e}"))
+}
+
+/// The text item `id`'s agent was started with, rebuilt from the files Claude Code reads, in the order it sends them.
+// shortcut: rebuilt from the same files, not captured; a byte-exact copy needs the first API request logged through a proxy.
+pub fn raw_prompt(app: &AppHandle, id: i64) -> Result<String, String> {
+    let db = app.state::<Db>();
+    let item = with_db(&db, |c| db::queue_item(c, id))?;
+    let projects = with_db(&db, |c| db::list_projects(c, true))?;
+    let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This project no longer exists.")?;
+    let folder = main_folder(app, project)?;
+    Ok(prompt_sections(&home(app)?, &data_dir(app)?, id, item.persona.as_deref(), &folder, item.worker_session_id.as_deref()))
+}
+
+/// `raw_prompt`'s text: each source under a heading that names its file. `folder` is where `claude` runs.
+fn prompt_sections(home: &Path, data: &Path, id: i64, persona: Option<&str>, folder: &str, session: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut add = |name: &str, text: Option<String>| {
+        if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+            out += &format!("===== {name} =====\n\n{}\n\n", t.trim_end());
+        }
+    };
+    let read = |p: &Path| std::fs::read_to_string(p).ok();
+    let md = |dir: &Path| {
+        let mut f: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "md")).collect();
+        f.sort();
+        f
+    };
+    let launch = data.join(format!("launch-{id}.sh"));
+    add(&format!("Command line: {}", launch.display()), read(&launch));
+    let rules = data.join(format!("worker-rules-{id}.md"));
+    add(&format!("--append-system-prompt-file: {}", rules.display()), read(&rules));
+    if let Some(p) = persona.filter(|p| !p.is_empty()) {
+        let agents = data.join(crate::AGENTS_FILE);
+        let prompt = read(&agents).and_then(|a| serde_json::from_str::<serde_json::Value>(&a).ok()).and_then(|a| a[p]["prompt"].as_str().map(String::from));
+        add(&format!("--agent {p}: {}", agents.display()), prompt);
+    }
+    let claude = home.join(".claude");
+    let user = claude.join("CLAUDE.md");
+    add(&user.to_string_lossy(), read(&user));
+    for f in md(&claude.join("rules")) {
+        add(&f.to_string_lossy(), read(&f));
+    }
+    // Claude Code reads the CLAUDE.md files of the folder it runs in and of each folder above it, the top one first.
+    let mut dirs: Vec<&Path> = Path::new(folder).ancestors().collect();
+    dirs.reverse();
+    for d in &dirs {
+        for f in [d.join("CLAUDE.md"), d.join(".claude/CLAUDE.md"), d.join("CLAUDE.local.md")] {
+            add(&f.to_string_lossy(), read(&f));
+        }
+    }
+    for f in md(&Path::new(folder).join(".claude/rules")) {
+        add(&f.to_string_lossy(), read(&f));
+    }
+    let records = sessions::records_dir(&claude, folder);
+    let memory = records.join("memory/MEMORY.md");
+    add(&memory.to_string_lossy(), read(&memory));
+    if let Some(s) = session {
+        let transcript = records.join(format!("{s}.jsonl"));
+        add(&format!("First message: {}", transcript.display()), read(&transcript).and_then(|t| first_message(&t)));
+    }
+    out
+}
+
+/// The text of the first user message in a transcript's JSONL.
+fn first_message(jsonl: &str) -> Option<String> {
+    jsonl.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|r| r["type"] == "user").find_map(|r| {
+        let c = &r["message"]["content"];
+        c.as_str().map(String::from).or_else(|| c.as_array()?.iter().find_map(|b| b["text"].as_str().map(String::from)))
+    })
 }
 
 /// The pull request number a `done` report gives, as `#123`.
@@ -1236,6 +1311,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
         command += &format!(" --add-dir {}", tmux::shell_quote(&worktree));
     }
 
+    save_launch(&data, id, &command)?;
     let pane = tmux::start_worker(&format!("queue-item-{id}"), &folder, &account, token.as_deref(), &command)?;
     if !with_db(&db, |c| db::start_work(c, id, &pane, &session_id, &branch, &worktree))? {
         // The item left the queue (deleted, put on hold) while its worker started.
@@ -1406,7 +1482,7 @@ pub fn move_off_limits(app: &AppHandle) -> Result<(), String> {
         if let Some(w) = item.worktree.as_deref().filter(|w| !w.is_empty()) {
             command += &format!(" --add-dir {}", tmux::shell_quote(w));
         }
-        if let Err(e) = tmux::restart(&session, pane, &next, token.as_deref(), &command) {
+        if let Err(e) = save_launch(&data_dir(app)?, item.id, &command).and_then(|_| tmux::restart(&session, pane, &next, token.as_deref(), &command)) {
             eprintln!("queue: item {}: could not move it to {next}: {e}", item.id);
         }
     }
@@ -1561,6 +1637,7 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
     }
     command += &format!(" \"$(cat {f} && rm {f})\"", f = q(&prompt_file));
 
+    save_launch(&data, id, &command)?;
     let pane = tmux::start_worker(&format!("queue-talk-{id}-{}", tmux::MODELS[m]), &folder, &account, token.as_deref(), &command)?;
     let old = item.worker_pane;
     if !with_db(&db, |c| db::set_talking(c, id, &pane, &session_id, tmux::MODELS[m]))? {
@@ -1782,12 +1859,50 @@ fn merge_judged(app: &AppHandle, folder: &str, number: i64, head: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, first_message, prompt_sections, front_position, held_by_another, merged_brief, merged_text, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::time::Instant;
     use crate::db::{self, QueueItem};
+
+    #[test]
+    fn prompt_sections_lists_the_sources_in_the_order_claude_code_reads_them() {
+        let root = std::env::temp_dir().join(format!("harness-raw-prompt-{}", std::process::id()));
+        let (home, data, folder) = (root.join("home"), root.join("data"), root.join("work/repo"));
+        for d in [home.join(".claude/rules"), data.clone(), folder.join(".claude")] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        let f = folder.to_string_lossy().into_owned();
+        let records = super::sessions::records_dir(&home.join(".claude"), &f);
+        std::fs::create_dir_all(records.join("memory")).unwrap();
+        for (p, t) in [
+            (data.join("launch-7.sh"), "exec claude --session-id s"),
+            (data.join("worker-rules-7.md"), "rules"),
+            (data.join("agents.json"), r#"{"coder":{"prompt":"persona"}}"#),
+            (home.join(".claude/CLAUDE.md"), "global"),
+            (home.join(".claude/rules/b.md"), "rule b"),
+            (home.join(".claude/rules/a.md"), "rule a"),
+            (root.join("work/CLAUDE.md"), "parent"),
+            (folder.join("CLAUDE.md"), "project"),
+            (records.join("memory/MEMORY.md"), "memory"),
+            (records.join("s.jsonl"), "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"first\"}]}}\n"),
+        ] {
+            std::fs::write(p, t).unwrap();
+        }
+        let out = prompt_sections(&home, &data, 7, Some("coder"), &f, Some("s"));
+        let _ = std::fs::remove_dir_all(&root);
+        let at = |t: &str| out.find(&format!("\n\n{t}\n")).unwrap_or_else(|| panic!("{t} missing from {out}"));
+        let order = ["exec claude --session-id s", "rules", "persona", "global", "rule a", "rule b", "parent", "project", "memory", "first"].map(at);
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{out}");
+        assert!(out.starts_with("===== Command line: "));
+    }
+
+    #[test]
+    fn first_message_takes_a_plain_or_a_block_message() {
+        assert_eq!(first_message("{\"type\":\"summary\"}\n{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}").as_deref(), Some("hi"));
+        assert_eq!(first_message("{\"type\":\"assistant\"}"), None);
+    }
 
     fn item(id: i64, project: &str, state: &str) -> QueueItem {
         QueueItem {
