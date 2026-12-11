@@ -1,2 +1,4 @@
 # refactor: split App.tsx into modules (moved code only)
 046a0c1f3884be70379aa4a1fab1ce93c5df86b3
+# refactor: split main.rs into command modules (moved code only)
+f1c5214fdd128ba28537204b9058d31ed1c420c1
