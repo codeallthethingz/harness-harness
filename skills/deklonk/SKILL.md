@@ -163,6 +163,7 @@ Then tell the user, in the same reply as the PR link, about any key this run tou
 that now has entries from more than one repo, or two entries whose `does` disagree.
 
 **Gate:** every function in the PR's before/after table has an entry.
+<<<<<<< HEAD
 
 ## Delegating
 
@@ -170,3 +171,5 @@ Steps 3, 4, 5 and 6 each run well as a fresh subagent on the strongest model the
 instructions allow. Brief it with the targets, the worktree path, that one step's
 section and its gate, and check the gate yourself when it reports. Describe behaviour in
 the brief and let the agent choose the names.
+=======
+>>>>>>> origin/main
