@@ -88,7 +88,7 @@ type Agent = {
   transcript?: string | null;
   // While working: the working tree (or a folder in it) its transcript last named.
   worktree?: string | null;
-  // A teammate's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
+  // The agent's own tmux pane (`%<number>`) while tmux lists it, where the message field types; null otherwise.
   pane?: string | null;
   cold?: Cold | null;
   // What it was last given to do, in a few words.
@@ -970,7 +970,7 @@ function AskChoice({ choice, multi, pressed, onClick }: { choice: AskQuestion["o
   );
 }
 
-// A sub-agent's or teammate's transcript as a log, newest at the bottom, refreshed every second.
+// An agent's transcript as a log, newest at the bottom, refreshed every second.
 // On a touch screen Return adds a line, as in the Conversation box, and the Send button sends.
 const touch = matchMedia("(pointer: coarse)").matches;
 
@@ -1226,6 +1226,9 @@ function LogView({
   const [text, setText] = useDraft(project, `log:${sessionId}`);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  // Position in the sent messages while Up/Down recalls them (null = not recalling) and the draft to return to.
+  const recall = useRef<number | null>(null);
+  const draft = useRef("");
   const pictures = useImages(box);
   const [log, setLog] = useState<Entry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1264,7 +1267,7 @@ function LogView({
   const research = agent.name.startsWith("research-") || !!assistant || !!conversation;
   // A conversation is always passed working: derive it from the log: working until the agent's text arrives.
   const working = conversation ? !!log?.length && log[log.length - 1].kind !== "text" : agent.working;
-  const who = assistant ? "Meta" : "the sub-agent";
+  const who = assistant ? "Meta" : "the agent";
   // Trailing on: each run of tool calls between other rows is one line of boxes; while the agent works, the newest call
   // of the log's last run is also written out under its boxes.
   const items: (Entry | Extract<Entry, { kind: "tool" }>[])[] = [];
@@ -1311,6 +1314,7 @@ function LogView({
       else if (await confirmCold(pane)) {
         await invoke("send_to_pane", { pane, text: withImages(text, pictures.images) });
         setText("");
+        recall.current = null;
         pictures.clear();
         atBottom.current = true;
         if (el.current) el.current.scrollTop = el.current.scrollHeight;
@@ -1450,9 +1454,26 @@ function LogView({
               spellCheck
               autoCorrect="on"
               autoCapitalize="sentences"
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                recall.current = null;
+                setText(e.target.value);
+              }}
               onPaste={pictures.onPaste}
               onKeyDown={(e) => {
+                const up = e.key === "ArrowUp";
+                if ((up || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
+                  const sent = (log ?? []).flatMap((x) => ((x.kind === "task" || x.kind === "message") && x.from === null ? [x.text] : []));
+                  const at = recall.current;
+                  const t = e.currentTarget;
+                  const next = up ? (at ?? sent.length) - 1 : at === null ? null : at + 1;
+                  const placed = up ? !text.slice(0, t.selectionStart).includes("\n") : !text.slice(t.selectionEnd).includes("\n");
+                  if (next !== null && next >= 0 && placed) {
+                    e.preventDefault();
+                    if (at === null) draft.current = text;
+                    recall.current = next < sent.length ? next : null;
+                    setText(next < sent.length ? sent[next] : draft.current);
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!touch || e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
                   send();
@@ -1467,8 +1488,8 @@ function LogView({
       ) : (
         <p className="log-send muted">
           {agent.closed
-            ? "This sub-agent has closed, so messages cannot be sent to it."
-            : "This sub-agent has no terminal of its own, so messages cannot be typed to it."}
+            ? "This agent has closed, so messages cannot be sent to it."
+            : "This agent has no terminal of its own, so messages cannot be typed to it."}
         </p>
       )}
     </div>
@@ -1714,7 +1735,7 @@ const DiffBody = memo(function DiffBody({ f }: { f: Pick<DiffFile, "path" | "lin
 // button to squash-merge it, first updating its branch with the base branch if GitHub requires that.
 // `cwd` is its repository's folder; `workers` are the queue's items with a worker, so a change goes to the one kept
 // for this pull request; `multi` names the repository wherever the number is shown, for a project with several folders.
-// `onAgent` opens a sub-agent's pane, `onWorker` a queue worker's agent log, as the Sub-agents list does.
+// `onAgent` opens an agent's pane, `onWorker` a queue worker's agent log, as the Agents list does.
 function DiffView({ project, cwd, number, workers, agents, multi, onMerged, onSent, onAgent, onWorker }: { project: string; cwd: string; number: number; workers: QueueItem[]; agents: Agent[]; multi: boolean; onMerged: () => void; onSent: () => void; onAgent: (name: string) => void; onWorker: (id: number) => void }) {
   const ref = `${multi ? `${baseName(cwd)} ` : ""}#${number}`;
   const [merge, setMerge] = useState<"idle" | "confirm" | "updating" | "waiting" | "merging" | "merged" | "cancelling">("idle");
@@ -2171,9 +2192,9 @@ const Dot = ({ kind }: { kind: keyof typeof DOT_LABELS }) => (
   <span className={kind === "unread" ? "dot unread" : "dot"} role="img" aria-label={DOT_LABELS[kind]} title={DOT_LABELS[kind]} />
 );
 
-// Keys of what can turn blue: a session row, a sub-agent, a queue item, a queue worker's row under Sub-agents, a pull
+// Keys of what can turn blue: a session row, an agent, a queue item, a queue worker's row under Agents, a pull
 // request row (`row` is a Row's key).
-// `soleTarget` in App reads the session, sub-agent, item and worker keys back by splitting on the newlines.
+// `soleTarget` in App reads the session, agent, item and worker keys back by splitting on the newlines.
 const unreadKey = {
   session: (row: string) => `s\n${row}`,
   agent: (row: string, name: string) => `a\n${row}\n${name}`,
@@ -2182,7 +2203,7 @@ const unreadKey = {
   pr: (cwd: string, number: number) => `pr\n${cwd}\n${number}`,
 };
 
-// A session or sub-agent line in the sidebar; the name truncates, the marks do not. A sub-agent's persona, model
+// A session or agent line in the sidebar; the name truncates, the marks do not. An agent's persona, model
 // and tokens sit after its name on the top row.
 function AgentLine({
   name,
@@ -2191,7 +2212,7 @@ function AgentLine({
   closed,
   intent,
   waiting,
-  waitingLabel = "Waiting for a sub-agent",
+  waitingLabel = "Waiting for an agent",
   selected,
   expanded,
   onSelect,
@@ -2205,7 +2226,7 @@ function AgentLine({
   // What the hourglass says it waits for.
   waitingLabel?: string;
   selected: boolean;
-  // Whether the panel under a session line is open; left out for sub-agent lines.
+  // Whether the panel under a session line is open; left out for agent lines.
   expanded?: boolean;
   onSelect: () => void;
   icon?: ReactNode;
@@ -2238,7 +2259,7 @@ function AgentLine({
         <span className="top">
           <span className="who">{name}</span>
         </span>
-        {/* An idle or closed sub-agent's intent is stale, so the grey line shows only while it works. */}
+        {/* An idle or closed agent's intent is stale, so the grey line shows only while it works. */}
         {intent && working && !closed && (
           <span className="intent" title={intent}>
             {intent}
@@ -2448,9 +2469,9 @@ const treeLabel = (w: Repo["worktrees"][number]) => (/^agent-\d+$/.test(baseName
 
 type Repo = { worktrees: { path: string; branch: string | null }[]; branches: { name: string }[] };
 
-// The sub-agents working in a linked working tree (never the repository's own folder `cwd`) that has
+// The agents working in a linked working tree (never the repository's own folder `cwd`) that has
 // `branch` checked out: the folder their transcript last named is that tree or inside it.
-// shortcut: a slot of the pool can be retaken while a sub-agent that named it for an earlier branch still works (a
+// shortcut: a slot of the pool can be retaken while an agent that named it for an earlier branch still works (a
 // conversation that moved to another slot), and that agent then counts toward the new branch; compare the time it named
 // the slot with the time the slot was taken if that shows up.
 const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], branch: string) =>
@@ -2460,10 +2481,10 @@ const agentsOn = (agents: Agent[], cwd: string, worktrees: Repo["worktrees"], br
 
 // Queue workers are their own Claude sessions, never in a session's agents: those whose item is on `branch`, whatever slot
 // of the pool holds it. "checks" too: once its pull request opens, the worker is kept on it while the checks run, as the
-// Sub-agents list shows.
+// Agents list shows.
 const workersOn = (workers: QueueItem[], branch: string) => workers.filter((i) => ["working", "checks"].includes(i.state) && i.branch === branch);
 
-// One row for each sub-agent and queue worker working on a pull request's branch: who (`agent` names a sub-agent,
+// One row for each agent and queue worker working on a pull request's branch: who (`agent` names an agent,
 // `item` is a queue worker's item id) and `text`, what it is doing.
 type Work = { name: string; text: string; agent?: string; item?: number };
 const workOn = (agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"], branch: string): Work[] => [
@@ -2624,7 +2645,8 @@ function saveCollapsed() {
 }
 const collapsedReady = invoke<string[] | null>("get_collapsed_groups").then(
   (saved) => {
-    if (saved) setCollapsed(saved);
+    // An older version named the Agents group "Sub-agents"; the next save stores the new name.
+    if (saved) setCollapsed(saved.map((n) => n.replace(/(^|\/)Sub-agents$/, "$1Agents")));
     return true;
   },
   (e) => {
@@ -2638,7 +2660,7 @@ async function toggleCollapsed(name: string) {
   setCollapsed(collapsed.includes(name) ? collapsed.filter((n) => n !== name) : [...collapsed, name]);
   saveCollapsed();
 }
-// A new project shows its Pull requests, Sub-agents and Contexts; its other groups start collapsed.
+// A new project shows its Pull requests, Agents and Contexts; its other groups start collapsed.
 const NEW_PROJECT_SHUT = ["Important files", "Artifacts", "Branches", "Working trees"];
 // Sets up the groups of projects not seen before: the first time, every project keeps the names an older version
 // shared between projects; after that, a project is new and gets NEW_PROJECT_SHUT.
@@ -2779,7 +2801,7 @@ const queueConflicts = (cwd: string, conflicts: Conflict[] | undefined) => {
     void invoke("add_finishing_item", { cwd, kind: "conflict", number: c.number, title: c.title, branch: c.headRefName, note: c.baseRefName }).catch(() => {});
 };
 
-// The idle sessions and teammates of the last sessions poll, by pane, so every send button can warn without new props.
+// The idle sessions and agents of the last sessions poll, by pane, so every send button can warn without new props.
 let coldPanes = new Map<string, Cold>();
 function noteCold(sessions: Session[]) {
   coldPanes = new Map(
@@ -2948,9 +2970,9 @@ const wasReady = new Map<string, string>();
 // `cwd#number ready head`: whether `head` adds nothing since `ready` but the default branch; undefined while asking.
 const defaultOnly = new Map<string, boolean | undefined>();
 
-// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no sub-agent or queue worker working on it;
+// Checks passed (or the repository has none), not a draft, no conflict with the default branch, and no agent or queue worker working on it;
 // or once that held, checks running again on a head that only merged in the default branch. Failed checks, a conflict, a draft,
-// a sub-agent on it or any other new commit end it.
+// an agent on it or any other new commit end it.
 const readyToMerge = (p: PullRequest, agents: Agent[], workers: QueueItem[], cwd: string, worktrees: Repo["worktrees"]) => {
   const key = `${cwd}#${p.number}`;
   const head = p.headRefOid ?? "";
@@ -3225,11 +3247,18 @@ function SessionPanel({
   const files = cwds
     .flatMap((cwd) => {
       const f = filesBy[cwd];
-      return Array.isArray(f) ? f.map((e) => ({ ...e, cwd, label: e.path.startsWith(cwd + "/") ? `${pre(cwd)}${e.label}` : e.label })) : [];
+      return Array.isArray(f) ? f.map((e) => ({ ...e, cwd, })) : [];
     })
     .filter((f, i, all) => all.findIndex((g) => g.path === f.path) === i);
   // A file the folders already list (the global CLAUDE.md, a top-level .md) shows once, as theirs.
-  const addedRows = (addedFiles ?? []).filter((path) => !files.some((f) => f.path === path)).map((path) => ({ path, label: baseName(path) }));
+  const addedRows = (addedFiles ?? []).filter((path) => !files.some((f) => f.path === path)).map((path) => ({ path, label: baseName(path), cwd: cwds.find((c) => path.startsWith(c + "/")) }));
+  // With several contexts the files sit under a heading per context; the rest (the global CLAUDE.md) go last, unheaded.
+  const fileBlocks = multi
+    ? [
+        ...cwds.map((c) => ({ heading: baseName(c), found: files.filter((f) => f.cwd === c && f.path.startsWith(c + "/")), added: addedRows.filter((f) => f.cwd === c) })),
+        { heading: "", found: files.filter((f) => !f.path.startsWith(f.cwd + "/")), added: addedRows.filter((f) => !f.cwd) },
+      ].filter((b) => b.found.length + b.added.length > 0)
+    : [{ heading: "", found: files, added: addedRows }];
   // Relaxed: a first scan reads the whole transcript, and artifacts are published rarely.
   const [artifactsResult, artifactsFetches, artifactsBusy] = usePoll<{ title: string; url: string }[]>(
     "session_artifacts",
@@ -3321,12 +3350,12 @@ function SessionPanel({
   );
   // Working tree and context rows whose file tree is shown, by path.
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const expandButton = (path: string) => {
+  const expandLabel = (path: string, name: ReactNode) => {
     const on = expanded.has(path);
     const label = `${on ? "Hide" : "Show"} the files in ${baseName(path)}`;
     return (
       <button
-        className="expand"
+        className="label toggle"
         aria-expanded={on}
         aria-label={label}
         title={label}
@@ -3335,7 +3364,7 @@ function SessionPanel({
           setExpanded(toggled(expanded, path));
         }}
       >
-        {on ? "−" : "+"}
+        {name}
       </button>
     );
   };
@@ -3353,7 +3382,12 @@ function SessionPanel({
     );
   const worktreeCount = repoList.reduce((n, r) => n + r.worktrees.length, 0);
   const treeRows = repoList.flatMap((r) =>
-    r.worktrees.flatMap((w) => [row(w.path, `${pre(r.cwd)}${treeLabel(w)}`, w.path, "item tree", expandButton(w.path)), fileTree(w.path)]),
+    r.worktrees.flatMap((w) => [
+      <li key={w.path} className="item tree" title={w.path}>
+        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w)}`)}
+      </li>,
+      fileTree(w.path),
+    ]),
   );
 
   return (
@@ -3457,7 +3491,7 @@ function SessionPanel({
         </Group>
         <Group
           project={project}
-          text="Sub-agents"
+          text="Agents"
           icon={<AgentIcon />}
           fetches={sessionsFetches}
           busy={sessionsBusy}
@@ -3490,7 +3524,7 @@ function SessionPanel({
                     className="remove"
                     aria-label={w.state === "talking" ? `End the conversation ${w.label}` : `End the worker on ${w.label}`}
                     title={w.state === "talking" ? "End this conversation" : "End this worker; its item goes to Stopped"}
-                    onClick={() => invoke("end_teammate", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
+                    onClick={() => invoke("end_agent", { pane: w.worker_pane }).catch((e) => console.error("Ending a worker:", e))}
                   >
                     <TrashIcon />
                   </button>
@@ -3509,13 +3543,13 @@ function SessionPanel({
                     focusMessageBox();
                   }}
                 />
-                {/* Only a teammate in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
+                {/* Only an agent in its own pane can be ended; closing the pane sends it nothing, so it spends no tokens. */}
                 {a.pane && !a.closed && (
                   <button
                     className="remove"
                     aria-label={`End ${a.name}`}
-                    title="End this sub-agent"
-                    onClick={() => invoke("end_teammate", { pane: a.pane }).catch((e) => console.error("Ending a sub-agent:", e))}
+                    title="End this agent"
+                    onClick={() => invoke("end_agent", { pane: a.pane }).catch((e) => console.error("Ending an agent:", e))}
                   >
                     <TrashIcon />
                   </button>
@@ -3532,8 +3566,7 @@ function SessionPanel({
                 const label = `Remove ${name} from this project's contexts (the folder stays on disk)`;
                 return [
                   <li key={f} className="item tree" title={f}>
-                    {expandButton(f)}
-                    <span className="label">{name}</span>
+                    {expandLabel(f, name)}
                     <button className="remove" aria-label={label} title={label} onClick={() => onRemoveFolder?.(f)}>
                       <TrashIcon />
                     </button>
@@ -3560,23 +3593,29 @@ function SessionPanel({
           }
         >
           <ul>
-            {files.map((f) => (
+            {fileBlocks.flatMap((b) => [
+              b.heading && (
+                <li key={`h${b.heading}`} className="file-context">
+                  {b.heading}
+                </li>
+              ),
+              ...b.found.map((f) => (
               <li key={f.path} title={f.path}>
                 <button
-                  className="item file"
+                  className={b.heading ? "item file nested" : "item file"}
                   aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
                   onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd })}
                 >
                   <span className="label">{f.label}</span>
                 </button>
               </li>
-            ))}
-            {addedRows.map((f) => (
+              )),
+              ...b.added.map((f) => (
               <li key={f.path} className="artifact-row" title={f.path}>
                 <button
-                  className="item file"
+                  className={b.heading ? "item file nested" : "item file"}
                   aria-current={view?.session === rowKey && view.file === f.path ? "true" : undefined}
-                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: cwds[0] })}
+                  onClick={() => onView({ session: rowKey, file: f.path, label: f.label, cwd: f.cwd ?? cwds[0] })}
                 >
                   <span className="label">{f.label}</span>
                 </button>
@@ -3589,7 +3628,8 @@ function SessionPanel({
                   <TrashIcon />
                 </button>
               </li>
-            ))}
+              )),
+            ])}
           </ul>
         </Group>
         <Group project={project} text="Artifacts" icon={<ArtifactIcon />} fetches={artifactsFetches} busy={artifactsBusy} count={Array.isArray(artifactsResult) ? artifacts.length : undefined}>
@@ -5054,12 +5094,14 @@ function PhoneNotifications() {
 // the Take a break dialog. Closing that dialog starts the run again from there.
 const HANDS_ON_KEY = "handsOnMinutes";
 const BREAK_KEY = "breakTaken";
+const BREAK_ANSWERS_KEY = "breakAnswers"; // { took, skipped }: how the dialog was answered; Esc counts as neither
 const BREAK_GAP = 5;
 const BREAK_AFTER = 120;
 const handsOn = (() => {
   const minute = () => Math.floor(Date.now() / 60_000);
   let minutes: number[] = JSON.parse(localStorage.getItem(HANDS_ON_KEY) || "[]");
   let breakTaken = Number(localStorage.getItem(BREAK_KEY)) || 0;
+  let answers: { took: number; skipped: number } = { took: 0, skipped: 0, ...JSON.parse(localStorage.getItem(BREAK_ANSWERS_KEY) || "{}") };
   const listeners = new Set<() => void>();
   return {
     subscribe: (l: () => void) => (listeners.add(l), () => void listeners.delete(l)),
@@ -5082,6 +5124,13 @@ const handsOn = (() => {
       breakTaken = minute();
       localStorage.setItem(BREAK_KEY, String(breakTaken));
     },
+    answers: () => answers,
+    answer(took: boolean) {
+      const key = took ? "took" : "skipped";
+      answers = { ...answers, [key]: answers[key] + 1 };
+      localStorage.setItem(BREAK_ANSWERS_KEY, JSON.stringify(answers));
+      listeners.forEach((l) => l());
+    },
   };
 })();
 
@@ -5090,6 +5139,8 @@ const handsOn = (() => {
 function HandsOnTime() {
   const minutes = useSyncExternalStore(handsOn.subscribe, handsOn.get);
   const n = minutes.filter((m) => m > Date.now() / 60_000 - 600).length;
+  const answers = handsOn.answers();
+  const answered = answers.took + answers.skipped;
   const text = n >= 60 ? `${Math.floor(n / 60)} h ${n % 60} min` : `${n} min`;
   // One bar per clock hour, the current one last. shortcut: the store keeps 600 minutes, so the oldest bar can be short.
   const thisHour = Math.floor(Date.now() / 3_600_000);
@@ -5110,6 +5161,11 @@ function HandsOnTime() {
           </div>
         ))}
       </div>
+      {answered > 0 && (
+        <div>
+          Break reminders: took {answers.took} of {answered}
+        </div>
+      )}
     </div>
   );
 }
@@ -5127,8 +5183,26 @@ function BreakAlert() {
       <h2 id="break-title">Take a break</h2>
       <p>You have been using Harness for {BREAK_AFTER / 60} hours without a pause of more than {BREAK_GAP} minutes.</p>
       <div className="settings-row settings-actions">
-        <button type="button" className="close" data-primary onClick={() => dialog.current?.close()}>
-          OK
+        <button
+          type="button"
+          className="close"
+          onClick={() => {
+            handsOn.answer(false);
+            dialog.current?.close();
+          }}
+        >
+          Not now, I'm in the zone!
+        </button>
+        <button
+          type="button"
+          className="close"
+          data-primary
+          onClick={() => {
+            handsOn.answer(true);
+            dialog.current?.close();
+          }}
+        >
+          I took a break, thank you!
         </button>
       </div>
     </dialog>
@@ -5496,7 +5570,24 @@ type UpdateReport = {
 };
 
 // published: an ISO date, only in the About dialog's list. items is empty for releases before 0.4.0, which the dialog leaves out.
-type ReleaseNotes = { version: string; items: string[]; published?: string };
+// latest: only on a group made by byMinor, the newest real version in it (the group's own version is the .0 tag, which may never have been published).
+type ReleaseNotes = { version: string; items: string[]; published?: string; latest?: string };
+
+// One entry per major.minor, newest first in and out; items are newest patch first.
+export function byMinor(notes: ReleaseNotes[]): ReleaseNotes[] {
+  const groups = new Map<string, ReleaseNotes>();
+  for (const n of notes) {
+    const key = n.version.split(".").slice(0, 2).join(".");
+    const g = groups.get(key);
+    if (!g) groups.set(key, { version: `${key}.0`, items: [...n.items], published: n.published, latest: n.version });
+    else {
+      g.items.push(...n.items);
+      // Oldest release in the group, or the .0 release, which is the oldest.
+      g.published = n.published ?? g.published;
+    }
+  }
+  return [...groups.values()];
+}
 
 // Each item is a pull request title; its Conventional Commit prefix picks the icon. No prefix: no icon.
 const KIND_ICONS = {
@@ -5531,7 +5622,7 @@ function WhatsNewList({ notes }: { notes: ReleaseNotes[] }) {
             <span className="whats-new-meta muted">
               {n.published && <> · {new Date(n.published).toLocaleDateString()}</>} ·{" "}
               <a
-                href={`https://github.com/codeallthethingz/harness-harness/releases/tag/v${n.version}`}
+                href={`https://github.com/codeallthethingz/harness-harness/releases/tag/v${n.latest ?? n.version}`}
                 onClick={(e) => (e.preventDefault(), invoke("open_url", { url: e.currentTarget.href }).catch(() => {}))}
               >
                 Release notes on GitHub
@@ -5573,7 +5664,7 @@ function AboutDialog({ version, updating, onClose }: { version: string; updating
     setCopied("Copied");
     setTimeout(() => setCopied(null), 2000);
   }
-  const shown = notes?.filter((n) => n.items.length > 0);
+  const shown = notes && byMinor(notes.filter((n) => n.items.length > 0));
   return (
     <dialog ref={dialog} className="connect about" aria-labelledby="about-title" onClose={onClose}>
       <h2 id="about-title">Harness {version}</h2>
@@ -6246,6 +6337,33 @@ function ArtifactView({ url }: { url: string }) {
 // show. An unchanged answer draws nothing new, so the reader keeps their place.
 // `tree`: the file came from a file tree in the session panel; it may be any file in the project's folders or their
 // working trees. Only Markdown is rendered; any other file shows as plain text.
+// Whole-file syntax colouring; memo on text and path so the 2-second poll does not highlight a 256 KB file again.
+function FileText({ text, path }: { text: string; path: string }) {
+  const ext = /\.([^./]+)$/.exec(path)?.[1]?.toLowerCase();
+  const lang = ext && lowlight.registered(ext) ? ext : null;
+  const body = useMemo(() => (lang ? highlight(lang, text) : text), [lang, text]);
+  return <pre className="file-text">{body}</pre>;
+}
+
+// Copies the file's text; the icon turns to a tick for a second.
+function CopyFileButton({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      className="copy-file"
+      aria-label={done ? "Copied" : "Copy"}
+      title={done ? "Copied" : "Copy"}
+      onClick={async (ev) => {
+        if (!(await copyText(text, ev.currentTarget.parentElement!))) return;
+        setDone(true);
+        setTimeout(() => setDone(false), 1000);
+      }}
+    >
+      <CopyIcon done={done} />
+    </button>
+  );
+}
+
 function FileView({ cwd, path, name, project, tree, onSent }: { cwd: string; path: string; name: string; project: string; tree?: boolean; onSent: () => void }) {
   const [file] = usePoll<{ text: string; truncated: boolean }>(tree ? "read_file" : "read_markdown", cwd, true, 2000, undefined, path, 0, project);
   const [asking, setAsking] = useState(false);
@@ -6260,13 +6378,14 @@ function FileView({ cwd, path, name, project, tree, onSent }: { cwd: string; pat
       <header className="diff-head">
         <h2>{name}</h2>
         <div className="actions">
+          <CopyFileButton text={file.text} />
           <button ref={button} className="primary" onClick={() => setAsking(true)}>
             Request changes
           </button>
         </div>
       </header>
       <div className="log" tabIndex={0} aria-label={`Contents of ${name}`}>
-        {/\.(md|markdown)$/i.test(path) ? <Markdown text={file.text} /> : <pre className="file-text">{file.text}</pre>}
+        {/\.(md|markdown)$/i.test(path) ? <Markdown text={file.text} /> : <FileText text={file.text} path={path} />}
         {file.truncated && <p className="muted">This file is longer than 256 KB; the rest is not shown.</p>}
       </div>
       {asking && (
@@ -6660,7 +6779,7 @@ function RobotHead({ title }: { title: string }) {
 
 const CATEGORY_LABEL = { bug: "Bug", feature: "Feature", chore: "Chore" };
 
-// A working queue item as the Sub-agents panel lists it: `label` names its project.
+// A working queue item as the Agents panel lists it: `label` names its project.
 type Worker = QueueItem & { label: string };
 
 const QUEUE_LABEL: Record<QueueItem["state"], string> = {
@@ -6684,14 +6803,16 @@ const itemTitle = (i: QueueItem) => i.description || i.text.split("\n")[0] || "I
 
 type QueueCall = (cmd: string, args: Record<string, unknown>) => Promise<boolean>;
 
-const TALK_HINT = "A conversation with its own Claude, outside the queue. It is listed under Sub-agents until you end it.";
+const TALK_HINT = "A conversation with its own Claude, outside the queue. It is listed under Agents until you end it.";
 
 // Adds an item at the bottom of a project's queue, where a triager then writes its brief; with talk, starts a conversation instead.
-function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[]) => Promise<boolean>; onClose: () => void }) {
+function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project: string; name: string; talk?: boolean; error: string | null; onAdd: (text: string, images: string[], model?: string) => Promise<boolean>; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useDraft(project, talk ? "talk" : "item");
   const [sending, setSending] = useState(false);
+  // The first model is the one a conversation starts on when none is sent.
+  const [model, setModel] = useState(MODELS[0]);
   const pictures = useImages(box);
   const canAdd = (!!text.trim() || pictures.ready) && !pictures.uploading && !sending;
   useEffect(() => dialog.current?.showModal(), []);
@@ -6699,7 +6820,7 @@ function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project
   async function add() {
     if (!canAdd) return;
     setSending(true);
-    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])))) (setText(""), dialog.current?.close());
+    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])), talk && model !== MODELS[0] ? model : undefined)) (setText(""), dialog.current?.close());
     else setSending(false);
   }
 
@@ -6724,7 +6845,16 @@ function NewItemDialog({ project, name, talk, error, onAdd, onClose }: { project
         onChange={(e) => setText(e.target.value)}
         onPaste={pictures.onPaste}
       />
-      <AddImageButton state={pictures} disabled={sending} />
+      <div className="add-image-row">
+        <AddImageButton state={pictures} disabled={sending} />
+        {talk && (
+          <select aria-label="Model" value={model} disabled={sending} onChange={(e) => setModel(e.target.value)}>
+            {MODELS.map((m) => (
+              <option key={m}>{m}</option>
+            ))}
+          </select>
+        )}
+      </div>
       {error && !sending && (
         <p className="error" role="alert">
           Not added: {error} Your text is kept.
@@ -6848,7 +6978,12 @@ function QueueColumn({
   onDelete,
   onPr,
   unread,
+  target,
+  onTargetShown,
 }: {
+  // An archived item a link was clicked to: the column switches to the archive and opens it there.
+  target: ArchiveTarget | null;
+  onTargetShown: () => void;
   // Keys (`unreadKey`) of the items the user has not opened, for the blue dots.
   unread: Set<string>;
   // The id of the project whose queue this is.
@@ -6877,6 +7012,7 @@ function QueueColumn({
   const [gridOn, setGridOn] = useState(() => (localStorage.getItem("queueView") ?? (phone ? "grid" : "list")) === "grid");
   useEffect(() => localStorage.setItem("queueView", gridOn ? "grid" : "list"), [gridOn]);
   const [archive, setArchive] = useState(false);
+  useEffect(() => void (target && setArchive(true)), [target]);
   const grid = gridOn && !archive;
   const verdicts = useVerdicts();
   const dragged = useRef(false);
@@ -7186,7 +7322,7 @@ function QueueColumn({
         </p>
       )}
       {archive ? (
-        <QueueArchive project={project} />
+        <QueueArchive project={project} target={target} onTargetShown={onTargetShown} />
       ) : (
         <>
       <section className={drag?.to === "working" ? "queue-section drop" : "queue-section"} data-to="working">
@@ -7242,6 +7378,9 @@ type Times = {
 // `spawned`: on a group's first item, how many items the group spawned before its pull request and after it.
 // `usage`: tokens and time mid-turn summed over its triager, worker and conversation sessions (db.rs `item_usage`).
 type Usage = { models: string[]; input: number; output: number; cache_read: number; cache_write: number; agent_secs: number; sessions: number };
+// An archived item a queue item link points at, and whether it was discarded.
+type ArchiveTarget = { id: number; deleted: boolean };
+
 type ArchivedItem = QueueItem & { times: Times; spawned: { before_pr?: number; follow_up?: number }; usage: Usage };
 
 // A count of tokens as a short number: 950, 12k, 3.4M.
@@ -7383,7 +7522,7 @@ function ToolCounts({ project, models }: { project: string; models: string[] }) 
 // One archived item: what it was, how and when it ended, its times, and its report when opened.
 function ArchiveRow({ i }: { i: ArchivedItem }) {
   return (
-    <details>
+    <details data-id={i.id}>
       <summary>
         <span className="queue-archive-title">
           #{i.id} {i.kind === "conversation" && <span className="queue-archive-tag">Conversation</span>}
@@ -7433,10 +7572,20 @@ function timesLine(t: Times) {
 }
 
 // The project's archived items and conversations, newest first: what each was, how it ended, and its report.
-function QueueArchive({ project }: { project: string }) {
-  const [deleted, setDeleted] = useState(false);
+function QueueArchive({ project, target, onTargetShown }: { project: string; target: ArchiveTarget | null; onTargetShown: () => void }) {
+  const [deleted, setDeleted] = useState(!!target?.deleted);
   const [items, setItems] = useState<ArchivedItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const list = useRef<HTMLOListElement>(null);
+  // A discarded target is listed only with discarded items shown.
+  useEffect(() => void (target?.deleted && setDeleted(true)), [target]);
+  useEffect(() => {
+    const row = target && list.current?.querySelector<HTMLDetailsElement>(`details[data-id="${target.id}"]`);
+    if (!row) return;
+    row.open = true;
+    row.scrollIntoView({ block: "center" });
+    onTargetShown();
+  }, [items, target]);
   useEffect(() => {
     let live = true;
     invoke<ArchivedItem[]>("list_archived_queue", { project, deleted }).then(
@@ -7458,7 +7607,7 @@ function QueueArchive({ project }: { project: string }) {
       )}
       {items?.length === 0 && <p className="muted queue-empty">Nothing archived yet.</p>}
       {!!items?.length && <ToolCounts project={project} models={[...new Set(items.flatMap((i) => i.usage.models))].sort()} />}
-      <ol className="list">
+      <ol className="list" ref={list}>
         {items &&
           archiveGroups(items).map(([head, ...rest]) => {
             const spawned = head.spawned ?? {};
@@ -7691,7 +7840,7 @@ function ProjectRow({
   dragClass?: string;
   view: View | null;
   onView: (v: View) => void;
-  // The selected project's queue items being worked on, listed under its sub-agents.
+  // The selected project's queue items being worked on, listed under its agents.
   workers?: Worker[];
   openWorker?: number | null;
   onWorker?: (id: number) => void;
@@ -8145,6 +8294,8 @@ function readSelection(): { project: string | null; view: View | null } {
 
 // The phone layout (see styles.css) shows the main area full-screen, with the sidebar as a drawer over it.
 const phoneLayout = matchMedia("(max-width: 700px)");
+// Up to this width (see styles.css) the queue is a drawer from the right, opened from the main area's top bar.
+const queueLayout = matchMedia("(max-width: 1100px)");
 
 // On the desktop, type to the selected agent at once; a phone would open its keyboard.
 function focusMessageBox() {
@@ -8283,7 +8434,7 @@ export default function App() {
   pageNow.current = page;
   const navNow = useRef(navOpen);
   navNow.current = navOpen;
-  // The phone's queue panel, from the right; a history entry like the drawer's, so Back closes it.
+  // The queue drawer of narrow windows, from the right; a history entry like the sidebar drawer's, so Back closes it.
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueAdded, setQueueAdded] = useState(0);
   const queueNow = useRef(queueOpen);
@@ -8364,6 +8515,17 @@ export default function App() {
   useEffect(() => {
     if (queueOpen) document.getElementById("queue")?.focus();
   }, [queueOpen]);
+  useEffect(() => {
+    if (!queueOpen) return;
+    // The window grown past the drawer's width puts the queue back in the layout: close the drawer and its entry.
+    const grown = () => queueLayout.matches || history.back();
+    // Capture, so an open dialog or menu is still in the page and takes Escape for itself.
+    const escape = (e: globalThis.KeyboardEvent) =>
+      e.key === "Escape" && !document.querySelector('dialog[open], [role="menu"]') && history.back();
+    queueLayout.addEventListener("change", grown);
+    window.addEventListener("keydown", escape, true);
+    return () => (queueLayout.removeEventListener("change", grown), window.removeEventListener("keydown", escape, true));
+  }, [queueOpen]);
 
   // The selected project's queue, loaded every 2 seconds, and the item whose brief the middle pane shows.
   const [queue, setQueue] = useState<QueueItem[]>([]);
@@ -8373,7 +8535,7 @@ export default function App() {
   const [briefId, setBriefId] = useState<number | null>(null);
   // A working item's Brief button shows its brief instead of its worker's page.
   const [showBrief, setShowBrief] = useState(false);
-  // Every project's queue items; those being worked on (`workers`) are listed in the Sub-agents panel.
+  // Every project's queue items; those being worked on (`workers`) are listed in the Agents panel.
   const [allQueue, setAllQueue] = useState<QueueItem[]>([]);
   const workers = useMemo(() => allQueue.filter((i) => ["working", "checks", "talking"].includes(i.state)), [allQueue]);
   // The project higher in the list whose queue must empty before this one's starts, and its item count.
@@ -8384,6 +8546,7 @@ export default function App() {
   const openNewItem = () => (setQueueError(null), setNewItemOpen("item"));
   const openTalk = () => (setQueueError(null), setNewItemOpen("talk"));
   const [deleteItem, setDeleteItem] = useState<QueueItem | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<ArchiveTarget | null>(null);
   // The brief a queue item link in a terminal opens once its project is selected; otherwise a project or view change closes the brief.
   const briefNext = useRef<number | null>(null);
   useEffect(() => {
@@ -8818,7 +8981,7 @@ export default function App() {
       );
     return [own, ...old, ...cloud, ...linked];
   }
-  // What the project's red count counts: each asking session and sub-agent, as the view that opens it, and each pull
+  // What the project's red count counts: each asking session and agent, as the view that opens it, and each pull
   // request ready to merge.
   const waitingTargets = (p: Project) => {
     const rows = projectRows(p).flatMap((r) => (r.session ? [{ key: r.key, session: r.session }] : []));
@@ -8856,7 +9019,7 @@ export default function App() {
     const [kind, a, b] = blue[0].split("\n");
     return kind === "s" ? { session: a } : kind === "a" ? { session: a, agent: b } : Number(a);
   };
-  // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session, sub-agent or queue
+  // How far each thing that can turn blue has come (`unreadKey` → rank), by project: a session, agent or queue
   // worker is 1 once it stops working (it has replied), a queue item `itemRank`.
   const ranks = (p: Project): [string, number][] => [
     ...projectRows(p).flatMap((r) =>
@@ -8869,7 +9032,7 @@ export default function App() {
   ];
   const allRanks = active.flatMap(ranks);
   // The rank the user last saw of each key, stored so what changed while the app was closed is still blue. A key seen
-  // for the first time is taken as seen; a rank that falls (a sub-agent working again) is too, so its next rise shows.
+  // for the first time is taken as seen; a rank that falls (an agent working again) is too, so its next rise shows.
   // shortcut: keys of things gone from the lists stay stored; prune them if the stored list grows large.
   // Kept in the database's settings table, so the Mac's window and the phone agree; null until the first load answers,
   // so nothing is taken as seen for the first time before the stored ranks are known.
@@ -8902,7 +9065,7 @@ export default function App() {
       clearTimeout(timer);
     };
   }, []);
-  // What is open now is seen as it changes: the selected session, sub-agent or pull request, and the open queue item.
+  // What is open now is seen as it changes: the selected session, agent or pull request, and the open queue item.
   const opened = new Set<string>();
   if (briefId !== null) opened.add(unreadKey.item(briefId)).add(unreadKey.worker(briefId));
   if (selectedId && view) {
@@ -8983,7 +9146,7 @@ export default function App() {
             : null;
         setSelectedId(p.id);
         if (Number.isSafeInteger(item) && item > 0) {
-          // The worker's own terminal: the project's last view may be a sub-agent with none to answer in. A view
+          // The worker's own terminal: the project's last view may be an agent with none to answer in. A view
           // still being restored would close it, so that restore is dropped.
           viewLoading.current = null;
           briefNext.current = item;
@@ -9012,8 +9175,12 @@ export default function App() {
   // in its project, nothing when the item is gone; anything else opens in the browser.
   function openQueueLink(url: string) {
     if (!url.startsWith(QUEUE_LINK)) return false;
-    const item = allQueue.find((i) => String(i.id) === url.slice(QUEUE_LINK.length).replace(/[/?#].*/, ""));
-    if (!item) return true;
+    const id = url.slice(QUEUE_LINK.length).replace(/[/?#].*/, "");
+    const item = allQueue.find((i) => String(i.id) === id);
+    if (!item) {
+      void openArchived(Number(id));
+      return true;
+    }
     setShowBrief(true);
     if (item.project_id === selectedId) setBriefId(item.id);
     else {
@@ -9022,6 +9189,23 @@ export default function App() {
       setView(null);
     }
     return true;
+  }
+  // An item not in any live queue: its project's archive, opened on it; nothing when no project has it. The selected
+  // project is searched first, since the page does not know which project an archived item belongs to.
+  async function openArchived(id: number) {
+    if (!Number.isSafeInteger(id)) return;
+    const order = [...active].sort((a, b) => Number(b.id === selectedId) - Number(a.id === selectedId));
+    for (const p of order) {
+      const found = (await invoke<ArchivedItem[]>("list_archived_queue", { project: p.id, deleted: true }).catch(() => [])).find((i) => i.id === id);
+      if (!found) continue;
+      setArchiveTarget({ id, deleted: !!found.deleted });
+      if (p.id !== selectedId) {
+        setSelectedId(p.id);
+        setView(null);
+      }
+      if (phoneLayout.matches) openQueue();
+      return;
+    }
   }
   // Queue item links clicked outside App (markdown, the setup terminal), through openLink.
   const queueLink = useRef(openQueueLink);
@@ -9053,9 +9237,9 @@ export default function App() {
     if (err) return setLoadError(err);
   }
   // Starts a conversation agent in its own tmux session, outside the queue, and opens its page.
-  async function startConversation(p: Project, text: string, images: string[]) {
+  async function startConversation(p: Project, text: string, images: string[], model?: string) {
     try {
-      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images });
+      const item = await invoke<QueueItem>("start_conversation", { project: p.id, text, images, model });
       setQueueError(null);
       setAllQueue((w) => [...w, item]);
       setBriefId(item.id);
@@ -9165,7 +9349,7 @@ export default function App() {
         </div>
       );
     }
-    if (!viewRow) return <p className="muted">Select a session or sub-agent to show it here.</p>;
+    if (!viewRow) return <p className="muted">Select a session or agent to show it here.</p>;
     // Only from the view that asked, so a late reply does not move a user who has gone elsewhere.
     const showTerminal = () =>
       setView((v) => (v && view && v.session === view.session && v.pr === view.pr && v.cwd === view.cwd && v.file === view.file ? { session: v.session } : v));
@@ -9211,9 +9395,9 @@ export default function App() {
         <p className="muted">This session is not running.</p>
       );
     }
-    if (!viewSession) return <p className="muted">This sub-agent is no longer listed.</p>;
+    if (!viewSession) return <p className="muted">This agent is no longer listed.</p>;
     const key = `${viewSession.bridgeSessionId}/${view.agent}`;
-    if (!viewAgent) return <p className="muted">This sub-agent is no longer listed.</p>;
+    if (!viewAgent) return <p className="muted">This agent is no longer listed.</p>;
     if (viewAgent.transcript && viewSession.sessionId)
       return agentPage(<LogView key={key} sessionId={viewSession.sessionId} transcript={viewAgent.transcript} agent={viewAgent} onTerminal={showPane} project={selected?.id} />);
     return (
@@ -9586,8 +9770,8 @@ export default function App() {
             </p>
           </div>
         )}
-        {/* Inert under the phone's open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
-        <div className="panes" inert={(navOpen || queueOpen) && phoneLayout.matches}>
+        {/* Inert under an open drawer, so a terminal cannot take focus (and open the keyboard) behind it. */}
+        <div className="panes" inert={(queueOpen && queueLayout.matches) || (navOpen && phoneLayout.matches)}>
           {assistant && (
             <SessionTerminal key={`assistant:${assistant}`} tmuxSession={assistant} shown={assistantShown && assistantTerminal && !setup} onLink={openTerminalLink} />
           )}
@@ -9624,6 +9808,8 @@ export default function App() {
             onDelete={(item) => (setQueueError(null), setDeleteItem(item))}
             onPr={(pr, cwd) => (setSelectedId(context.id), setView({ session: "project", pr, cwd }), closeQueue())}
             unread={unread(context)}
+            target={archiveTarget}
+            onTargetShown={() => setArchiveTarget(null)}
           />
         </>
       )}
@@ -9634,11 +9820,11 @@ export default function App() {
           name={context.name}
           talk={newItemOpen === "talk"}
           error={queueError}
-          onAdd={async (text, images) => {
-            if (newItemOpen === "talk") return startConversation(context, text, images);
+          onAdd={async (text, images, model) => {
+            if (newItemOpen === "talk") return startConversation(context, text, images, model);
             const ok = await queueCall("add_queue_item", { project: context.id, text, images });
             if (ok) {
-              if (phoneLayout.matches) openQueue();
+              if (queueLayout.matches) openQueue();
               setQueueAdded((n) => n + 1);
             }
             return ok;

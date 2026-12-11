@@ -173,7 +173,7 @@ with "Add repository…" are cloned into the project folder.
 **Secrets**
 - When an agent needs a key, token or password, it asks Harness for it by name and says why, instead of asking you
   to paste it into the chat. Every worker and conversation Harness starts gets this rule, and is told to put it in the
-  brief of any sub-agent that may need a key.
+  brief of any agent that may need a key.
 - Harness shows a paste box with the name and the reason, on the Mac and on a paired phone. What you paste is saved to
   a file on the Mac that only your user can read, and the agent gets only the file's path. The key does not appear in
   the chat, the terminal or Claude's history.
@@ -193,18 +193,18 @@ with "Add repository…" are cloned into the project folder.
 
 **Phone** ("Pair phone" at the bottom of the sidebar)
 - Shows a QR code for opening Harness on a phone signed in to the same Tailscale network. The phone gets the same
-  projects, terminals, sub-agents and pull requests, with a row of keys under the terminal.
+  projects, terminals, agents and pull requests, with a row of keys under the terminal.
 - Notifications: on the phone, open Settings in Harness and tap "Turn on notifications"; on an iPhone, first add Harness
   to the Home Screen (Share, then Add to Home Screen) and open it from there. The Pair phone dialog on the Mac lists the
   phones getting notifications and has a Remove button for each; making a new pairing token removes all of them.
 
 <p>
-  <img src="docs/screenshots/phone-sidebar.png" width="300" alt="Harness on a phone: the project list open, with the Checkout service project's sub-agents and pull requests">
+  <img src="docs/screenshots/phone-sidebar.png" width="300" alt="Harness on a phone: the project list open, with the Checkout service project's agents and pull requests">
 </p>
 
 **Session panel** (opens under the selected session)
 - The session's live terminal in the main area; you can type into it.
-- Sub-agents and teammates, each showing its transcript. A teammate running in its own tmux pane has a message
+- Agents, each showing its transcript. An agent running in its own tmux pane has a message
   field under its transcript, and a research agent's page (its name starts with `research-`) shows only its question,
   its answers and your messages, as a conversation.
 - New item and Conversation buttons above every page of the project. New item opens the same box as the queue
@@ -212,15 +212,15 @@ with "Add repository…" are cloned into the project folder.
   the queue; its page opens by itself.
 - Contexts: the project's folders.
 - Open pull requests with their CI state and marks for your reviews and comments.
-- Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered.
+- Important files: the Markdown files in each folder and the `CLAUDE.md` files, shown rendered. With several folders they are grouped under a heading per folder.
 - Local branches and linked git working trees.
 - With several folders, each of these lists covers all of them, and each row starts with its
   repository's folder name. Pull requests of different repositories on the same branch are shown
   together under the branch name.
 - Click a heading to collapse its group in every session of the project: it shrinks to its icon and count, such as
-  "(3)", in a row at the bottom of the panel, and turns red when something in it waits for you (a question from a
-  sub-agent, or a pull request ready to merge). Click it to open the group again.
-- A new project starts with only Pull requests, Sub-agents and Contexts open; the other groups start collapsed.
+  "(3)", in a row at the bottom of the panel, and turns red when something in it waits for you (a question from an
+  agent, or a pull request ready to merge). Click it to open the group again.
+- A new project starts with only Pull requests, Agents and Contexts open; the other groups start collapsed.
 
 ![The page of a research agent: its question, an answer with a table of card decline codes, a follow-up message and its answer, and a message field at the bottom](docs/screenshots/research-agent.png)
 
@@ -228,7 +228,7 @@ with "Add repository…" are cloned into the project folder.
 - The diff with syntax colouring, the description, and an "Open on GitHub" button.
 - Merge, Update and merge, Update branch, Ready for review, LGTM, and Request changes.
 
-![A pull request in Harness: its title, branch, author and reviewers, a note that a sub-agent is working on it, its description, and the diff with syntax colouring](docs/screenshots/pull-request.png)
+![A pull request in Harness: its title, branch, author and reviewers, a note that an agent is working on it, its description, and the diff with syntax colouring](docs/screenshots/pull-request.png)
 
 ## What it changes outside the app
 
@@ -262,7 +262,7 @@ with "Add repository…" are cloned into the project folder.
   sessions. Sessions linked with "Add Remote Control session…" never get them.
 - Folders cannot be removed from a project, and the app never stops or renames a tmux session.
 - Folder paths are compared as text, so a path reached through a symlink does not match.
-- Cloud sessions show only their terminal: no working mark, sub-agents or panel.
+- Cloud sessions show only their terminal: no working mark, agents or panel.
 - Session and transcript details come from Claude Code's undocumented files under `~/.claude`, so a
   Claude Code update can break them.
 
@@ -279,7 +279,7 @@ src/styles.css             All styling
 src-tauri/src/main.rs      Tauri commands
 src-tauri/src/db.rs        Database and schema migrations
 src-tauri/src/workspace.rs Project folders
-src-tauri/src/sessions.rs  Running Claude Code sessions, sub-agents and transcripts
+src-tauri/src/sessions.rs  Running Claude Code sessions, agents and transcripts
 src-tauri/src/terminal.rs  Terminals attached to tmux
 src-tauri/src/tmux.rs      Starting Claude Code in tmux, typing into a pane
 src-tauri/src/shell_path.rs The login shell's PATH for an app opened from Finder
