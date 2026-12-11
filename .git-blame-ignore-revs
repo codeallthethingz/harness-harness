@@ -1,2 +1,5 @@
 # refactor: split App.tsx into modules (moved code only)
 046a0c1f3884be70379aa4a1fab1ce93c5df86b3
+
+# refactor: split project.tsx into dialogs.tsx and files.tsx (moved code only)
+15b3d1e019c17fea975926e4e99125901a7089e3
