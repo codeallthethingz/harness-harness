@@ -211,6 +211,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER queue_items_group AFTER INSERT ON queue_items WHEN NEW.group_id IS NULL BEGIN
         UPDATE queue_items SET group_id = NEW.id WHERE id = NEW.id;
     END;",
+    // What each session of an item used (`save_usage`): role triager, worker or conversation; `attempt` counts the
+    // item's sessions in that role from 1, and `session` keeps a session's row one however often it is saved.
+    "CREATE TABLE queue_usage (item_id INTEGER NOT NULL, role TEXT NOT NULL, attempt INTEGER NOT NULL, session TEXT NOT NULL,
+        model TEXT, input INTEGER NOT NULL, output INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL,
+        agent_secs REAL NOT NULL, UNIQUE (item_id, role, session));
+    CREATE TABLE queue_tool_calls (item_id INTEGER NOT NULL, role TEXT NOT NULL, attempt INTEGER NOT NULL, tool TEXT NOT NULL,
+        program TEXT NOT NULL, calls INTEGER NOT NULL);
+    CREATE INDEX queue_tool_calls_item ON queue_tool_calls (item_id);",
 ];
 
 const COLUMNS: &str = "id, name, archived, created_at, updated_at";
@@ -343,9 +351,11 @@ pub fn production_key(id: &str) -> String {
 pub fn delete_project(conn: &Connection, id: &str) -> Result<(), String> {
     // Unchecked because the shared connection is only ever borrowed immutably.
     let tx = conn.unchecked_transaction().map_err(err)?;
-    for table in ["project_sessions", "project_folders", "project_cloud_sessions", "project_files", "queue_items"] {
+    for table in ["project_sessions", "project_folders", "project_cloud_sessions", "project_files"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id]).map_err(err)?;
     }
+    // Queue items stay, archived as discarded, so their numbers are never given out again and their records stay whole.
+    tx.execute(&format!("UPDATE queue_items SET archived_at = {NOW}, deleted = 1 WHERE project_id = ?1 AND archived_at IS NULL"), [id]).map_err(err)?;
     for key in [instructions_key(id), state_key(id), account_key(id), automatic_key(id), production_key(id)] {
         tx.execute("DELETE FROM settings WHERE key = ?1", [key]).map_err(err)?;
     }
@@ -837,6 +847,7 @@ pub struct Archived {
     pub times: Times,
     /// On a group's first item: how many items the group spawned, by spawn type (`before_pr`, `follow_up`).
     pub spawned: std::collections::BTreeMap<String, i64>,
+    pub usage: ItemUsage,
 }
 
 /// A project's archived items and conversations, newest first; discarded ones only with `deleted`.
@@ -862,7 +873,7 @@ pub fn archived_queue_items(conn: &Connection, project: &str, deleted: bool) -> 
         .map(|item| {
             let list: Vec<Event> = events.query_map([item.id], |r| Ok(Event { kind: r.get(0)?, detail: r.get(1)?, at: r.get(2)?, started: r.get(3)?, finished: r.get(4)? })).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
             let spawned = counts.iter().filter(|(g, ..)| Some(*g) == item.group_id && *g == item.id).map(|(_, t, n)| (t.clone(), *n)).collect();
-            Ok(Archived { times: times(&list, now), spawned, item })
+            Ok(Archived { times: times(&list, now), spawned, usage: item_usage(conn, item.id)?, item })
         })
         .collect()
 }
@@ -882,6 +893,95 @@ pub fn last_event(conn: &Connection, id: i64, kinds: &[&str]) -> Result<Option<S
     )
     .optional()
     .map_err(err)
+}
+
+/// Saves what session `session` of item `id`, in `role` (triager, worker or conversation), used so far, over what an
+/// earlier save of it recorded.
+pub fn save_usage(conn: &Connection, id: i64, role: &str, session: &str, u: &crate::sessions::Usage) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    let attempt: i64 = tx
+        .query_row(
+            "SELECT COALESCE((SELECT attempt FROM queue_usage WHERE item_id = ?1 AND role = ?2 AND session = ?3),
+                (SELECT COUNT(*) + 1 FROM queue_usage WHERE item_id = ?1 AND role = ?2))",
+            params![id, role, session],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    let [input, output, cache_read, cache_write] = u.tokens.map(|t| t as i64);
+    tx.execute(
+        "INSERT OR REPLACE INTO queue_usage VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![id, role, attempt, session, u.model, input, output, cache_read, cache_write, u.agent_secs],
+    )
+    .map_err(err)?;
+    tx.execute("DELETE FROM queue_tool_calls WHERE item_id = ?1 AND role = ?2 AND attempt = ?3", params![id, role, attempt]).map_err(err)?;
+    for ((tool, program), calls) in &u.tools {
+        tx.execute("INSERT INTO queue_tool_calls VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, role, attempt, tool, program, calls]).map_err(err)?;
+    }
+    tx.commit().map_err(err)
+}
+
+/// An item's usage summed over its sessions; `models` lists each model it ran on once.
+#[derive(Serialize, Default)]
+pub struct ItemUsage {
+    pub models: Vec<String>,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub agent_secs: f64,
+    pub sessions: i64,
+}
+
+fn item_usage(conn: &Connection, id: i64) -> Result<ItemUsage, String> {
+    conn.query_row(
+        "SELECT COALESCE(json_group_array(DISTINCT model) FILTER (WHERE model IS NOT NULL), '[]'), TOTAL(input), TOTAL(output),
+            TOTAL(cache_read), TOTAL(cache_write), TOTAL(agent_secs), COUNT(*) FROM queue_usage WHERE item_id = ?1",
+        [id],
+        |r| {
+            Ok(ItemUsage {
+                models: serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default(),
+                input: r.get::<_, f64>(1)? as i64,
+                output: r.get::<_, f64>(2)? as i64,
+                cache_read: r.get::<_, f64>(3)? as i64,
+                cache_write: r.get::<_, f64>(4)? as i64,
+                agent_secs: r.get(5)?,
+                sessions: r.get(6)?,
+            })
+        },
+    )
+    .map_err(err)
+}
+
+/// One row of the tool-frequency table: a tool (and, for Bash, the program), its calls, and on how many items.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ToolCount {
+    pub tool: String,
+    pub program: String,
+    pub calls: i64,
+    pub items: i64,
+}
+
+/// Tool calls by the project's archived items, most called first; `mode`, `model` (of the session that made them) and
+/// the archive dates `from` and `to` (`YYYY-MM-DD`, inclusive) narrow it when given.
+pub fn tool_counts(conn: &Connection, project: &str, mode: Option<&str>, model: Option<&str>, from: Option<&str>, to: Option<&str>) -> Result<Vec<ToolCount>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.tool, t.program, SUM(t.calls), COUNT(DISTINCT t.item_id)
+             FROM queue_tool_calls t
+             JOIN queue_items i ON i.id = t.item_id
+             LEFT JOIN queue_usage u ON u.item_id = t.item_id AND u.role = t.role AND u.attempt = t.attempt
+             WHERE i.project_id = ?1 AND i.archived_at IS NOT NULL AND i.deleted = 0
+               AND (?2 IS NULL OR i.mode = ?2) AND (?3 IS NULL OR u.model = ?3)
+               AND (?4 IS NULL OR date(i.archived_at) >= ?4) AND (?5 IS NULL OR date(i.archived_at) <= ?5)
+             GROUP BY t.tool, t.program ORDER BY SUM(t.calls) DESC, t.tool, t.program",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map(params![project, mode, model, from, to], |r| Ok(ToolCount { tool: r.get(0)?, program: r.get(1)?, calls: r.get(2)?, items: r.get(3)? }))
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err);
+    rows
 }
 
 /// The live item or conversation running in tmux pane `pane`, if one does.
@@ -1597,6 +1697,25 @@ mod tests {
         let kinds: Vec<String> = conn.prepare("SELECT kind FROM queue_events WHERE item_id = ?1 ORDER BY rowid").unwrap().query_map([id], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(kinds, ["created", "triaging", "failed", "archived"]);
         assert_eq!(archived_queue_items(&conn, &p.id, true).unwrap()[0].times.touches.len(), 0);
+    }
+
+    #[test]
+    fn usage_saved_twice_for_a_session_keeps_one_row_and_counts_tools_by_filter() {
+        let conn = open(":memory:").unwrap();
+        let p = create_project(&conn, "p").unwrap();
+        let id = add_queue_item(&conn, &p.id, "a", &[], "s").unwrap().id;
+        let mut u = crate::sessions::Usage { model: Some("m".into()), tokens: [1, 2, 3, 4], agent_secs: 5.0, tools: [(("Bash".into(), "git".into()), 2)].into() };
+        save_usage(&conn, id, "worker", "s1", &u).unwrap();
+        u.tools.insert(("Read".into(), String::new()), 1);
+        save_usage(&conn, id, "worker", "s1", &u).unwrap();
+        save_usage(&conn, id, "worker", "s2", &u).unwrap();
+        archive_queue_item(&conn, id, false).unwrap();
+        let a = &archived_queue_items(&conn, &p.id, false).unwrap()[0].usage;
+        assert_eq!((a.input, a.cache_write, a.agent_secs, a.sessions, a.models.clone()), (2, 8, 10.0, 2, vec!["m".to_string()]));
+        let git = ToolCount { tool: "Bash".into(), program: "git".into(), calls: 4, items: 1 };
+        assert_eq!(tool_counts(&conn, &p.id, Some("prototype"), Some("m"), None, None).unwrap()[0], git);
+        assert_eq!(tool_counts(&conn, &p.id, None, Some("other"), None, None).unwrap(), []);
+        assert_eq!(tool_counts(&conn, &p.id, None, None, None, Some("2000-01-01")).unwrap(), []);
     }
 
     #[test]

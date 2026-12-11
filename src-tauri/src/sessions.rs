@@ -292,6 +292,83 @@ fn read_tail(path: &Path) -> Option<Vec<Value>> {
     Some(String::from_utf8_lossy(&tail).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
 }
 
+/// What a session used, from its transcript and its sub-agents' (`usage`).
+#[derive(Default, Debug, PartialEq)]
+pub struct Usage {
+    /// The session's newest model.
+    pub model: Option<String>,
+    /// Input, output, cache-read and cache-write tokens.
+    pub tokens: [u64; 4],
+    /// Seconds mid-turn: from each prompt to the last answer before the next.
+    pub agent_secs: f64,
+    /// Calls by tool and, for Bash, by program (the command's first word; empty for other tools).
+    pub tools: BTreeMap<(String, String), i64>,
+}
+
+/// What session `id` in `dir` used, with its sub-agents' tokens and tool calls; their time falls inside its turns.
+pub fn usage(dir: &Path, id: &str) -> Usage {
+    let mut u = Usage::default();
+    let mut seen = HashSet::new();
+    let agents = std::fs::read_dir(dir.join(id).join("subagents")).into_iter().flatten().flatten().map(|e| e.path());
+    let logs = std::iter::once(dir.join(format!("{id}.jsonl"))).chain(agents.filter(|p| p.extension().is_some_and(|e| e == "jsonl")));
+    for (n, log) in logs.enumerate() {
+        let Ok(text) = std::fs::read_to_string(&log) else { continue };
+        add_usage(&mut u, text.lines().filter_map(|l| serde_json::from_str(l).ok()), n == 0, &mut seen);
+    }
+    u
+}
+
+fn add_usage(u: &mut Usage, lines: impl Iterator<Item = Value>, main: bool, seen: &mut HashSet<String>) {
+    let (mut start, mut last) = (None::<f64>, None::<f64>);
+    for v in lines {
+        let at = v["timestamp"].as_str().and_then(unix_secs);
+        let m = &v["message"];
+        if v["type"] == "assistant" && !m["model"].as_str().is_some_and(|m| m.starts_with('<')) {
+            last = at.or(last);
+            // Claude Code writes each content block of one answer as its own record, each with the answer's usage.
+            if m["usage"].is_object() && seen.insert(format!("{}/{}", m["id"].as_str().unwrap_or_default(), v["requestId"].as_str().unwrap_or_default())) {
+                let n = |k: &str| m["usage"][k].as_u64().unwrap_or(0);
+                for (t, k) in u.tokens.iter_mut().zip(["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]) {
+                    *t += n(k);
+                }
+            }
+            if main && v["isSidechain"] != true {
+                u.model = m["model"].as_str().map(String::from).or(u.model.take());
+            }
+            for b in m["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                if !seen.insert(b["id"].as_str().unwrap_or_default().to_string()) {
+                    continue;
+                }
+                let program = if b["name"] == "Bash" { b["input"]["command"].as_str().and_then(|c| c.split_whitespace().next()).unwrap_or_default() } else { "" };
+                *u.tools.entry((b["name"].as_str().unwrap_or_default().to_string(), program.to_string())).or_default() += 1;
+            }
+        }
+        let content = &m["content"];
+        let prompt = v["type"] == "user"
+            && v["isMeta"] != true
+            && v["isSidechain"] != true
+            && (content.as_str().is_some_and(|c| !c.starts_with('<'))
+                || content.as_array().is_some_and(|b| b.iter().any(|b| b["type"] == "text")));
+        if main && prompt {
+            u.agent_secs += start.zip(last).map_or(0.0, |(s, l)| (l - s).max(0.0));
+            (start, last) = (at, None);
+        }
+    }
+    u.agent_secs += start.zip(last).map_or(0.0, |(s, l)| (l - s).max(0.0));
+}
+
+/// The unix time of a UTC time such as `2026-12-06T12:34:56.789Z`, by Howard Hinnant's `days_from_civil`.
+pub fn unix_secs(t: &str) -> Option<f64> {
+    let num = |r: std::ops::Range<usize>| t.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let secs: f64 = t.get(17..)?.trim_end_matches('Z').parse().ok()?;
+    Some(((era * 146_097 + doe - 719_468) * 86_400 + num(11..13)? * 3600 + num(14..16)? * 60) as f64 + secs)
+}
+
 /// The JSON lines in the first 64 KiB of a transcript, read lazily so a caller can stop early.
 fn read_head(path: &Path) -> Option<impl Iterator<Item = Value>> {
     let file = std::fs::File::open(path).ok()?;
@@ -1761,5 +1838,23 @@ mod tests {
         scan.pending.insert("c1".into(), "Artifact".into());
         scan_artifacts(&std::env::temp_dir().join("harness-pin-no-such-transcript.jsonl"), &mut scan);
         assert_eq!((scan.offset, scan.pending.len()), (7, 1));
+    }
+
+    #[test]
+    fn usage_counts_tokens_once_tools_by_program_and_time_mid_turn() {
+        let lines = [
+            serde_json::json!({"type": "user", "timestamp": "2026-12-06T10:00:00.000Z", "message": {"content": "go"}}),
+            serde_json::json!({"type": "assistant", "timestamp": "2026-12-06T10:00:10.000Z", "requestId": "r", "message": {"id": "a", "model": "m1", "usage": {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 11}, "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo  test"}}]}}),
+            serde_json::json!({"type": "assistant", "timestamp": "2026-12-06T10:00:20.000Z", "requestId": "r", "message": {"id": "a", "model": "m1", "usage": {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 11}, "content": [{"type": "tool_use", "id": "t2", "name": "Read", "input": {}}]}}),
+            serde_json::json!({"type": "user", "timestamp": "2026-12-06T10:00:21.000Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2"}]}}),
+            serde_json::json!({"type": "assistant", "timestamp": "2026-12-06T10:00:30.000Z", "requestId": "s", "message": {"id": "b", "model": "m2", "usage": {"output_tokens": 1}, "content": [{"type": "text", "text": "ok"}]}}),
+            serde_json::json!({"type": "user", "timestamp": "2026-12-06T11:00:00.000Z", "message": {"content": "again"}}),
+            serde_json::json!({"type": "assistant", "timestamp": "2026-12-06T11:00:05.500Z", "message": {"id": "c", "model": "<synthetic>", "content": []}}),
+        ];
+        let mut u = Usage::default();
+        add_usage(&mut u, lines.into_iter(), true, &mut HashSet::new());
+        assert_eq!((u.model.as_deref(), u.tokens, u.agent_secs), (Some("m2"), [3, 6, 7, 11], 30.0));
+        assert_eq!(u.tools.into_iter().collect::<Vec<_>>(), [(("Bash".into(), "cargo".into()), 1), (("Read".into(), String::new()), 1)]);
+        assert_eq!(unix_secs("1970-01-02T00:01:01.5Z"), Some(86_461.5));
     }
 }

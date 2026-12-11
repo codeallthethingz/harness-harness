@@ -1266,6 +1266,7 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
         if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| matches!(i.state.as_str(), "working" | "checks") && i.worker_pane.as_deref() == Some(pane.as_str())) {
             with_db(&db, |c| db::add_event(c, item.id, "action", Some("stop")))?;
             with_db(&db, |c| db::stop_work(c, item.id))?;
+            queue::record_usage(&app, &item);
             queue::remove_worker_files(&app, item.id);
             queue::nudge();
             return tmux::kill_pane(&pane);
@@ -1273,6 +1274,7 @@ async fn end_teammate(app: AppHandle, pane: String) -> Result<(), String> {
         // A conversation ends with its pane.
         if let Some(item) = with_db(&db, db::all_queue_items)?.into_iter().find(|i| i.state == "talking" && i.worker_pane.as_deref() == Some(pane.as_str())) {
             with_db(&db, |c| db::add_event(c, item.id, "action", Some("end")))?;
+            queue::record_usage(&app, &item);
             with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
             queue::remove_worker_files(&app, item.id);
             return tmux::kill_pane(&pane);
@@ -1431,6 +1433,12 @@ async fn list_queue(app: AppHandle, project: String) -> Result<Vec<db::QueueItem
 #[tauri::command]
 fn list_archived_queue(db: State<Db>, project: String, deleted: bool) -> Result<Vec<db::Archived>, String> {
     with_db(&db, |c| db::archived_queue_items(c, &project, deleted))
+}
+
+/// The project's archived items' tool calls by tool, narrowed by mode, model and archive dates (`db::tool_counts`).
+#[tauri::command]
+fn queue_tool_counts(db: State<Db>, project: String, mode: Option<String>, model: Option<String>, from: Option<String>, to: Option<String>) -> Result<Vec<db::ToolCount>, String> {
+    with_db(&db, |c| db::tool_counts(c, &project, mode.as_deref(), model.as_deref(), from.as_deref(), to.as_deref()))
 }
 
 /// Every project's queue items and conversations; the page takes its workers from them and marks the unseen ones blue.
@@ -2007,6 +2015,7 @@ fn main() {
             set_queue_item_overnight,
             delete_queue_item,
             list_archived_queue,
+            queue_tool_counts,
             add_finishing_item,
             queue_brief,
             queue_image,

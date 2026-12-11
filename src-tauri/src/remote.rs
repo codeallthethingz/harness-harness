@@ -100,6 +100,7 @@ const REMOTE: &[&str] = &[
     "list_queue",
     "list_all_queue",
     "list_archived_queue",
+    "queue_tool_counts",
     "start_conversation",
     "queue_ahead",
     "queue_paused",

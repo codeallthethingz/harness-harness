@@ -2626,6 +2626,39 @@ li.muted,
   font-size: 10px;
 }
 
+/* Tool-frequency table above the archive's rows, with its filters. */
+.queue-archive-tools {
+  padding: 0 12px 6px;
+  font-size: 11px;
+}
+
+.queue-archive-tools summary {
+  cursor: pointer;
+}
+
+.queue-archive-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 4px 0;
+}
+
+.queue-archive-tools table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.queue-archive-tools th,
+.queue-archive-tools td {
+  padding: 1px 4px;
+  text-align: left;
+}
+
+.queue-archive-tools td + td,
+.queue-archive-tools th + th {
+  text-align: right;
+}
+
 /* A group's sums under its first item, and the items it spawned indented below. */
 .queue-archive-group {
   margin: 0;

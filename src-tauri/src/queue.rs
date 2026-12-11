@@ -498,6 +498,7 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
                 r => break r,
             }
         };
+        save_usage(&app, id, "triager", &transcript);
         if let Err(e) = result {
             let _ = with_db(&app.state::<Db>(), |c| db::fail_triage(c, id, &triager_session_id, &e));
         }
@@ -852,6 +853,7 @@ fn step(app: &AppHandle) -> Result<(), String> {
             // A conversation whose pane closed has ended.
             "talking" if !item.worker_pane.as_ref().is_some_and(|p| live.contains(p)) && !STARTING_TALKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&item.id) => {
                 remove_worker_files(app, item.id);
+                record_usage(app, &item);
                 with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
             }
             "checks" => {
@@ -897,6 +899,27 @@ fn note_question(app: &AppHandle, claude: &Path, projects: &[db::Project], item:
     Ok(())
 }
 
+/// Saves what the session whose transcript is `transcript` (`<session>.jsonl`) used for item `id`, as `role`. A failure
+/// is only logged: usage is a record of the work, not part of it.
+fn save_usage(app: &AppHandle, id: i64, role: &str, transcript: &Path) {
+    let (true, Some(dir), Some(session)) = (transcript.exists(), transcript.parent(), transcript.file_stem().and_then(|s| s.to_str())) else { return };
+    let u = sessions::usage(dir, session);
+    if let Err(e) = with_db(&app.state::<Db>(), |c| db::save_usage(c, id, role, session, &u)) {
+        eprintln!("queue: item {id}: usage: {e}");
+    }
+}
+
+/// Saves what the worker or conversation of `item` has used so far; called as each of its sessions ends.
+// shortcut: a conversation that fell back to another model keeps only its last session; save each if that matters.
+pub fn record_usage(app: &AppHandle, item: &QueueItem) {
+    let Some(session) = &item.worker_session_id else { return };
+    let projects = with_db(&app.state::<Db>(), |c| db::list_projects(c, true)).unwrap_or_default();
+    let (Some(p), Ok(home)) = (projects.iter().find(|p| p.id == item.project_id), home(app)) else { return };
+    let Ok(folder) = main_folder(app, p) else { return };
+    let role = if item.kind.as_deref() == Some("conversation") { "conversation" } else { "worker" };
+    save_usage(app, item.id, role, &sessions::records_dir(&home.join(".claude"), &folder).join(format!("{session}.jsonl")));
+}
+
 fn report_path(app: &AppHandle, id: i64) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.join("queue-reports").join(format!("{id}.md")))
 }
@@ -924,12 +947,14 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
     let Ok(report) = std::fs::read_to_string(&path) else {
         if !live.contains(&pane) {
             remove_worker_files(app, item.id);
+            record_usage(app, item);
             let error = "The worker stopped without writing its report, twice. Its page shows how far it got.";
             with_db(&db, |c| db::fail_work(c, item.id, "working", error))?;
         }
         return Ok(());
     };
     let _ = std::fs::remove_file(&path);
+    record_usage(app, item);
     let done = report.lines().next().is_some_and(|l| l.trim() == "done");
     if done {
         with_db(&db, |c| db::save_report(c, item.id, report.trim()))?;
@@ -989,6 +1014,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         if !pane.is_empty() {
             let _ = tmux::kill_pane(&pane);
         }
+        record_usage(app, item);
         with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
         remove_brief(app, item.id);
         CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
@@ -1011,6 +1037,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         tmux::send(&pane, &[], &format!("{failure} Do not write the report again."))?;
         with_db(&db, |c| db::saw_checks(c, item.id, url, head))?;
     } else {
+        record_usage(app, item);
         with_db(&db, |c| db::requeue_checks(c, item.id, head, &failure))?;
         nudge();
     }

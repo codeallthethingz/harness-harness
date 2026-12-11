@@ -6977,7 +6977,38 @@ type Times = {
   touches: Record<string, number>;
 };
 // `spawned`: on a group's first item, how many items the group spawned before its pull request and after it.
-type ArchivedItem = QueueItem & { times: Times; spawned: { before_pr?: number; follow_up?: number } };
+// `usage`: tokens and time mid-turn summed over its triager, worker and conversation sessions (db.rs `item_usage`).
+type Usage = { models: string[]; input: number; output: number; cache_read: number; cache_write: number; agent_secs: number; sessions: number };
+type ArchivedItem = QueueItem & { times: Times; spawned: { before_pr?: number; follow_up?: number }; usage: Usage };
+
+// A count of tokens as a short number: 950, 12k, 3.4M.
+const tokens = (n: number) => (n < 1000 ? `${n}` : n < 1e6 ? `${Math.round(n / 1000)}k` : `${(n / 1e6).toFixed(1)}M`);
+
+// What an item or group used, as one line; empty when nothing was recorded.
+function usageLine(u: Usage) {
+  if (!u.sessions) return "";
+  return [
+    u.models.join(", "),
+    `agent ${span(u.agent_secs)} over ${plural(u.sessions, "session", "sessions")}`,
+    `tokens in ${tokens(u.input)}, out ${tokens(u.output)}, cache read ${tokens(u.cache_read)}, cache write ${tokens(u.cache_write)}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+// The usage of a group's items added together.
+function sumUsage(us: Usage[]): Usage {
+  const sum = (k: "input" | "output" | "cache_read" | "cache_write" | "agent_secs" | "sessions") => us.reduce((n, u) => n + u[k], 0);
+  return {
+    models: [...new Set(us.flatMap((u) => u.models))],
+    input: sum("input"),
+    output: sum("output"),
+    cache_read: sum("cache_read"),
+    cache_write: sum("cache_write"),
+    agent_secs: sum("agent_secs"),
+    sessions: sum("sessions"),
+  };
+}
 
 // The times of a group's items added together.
 function sumTimes(ts: Times[]): Times {
@@ -7019,6 +7050,73 @@ const spawnLabel: Record<string, string> = {
   merged: "After merge",
 };
 
+type ToolCount = { tool: string; program: string; calls: number; items: number };
+
+// How often the project's archived items called each tool (Bash by program), narrowed by mode, model and dates.
+function ToolCounts({ project, models }: { project: string; models: string[] }) {
+  const [mode, setMode] = useState("");
+  const [model, setModel] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [rows, setRows] = useState<ToolCount[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    const or = (v: string) => v || null;
+    invoke<ToolCount[]>("queue_tool_counts", { project, mode: or(mode), model: or(model), from: or(from), to: or(to) }).then(
+      (r) => live && (setRows(r), setError(null)),
+      (e) => live && setError(String(e)),
+    );
+    return () => void (live = false);
+  }, [project, mode, model, from, to]);
+  return (
+    <details className="queue-archive-tools">
+      <summary>Tool calls</summary>
+      <div className="queue-archive-filters">
+        <select aria-label="Mode" value={mode} onChange={(e) => setMode(e.target.value)}>
+          <option value="">Any mode</option>
+          <option value="production">Production</option>
+          <option value="prototype">Prototype</option>
+        </select>
+        <select aria-label="Model" value={model} onChange={(e) => setModel(e.target.value)}>
+          <option value="">Any model</option>
+          {models.map((m) => (
+            <option key={m}>{m}</option>
+          ))}
+        </select>
+        <input type="date" aria-label="Archived from" value={from} onChange={(e) => setFrom(e.target.value)} />
+        <input type="date" aria-label="Archived until" value={to} onChange={(e) => setTo(e.target.value)} />
+      </div>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {rows?.length === 0 && <p className="muted">No tool calls recorded.</p>}
+      {!!rows?.length && (
+        <table>
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>Calls</th>
+              <th>Items</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={`${r.tool} ${r.program}`}>
+                <td>{r.program ? `${r.tool}: ${r.program}` : r.tool}</td>
+                <td>{r.calls}</td>
+                <td>{r.items}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </details>
+  );
+}
+
 // One archived item: what it was, how and when it ended, its times, and its report when opened.
 function ArchiveRow({ i }: { i: ArchivedItem }) {
   return (
@@ -7039,6 +7137,7 @@ function ArchiveRow({ i }: { i: ArchivedItem }) {
           {i.mode && <> · {i.mode}</>}
         </span>
         <span className="muted">{timesLine(i.times)}</span>
+        {i.usage.sessions > 0 && <span className="muted">{usageLine(i.usage)}</span>}
       </summary>
       {i.worker_report ? <Markdown text={i.worker_report} /> : <p className="muted">No report.</p>}
     </details>
@@ -7095,6 +7194,7 @@ function QueueArchive({ project }: { project: string }) {
         </p>
       )}
       {items?.length === 0 && <p className="muted queue-empty">Nothing archived yet.</p>}
+      {!!items?.length && <ToolCounts project={project} models={[...new Set(items.flatMap((i) => i.usage.models))].sort()} />}
       <ol className="list">
         {items &&
           archiveGroups(items).map(([head, ...rest]) => {
@@ -7107,6 +7207,7 @@ function QueueArchive({ project }: { project: string }) {
                     <p className="muted queue-archive-group">
                       Group of {rest.length + 1}: spawned {spawned.before_pr ?? 0} before the pull request and {spawned.follow_up ?? 0} after it ·{" "}
                       {timesLine(sumTimes([head, ...rest].map((i) => i.times)))}
+                      {usageLine(sumUsage([head, ...rest].map((i) => i.usage))) && <> · {usageLine(sumUsage([head, ...rest].map((i) => i.usage)))}</>}
                     </p>
                     <ol className="list queue-archive-spawned">
                       {rest.map((i) => (
