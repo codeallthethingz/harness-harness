@@ -688,8 +688,7 @@ span.name {
   color: var(--tree);
 }
 
-/* A working tree or context row's + that shows its files, and a folder's + or − in the file tree: in the row's left
-   padding, so the names line up with the rows that have none. */
+/* A folder's + or − in the file tree: in the row's left padding, so the names line up with the rows that have none. */
 .item .expand {
   flex: none;
   width: 10px;
@@ -698,6 +697,16 @@ span.name {
   color: var(--muted);
   line-height: 1;
   text-align: center;
+}
+
+/* A working tree or context row's name: it shows or hides the row's files. */
+.item button.toggle {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
 }
 
 /* A file tree's rows, one step further in per folder (a button row has 1px less, as its border takes it). */
