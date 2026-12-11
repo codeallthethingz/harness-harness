@@ -2624,7 +2624,8 @@ function saveCollapsed() {
 }
 const collapsedReady = invoke<string[] | null>("get_collapsed_groups").then(
   (saved) => {
-    if (saved) setCollapsed(saved);
+    // An older version named the Agents group "Sub-agents"; the next save stores the new name.
+    if (saved) setCollapsed(saved.map((n) => n.replace(/(^|\/)Sub-agents$/, "$1Agents")));
     return true;
   },
   (e) => {
