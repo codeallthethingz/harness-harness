@@ -836,7 +836,8 @@ pub fn raw_prompt(app: &AppHandle, id: i64) -> Result<String, String> {
     let projects = with_db(&db, |c| db::list_projects(c, true))?;
     let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This project no longer exists.")?;
     let folder = main_folder(app, project)?;
-    Ok(prompt_sections(&home(app)?, &data_dir(app)?, id, item.persona.as_deref(), &folder, item.worker_session_id.as_deref()))
+    let persona = if item.kind.as_deref() == Some("conversation") { Some(CONVERSATION_PERSONA) } else { item.persona.as_deref() };
+    Ok(prompt_sections(&home(app)?, &data_dir(app)?, id, persona, &folder, item.worker_session_id.as_deref()))
 }
 
 /// `raw_prompt`'s text: each source under a heading that names its file. `folder` is where `claude` runs.
@@ -1523,8 +1524,9 @@ pub fn back_to_json(app: &AppHandle, id: i64) -> Result<(), String> {
 const CUT_OFF: &str = "Your last turn was cut off: Harness stopped while you were working, and has started you again. Check what you had done before it stopped, then go on.";
 
 /// The `claude` command a worker or a conversation starts with, before its first message: its session, the agents
-/// file, the usage settings, the Harness tools for a conversation (`tools`), its rules, its persona (if it still exists),
-/// its model and the permission mode from Settings.
+/// file, the usage settings, the Harness tools for a conversation (`tools`), its rules, its persona (if it still exists;
+/// always CONVERSATION_PERSONA for a conversation, so one saved as `researcher` or `actor` resumes as it), its model
+/// and the permission mode from Settings.
 fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Option<&str>, model: Option<&str>, tools: bool) -> Result<String, String> {
     let db = app.state::<Db>();
     let data = data_dir(app)?;
@@ -1541,6 +1543,7 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
         if tools { crate::tools::flags(app)? } else { String::new() },
         q(rules),
     );
+    let persona = if tools { Some(CONVERSATION_PERSONA) } else { persona };
     if let Some(p) = persona.filter(|p| !p.is_empty() && with_db(&db, personas::load).is_ok_and(|s| s.personas.iter().any(|x| x.name == *p))) {
         command += &format!(" --agent {}", tmux::shell_quote(p));
     }
@@ -1572,20 +1575,18 @@ fn conversation_rules(fable: bool, tools: bool, project: &str) -> String {
     rules
 }
 
-/// The persona a conversation runs as, and the other one the user may start it as instead.
-const CONVERSATION_PERSONA: &str = "researcher";
-const ACTION_PERSONA: &str = "actor";
+/// The persona every conversation runs as.
+const CONVERSATION_PERSONA: &str = "chat";
 
 /// Conversations still in their first seconds, which `step` leaves alone while `watch_start` may move them to another model.
 static STARTING_TALKS: LazyLock<Mutex<std::collections::HashSet<i64>>> = LazyLock::new(Mutex::default);
 
 /// Starts a conversation in project `project` whose first message is `text` with `images`: a row in state `talking`
-/// and a `claude` in its own tmux session, outside the queue and its limit, as `persona` (CONVERSATION_PERSONA when
-/// empty or None, else only ACTION_PERSONA). Returns the row.
+/// and a `claude` in its own tmux session, outside the queue and its limit, as CONVERSATION_PERSONA; `persona` may
+/// name it, or `researcher` or `actor` (the two it replaced), or be empty or None. Returns the row.
 pub fn start_conversation(app: &AppHandle, project: &str, text: &str, images: &[String], model: Option<&str>, persona: Option<&str>) -> Result<QueueItem, String> {
     let persona = match persona.unwrap_or("") {
-        "" | CONVERSATION_PERSONA => CONVERSATION_PERSONA,
-        ACTION_PERSONA => ACTION_PERSONA,
+        "" | CONVERSATION_PERSONA | "researcher" | "actor" => CONVERSATION_PERSONA,
         other => return Err(format!("A conversation cannot run as {other}.")),
     };
     let m = match model {
