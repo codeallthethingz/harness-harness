@@ -104,15 +104,16 @@ fn front_position(items: &[(i64, bool)]) -> i64 {
 
 /// What Harness's own clean-up of pull request `pr` did, for its brief.
 fn merged_note(pr: &db::MergedPr) -> String {
+    let side = pr.into_branch.as_ref().map(|b| format!("It merged into `{b}`, another pull request's branch, not the default branch. ")).unwrap_or_default();
     if pr.note.is_empty() {
-        "Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.".to_string()
+        format!("{side}Harness has already removed the branch and its working tree and updated the default branch; check each step below and skip what is done.")
     } else {
-        format!("Harness's own clean-up reported: {}", pr.note)
+        format!("{side}Harness's own clean-up reported: {}", pr.note)
     }
 }
 
 /// What a `merged` item's worker does after the pull requests `prs` in `folder` merged: the clean-up steps once per
-/// pull request, then one update of the main checkout and one release.
+/// pull request, then one update of the main checkout and one release, for those that merged into the default branch.
 fn merged_brief(folder: &str, prs: &[db::MergedPr]) -> String {
     let steps = |pr: &db::MergedPr, first: usize| {
         let (number, branch) = (pr.number, &pr.branch);
@@ -127,6 +128,9 @@ compare the branch tip with the pull request's `headRefOid`; if the branch has c
             first + 2
         )
     };
+    // A merge into another pull request's branch changes nothing on the default branch, so it sets off no release.
+    let released: Vec<String> = prs.iter().filter(|pr| pr.into_branch.is_none()).map(|pr| pr.number.to_string()).collect();
+    let then = if released.is_empty() { "" } else { ", then update the main checkout and release once" };
     let (intro, clean, last) = match prs {
         [pr] => (
             format!("Pull request #{} ({}, branch `{}`) in `{folder}` was merged. {}", pr.number, pr.title, pr.branch, merged_note(pr)),
@@ -136,11 +140,17 @@ compare the branch tip with the pull request's `headRefOid`; if the branch has c
         _ => {
             let list: String = prs.iter().map(|pr| format!("- #{} ({}, branch `{}`). {}\n", pr.number, pr.title, pr.branch, merged_note(pr))).collect();
             let each: String = prs.iter().enumerate().map(|(i, pr)| format!("Pull request #{}:\n{}", pr.number, steps(pr, i * 3 + 1))).collect::<Vec<_>>().join("\n");
-            (format!("These pull requests in `{folder}` were merged:\n{list}\nDo the first three steps for each of them, then update the main checkout and release once."), each, prs.len() * 3 + 1)
+            (format!("These pull requests in `{folder}` were merged:\n{list}\nDo the first three steps for each of them{then}."), each, prs.len() * 3 + 1)
         }
     };
-    let numbers = prs.iter().map(|pr| pr.number.to_string()).collect::<Vec<_>>().join(", ");
-    let bump = if prs.len() > 1 { " with the largest version bump any of these pull requests calls for," } else { "" };
+    if released.is_empty() {
+        return format!(
+            "## Files\n\n## Approach\n{intro}\n\n{clean}\nNothing merged into the default branch: do not update the main checkout and do not release.\n\n\
+Report `done` with no number, listing what each step did.\n"
+        );
+    }
+    let numbers = released.join(", ");
+    let bump = if released.len() > 1 { " with the largest version bump any of these pull requests calls for," } else { "" };
     format!(
         "## Files\n\n## Approach\n{intro}\n\n{clean}\
 {last}. Update the main checkout `{folder}`: on the default branch, `git fetch origin`, then `git merge --ff-only origin/<default branch>`.\n\
@@ -152,6 +162,16 @@ already contains the merge commit (`gh pr view <number> --json mergeCommit`) of 
 Report `done` with no number, listing what each step did.\n",
         last + 1
     )
+}
+
+/// The branch pull request `number` in `folder` merged into, when that is not the default branch (another pull
+/// request's). None when it is the default branch, or when `gh` or git cannot say: then it is released as before.
+fn side_base(folder: &str, number: i64) -> Option<String> {
+    let cwd = Path::new(folder);
+    let default = crate::git::default_branch(cwd)?;
+    let out = crate::git::run("gh", cwd, &["pr", "view", &number.to_string(), "--json", "baseRefName"]).ok()?;
+    let base = serde_json::from_str::<Value>(&out).ok()?["baseRefName"].as_str()?.to_string();
+    (!base.is_empty() && base != default).then_some(base)
 }
 
 /// What a worker on an open pull request's branch is told of the working tree Harness took for it: detached, because git
@@ -189,7 +209,7 @@ project's checks, commit the merge and push with `git push origin HEAD:{branch}`
 /// What the item's worker does to make the change `instruction` on pull request `number`.
 fn change_brief(number: i64, title: &str, branch: &str, instruction: &str) -> String {
     format!(
-        "## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\n{} To resolve conflicts, merge the default branch in; never rebase or force push. Run the project's \
+        "## Files\n\n## Approach\nOn pull request #{number} ({title}): {instruction}\n\n{} To resolve conflicts, merge its base branch in (`gh pr view {number} --json baseRefName`); never rebase or force push. Run the project's \
 checks, commit, and push with `git push origin HEAD:{branch}`. Open no new pull request; report `done` with #{number}.\n",
         detached(branch)
     )
@@ -207,7 +227,8 @@ pub fn add_finishing(app: &AppHandle, folder: &str, kind: &str, number: i64, tit
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let Some(project) = projects.iter().find(|p| p.folders.iter().any(|f| f.path == folder)) else { return Ok(()) };
     // The working tree is a slot taken when the worker starts (`start_worker`).
-    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string() };
+    let into_branch = if kind == "merged" { side_base(folder, number) } else { None };
+    let pr = db::MergedPr { number, title: title.to_string(), branch: branch.to_string(), note: note.to_string(), into_branch };
     let (text, md, model) = match kind {
         "merged" => (merged_text(std::slice::from_ref(&pr)), merged_brief(folder, std::slice::from_ref(&pr)), "sonnet"),
         // Opus, not sonnet: the cause of a failed check is not known yet.
@@ -1931,7 +1952,20 @@ mod tests {
     }
 
     fn merged(number: i64, branch: &str) -> db::MergedPr {
-        db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new() }
+        db::MergedPr { number, title: format!("Title {number}"), branch: branch.to_string(), note: String::new(), into_branch: None }
+    }
+
+    #[test]
+    fn a_merge_into_another_pull_requests_branch_starts_no_release() {
+        let side = db::MergedPr { into_branch: Some("feat-a".into()), ..merged(330, "feat-a-2") };
+        let brief = merged_brief("/repo", std::slice::from_ref(&side));
+        assert!(brief.contains("git branch -D feat-a-2") && brief.contains("merged into `feat-a`"));
+        assert!(!brief.contains("tag the default branch") && !brief.contains("git merge --ff-only"));
+        assert!(brief.contains("do not release"));
+        // Beside one into the default branch, only that one is released.
+        let mixed = merged_brief("/repo", &[merged(328, "fix-a"), side]);
+        assert_eq!(mixed.matches("tag the default branch").count(), 1);
+        assert!(mixed.contains("every pull request (328)") && !mixed.contains("largest"));
     }
 
     #[test]

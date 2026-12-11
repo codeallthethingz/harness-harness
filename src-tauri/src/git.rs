@@ -58,7 +58,7 @@ pub fn repo(cwd: &Path) -> Result<Repo, String> {
 }
 
 /// The branch `origin/HEAD` points at, if that ref is set.
-fn default_branch(cwd: &Path) -> Option<String> {
+pub fn default_branch(cwd: &Path) -> Option<String> {
     run("git", cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         .ok()
         .and_then(|r| r.trim().strip_prefix("origin/").map(String::from))
@@ -684,7 +684,9 @@ fn clean_up_pull_request(cwd: &Path, number: u32, pr: &Value, head: &str) -> (St
     let s = |k: &str| pr[k].as_str().unwrap_or("").to_string();
     // Without origin/HEAD, the branch the pull request went into stands in for the default branch.
     let default = default_branch(cwd).unwrap_or_else(|| s("baseRefName"));
-    let mut notes = clean_up(cwd, &s("headRefName"), &default, head, pr["isCrossRepository"] == true);
+    // A pull request into another pull request's branch merged into that branch, not the default one.
+    let into = Some(s("baseRefName")).filter(|b| !b.is_empty()).unwrap_or_else(|| default.clone());
+    let mut notes = clean_up(cwd, &s("headRefName"), &default, &into, head, pr["isCrossRepository"] == true);
     let mut conflicts = Vec::new();
     let first = UPDATED.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{}\n{number}", repo_key(cwd)));
     if first && !s("baseRefName").is_empty() {
@@ -767,23 +769,24 @@ fn fast_forward(dir: &Path, branch: &str) -> Result<String, String> {
     run("git", dir, &["fetch", "origin", branch]).and_then(|_| run("git", dir, &["merge", "--ff-only", &format!("origin/{branch}")]))
 }
 
-/// After the merge of `branch` at `head`: fast-forwards the local default branch, deletes `branch` on
+/// After the merge of `branch` at `head` into `into` (the default branch, or another pull request's branch): fast-forwards
+/// the local default branch, deletes `branch` on
 /// GitHub if its tip there is still `head`, removes a clean working tree that has it checked out, and deletes the local branch if its
-/// tip is `head` or an ancestor of it (no commits of its own). A tip, here or on GitHub, whose merge into the default branch
+/// tip is `head` or an ancestor of it (no commits of its own). A tip, here or on GitHub, whose merge into `into`
 /// would change nothing counts as merged too. A folder on `branch` is switched to the default branch only then. Never forces anything, so uncommitted or unmerged work stays. Returns a note
 /// for each step left undone.
-fn clean_up(cwd: &Path, branch: &str, default: &str, head: &str, from_fork: bool) -> Vec<String> {
+fn clean_up(cwd: &Path, branch: &str, default: &str, into: &str, head: &str, from_fork: bool) -> Vec<String> {
     if branch.is_empty() || default.is_empty() || branch == default {
         return vec!["The branch was not cleaned up: its name or the default branch's is unknown.".into()];
     }
     // None if there is no local branch. Checked before anything else, so a branch with commits made
     // after the merge is never switched away from.
     let tip = run("git", cwd, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok();
-    let tip_merged = tip.as_deref().is_some_and(|t| tip_is_merged(cwd, default, head, t.trim()));
+    let tip_merged = tip.as_deref().is_some_and(|t| tip_is_merged(cwd, into, head, t.trim()));
     let mut notes = Vec::new();
     notes.extend(update_default_branch(cwd, branch, default, tip_merged));
     if !from_fork {
-        notes.extend(delete_merged_branch_on_github(cwd, branch, default, head));
+        notes.extend(delete_merged_branch_on_github(cwd, branch, into, head));
     }
     if tip.is_some() {
         notes.extend(delete_merged_local_branch(cwd, branch, default, tip_merged));
@@ -1769,7 +1772,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         let (dir, head) = merged("refuses");
         let note = ["The branch was not cleaned up: its name or the default branch's is unknown."];
         for (branch, default) in [("", "main"), ("b", ""), ("main", "main")] {
-            assert_eq!(super::clean_up(&dir, branch, default, &head, false), note, "{branch:?} {default:?}");
+            assert_eq!(super::clean_up(&dir, branch, default, default, &head, false), note, "{branch:?} {default:?}");
         }
         assert!(has_branch(&dir, "b"));
         assert!(gh_calls(&dir).is_empty());
@@ -1780,7 +1783,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
     fn clean_up_from_the_default_branch_updates_it_and_deletes_both_branches() {
         let (dir, head) = merged("from-default");
         gh_answers(&dir, &format!("echo {head}"), "true");
-        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), Vec::<String>::new());
+        assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, false), Vec::<String>::new());
         assert!(up_to_date(&dir));
         assert!(!has_branch(&dir, "b"));
         assert_eq!(git(&dir, &["branch", "--show-current"]), "main");
@@ -1792,7 +1795,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         let (dir, head) = merged("on-branch");
         git(&dir, &["checkout", "-q", "b"]);
         gh_answers(&dir, &format!("echo {}", head.to_uppercase()), "true");
-        assert_eq!(super::clean_up(&dir, "b", "main", &head.to_uppercase(), false), Vec::<String>::new());
+        assert_eq!(super::clean_up(&dir, "b", "main", "main", &head.to_uppercase(), false), Vec::<String>::new());
         assert_eq!(git(&dir, &["branch", "--show-current"]), "main");
         assert!(up_to_date(&dir));
         assert!(!has_branch(&dir, "b"));
@@ -1804,7 +1807,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         git(&dir, &["checkout", "-q", "b"]);
         std::fs::write(dir.join("b.txt"), "changed\n").unwrap();
         gh_answers(&dir, &format!("echo {head}"), "true");
-        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), ["The local branch `b` was kept: it is still checked out in this folder."]);
+        assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, false), ["The local branch `b` was kept: it is still checked out in this folder."]);
         assert_eq!(git(&dir, &["branch", "--show-current"]), "b");
         assert!(up_to_date(&dir), "main is fetched into place while b is checked out");
         assert_eq!(gh_calls(&dir), [GH_REF, GH_DELETE]);
@@ -1816,7 +1819,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         commit(&dir, "local.txt", "local\n");
         gh_answers(&dir, &format!("echo {head}"), "true");
         assert_eq!(
-            super::clean_up(&dir, "b", "main", &head, false),
+            super::clean_up(&dir, "b", "main", "main", &head, false),
             ["The local `main` was not updated: it has diverged from GitHub's or is checked out elsewhere."]
         );
         assert!(!has_branch(&dir, "b"));
@@ -1826,7 +1829,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         git(&dir, &["checkout", "-q", "--detach"]);
         gh_answers(&dir, &format!("echo {head}"), "true");
         assert_eq!(
-            super::clean_up(&dir, "b", "main", &head, false),
+            super::clean_up(&dir, "b", "main", "main", &head, false),
             ["The local `main` was not updated: it has diverged from GitHub's or is checked out elsewhere."]
         );
         assert!(!has_branch(&dir, "b"));
@@ -1835,7 +1838,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
     #[test]
     fn clean_up_leaves_a_forks_branch_on_github_alone() {
         let (dir, head) = merged("fork");
-        assert_eq!(super::clean_up(&dir, "b", "main", &head, true), Vec::<String>::new());
+        assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, true), Vec::<String>::new());
         assert!(gh_calls(&dir).is_empty());
         assert!(!has_branch(&dir, "b"));
     }
@@ -1852,7 +1855,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         for (name, tip, delete, calls, notes) in cases {
             let (dir, head) = merged(name);
             gh_answers(&dir, &tip.replace("HEAD", &head), &delete);
-            assert_eq!(super::clean_up(&dir, "b", "main", &head, false), notes, "{name}");
+            assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, false), notes, "{name}");
             assert_eq!(gh_calls(&dir), calls, "{name}");
             assert!(!has_branch(&dir, "b"), "{name}");
         }
@@ -1863,7 +1866,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         let (dir, head) = merged("no-head");
         gh_answers(&dir, &format!("echo {head}"), "true");
         assert_eq!(
-            super::clean_up(&dir, "b", "main", "", false),
+            super::clean_up(&dir, "b", "main", "main", "", false),
             [
                 "The branch `b` was kept on GitHub: it has commits pushed after the merge.",
                 "The local branch `b` was kept: it has commits that are not in the pull request."
@@ -1881,7 +1884,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         git(&dir, &["checkout", "-q", "main"]);
         gh_answers(&dir, &format!("echo {later}"), "true");
         assert_eq!(
-            super::clean_up(&dir, "b", "main", &head, false),
+            super::clean_up(&dir, "b", "main", "main", &head, false),
             [
                 "The branch `b` was kept on GitHub: it has commits pushed after the merge.",
                 "The local branch `b` was kept: it has commits that are not in the pull request."
@@ -1900,7 +1903,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         git(&dir, &["push", "-q", "origin", "b"]);
         git(&dir, &["checkout", "-q", "main"]);
         gh_answers(&dir, &format!("echo {tip}"), "true");
-        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), Vec::<String>::new());
+        assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, false), Vec::<String>::new());
         assert_eq!(gh_calls(&dir), [GH_REF, GH_DELETE]);
         assert!(!has_branch(&dir, "b"));
     }
@@ -1920,7 +1923,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         git(&dir, &["gc", "-q", "--prune=now"]);
         assert!(!Command::new("git").args(["cat-file", "-e", &format!("{head}^{{commit}}")]).current_dir(&dir).output().unwrap().status.success());
         gh_answers(&dir, &format!("echo {head}"), "true");
-        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), Vec::<String>::new());
+        assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, false), Vec::<String>::new());
         assert!(!has_branch(&dir, "b"));
     }
 
@@ -1929,7 +1932,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         let (dir, head) = merged("no-local");
         git(&dir, &["branch", "-D", "b"]);
         gh_answers(&dir, &format!("echo {head}"), "true");
-        assert_eq!(super::clean_up(&dir, "b", "main", &head, false), Vec::<String>::new());
+        assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, false), Vec::<String>::new());
         assert_eq!(gh_calls(&dir), [GH_REF, GH_DELETE]);
         assert!(up_to_date(&dir));
     }
@@ -1940,7 +1943,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         let wt = dir.parent().unwrap().join("wt");
         git(&dir, &["worktree", "add", "-q", wt.to_str().unwrap(), "b"]);
         gh_answers(&dir, &format!("echo {head}"), "true");
-        assert_eq!(super::clean_up(&dir, "b", "main", &head, true), Vec::<String>::new());
+        assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, true), Vec::<String>::new());
         assert!(!wt.exists());
         assert!(!has_branch(&dir, "b"));
 
@@ -1950,7 +1953,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         std::fs::write(wt.join("new.txt"), "new\n").unwrap();
         let path = super::real(&wt).display().to_string();
         assert_eq!(
-            super::clean_up(&dir, "b", "main", &head, true),
+            super::clean_up(&dir, "b", "main", "main", &head, true),
             [format!("The working tree at {path} was kept: it has uncommitted changes or untracked files. Its branch `b` was kept.")]
         );
         assert!(wt.join("new.txt").exists());
@@ -1962,7 +1965,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         let (dir, head) = merged("slot");
         let slot = dir.parent().unwrap().join("agent-1");
         git(&dir, &["worktree", "add", "-q", slot.to_str().unwrap(), "b"]);
-        assert_eq!(super::clean_up(&dir, "b", "main", &head, true), Vec::<String>::new());
+        assert_eq!(super::clean_up(&dir, "b", "main", "main", &head, true), Vec::<String>::new());
         assert_eq!(git(&slot, &["rev-parse", "HEAD"]), git(&dir, &["rev-parse", "origin/main"]));
         assert_eq!(git(&slot, &["branch", "--show-current"]), "");
         assert!(!has_branch(&dir, "b"));
@@ -1973,7 +1976,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
         std::fs::write(slot.join("new.txt"), "new\n").unwrap();
         let path = super::real(&slot).display().to_string();
         assert_eq!(
-            super::clean_up(&dir, "b", "main", &head, true),
+            super::clean_up(&dir, "b", "main", "main", &head, true),
             [format!("The working tree at {path} was kept on the branch: it has uncommitted changes or untracked files. Its branch `b` was kept.")]
         );
         assert_eq!(git(&slot, &["branch", "--show-current"]), "b");
@@ -1984,7 +1987,7 @@ case \"$2\" in -X) f=gh-delete ;; *) f=gh-ref ;; esac\n[ -f \"$d/$f\" ] || { ech
     fn clean_up_notes_a_local_branch_git_will_not_delete() {
         let (dir, head) = merged("locked");
         std::fs::write(dir.join(".git/refs/heads/b.lock"), "").unwrap();
-        let notes = super::clean_up(&dir, "b", "main", &head, true);
+        let notes = super::clean_up(&dir, "b", "main", "main", &head, true);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].starts_with("The local branch `b` was not deleted: "), "{notes:?}");
         assert!(has_branch(&dir, "b"));
