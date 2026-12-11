@@ -3437,12 +3437,15 @@ function SessionPanel({
   const listedTrees = (r: (typeof repoList)[number]) => r.worktrees.filter((w) => !isSlot(w.path) || holder(w.path));
   const worktreeCount = repoList.reduce((n, r) => n + listedTrees(r).length, 0);
   const treeRows = repoList.flatMap((r) =>
-    listedTrees(r).flatMap((w) => [
-      <li key={w.path} className="item tree" title={w.path}>
-        {expandLabel(w.path, `${pre(r.cwd)}${treeLabel(w, holder(w.path))}`)}
-      </li>,
-      fileTree(w.path),
-    ]),
+    [
+      ...(multi && listedTrees(r).length ? [<li key={"th" + r.cwd} className="file-context">{baseName(r.cwd)}</li>] : []),
+      ...listedTrees(r).flatMap((w) => [
+        <li key={w.path} className={multi ? "item tree nested" : "item tree"} title={w.path}>
+          {expandLabel(w.path, treeLabel(w, holder(w.path)))}
+        </li>,
+        fileTree(w.path),
+      ]),
+    ],
   );
 
   return (
@@ -3698,7 +3701,7 @@ function SessionPanel({
           <ul>{branchRows}</ul>
         </Group>
         <Group project={project} text="Working trees" icon={<TreeIcon />} fetches={repoFetches} busy={repoBusy} count={reposKnown ? worktreeCount : undefined}>
-          <ul>{treeRows}</ul>
+          <ul className={multi ? "nested-trees" : undefined}>{treeRows}</ul>
         </Group>
       </div>
     </div>
@@ -6951,8 +6954,8 @@ function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { pr
   talk ||= act;
   const [text, setText] = useDraft(project, act ? "act" : talk ? "talk" : "item");
   const [sending, setSending] = useState(false);
-  // The first model is the one a conversation starts on when none is sent.
-  const [model, setModel] = useState(MODELS[0]);
+  // A conversation starts on Opus unless another model is picked.
+  const [model, setModel] = useState("opus");
   const pictures = useImages(box);
   const canAdd = (!!text.trim() || pictures.ready) && !pictures.uploading && !sending;
   useEffect(() => dialog.current?.showModal(), []);
@@ -6960,7 +6963,7 @@ function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { pr
   async function add() {
     if (!canAdd) return;
     setSending(true);
-    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])), talk && model !== MODELS[0] ? model : undefined)) (setText(""), dialog.current?.close());
+    if (await onAdd(text.trim(), pictures.images.flatMap((i) => (i.path ? [i.path] : [])), talk ? model : undefined)) (setText(""), dialog.current?.close());
     else setSending(false);
   }
 
@@ -6988,11 +6991,13 @@ function NewItemDialog({ project, name, talk, act, error, onAdd, onClose }: { pr
       <div className="add-image-row">
         <AddImageButton state={pictures} disabled={sending} />
         {talk && (
-          <select aria-label="Model" value={model} disabled={sending} onChange={(e) => setModel(e.target.value)}>
+          <div className="model-toggle" role="radiogroup" aria-label="Model">
             {MODELS.map((m) => (
-              <option key={m}>{m}</option>
+              <button key={m} type="button" role="radio" aria-checked={model === m} disabled={sending} onClick={() => setModel(m)}>
+                {m[0].toUpperCase() + m.slice(1)}
+              </button>
             ))}
-          </select>
+          </div>
         )}
       </div>
       {error && !sending && (

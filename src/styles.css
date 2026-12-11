@@ -719,6 +719,15 @@ span.name {
   padding-left: calc(26px + var(--depth) * 12px);
 }
 
+/* Under a context heading (App.tsx `treeRows`) the trees and their files sit one step further in. */
+.item.tree.nested {
+  padding-left: 38px;
+}
+
+.nested-trees .file-tree .item {
+  padding-left: calc(38px + var(--depth) * 12px);
+}
+
 .file-tree-note.muted {
   padding-left: calc(27px + var(--depth) * 12px);
 }
@@ -4104,4 +4113,29 @@ dialog.zoom.full img {
 .diff-head .copy-file {
   padding: 4px 6px;
   line-height: 0;
+}
+
+/* NewItemDialog: the four models as one row of buttons; the picked one is filled. */
+.model-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.model-toggle button {
+  border: 0;
+  border-radius: 0;
+  padding: 3px 10px;
+  font-size: 12px;
+  background: transparent;
+}
+
+.model-toggle button + button {
+  border-left: 1px solid var(--border);
+}
+
+.model-toggle button[aria-checked="true"] {
+  background: var(--accent);
+  color: #fff;
 }
