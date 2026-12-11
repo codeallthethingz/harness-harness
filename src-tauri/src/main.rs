@@ -854,6 +854,14 @@ async fn repo_folder(db: State<'_, Db>, id: String, repo: String) -> Result<Opti
         .map_err(|e| e.to_string())
 }
 
+/// `owner/name` of each folder's `origin` remote, in order; `None` for a folder without one.
+#[tauri::command]
+async fn folder_repos(paths: Vec<String>) -> Result<Vec<Option<String>>, String> {
+    tauri::async_runtime::spawn_blocking(move || paths.iter().map(|p| git::origin_owner_name(Path::new(p))).collect())
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // The first of `paths` that is a checkout of the GitHub repository `repo` ("owner/name"), for a pull request
 // link clicked in a terminal.
 #[tauri::command]
@@ -1844,6 +1852,7 @@ fn main() {
             teleport_repo,
             repo_folder,
             checkout_folder,
+            folder_repos,
             get_settings,
             save_settings,
             get_project_settings,

@@ -3054,6 +3054,20 @@ function SessionPanel({
   const [prsFetch, setPrsFetch] = useState(0);
   const [prsInFlight, setPrsInFlight] = useState(0);
   const cwdsKey = cwds.join("\n");
+  // owner/name of each context folder's origin remote, for its row in Contexts.
+  const [folderRepos, setFolderRepos] = useState<Record<string, string>>({});
+  const foldersKey = folders?.join("\n") ?? "";
+  useEffect(() => {
+    const list = foldersKey ? foldersKey.split("\n") : [];
+    if (!list.length) return;
+    let stopped = false;
+    invoke<(string | null)[]>("folder_repos", { paths: list })
+      .then((r) => !stopped && setFolderRepos(Object.fromEntries(list.flatMap((f, i) => (r[i] ? [[f, r[i]]] : [])))))
+      .catch(() => {});
+    return () => {
+      stopped = true;
+    };
+  }, [foldersKey]);
   useEffect(() => {
     if (!open) return;
     const list = cwdsKey ? cwdsKey.split("\n") : [];
@@ -3396,10 +3410,11 @@ function SessionPanel({
           <Group project={project} text="Contexts" icon={<ContextIcon />} fetches={0} busy={false} count={folders.length}>
             <ul>
               {folders.map((f) => {
-                const label = `Remove ${baseName(f)} from this project's contexts (the folder stays on disk)`;
+                const name = folderRepos[f] ?? baseName(f);
+                const label = `Remove ${name} from this project's contexts (the folder stays on disk)`;
                 return (
                   <li key={f} className="item tree" title={f}>
-                    <span className="label">{baseName(f)}</span>
+                    <span className="label">{name}</span>
                     <button className="remove" aria-label={label} title={label} onClick={() => onRemoveFolder?.(f)}>
                       <TrashIcon />
                     </button>
