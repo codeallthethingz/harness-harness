@@ -6561,6 +6561,8 @@ type QueueItem = {
   agent_asking: boolean;
   // Its unanswered AskUserQuestion, for the agent pane's question card.
   agent_asked: Asked | null;
+  // The tokens its context holds, from its last turn.
+  agent_tokens: number | null;
   worker_pane: string | null;
   worker_session_id: string | null;
   branch: string | null;
@@ -9093,7 +9095,7 @@ export default function App() {
           key={`worker-${openWorker.id}`}
           sessionId={openWorker.worker_session_id}
           transcript={openWorker.worker_session_id}
-          agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, asked: openWorker.agent_asked ?? workerAsked }}
+          agent={{ name: itemTitle(openWorker), working: openWorker.agent_working, pane: openWorker.worker_pane, persona: openWorker.persona, model: openWorker.model, tokens: openWorker.agent_tokens, asked: openWorker.agent_asked ?? workerAsked }}
           conversation={openWorker.state === "talking"}
           onTerminal={showPane}
           project={openWorker.project_id}
