@@ -1859,21 +1859,19 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
   const [resolveAsked, setResolveAsked] = useState("");
   const [resolveSent, setResolveSent] = useState("");
 
-  // Three seconds on the merged screen, then back to the session's terminal.
+  // Three seconds on the merged screen, then back to the session's terminal; a note (a clean-up step that failed) stays until closed.
   const merged = merge === "merged" || (pr !== null && typeof pr === "object" && pr.state === "MERGED");
   useEffect(() => {
-    if (!merged) return;
+    if (!merged || mergeNote) return;
     const timer = setTimeout(onMerged, 3000);
     return () => clearTimeout(timer);
-  }, [merged]);
+  }, [merged, mergeNote]);
 
   const mergeAt = (head: string) => {
     setMerge("merging");
     setMergeError(null);
     invoke<{ reviewer: string; note: string; conflicts: Conflict[] }>("merge_pull_request", { cwd, number, head }).then(
       ({ reviewer, note, conflicts }) => {
-        // The session is told only about the clean-up; the reviewer step is the user's.
-        if (pr !== null && typeof pr === "object" && (pr.mine || pr.reviewRequested)) queueMergeNotice(cwd, number, pr.title, pr.headRefName, note);
         queueConflicts(cwd, conflicts);
         setMergeNote([reviewer, note].filter(Boolean).join(" "));
         setMerge("merged");
@@ -1909,7 +1907,17 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
 
   if (pr === null) return <p className="muted">Loading…</p>;
   if (typeof pr === "string") return <p className="muted">{pr}</p>;
-  if (merged) return <p className="muted">This pull request was merged. {mergeNote}</p>;
+  if (merged)
+    return (
+      <p className="muted">
+        This pull request was merged. {mergeNote}{" "}
+        {mergeNote && (
+          <button className="close" onClick={onMerged}>
+            Close
+          </button>
+        )}
+      </p>
+    );
   if (pr.state !== "OPEN") return <p className="muted">This pull request is no longer open.</p>;
 
   const deklonk = deklonkOn(workers, pr.headRefName);
@@ -1952,7 +1960,6 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
     invoke<{ state: "merged" | "scheduled" | "wait"; note?: string; conflicts?: Conflict[] }>("update_and_merge", { cwd, number, head: pr.headRefOid }).then(
       (r) => {
         if (r.state === "merged") {
-          if (pr.mine || pr.reviewRequested) queueMergeNotice(cwd, number, pr.title, pr.headRefName, r.note ?? "");
           queueConflicts(cwd, r.conflicts);
           setMergeNote(r.note ?? "");
           setMerge("merged");
@@ -2881,12 +2888,6 @@ const checksTold: Record<string, string> = (() => {
   }
 })();
 
-// Called by both the Merge button and the pull request list for a merge in folder `cwd`: an item at the front of
-// its project's queue does the rest of the clean-up and the release (queue.rs `add_finishing`), once per pull
-// request. `note` is what Harness's clean-up left undone, empty if nothing.
-const queueMergeNotice = (cwd: string, number: number, title: string, branch: string, note: string) =>
-  void invoke("add_finishing_item", { cwd, kind: "merged", number, title, branch, note }).catch(() => {});
-
 // The open pull requests a merge's clean-up found in conflict with their base branch (git.rs `update_open`); the others
 // it updated itself.
 type Conflict = { number: number; title: string; headRefName: string; baseRefName: string };
@@ -3212,6 +3213,8 @@ function SessionPanel({
   // shortcut: one folder's pull requests after another's, in folder order; sort by date if the first five should mix them.
   const prs: FolderPr[] | undefined = loaded.length ? loaded.flatMap((cwd) => prCache.get(cwd)!.map((p) => ({ ...p, cwd }))) : undefined;
   const [prsErrors, setPrsErrors] = useState<Record<string, string>>({});
+  // What Harness's clean-up after a merge seen in the list left undone, until dismissed.
+  const [mergeNotes, setMergeNotes] = useState<string[]>([]);
   const [prsFetch, setPrsFetch] = useState(0);
   const [prsInFlight, setPrsInFlight] = useState(0);
   const cwdsKey = cwds.join("\n");
@@ -3263,7 +3266,8 @@ function SessionPanel({
                 invoke<{ note: string; conflicts: Conflict[] } | null>("clean_up_merged", { cwd, number: old.number }).then(
                   (r) => {
                     if (r === null) return;
-                    queueMergeNotice(cwd, old.number, old.title, old.headRefName, r.note);
+                    // No panel is open for a merge made elsewhere, so what the clean-up left undone shows in this list.
+                    if (r.note && !stopped) setMergeNotes((m) => [...m, `${pre(cwd)}#${old.number}: ${r.note}`]);
                     queueConflicts(cwd, r.conflicts);
                   },
                   (e) => !stopped && setError(cwd, String(e)),
@@ -3481,6 +3485,14 @@ function SessionPanel({
                 .map(([cwd, e]) => (
                   <p key={cwd} className="muted">{`${Object.values(prsErrors).filter((f) => f === e).length > 1 ? "" : pre(cwd)}${e}`}</p>
                 ))}
+            {mergeNotes.map((n, i) => (
+              <p key={i} className="muted">
+                {n}{" "}
+                <button className="close" onClick={() => setMergeNotes((m) => m.filter((_, j) => j !== i))}>
+                  Dismiss
+                </button>
+              </p>
+            ))}
             {repoList.length > 0 && shownPrs && visiblePrs && (
               <ul>
                 {visiblePrs.flatMap((p, i) => [
