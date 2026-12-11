@@ -3,3 +3,5 @@
 
 # refactor: split settings.tsx into phone, about and accounts (moved code only)
 1b33f22d7de7bb0f9610ddebace86534026310e1
+# refactor: split project.tsx into dialogs.tsx and files.tsx (moved code only)
+15b3d1e019c17fea975926e4e99125901a7089e3
