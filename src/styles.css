@@ -719,6 +719,15 @@ span.name {
   padding-left: calc(26px + var(--depth) * 12px);
 }
 
+/* Under a context heading (App.tsx `treeRows`) the trees and their files sit one step further in. */
+.item.tree.nested {
+  padding-left: 38px;
+}
+
+.nested-trees .file-tree .item {
+  padding-left: calc(38px + var(--depth) * 12px);
+}
+
 .file-tree-note.muted {
   padding-left: calc(27px + var(--depth) * 12px);
 }
