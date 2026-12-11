@@ -1,21 +1,17 @@
 name: Release
 
-# A tag v<major>.<minor>.<patch> builds the Apple Silicon .dmg and publishes it as that version's GitHub release.
+# Every push to main builds the Apple Silicon .dmg and publishes it as the next version's GitHub release, tagging that
+# commit. The version comes from the commit titles since the latest tag: a feat gives a minor bump, anything else a patch;
+# a breaking change (a "!" before the colon, or BREAKING CHANGE in a message) gives a minor bump below 1.0.0 and fails the
+# run at 1.0.0 or above, for the owner to decide. The tag this run creates with its own token starts no second run.
+# A tag v<major>.<minor>.<patch> pushed by hand releases that commit as that version.
 # A pull request that changes the Rust code or how the app is built or bundled only compiles the app, with the same release
-# compile as a tag but no .app, .dmg or upload: nothing else compiles the Rust code on a pull request.
-# A push to main that changes those files compiles the same way, only to save the Rust build cache that tags and pull requests read.
+# compile but no .app, .dmg or upload: nothing else compiles the Rust code on a pull request.
 on:
   push:
     tags: ['v*.*.*']
     branches: [main]
-    # GitHub ignores path filters for tag pushes, so every release tag still builds.
-    paths:
-      - .github/workflows/release.yml
-      - src-tauri/tauri.conf.json
-      - src-tauri/Cargo.toml
-      - src-tauri/Cargo.lock
-      - src-tauri/build.rs
-      - src-tauri/src/**
+    # No path filter: a change only in src/ is released too.
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -27,40 +23,81 @@ on:
 
 permissions: {}
 
+# Every push (main or tag) shares one group, so releases run one at a time and in order. GitHub keeps one running and one
+# waiting run per group and cancels an older waiting run when a newer one queues; that loses no release, because the
+# waiting run's version is computed when it starts, from every commit title since the latest tag.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || 'release' }}
   # A pull request's newer push replaces its older run; a release run is never cut off halfway.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
-    # Only a tag bundles the .dmg; a pull request or main push only compiles.
-    name: ${{ github.ref_type == 'tag' && 'Build .dmg' || 'Compile' }}
+    # A push bundles the .dmg; a pull request only compiles. A push whose commit is already released also only compiles,
+    # but the job name cannot read a step's output.
+    name: ${{ github.event_name == 'push' && 'Build .dmg' || 'Compile' }}
     # macos-15 is an Apple Silicon (arm64) image; named instead of macos-latest so the image only changes when we change it.
     runs-on: macos-15
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      skip: ${{ steps.version.outputs.skip }}
     steps:
-      - name: Version from the tag
-        id: version
-        env:
-          REF_TYPE: ${{ github.ref_type }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          if [ "$REF_TYPE" != tag ]; then
-            echo "version=0.0.0" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Tag '$TAG' is not v<major>.<minor>.<patch>, for example v0.2.0. Delete it and push a tag in that form."
-            exit 1
-          fi
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # All tags and history, to find the latest tag and the commit titles since it.
+          fetch-depth: 0
+
+      - name: Version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            echo "version=0.0.0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REF_TYPE" = tag ]; then
+            if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Tag '$TAG' is not v<major>.<minor>.<patch>, for example v0.2.0. Delete it and push a tag in that form."
+              exit 1
+            fi
+            version=${TAG#v}
+          else
+            last=$(git tag --list 'v*.*.*' --sort=-v:refname | head -1)
+            if [ -z "$last" ]; then
+              echo "::error::No v<major>.<minor>.<patch> tag to count from. Push the first version's tag by hand."
+              exit 1
+            fi
+            # A later run already released this commit (it started first, or this run waited behind it).
+            if git merge-base --is-ancestor HEAD "$last"; then
+              echo "::notice::$last already contains this commit; nothing to release."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            IFS=. read -r major minor patch <<< "${last#v}"
+            # Read into variables, not piped into grep -q: under pipefail an early grep exit can fail the pipe.
+            titles=$(git log --format=%s "$last"..HEAD)
+            messages=$(git log --format=%B "$last"..HEAD)
+            if grep -qE '^[a-zA-Z]+(\(.+\))?!:' <<< "$titles" || grep -q 'BREAKING CHANGE' <<< "$messages"; then
+              if [ "$major" -gt 0 ]; then
+                echo "::error::A commit since $last is a breaking change, which needs a major version. Choose it and push its tag by hand."
+                exit 1
+              fi
+              version=$major.$((minor + 1)).0
+            elif grep -qE '^feat(\(.+\))?!?:' <<< "$titles"; then
+              version=$major.$((minor + 1)).0
+            else
+              version=$major.$minor.$((patch + 1))
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -96,12 +133,12 @@ jobs:
       - run: npm ci
 
       - name: Compile the app
-        if: github.ref_type != 'tag'
-        # The same release compile as the tag build below, so it reads and writes the same cached objects.
+        if: github.event_name != 'push' || steps.version.outputs.skip == 'true'
+        # The same release compile as the .dmg build below, so it reads and writes the same cached objects.
         run: npx tauri build --target aarch64-apple-darwin --no-bundle --ci
 
       - name: Build the app and .dmg
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && steps.version.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           # "-" is an ad-hoc signature: no certificate, but Apple Silicon refuses to run unsigned code at all.
@@ -109,7 +146,7 @@ jobs:
         run: npx tauri build --target aarch64-apple-darwin --bundles dmg --ci --config "{\"version\":\"$VERSION\"}"
 
       - name: Check the app inside the .dmg
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && steps.version.outputs.skip != 'true'
         run: |
           dmg=$(ls src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)
           ls -lh "$dmg"
@@ -123,7 +160,7 @@ jobs:
           hdiutil detach /tmp/harness-dmg
 
       - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && steps.version.outputs.skip != 'true'
         with:
           name: dmg
           path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
@@ -133,7 +170,7 @@ jobs:
   release:
     name: Publish release
     needs: build
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && needs.build.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -146,7 +183,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::A release for $TAG already exists. Nothing was changed. Delete that release first to publish it again."
@@ -155,7 +193,8 @@ jobs:
           # "What's new": one "- Title (#123)" line per pull request merged since the previous release, from GitHub's
           # generated notes (which pick the previous release themselves). The app reads this heading and these lines
           # (whats_new in update.rs), so keep both in step with it. Without labels the list is not split into kinds.
-          gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body \
+          # On a push to main the tag does not exist yet, so name the commit it will go on.
+          gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" --jq .body \
             | sed -nE 's|^\* (.+) by @[^ ]+ in https://github\.com/[^ ]+/pull/([0-9]+)$|- \1 (#\2)|p' > changes.md \
             || echo "::warning::Could not list the pull requests since the previous release; this release has no What's new section."
           : > notes.md
@@ -188,4 +227,9 @@ jobs:
 
           Harness keeps its data in `~/Library/Application Support/dev.harness.desktop/`, the same place as a development build of Harness on this Mac, so both show the same projects.
           EOF
-          gh release create "$TAG" ./*.dmg --verify-tag --title "Harness ${TAG#v}" --notes-file notes.md
+          # A tag pushed by hand must already exist; on a push to main this creates the tag on the pushed commit.
+          if [ "$REF_TYPE" = tag ]; then
+            gh release create "$TAG" ./*.dmg --verify-tag --title "Harness ${TAG#v}" --notes-file notes.md
+          else
+            gh release create "$TAG" ./*.dmg --target "$GITHUB_SHA" --title "Harness ${TAG#v}" --notes-file notes.md
+          fi
