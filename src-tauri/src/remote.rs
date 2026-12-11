@@ -138,6 +138,7 @@ const REMOTE: &[&str] = &[
     "assistant_state",
     "session_artifacts",
     "git_repo",
+    "origin_url",
     "pull_requests",
     "pr_verdicts",
     "swept_pull_requests",
