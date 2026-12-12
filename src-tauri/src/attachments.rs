@@ -60,10 +60,15 @@ pub fn save(app: &AppHandle, bytes: &[u8]) -> Result<String, String> {
 /// A saved image as a `data:` URL, for a sent message in an agent's history. `name` is the file name alone
 /// (`<uuid>.png`), so nothing outside the attachments folder can be named.
 pub fn read(app: &AppHandle, name: &str) -> Result<String, String> {
+    read_in(&dir(app)?, name)
+}
+
+/// `read` with the attachments folder given.
+fn read_in(dir: &Path, name: &str) -> Result<String, String> {
     if name.is_empty() || name.contains('/') || name.contains("..") {
         return Err("Not a saved image's name.".into());
     }
-    let bytes = std::fs::read(dir(app)?.join(name)).map_err(|_| "This image is no longer on the Mac.".to_string())?;
+    let bytes = std::fs::read(dir.join(name)).map_err(|_| "This image is no longer on the Mac.".to_string())?;
     let mime = match extension(&bytes).ok_or(NOT_IMAGE)? {
         "jpg" => "jpeg",
         ext => ext,
