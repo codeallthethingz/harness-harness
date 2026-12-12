@@ -1535,6 +1535,19 @@ pub fn fail_all_triage(conn: &Connection) -> Result<(), String> {
     .map_err(err)
 }
 
+/// The items whose pull requests Harness merges when they are deklonk work (queue.rs `merge_deklonk_prs`): those with a
+/// pull request folder, live or archived in the last 7 days, not discarded.
+// shortcut: a ticket archived over a week ago no longer has its other pull requests merged; read its report if that matters.
+pub fn pr_items(conn: &Connection) -> Result<Vec<QueueItem>, String> {
+    let sql = format!(
+        "SELECT {QUEUE_COLUMNS} FROM queue_items WHERE pr_folder IS NOT NULL AND deleted = 0
+         AND (archived_at IS NULL OR archived_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days'))"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let items = stmt.query_map([], to_queue_item).map_err(err)?.collect::<Result<_, _>>().map_err(err);
+    items
+}
+
 /// Every queue item of every project, in queue order; the scheduler (queue.rs) groups them by project.
 pub fn all_queue_items(conn: &Connection) -> Result<Vec<QueueItem>, String> {
     let mut stmt = conn.prepare(&format!("SELECT {QUEUE_COLUMNS} FROM queue_items WHERE archived_at IS NULL ORDER BY position")).map_err(err)?;
