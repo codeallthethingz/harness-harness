@@ -865,6 +865,9 @@ fn step(app: &AppHandle) -> Result<(), String> {
             _ => {}
         }
     }
+    if let Err(e) = merge_deklonk_prs(app) {
+        eprintln!("queue: {e}");
+    }
     // Paused projects neither start items nor hold lower ones back; their running workers still count toward the limit.
     let stopped = with_db(&db, paused)?;
     let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).filter(|p| !stopped.contains(p)).collect();
@@ -1009,9 +1012,49 @@ fn first_message(jsonl: &str) -> Option<String> {
     })
 }
 
-/// The pull request number a `done` report gives, as `#123`.
-fn report_pr(report: &str) -> Option<i64> {
-    report.split(|c: char| c.is_whitespace()).find_map(|w| w.trim_end_matches(['.', ',', ':', ')']).strip_prefix('#')?.parse().ok())
+/// The pull request numbers a `done` report gives, as `#123`, in order: the first is the item's.
+fn report_prs(report: &str) -> Vec<i64> {
+    report.split(|c: char| c.is_whitespace()).filter_map(|w| w.trim_end_matches(['.', ',', ':', ')']).strip_prefix('#')?.parse().ok()).collect()
+}
+
+/// Whether a pull request's description has the deklonk "Before and after" table (a header with Function, Branches,
+/// Coverage and CRAP columns, others allowed) and every function in it, after the change, is at 100% coverage with a
+/// CRAP score below 10. A row whose function is marked `(before)` is skipped; a `before → after` cell, or separate
+/// before and after columns, give the after value.
+fn deklonk_ready(body: &str) -> bool {
+    // (function, coverage, crap) columns of the table being read.
+    let mut cols: Option<(usize, usize, usize)> = None;
+    let mut rows = 0;
+    for line in body.lines().map(str::trim) {
+        if !line.starts_with('|') {
+            cols = None;
+            continue;
+        }
+        let row: Vec<String> = line.trim_matches('|').split('|').map(|c| c.trim().to_lowercase()).collect();
+        let Some((function, coverage, crap)) = cols else {
+            let col = |name: &str| {
+                let named: Vec<usize> = (0..row.len()).filter(|&i| row[i].contains(name)).collect();
+                named.iter().find(|&&i| row[i].contains("after")).or_else(|| named.iter().find(|&&i| !row[i].contains("before"))).copied()
+            };
+            if col("branches").is_some() {
+                cols = col("function").zip(col("coverage")).zip(col("crap")).map(|((f, c), r)| (f, c, r));
+            }
+            continue;
+        };
+        if row.iter().all(|c| c.chars().all(|ch| matches!(ch, '-' | ':' | ' '))) || row.get(function).is_some_and(|f| f.contains("(before)")) {
+            continue;
+        }
+        let after = |i: usize| -> Option<f64> {
+            let cell = row.get(i)?;
+            let cell = cell.rsplit("->").next()?.rsplit('→').next()?;
+            cell.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '`' | '%')).parse().ok()
+        };
+        if after(coverage) != Some(100.0) || !after(crap).is_some_and(|c| c < 10.0) {
+            return false;
+        }
+        rows += 1;
+    }
+    rows > 0
 }
 
 /// The main checkout of the repository that holds the item's working tree: where its pull request is.
@@ -1061,7 +1104,7 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
         with_db(&db, |c| db::save_report(c, item.id, report.trim()))?;
     }
     remove_worker_files(app, item.id);
-    let number = report_pr(&report);
+    let number = report_prs(&report).first().copied();
     let folder = number
         .and_then(|n| pr_folder(projects, item, &report, n))
         .or_else(|| item.pr_folder.clone())
@@ -1088,8 +1131,9 @@ static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::de
 
 /// Reads a kept worker's pull request: merged, closed, or its checks passed (or there are none) closes the worker and
 /// archives the item, except that passed checks close the worker and keep the item while boxes of its brief are
-/// unticked, while its deklonk item is live, or, for a deklonk item, until its pull request merges, which Harness does
-/// itself once its checks pass (a conflict gets a conflict item instead). Failed checks on a
+/// unticked, while its deklonk item is live, or, for a deklonk item, until its pull request merges. Harness merges a
+/// deklonk item's pull request, and any whose description passes `deklonk_ready`, once its checks pass
+/// (`merge_when_ready`; a conflict gets a conflict item instead). Failed checks on a
 /// head not yet seen go to the worker as a message, or, if its pane is gone, back to the queue for a new worker. Still
 /// running: wait.
 /// What a worker kept for its pull request is told when the checks fail (`check_pr`).
@@ -1111,7 +1155,7 @@ fn check_pr(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &
     }
     let folder = moved.as_deref().unwrap_or(folder);
     let n = number.to_string();
-    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,title,headRefName,headRefOid,statusCheckRollup,mergeable"])?;
+    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,title,body,headRefName,headRefOid,statusCheckRollup,mergeable"])?;
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let head = pr["headRefOid"].as_str().unwrap_or_default();
     let url = pr["url"].as_str().unwrap_or_default();
@@ -1141,15 +1185,12 @@ fn check_pr(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &
     }
     let pane = item.worker_pane.clone().unwrap_or_default();
     let passed = matches!(checks["state"].as_str(), Some("passed" | "none"));
-    // A deklonk pull request merges into the ticket's branch once its checks pass; the next poll sees it merged and archives
-    // the item. A conflict goes to the front of the queue instead.
-    if item.kind.as_deref() == Some("deklonk") && pr["state"] == "OPEN" {
-        let s = |k: &str| pr[k].as_str().unwrap_or_default();
-        if conflict {
-            add_finishing(app, folder, "conflict", number, s("title"), s("headRefName"), "")?;
-        } else if passed {
-            merge_deklonk(app, folder, number, head);
-        }
+    // A deklonk pull request (a deklonk item's, or one whose description passes `deklonk_ready`, unless its ticket waits
+    // for a live deklonk item) merges into its base once its checks pass; the next poll sees it merged and archives the item.
+    let deklonk = item.kind.as_deref() == Some("deklonk")
+        || deklonk_ready(pr["body"].as_str().unwrap_or_default()) && with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_none();
+    if deklonk && pr["state"] == "OPEN" {
+        merge_when_ready(app, folder, number, &pr)?;
     }
     // A ticket with unticked boxes waits in the working section. So does a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
     let waits = || -> Result<bool, String> {
@@ -1202,6 +1243,65 @@ fn check_pr(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &
         nudge();
     }
     Ok(())
+}
+
+/// Merges open deklonk pull request `number` in `folder`, as `gh` gives it in `pr`, once its checks pass (or it has
+/// none); a conflict goes to the front of the queue instead (`add_finishing` adds one item per pull request).
+fn merge_when_ready(app: &AppHandle, folder: &str, number: i64, pr: &Value) -> Result<(), String> {
+    let s = |k: &str| pr[k].as_str().unwrap_or_default();
+    if pr["mergeable"] == "CONFLICTING" {
+        add_finishing(app, folder, "conflict", number, s("title"), s("headRefName"), "")?;
+    } else if matches!(crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"])["state"].as_str(), Some("passed" | "none")) {
+        merge_deklonk(app, folder, number, s("headRefOid"));
+    }
+    Ok(())
+}
+
+static POLLED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Every CHECKS_EVERY: merges the open pull requests that queue items are concerned with (one whose head or base is an
+/// item's branch, or whose number an item's report names) and whose description passes `deklonk_ready`, with one
+/// `gh pr list` per folder. Pull requests a kept item tracks are left to its `check_pr`; every other one is ignored.
+fn merge_deklonk_prs(app: &AppHandle) -> Result<(), String> {
+    {
+        let mut polled = POLLED.lock().unwrap_or_else(|e| e.into_inner());
+        if polled.is_some_and(|t| t.elapsed() < CHECKS_EVERY) {
+            return Ok(());
+        }
+        *polled = Some(Instant::now());
+    }
+    let items = with_db(&app.state::<Db>(), db::pr_items)?;
+    let folders: std::collections::BTreeSet<&str> = items.iter().filter_map(|i| i.pr_folder.as_deref()).collect();
+    for folder in folders {
+        let mine: Vec<&QueueItem> = items.iter().filter(|i| i.pr_folder.as_deref() == Some(folder)).collect();
+        let fields = "number,title,body,headRefName,baseRefName,headRefOid,statusCheckRollup,mergeable";
+        let prs = crate::git::run("gh", Path::new(folder), &["pr", "list", "--state", "open", "--limit", "100", "--json", fields])
+            .and_then(|out| serde_json::from_str::<Vec<Value>>(&out).map_err(|e| e.to_string()));
+        let prs = match prs {
+            Ok(prs) => prs,
+            Err(e) => {
+                eprintln!("queue: {folder}: could not list pull requests: {e}");
+                continue;
+            }
+        };
+        for pr in prs {
+            let Some(number) = pr["number"].as_i64() else { continue };
+            if concerned(&mine, &pr, number) && deklonk_ready(pr["body"].as_str().unwrap_or_default()) {
+                if let Err(e) = merge_when_ready(app, folder, number, &pr) {
+                    eprintln!("queue: pull request #{number}: {e}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether open pull request `number` (`pr`, from `gh pr list`) is one of `items`' and not tracked by a kept item.
+fn concerned(items: &[&QueueItem], pr: &Value, number: i64) -> bool {
+    let branch = |i: &QueueItem| i.branch.as_deref().is_some_and(|b| pr["headRefName"] == b || pr["baseRefName"] == b);
+    let named = |i: &QueueItem| i.worker_report.as_deref().is_some_and(|r| report_prs(r).contains(&number));
+    let kept = items.iter().any(|i| i.archived_at.is_none() && i.state == "checks" && i.pr_number == Some(number));
+    !kept && items.iter().any(|i| branch(i) || named(i))
 }
 
 /// Merges deklonk pull request `number` in `folder` at `head`, as the Merge button does: its saved view goes, and the open
@@ -2036,7 +2136,7 @@ fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, conflict_brief, prs_text, waiting, model_unavailable, ready, report_pr, report_repo, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, conflict_brief, prs_text, waiting, model_unavailable, ready, deklonk_ready, report_prs, report_repo, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
@@ -2525,9 +2625,24 @@ mod tests {
 
     #[test]
     fn reads_the_pull_request_number_from_a_done_report() {
-        assert_eq!(report_pr("done\n#273\nChecked with cargo test."), Some(273));
-        assert_eq!(report_pr("done\nOpened #41."), Some(41));
-        assert_eq!(report_pr("done\nNo number here, # 5"), None);
+        assert_eq!(report_prs("done\n#273\nChecked with cargo test."), [273]);
+        assert_eq!(report_prs("done\nOpened #41, then #42."), [41, 42]);
+        assert!(report_prs("done\nNo number here, # 5, [#207](https://harness.invalid/queue/207)").is_empty());
+    }
+
+    #[test]
+    fn a_pull_request_is_deklonk_work_when_its_table_is_all_green() {
+        let table = |rows: &str| format!("Intro.\n\n## Before and after\n| Function | Branches | Coverage | CRAP |\n|---|---|---|---|\n| `f` (before) | 14 | 0% | 210.0 |\n{rows}\n## Next\n");
+        assert!(deklonk_ready(&table("| `f` | 6 | 100% | 6.0 |\n| `g` | 9 | 100% | 9.0 |")));
+        assert!(!deklonk_ready(&table("| `f` | 6 | 100% | 6.0 |\n| `g` | 9 | 99% | 9.0 |")));
+        assert!(!deklonk_ready(&table("| `f` | 10 | 100% | 10.0 |")));
+        assert!(!deklonk_ready(&table("")), "only a before row");
+        assert!(!deklonk_ready("A pull request with no table.\n| a | b |\n|---|---|\n| 1 | 2 |"));
+        // Columns found by name, in any order, with others between; arrows and before/after columns give the after value.
+        assert!(deklonk_ready("| crap | Mutation | function | coverage | branches |\n|-|-|-|-|-|\n| 12 → 6 | 5/5 | `f` | 0% -> 100% | 6 |"));
+        assert!(!deklonk_ready("| Function | Branches | Coverage | CRAP |\n|-|-|-|-|\n| `f` | 6 | 100% → 80% | 6 |"));
+        assert!(deklonk_ready("| Function | Branches | Coverage before | Coverage after | CRAP before | CRAP after |\n|-|-|-|-|-|-|\n| `f` | 6 | 0% | 100% | 42 | 6 |"));
+        assert!(!deklonk_ready("| Function | Branches | Coverage before | Coverage after | CRAP before | CRAP after |\n|-|-|-|-|-|-|\n| `f` | 6 | 100% | 100% | 6 | 12 |"));
     }
 
     #[test]
