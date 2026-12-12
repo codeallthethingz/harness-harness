@@ -294,7 +294,7 @@ pub(crate) fn close_terminal(terms: State<Terminals>, id: String) -> Result<(), 
 }
 
 /// What Harness needs on this Mac and whether each is found, for the first-start setup page. Mac window only:
-/// not in remote::REMOTE.
+/// in remote::BLOCKED.
 #[tauri::command]
 pub(crate) async fn setup_check(db: State<'_, Db>) -> Result<setup::Check, String> {
     let saved_accounts = !with_db(&db, accounts::names)?.is_empty();
