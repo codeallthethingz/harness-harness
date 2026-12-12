@@ -52,134 +52,38 @@ pub const ON: &str = "remote_access";
 pub const TOKEN: &str = "remote_token";
 const COOKIE_NAME: &str = "harness_token";
 
-/// Commands a phone may run, through the same handler the window uses. Left out: the terminal commands (the
-/// WebSocket in `terminal` does their work), `open_url` and `open_pull_request` (the phone opens the address
-/// itself, see src/transport.ts), and what only works at the Mac: the folder picker, the artifact webview, phone
-/// access itself and the first-start setup (setup_check, open_setup_terminal, open_gh_login, end_setup). Until that
-/// setup is finished, `guard` refuses all of these with `SETTING_UP`. `save_attachment` is not listed: it has a route
-/// of its own, `attach`, for its raw body.
-const REMOTE: &[&str] = &[
-    "list_projects",
-    "create_project",
-    "rename_project",
-    "reorder_projects",
-    "archive_project",
-    "unarchive_project",
-    "delete_project",
-    "set_project_session",
-    "add_folder",
-    "remove_folder",
-    "repo_suggestions",
-    "folder_options",
-    "clone_repo",
-    "start_assistant",
-    "start_cloud",
-    "end_cloud",
-    "teleport_repo",
-    "repo_folder",
-    "checkout_folder",
-    "folder_repos",
-    "get_settings",
-    "save_settings",
-    "update_status",
-    "health",
-    "account_usage",
-    "release_history",
-    "restart_to_update",
-    "restart_app",
-    "get_project_settings",
-    "save_project_settings",
-    "get_project_state",
-    "save_project_state",
-    // Not add_claude_account, remove_claude_account or set_claude_account_paused: accounts are managed at the Mac only.
-    "list_claude_accounts",
-    "list_paused_claude_accounts",
-    // The phone can paste a secret an agent asked for; it only ever sends one, and reads back names and reasons.
-    "secret_requests",
-    "save_secret",
-    "cancel_secret",
-    "list_queue",
-    "list_all_queue",
-    "list_archived_queue",
-    "queue_tool_counts",
-    "project_metrics",
-    "metric_items",
-    "start_conversation",
-    "queue_ahead",
-    "queue_paused",
-    "set_queue_paused",
-    "queue_working_limit",
-    "set_queue_working_limit",
-    "add_queue_item",
-    "confirm_queue_item",
-    "retry_queue_item",
-    "retry_work",
-    "revise_queue_item",
-    "hold_queue_item",
-    "move_queue_item_to_project",
-    "unhold_queue_item",
-    "start_queue_item_now",
-    "set_queue_item_overnight",
-    "delete_queue_item",
-    "queue_brief",
-    "queue_image",
-    "move_queue_item",
-    "select_queue_item",
-    "start_queue_item",
-    "set_queue_item",
-    "set_project_account",
-    "set_project_automatic",
-    "set_automatic",
-    "set_project_production",
-    "get_collapsed_groups",
-    "save_collapsed_groups",
-    "get_seen",
-    "save_seen",
-    "tmux_sessions",
-    "list_remote_sessions",
-    "transcript_log",
-    "assistant_state",
-    "session_artifacts",
-    "git_repo",
-    "origin_url",
-    "pull_requests",
-    "pr_verdicts",
-    "swept_pull_requests",
-    "commented_pull_requests",
-    "pull_request_diff",
-    "saved_pull_request_diff",
-    "pull_request_tokens",
-    "pull_request_image",
-    "pull_request_url",
-    "merge_pull_request",
-    "ready_pull_request",
-    "update_and_merge",
-    "update_pull_request_branch",
-    "disable_auto_merge",
-    "clean_up_merged",
-    "add_finishing_item",
-    "approve_pull_request",
-    "add_reviewer_and_approve",
-    "markdown_files",
-    "read_markdown",
-    "browse_files",
-    "read_file",
-    "add_important_file",
-    "remove_important_file",
-    "send_to_pane",
-    "interrupt_pane",
-    "read_attachment",
-    "pane_prompting",
-    "pane_dialog",
-    "end_agent",
-    "show_pane",
-    "open_in_terminal",
-    "back_to_json",
-    "app_version",
-    // Not push_phones or remove_push_phone: the list of phones is managed at the Mac.
-    "push_status",
-    "push_subscribe",
-    "push_unsubscribe",
+/// Every command the window uses also works from a phone, through the same handler, except these. Until setup is
+/// finished, `guard` refuses every `/call/` with `SETTING_UP`.
+const BLOCKED: &[&str] = &[
+    // Act on the Mac's screen. The phone opens addresses itself, see src/transport.ts.
+    "pick_folder",
+    "open_artifact",
+    "place_artifact",
+    "open_setup_terminal",
+    "open_gh_login",
+    "open_url",
+    "open_pull_request",
+    // Phone access settings: changing them from a phone could lock it out. The list of phones is managed at the Mac.
+    "set_remote_access",
+    "new_remote_token",
+    "remote_access",
+    "push_phones",
+    "remove_push_phone",
+    // Claude accounts are managed at the Mac only.
+    "add_claude_account",
+    "remove_claude_account",
+    "set_claude_account_paused",
+    // The phone does these another way: the terminal WebSocket, and the `attach` route for the raw body.
+    "open_terminal",
+    "write_terminal",
+    "resize_terminal",
+    "close_terminal",
+    "save_attachment",
+    // First-start setup, at the Mac.
+    "setup_check",
+    "end_setup",
+    // Records that someone is at the Mac, so phones skip notifications: from a phone it would silence that phone.
+    "mac_in_use",
 ];
 
 pub struct Remote {
@@ -571,7 +475,7 @@ async fn pair(State(s): State<Server>, headers: HeaderMap, body: String) -> Resp
 }
 
 async fn call(State(s): State<Server>, Path(cmd): Path<String>, body: Bytes) -> Response {
-    if !REMOTE.contains(&cmd.as_str()) {
+    if BLOCKED.contains(&cmd.as_str()) {
         return reply(StatusCode::FORBIDDEN, &format!("{cmd} cannot be used from a phone."));
     }
     let args: serde_json::Value = match serde_json::from_slice(&body) {
