@@ -26,6 +26,8 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
+      # Hooks called after an early return pass the type check and crash the app on load.
+      - run: npm run lint
       - run: npm test
 
   rust:
