@@ -232,7 +232,7 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE queue_items ADD COLUMN agent_folder TEXT;",
     // The triager's short name for the item, which its branch is made from (queue.rs `free_branch`).
     "ALTER TABLE queue_items ADD COLUMN name TEXT;",
-    // An agent, not the user, wrote the item's text: triage keeps its first line as the description (`finish_triage`).
+    // An agent, not the user, wrote the item's text: triage keeps its text and does not reword it, but still writes the short description.
     "ALTER TABLE queue_items ADD COLUMN agent_written INTEGER NOT NULL DEFAULT 0;",
 ];
 
@@ -1496,7 +1496,7 @@ pub struct Brief<'a> {
 pub fn finish_triage(conn: &Connection, id: i64, triager_session_id: &str, b: &Brief) -> Result<bool, String> {
     let sql = format!(
         "UPDATE queue_items SET state = 'queued', name = NULLIF(?9, ''),
-            description = CASE WHEN agent_written THEN trim(substr(text, 1, instr(text || char(10), char(10)) - 1), char(32, 9, 13)) ELSE ?3 END, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
+            description = ?3, persona = ?4, model = ?5, model_reason = ?6, size = ?7,
             category = CASE WHEN added_by IS NULL THEN NULLIF(?8, '') ELSE 'chore' END, error = NULL, updated_at = {NOW},
             position = CASE WHEN note IS NULL THEN position
                 ELSE (SELECT MAX(position) + 1 FROM queue_items q WHERE q.project_id = queue_items.project_id) END,
@@ -2063,13 +2063,14 @@ mod tests {
         assert!(finish_triage(&conn, mine, "s0", &brief).unwrap());
         assert_eq!(queue_item(&conn, id).unwrap().category.as_deref(), Some("chore"));
         assert_eq!(queue_item(&conn, mine).unwrap().category.as_deref(), Some("feature"));
-        // An agent wrote both; each keeps its text's first line as the description, not the triager's.
-        assert_eq!(queue_item(&conn, id).unwrap().description.as_deref(), Some("Remove dead code"));
-        assert_eq!(queue_item(&conn, mine).unwrap().description.as_deref(), Some("Mine"));
+        // An agent wrote both; each takes the triager's description and keeps its own text.
+        assert_eq!(queue_item(&conn, id).unwrap().description.as_deref(), Some("d"));
+        assert_eq!(queue_item(&conn, mine).unwrap().description.as_deref(), Some("d"));
         let two = add_cleanup_item(&conn, &p.id, "Survey the code \r\nin depth", "t").unwrap();
         start_triage(&conn, two, "s2", None).unwrap();
         assert!(finish_triage(&conn, two, "s2", &brief).unwrap());
-        assert_eq!(queue_item(&conn, two).unwrap().description.as_deref(), Some("Survey the code"));
+        assert_eq!(queue_item(&conn, two).unwrap().description.as_deref(), Some("d"));
+        assert_eq!(queue_item(&conn, two).unwrap().text, "Survey the code \r\nin depth");
         // The user's item takes the triager's description.
         let user = add_queue_item(&conn, &p.id, "Users wording", &[], "s3", false).unwrap();
         assert!(!user.agent_written);
