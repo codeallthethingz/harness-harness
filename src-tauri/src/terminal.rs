@@ -118,3 +118,90 @@ fn kill(mut t: Term) {
         let _ = t.child.wait();
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::Duration;
+
+    /// `sh -c script`, run in the temp folder.
+    fn sh(script: &str) -> CommandBuilder {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd.cwd(std::env::temp_dir());
+        cmd
+    }
+
+    /// Spawns `cmd` as `id` and returns the chunks it prints.
+    fn spawn(terms: &Terminals, id: &str, cmd: CommandBuilder) -> Receiver<Vec<u8>> {
+        let (tx, rx) = channel();
+        terms.spawn(id, cmd, 24, 80, move |chunk| { let _ = tx.send(chunk); }).unwrap();
+        rx
+    }
+
+    /// Everything printed up to the empty chunk that marks the end, which must come within 5 seconds.
+    fn until_end(rx: &Receiver<Vec<u8>>) -> String {
+        let mut out = Vec::new();
+        loop {
+            let chunk = rx.recv_timeout(Duration::from_secs(5)).expect("the end of output");
+            if chunk.is_empty() {
+                return String::from_utf8_lossy(&out).into_owned();
+            }
+            out.extend(chunk);
+        }
+    }
+
+    #[test]
+    fn spawn_runs_the_command_in_a_terminal_of_the_given_size_then_sends_an_empty_chunk() {
+        let terms = Terminals::default();
+        let out = until_end(&spawn(&terms, "a", sh("echo \"term=$TERM\"; stty size")));
+        assert!(out.contains("term=xterm-256color"), "{out:?}");
+        assert!(out.contains("24 80"), "{out:?}");
+        terms.close_all();
+    }
+
+    #[test]
+    fn spawn_passes_long_output_on_whole() {
+        let terms = Terminals::default();
+        let out = until_end(&spawn(&terms, "a", sh("i=0; while [ $i -lt 4000 ]; do printf 0123456789; i=$((i+1)); done; echo")));
+        assert_eq!(out.matches("0123456789").count(), 4000, "{}", out.len());
+        terms.close_all();
+    }
+
+    #[test]
+    fn spawn_keeps_the_terminal_for_write_and_resize() {
+        let terms = Terminals::default();
+        let rx = spawn(&terms, "a", sh("read line; echo \"got=$line\"; stty size"));
+        terms.resize("a", 30, 100).unwrap();
+        terms.write("a", b"hello\n").unwrap();
+        let out = until_end(&rx);
+        assert!(out.contains("got=hello"), "{out:?}");
+        assert!(out.contains("30 100"), "{out:?}");
+        terms.close("a").unwrap();
+    }
+
+    #[test]
+    fn spawn_with_an_open_id_ends_the_old_terminal() {
+        let terms = Terminals::default();
+        let old = spawn(&terms, "a", sh("echo ready; exec sleep 30"));
+        let first = old.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("ready"), "{first:?}");
+        let new = spawn(&terms, "a", sh("exec sleep 30"));
+        until_end(&old);
+        assert_eq!(terms.lock().unwrap().len(), 1);
+        terms.close("a").unwrap();
+        until_end(&new);
+        assert!(terms.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn spawn_reports_a_program_that_cannot_start() {
+        let terms = Terminals::default();
+        let mut cmd = CommandBuilder::new("/nonexistent/harness-program");
+        cmd.cwd(std::env::temp_dir());
+        let err = terms.spawn("a", cmd, 24, 80, |_| {}).unwrap_err();
+        assert!(err.contains("/nonexistent/harness-program"), "{err}");
+        assert!(terms.lock().unwrap().is_empty());
+    }
+}
