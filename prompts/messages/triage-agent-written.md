@@ -1,1 +1,1 @@
-An agent wrote this item's text, so it is already the item's wording. Return its first line unchanged as the description, and do not reword the item in the approach. The name, the files and the approach are still yours to write.
+An agent wrote this item's text, so it is already the item's wording. Do not reword the item in the approach. The description is still yours to write: one line, under 80 characters. The name, the files and the approach are yours too.
