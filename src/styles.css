@@ -1193,7 +1193,7 @@ li.muted,
   border-radius: 4px;
 }
 
-.image img,
+.image > .zoom-open > img,
 .image-empty {
   width: 48px;
   height: 48px;
@@ -1207,7 +1207,7 @@ li.muted,
   min-width: 0;
 }
 
-.image button {
+.image > button {
   flex: none;
   white-space: nowrap;
 }
@@ -1690,6 +1690,10 @@ li.muted,
   flex-wrap: wrap;
   column-gap: 12px;
   row-gap: 2px;
+}
+
+.pr-head .checks-timer {
+  font-variant-numeric: tabular-nums;
 }
 
 .pr-head .check-run {
