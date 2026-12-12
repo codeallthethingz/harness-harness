@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::db::{self, QueueItem};
-use crate::{accounts, data_dir, home, personas, prompts, sessions, tmux, with_db, workspace, Db};
+use crate::commands::settings::data_dir;
+use crate::{accounts, home, personas, prompts, sessions, tmux, with_db, workspace, Db};
 
 pub const SIZES: &[&str] = &["paper cut", "small", "large", "x-large"];
 pub const CATEGORIES: &[&str] = &["bug", "feature", "chore"];
@@ -211,7 +212,7 @@ fn add_one(app: &AppHandle, folder: &str, kind: &str, number: i64, title: &str, 
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save the brief: {e}"))?;
     std::fs::write(brief_path(app, id)?, md).map_err(|e| format!("Could not save the brief: {e}"))?;
     match &triager {
-        Some(session) => crate::start_triager(app, id, session)?,
+        Some(session) => crate::commands::queue::start_triager(app, id, session)?,
         None => nudge(),
     }
     Ok("added")
@@ -402,7 +403,7 @@ pub fn start(app: &AppHandle, id: i64, triager_session_id: &str) -> Result<(), S
         .find(|p| p.id == item.project_id)
         .ok_or("This item's project no longer exists.")?;
     let personas = with_db(&db, personas::load)?.personas;
-    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::commands::settings::usage_dir(app)?))?;
     let token = accounts::token_for(&account)?;
     let folder = main_folder(app, &project)?;
     let attachments = data_dir(app)?.join("attachments");
@@ -503,7 +504,7 @@ pub fn retry_failed(app: &AppHandle) {
             continue;
         }
         let session = uuid::Uuid::new_v4().to_string();
-        if with_db(&db, |c| db::start_triage(c, id, &session, None)).is_err() || crate::start_triager(app, id, &session).is_err() {
+        if with_db(&db, |c| db::start_triage(c, id, &session, None)).is_err() || crate::commands::queue::start_triager(app, id, &session).is_err() {
             continue;
         }
         // The next starts once this triager has written its brief or failed, or the item was deleted or taken by a Retry.
@@ -836,7 +837,7 @@ fn step(app: &AppHandle) -> Result<(), String> {
     for id in with_db(&db, db::untriaged)? {
         let session = uuid::Uuid::new_v4().to_string();
         with_db(&db, |c| db::start_triage(c, id, &session, None))?;
-        crate::start_triager(app, id, &session)?;
+        crate::commands::queue::start_triager(app, id, &session)?;
     }
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
     let claude = home(app)?.join(".claude");
@@ -969,7 +970,7 @@ fn prompt_sections(home: &Path, data: &Path, id: i64, persona: Option<&str>, fol
     let rules = data.join(format!("worker-rules-{id}.md"));
     add(&format!("--append-system-prompt-file: {}", rules.display()), read(&rules));
     if let Some(p) = persona.filter(|p| !p.is_empty()) {
-        let agents = data.join(crate::AGENTS_FILE);
+        let agents = data.join(crate::commands::settings::AGENTS_FILE);
         let prompt = read(&agents).and_then(|a| serde_json::from_str::<serde_json::Value>(&a).ok()).and_then(|a| a[p]["prompt"].as_str().map(String::from));
         add(&format!("--agent {p}: {}", agents.display()), prompt);
     }
@@ -1055,7 +1056,7 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
     let session = uuid::Uuid::new_v4().to_string();
     with_db(&db, |c| db::add_event(c, item.id, "report", None))?;
     with_db(&db, |c| db::report_work(c, item.id, &session, report.trim()))?;
-    crate::start_triager(app, item.id, &session)
+    crate::commands::queue::start_triager(app, item.id, &session)
 }
 
 /// How often a kept worker's pull request is read with `gh`.
@@ -1149,7 +1150,7 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     }
     // A pull request just opened: save its view now, so it opens at once when clicked.
     if item.pr_url.is_none() {
-        crate::prefetch_pr_view(app, folder, number as u32);
+        crate::commands::prs::prefetch_pr_view(app, folder, number as u32);
     }
     if checks["state"] != "failed" || item.checks_head.as_deref() == Some(head) {
         if item.pr_url.as_deref() != Some(url) {
@@ -1243,7 +1244,7 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This item's project no longer exists.")?;
     let folder = main_folder(app, project)?;
     let data = data_dir(app)?;
-    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::commands::settings::usage_dir(app)?))?;
     let token = accounts::token_for(&account)?;
 
     // A started item keeps its branch, so a worker that starts again continues the last one's work in whichever slot is
@@ -1274,8 +1275,8 @@ fn start_worker(app: &AppHandle, projects: &[db::Project], id: i64) -> Result<()
     let _ = std::fs::remove_file(&report);
 
     // The rules from Settings, then the project's, then the secrets rules and the worker's own.
-    let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES, worker_tick_rules().trim(), worker_cleanup_rules(item.model.as_deref()).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let global = with_db(&db, crate::commands::settings::read_settings)?.rules;
+    let rules = [global.trim(), crate::commands::terminals::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), WORKER_RULES, worker_tick_rules().trim(), worker_cleanup_rules(item.model.as_deref()).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The worker has no rules.")?;
     let mut prompt = format!("Main checkout: {folder}\nItem number: {id}\nBranch: {branch}\nWorking tree: {worktree}\nReport file: {}\n", report.display());
     if resumed {
@@ -1360,7 +1361,7 @@ fn free_branch(folder: &Path, base: &str) -> String {
 
 /// Whether Settings say new workers and conversations run without a terminal (agent.rs).
 fn json_agents(app: &AppHandle) -> Result<bool, String> {
-    Ok(with_db(&app.state::<Db>(), crate::read_settings)?.agent_mode == "json")
+    Ok(with_db(&app.state::<Db>(), crate::commands::settings::read_settings)?.agent_mode == "json")
 }
 
 /// Starts `command` (`exec claude …`) as session `name`: with `json`, as a `claude -p` agent whose first message is
@@ -1508,7 +1509,7 @@ const CONTINUE: &str = prompts::text(include_str!("../../prompts/messages/contin
 /// `watch_usage`). A session stays when every account is at its limit, so it moves once per limit hit.
 pub fn move_off_limits(app: &AppHandle) -> Result<(), String> {
     let db = app.state::<Db>();
-    let usage = crate::usage_dir(app)?;
+    let usage = crate::commands::settings::usage_dir(app)?;
     let now = crate::usage::now();
     let limited = |a: &str| crate::usage::limited_until(&usage, a, now).is_some();
     let projects = with_db(&db, |c| db::list_projects(c, false))?;
@@ -1714,7 +1715,7 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
     // The tools' flags come before another option: `--mcp-config` and `--allowedTools` take every word up to the next one.
     let mut command = format!(
         "exec claude --session-id {session_id} --agents \"$(cat {})\" --settings {}{} --append-system-prompt-file {}",
-        q(&data.join(crate::AGENTS_FILE)),
+        q(&data.join(crate::commands::settings::AGENTS_FILE)),
         tmux::shell_quote(&settings.to_string()),
         if tools { crate::tools::flags(app)? } else { String::new() },
         q(rules),
@@ -1726,7 +1727,7 @@ fn claude_command(app: &AppHandle, session_id: &str, rules: &Path, persona: Opti
     if let Some(m) = model {
         command += &format!(" --model {m}");
     }
-    let mode = with_db(&db, crate::read_settings)?.permission_mode;
+    let mode = with_db(&db, crate::commands::settings::read_settings)?.permission_mode;
     if !mode.is_empty() {
         command += &format!(" --permission-mode {}", tmux::shell_quote(&mode));
     }
@@ -1790,11 +1791,11 @@ fn talk(app: &AppHandle, id: i64, m: usize) -> Result<(), String> {
     let project = projects.iter().find(|p| p.id == item.project_id).ok_or("This project no longer exists.")?;
     let folder = main_folder(app, project)?;
     let data = data_dir(app)?;
-    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+    let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::commands::settings::usage_dir(app)?))?;
     let token = accounts::token_for(&account)?;
 
-    let global = with_db(&db, crate::read_settings)?.rules;
-    let rules = [global.trim(), crate::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), conversation_rules(tmux::MODELS[m] == "fable", app.try_state::<crate::tools::Tools>().is_some(), &project.id).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let global = with_db(&db, crate::commands::settings::read_settings)?.rules;
+    let rules = [global.trim(), crate::commands::terminals::worker_rules(app, project)?.trim(), tmux::secrets_rules().trim(), queue_link_rules().trim(), conversation_rules(tmux::MODELS[m] == "fable", app.try_state::<crate::tools::Tools>().is_some(), &project.id).trim()].iter().filter(|r| !r.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
     let rules = tmux::write_rules(&data, &format!("worker-rules-{id}.md"), &format!("{rules}\n"))?.ok_or("The conversation has no rules.")?;
     let mut prompt = item.text.trim().to_string();
     if !item.images.is_empty() {
@@ -1970,7 +1971,7 @@ fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> R
     );
     let token = {
         let db = app.state::<Db>();
-        let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::usage_dir(app)?))?;
+        let account = with_db(&db, |c| accounts::pick(c, project.choice(), &crate::commands::settings::usage_dir(app)?))?;
         accounts::token_for(&account)?
     };
     let schema = json!({

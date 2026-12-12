@@ -19,7 +19,7 @@ const NOT_IMAGE: &str = "This file is not an image Harness can send. Use a PNG, 
 const KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 fn dir(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(crate::data_dir(app)?.join("attachments"))
+    Ok(crate::commands::settings::data_dir(app)?.join("attachments"))
 }
 
 /// The file extension for the image formats Claude Code reads, from the file's leading bytes.

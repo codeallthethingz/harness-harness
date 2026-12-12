@@ -94,7 +94,7 @@ pub const RULES: &str = crate::prompts::text(include_str!("../../prompts/assista
 
 /// The config file Claude Code reads with `--mcp-config`. It holds the token, so only the user may read it.
 pub fn config_file(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(crate::data_dir(app)?.join("assistant-mcp.json"))
+    Ok(crate::commands::settings::data_dir(app)?.join("assistant-mcp.json"))
 }
 
 /// Binds the server on a free loopback port, writes the config file and starts serving. Called once, at app start.
@@ -359,7 +359,7 @@ async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<String, String
         "set_project_production" => {
             let p = project(app, args)?;
             let production = args["production"].as_bool().ok_or("production must be true or false.")?;
-            crate::set_project_production(app.state::<Db>(), p.id, production)?;
+            crate::commands::projects::set_project_production(app.state::<Db>(), p.id, production)?;
             Ok(String::from(if production { "Set to production quality." } else { "Set to prototype." }))
         }
         "add_repository" => {
@@ -369,7 +369,7 @@ async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<String, String
                 let given = given.to_string();
                 let home = app.path().home_dir().map_err(|e| e.to_string())?;
                 // As Settings shows it, the default included.
-                let saved = with_db(&app.state::<Db>(), crate::folders_location)?;
+                let saved = with_db(&app.state::<Db>(), crate::commands::projects::folders_location)?;
                 let path = blocking(move || crate::workspace::folder(&home, &saved, &given)).await?;
                 path.to_string_lossy().into_owned()
             } else {
