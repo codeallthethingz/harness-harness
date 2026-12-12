@@ -181,7 +181,7 @@ pub(crate) fn runs(rollup: &[Value], step: impl Fn(&str) -> Option<String>) -> V
                 "CANCELLED" => "cancelled",
                 _ => state,
             };
-            serde_json::json!({ "name": name, "state": state, "result": result, "step": step.unwrap_or_else(|| name.clone()) })
+            serde_json::json!({ "name": name, "state": state, "result": result, "step": step.unwrap_or_else(|| name.clone()), "startedAt": c["startedAt"], "completedAt": c["completedAt"] })
         })
         .collect()
 }
@@ -1735,14 +1735,14 @@ mod tests {
             (job == "42").then(|| "Run tests".to_string())
         });
         let want = serde_json::json!([
-            {"name": "build", "state": "running", "result": "running", "step": "Run tests"},
-            {"name": "lint", "state": "passed", "result": "passed", "step": "lint"},
-            {"name": "test", "state": "failed", "result": "failed", "step": "test"},
-            {"name": "ci/legacy", "state": "running", "result": "running", "step": "ci/legacy"},
-            {"name": "deploy", "state": "running", "result": "running", "step": "deploy"},
-            {"name": "docs", "state": "passed", "result": "skipped", "step": "docs"},
-            {"name": "e2e", "state": "failed", "result": "cancelled", "step": "e2e"},
-            {"name": "ci/old", "state": "failed", "result": "failed", "step": "ci/old"},
+            {"name": "build", "state": "running", "result": "running", "step": "Run tests", "startedAt": null, "completedAt": null},
+            {"name": "lint", "state": "passed", "result": "passed", "step": "lint", "startedAt": null, "completedAt": null},
+            {"name": "test", "state": "failed", "result": "failed", "step": "test", "startedAt": null, "completedAt": null},
+            {"name": "ci/legacy", "state": "running", "result": "running", "step": "ci/legacy", "startedAt": null, "completedAt": null},
+            {"name": "deploy", "state": "running", "result": "running", "step": "deploy", "startedAt": null, "completedAt": null},
+            {"name": "docs", "state": "passed", "result": "skipped", "step": "docs", "startedAt": null, "completedAt": null},
+            {"name": "e2e", "state": "failed", "result": "cancelled", "step": "e2e", "startedAt": null, "completedAt": null},
+            {"name": "ci/old", "state": "failed", "result": "failed", "step": "ci/old", "startedAt": null, "completedAt": null},
         ]);
         assert_eq!(got, want);
         // Only running jobs are looked up; a finished one or a commit status costs no call.

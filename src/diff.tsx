@@ -28,7 +28,7 @@ type PullRequestDiff = {
   reviewers: (Person & { state: string | null })[] | null;
   // `runs`: each check run and commit status, with the step a running GitHub Actions job is on (else its name).
   // `result` tells skipped and cancelled checks apart for their mark; missing from lists stored by an older version.
-  checks: PullRequest["checks"] & { runs?: { name: string; state: "running" | "passed" | "failed"; result?: RunResult; step: string }[] };
+  checks: PullRequest["checks"] & { runs?: { name: string; state: "running" | "passed" | "failed"; result?: RunResult; step: string; startedAt?: string | null; completedAt?: string | null }[] };
   body: string;
   diff: string;
 };
@@ -290,6 +290,19 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
         );
   const busy = workOn(workers, pr.headRefName);
   const runs = (pr.checks.runs ?? []).filter((r) => r.result !== "skipped");
+  const anyRunning = runs.some((r) => r.state === "running");
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!anyRunning) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [anyRunning]);
+  // First start to last finish, or to now while a run is going; null before any run has started.
+  const starts = runs.flatMap((r) => (r.startedAt ? [Date.parse(r.startedAt)] : []));
+  const ends = runs.flatMap((r) => (r.completedAt ? [Date.parse(r.completedAt)] : []));
+  const secs = starts.length ? Math.max(0, Math.round(((anyRunning ? now : Math.max(...ends, ...starts)) - Math.min(...starts)) / 1000)) : null;
+  const elapsed = secs === null ? "" : `${secs >= 3600 ? `${Math.floor(secs / 3600)}:` : ""}${String(Math.floor((secs % 3600) / 60)).padStart(secs >= 3600 ? 2 : 1, "0")}:${String(secs % 60).padStart(2, "0")}`;
   const checksNote =
     pr.checks.state === "failed" ? " Checks are failing." : pr.checks.state === "pending" ? " Checks are still running." : "";
   const cancel = () => {
@@ -579,6 +592,7 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
             ))}
             {runs.length > 0 && (
               <div className="muted busy-row checks-row">
+                {elapsed && <span className="checks-timer">{elapsed}</span>}
                 <span className="busy-icon" role="img" aria-label="GitHub checks" title="GitHub checks">
                   <GitHubIcon />
                 </span>

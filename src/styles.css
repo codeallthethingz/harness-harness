@@ -1692,6 +1692,10 @@ li.muted,
   row-gap: 2px;
 }
 
+.pr-head .checks-timer {
+  font-variant-numeric: tabular-nums;
+}
+
 .pr-head .check-run {
   display: inline-flex;
   align-items: center;
