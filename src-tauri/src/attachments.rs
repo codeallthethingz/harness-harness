@@ -106,3 +106,55 @@ pub fn clean(app: &AppHandle) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh attachments folder in the temp folder.
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("harness-attachments-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_in_gives_each_image_type_as_a_data_url() {
+        let dir = scratch();
+        for (bytes, url) in [
+            (&b"\x89PNG\r\n\x1a\n"[..], "data:image/png;base64,iVBORw0KGgo="),
+            (&[0xff, 0xd8, 0xff][..], "data:image/jpeg;base64,/9j/"),
+            (&b"GIF87a"[..], "data:image/gif;base64,R0lGODdh"),
+            (&b"GIF89a"[..], "data:image/gif;base64,R0lGODlh"),
+            (&b"RIFF\0\0\0\0WEBP"[..], "data:image/webp;base64,UklGRgAAAABXRUJQ"),
+        ] {
+            std::fs::write(dir.join("i.img"), bytes).unwrap();
+            assert_eq!(read_in(&dir, "i.img").unwrap(), url);
+        }
+    }
+
+    #[test]
+    fn read_in_refuses_a_file_that_is_not_an_image() {
+        let dir = scratch();
+        for bytes in [&b""[..], b"\x89PNG\r\n\x1a", &[0xff, 0xd8], b"GIF88a", b"RIFF\0\0\0\0WEB", b"RIFF\0\0\0\0AVI ", b"RIFX\0\0\0\0WEBP"] {
+            std::fs::write(dir.join("f"), bytes).unwrap();
+            assert_eq!(read_in(&dir, "f").unwrap_err(), NOT_IMAGE, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn read_in_reports_a_missing_image() {
+        assert_eq!(read_in(&scratch(), "gone.png").unwrap_err(), "This image is no longer on the Mac.");
+    }
+
+    #[test]
+    fn read_in_refuses_names_that_could_leave_the_folder() {
+        let dir = scratch();
+        std::fs::write(dir.join("x..y"), b"GIF89a").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.gif"), b"GIF89a").unwrap();
+        for name in ["", "sub/a.gif", "..", "x..y"] {
+            assert_eq!(read_in(&dir, name).unwrap_err(), "Not a saved image's name.", "{name:?}");
+        }
+    }
+}
