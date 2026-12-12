@@ -221,20 +221,20 @@ pub(crate) fn push_unsubscribe(db: State<Db>, endpoint: String) -> Result<(), St
     with_db(&db, |c| db::remove_push_subscription(c, &endpoint))
 }
 
-/// The phones getting notifications, for the Pair phone dialog. Mac window only: not in remote::REMOTE.
+/// The phones getting notifications, for the Pair phone dialog. Mac window only: in remote::BLOCKED.
 #[tauri::command]
 pub(crate) fn push_phones(db: State<Db>) -> Result<Vec<db::PushPhone>, String> {
     with_db(&db, db::push_phones)
 }
 
 /// The Mac window had a mouse move, click or key press, so phones skip notifications for a minute (push::send).
-/// Mac window only: not in remote::REMOTE, so a phone cannot silence itself.
+/// Mac window only: in remote::BLOCKED, so a phone cannot silence itself.
 #[tauri::command]
 pub(crate) fn mac_in_use() {
     push::in_use();
 }
 
-/// Mac window only: not in remote::REMOTE.
+/// Mac window only: in remote::BLOCKED.
 #[tauri::command]
 pub(crate) fn remove_push_phone(db: State<Db>, id: i64) -> Result<(), String> {
     with_db(&db, |c| db::remove_push_phone(c, id))
@@ -399,19 +399,19 @@ pub(crate) fn list_paused_claude_accounts(db: State<Db>) -> Result<Vec<String>, 
 }
 
 /// Pauses or resumes a saved account for Automatic. Sessions already running stay on it; new ones skip it.
-/// Desktop window only: not in remote.rs's `REMOTE`.
+/// Desktop window only: in remote.rs's `BLOCKED`.
 #[tauri::command]
 pub(crate) fn set_claude_account_paused(db: State<Db>, name: String, paused: bool) -> Result<(), String> {
     with_db(&db, |c| accounts::set_paused(c, &name, paused))
 }
 
-/// Saves the token in the Keychain. Desktop window only: not in remote.rs's `REMOTE`.
+/// Saves the token in the Keychain. Desktop window only: in remote.rs's `BLOCKED`.
 #[tauri::command]
 pub(crate) fn add_claude_account(db: State<Db>, name: String, token: String) -> Result<(), String> {
     with_db(&db, |c| accounts::add(c, &name, &token))
 }
 
-/// Desktop window only: not in remote.rs's `REMOTE`.
+/// Desktop window only: in remote.rs's `BLOCKED`.
 #[tauri::command]
 pub(crate) fn remove_claude_account(db: State<Db>, name: String) -> Result<(), String> {
     with_db(&db, |c| accounts::remove(c, &name))
