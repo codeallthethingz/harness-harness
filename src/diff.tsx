@@ -242,6 +242,16 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
     }
   }, [merge, pr]);
 
+  // Hooks stay above the early returns below: React needs the same hooks on every render.
+  const anyRunning = pr !== null && typeof pr !== "string" && (pr.checks.runs ?? []).some((r) => r.state === "running");
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!anyRunning) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [anyRunning]);
+
   if (pr === null) return <p className="muted">Loading…</p>;
   if (typeof pr === "string") return <p className="muted">{pr}</p>;
   if (merged)
@@ -290,14 +300,6 @@ function DiffView({ project, cwd, number, workers, multi, onMerged, onSent, onWo
         );
   const busy = workOn(workers, pr.headRefName);
   const runs = (pr.checks.runs ?? []).filter((r) => r.result !== "skipped");
-  const anyRunning = runs.some((r) => r.state === "running");
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!anyRunning) return;
-    setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [anyRunning]);
   // First start to last finish, or to now while a run is going; null before any run has started.
   const starts = runs.flatMap((r) => (r.startedAt ? [Date.parse(r.startedAt)] : []));
   const ends = runs.flatMap((r) => (r.completedAt ? [Date.parse(r.completedAt)] : []));
