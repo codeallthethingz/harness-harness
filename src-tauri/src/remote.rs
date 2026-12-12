@@ -477,7 +477,7 @@ async fn setup_done(app: &AppHandle) -> bool {
     if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
         return false;
     }
-    let _ = crate::setup_check(app.state::<Db>()).await;
+    let _ = crate::commands::terminals::setup_check(app.state::<Db>()).await;
     *last = Some(Instant::now());
     crate::setup::done()
 }
