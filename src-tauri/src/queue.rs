@@ -1129,14 +1129,16 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
 const CHECKS_EVERY: Duration = Duration::from_secs(30);
 static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::default);
 
-/// Reads a kept worker's pull request: merged, closed, or its checks passed (or there are none) closes the worker and
+/// `check_pr` reads a kept worker's pull request. The pure helpers below decide from `gh pr view`'s JSON and the item
+/// (`conflict_event`, `changed_head_branch`, `just_opened_ticket`, `is_deklonk_pr`, `pr_outcome`); `check_pr` and the
+/// functions after it only fetch and act. Merged, closed, or its checks passed (or there are none) closes the worker and
 /// archives the item, except that passed checks close the worker and keep the item while boxes of its brief are
 /// unticked, while its deklonk item is live, or, for a deklonk item, until its pull request merges. Harness merges a
 /// deklonk item's pull request, and any whose description passes `deklonk_ready`, once its checks pass
-/// (`merge_when_ready`; a conflict gets a conflict item instead). Failed checks on a
-/// head not yet seen go to the worker as a message, or, if its pane is gone, back to the queue for a new worker. Still
-/// running: wait.
-/// What a worker kept for its pull request is told when the checks fail (`check_pr`).
+/// (`merge_when_ready`; a conflict gets a conflict item instead). Failed checks on a head not yet seen go to the worker
+/// as a message, or, if its pane is gone, back to the queue for a new worker. Still running: wait.
+///
+/// What a worker kept for its pull request is told when the checks fail (`report_failure`).
 const CHECKS_FAILED: &str = prompts::text(include_str!("../../prompts/messages/checks-failed.md"));
 
 /// The state of the checks on pull request `pr`, as `gh pr view` or `gh pr list` gives it (`crate::git::checks`).
@@ -1198,105 +1200,157 @@ fn pr_outcome(pr: &Value, checks: &Value, item: &QueueItem, waits: impl FnOnce()
     })
 }
 
+/// Reads `item`'s pull request every `CHECKS_EVERY` and acts on it: fetch (`current_pr_folder`, `view_pr`), record
+/// (`note_pr_changes`, `add_pr_follow_ups`), decide (`pr_outcome`), act.
 fn check_pr(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
-    {
-        let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-        if checked.get(&item.id).is_some_and(|t| t.elapsed() < CHECKS_EVERY) {
-            return Ok(());
-        }
-        checked.insert(item.id, Instant::now());
+    if !due_for_check(item.id) {
+        return Ok(());
     }
     let (Some(number), Some(folder)) = (item.pr_number, item.pr_folder.as_deref()) else { return Ok(()) };
-    // Corrects a folder stored before `check_worker` read it from the working tree or the report's link.
-    let moved = pr_folder(projects, item, item.worker_report.as_deref().unwrap_or_default(), number).filter(|f| f != folder);
-    if let Some(f) = &moved {
-        with_db(&app.state::<Db>(), |c| db::set_pr_folder(c, item.id, f))?;
-    }
-    let folder = moved.as_deref().unwrap_or(folder);
-    let n = number.to_string();
-    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &n, "--json", "state,url,title,body,headRefName,headRefOid,statusCheckRollup,mergeable"])?;
-    let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-    let head = pr["headRefOid"].as_str().unwrap_or_default();
-    let url = pr["url"].as_str().unwrap_or_default();
+    let folder = current_pr_folder(app, projects, item, number, folder)?;
+    let pr = view_pr(&folder, number)?;
     let checks = pr_checks(&pr);
+    note_pr_changes(app, &folder, item, &pr, &checks)?;
+    add_pr_follow_ups(app, &folder, item, number, &pr)?;
+    let pane = item.worker_pane.as_deref().unwrap_or_default();
+    let outcome = pr_outcome(&pr, &checks, item, || item_waits(app, item))?;
+    match outcome {
+        PrOutcome::Archive => return archive_checked_item(app, item, pane),
+        PrOutcome::Keep if !pane.is_empty() => close_kept_worker(app, item, pane)?,
+        _ => {}
+    }
+    // A pull request just opened: save its view now, so it opens at once when clicked.
+    if item.pr_url.is_none() {
+        crate::commands::prs::prefetch_pr_view(app, &folder, number as u32);
+    }
+    if outcome == PrOutcome::Failed {
+        return report_failure(app, &folder, item, number, live, &pr, &checks);
+    }
+    let url = pr["url"].as_str().unwrap_or_default();
+    if item.pr_url.as_deref() != Some(url) {
+        with_db(&app.state::<Db>(), |c| db::saw_checks(c, item.id, url, item.checks_head.as_deref().unwrap_or_default()))?;
+    }
+    Ok(())
+}
+
+/// Whether `CHECKS_EVERY` has passed since item `id`'s pull request was last read; if so, notes that it is read now.
+fn due_for_check(id: i64) -> bool {
+    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    if checked.get(&id).is_some_and(|t| t.elapsed() < CHECKS_EVERY) {
+        return false;
+    }
+    checked.insert(id, Instant::now());
+    true
+}
+
+/// The folder `gh` reads `item`'s pull request `number` in, stored as `folder`. Corrects a folder stored before
+/// `check_worker` read it from the working tree or the report's link.
+fn current_pr_folder(app: &AppHandle, projects: &[db::Project], item: &QueueItem, number: i64, folder: &str) -> Result<String, String> {
+    let report = item.worker_report.as_deref().unwrap_or_default();
+    let Some(moved) = pr_folder(projects, item, report, number).filter(|f| f != folder) else { return Ok(folder.to_string()) };
+    with_db(&app.state::<Db>(), |c| db::set_pr_folder(c, item.id, &moved))?;
+    Ok(moved)
+}
+
+/// Pull request `number` in `folder`, with the fields `check_pr` reads, as `gh pr view` gives it.
+fn view_pr(folder: &str, number: i64) -> Result<Value, String> {
+    let fields = "state,url,title,body,headRefName,headRefOid,statusCheckRollup,mergeable";
+    let out = crate::git::run("gh", Path::new(folder), &["pr", "view", &number.to_string(), "--json", fields])?;
+    serde_json::from_str(&out).map_err(|e| e.to_string())
+}
+
+/// Records what pull request `pr` of `item`, in `folder`, shows: a conflict that started or cleared, the checks run
+/// once its checks end (`checks`), the slot given back, and the head branch when a worker opened its own pull request
+/// from another's branch.
+fn note_pr_changes(app: &AppHandle, folder: &str, item: &QueueItem, pr: &Value, checks: &Value) -> Result<(), String> {
     let db = app.state::<Db>();
-    if let Some(event) = conflict_event(&pr, with_db(&db, |c| db::last_event(c, item.id, &["conflict", "conflict_cleared"]))?.as_deref()) {
+    if let Some(event) = conflict_event(pr, with_db(&db, |c| db::last_event(c, item.id, &["conflict", "conflict_cleared"]))?.as_deref()) {
         with_db(&db, |c| db::add_event(c, item.id, event, None))?;
     }
     if matches!(checks["state"].as_str(), Some("passed" | "failed")) {
-        if let Err(e) = record_checks_run(app, folder, item.id, head) {
+        if let Err(e) = record_checks_run(app, folder, item.id, pr["headRefOid"].as_str().unwrap_or_default()) {
             eprintln!("queue: item {}: checks: {e}", item.id);
         }
     }
     if let Some(slot) = item.worktree.as_deref().filter(|w| crate::git::is_slot(Path::new(w))) {
         release_slot(app, folder, item, slot, matches!(pr["state"].as_str(), Some("OPEN" | "MERGED")))?;
     }
-    // A worker that opened a pull request of its own from another's branch has it from now on.
-    if let Some(head_branch) = changed_head_branch(&pr, item) {
+    if let Some(head_branch) = changed_head_branch(pr, item) {
         with_db(&db, |c| db::set_branch(c, item.id, head_branch))?;
     }
-    // Production: a user's ticket whose pull request just opened gets a deklonk item, before its checks can archive it.
-    let production = || with_db(&db, |c| db::get_setting(c, &db::production_key(&item.project_id)));
-    if just_opened_ticket(item, &pr) && production()?.as_deref() == Some("1") {
+    Ok(())
+}
+
+/// Adds what `item`'s pull request `pr` (`number`, in `folder`) calls for: in production, a deklonk item for a ticket
+/// whose pull request just opened, before its checks can archive it; and for an open deklonk pull request, its merge
+/// once its checks pass (`merge_when_ready`), after which the next poll sees it merged and archives the item.
+fn add_pr_follow_ups(app: &AppHandle, folder: &str, item: &QueueItem, number: i64, pr: &Value) -> Result<(), String> {
+    let db = app.state::<Db>();
+    if just_opened_ticket(item, pr) && with_db(&db, |c| db::get_setting(c, &db::production_key(&item.project_id)))?.as_deref() == Some("1") {
         let s = |k: &str| pr[k].as_str().unwrap_or_default();
         add_finishing(app, folder, "deklonk", number, s("title"), s("headRefName"), "")?;
     }
-    let pane = item.worker_pane.clone().unwrap_or_default();
-    // A deklonk pull request merges into its base once its checks pass; the next poll sees it merged and archives the item.
-    if is_deklonk_pr(item, &pr, || Ok(with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_some()))? && pr["state"] == "OPEN" {
-        merge_when_ready(app, folder, number, &pr)?;
+    if is_deklonk_pr(item, pr, || Ok(with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_some()))? && pr["state"] == "OPEN" {
+        merge_when_ready(app, folder, number, pr)?;
     }
-    // A ticket with unticked boxes waits in the working section. So does a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
-    let waits = || -> Result<bool, String> {
-        Ok(item.kind.as_deref() == Some("deklonk") || with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_some() || !unchecked_boxes(&brief(app, item.id)).is_empty())
-    };
-    let outcome = pr_outcome(&pr, &checks, item, waits)?;
-    if outcome == PrOutcome::Keep && !pane.is_empty() {
-        let _ = tmux::kill_pane(&pane);
-        record_usage(app, item);
-        with_db(&db, |c| db::close_checks_worker(c, item.id))?;
+    Ok(())
+}
+
+/// Whether `item`, its pull request open with checks passed, stays in the working section: a ticket with unticked
+/// boxes, a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
+fn item_waits(app: &AppHandle, item: &QueueItem) -> Result<bool, String> {
+    Ok(item.kind.as_deref() == Some("deklonk")
+        || with_db(&app.state::<Db>(), |c| db::deklonk_of(c, item.id, true))?.is_some()
+        || !unchecked_boxes(&brief(app, item.id)).is_empty())
+}
+
+/// Closes `item`'s worker in `pane` (empty for none) and archives the item.
+fn archive_checked_item(app: &AppHandle, item: &QueueItem, pane: &str) -> Result<(), String> {
+    if !pane.is_empty() {
+        let _ = tmux::kill_pane(pane);
     }
-    if outcome == PrOutcome::Archive {
-        if !pane.is_empty() {
-            let _ = tmux::kill_pane(&pane);
-        }
-        record_usage(app, item);
-        with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
-        remove_brief(app, item.id);
-        CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
-        return Ok(());
-    }
-    // A pull request just opened: save its view now, so it opens at once when clicked.
-    if item.pr_url.is_none() {
-        crate::commands::prs::prefetch_pr_view(app, folder, number as u32);
-    }
-    if outcome != PrOutcome::Failed {
-        if item.pr_url.as_deref() != Some(url) {
-            with_db(&db, |c| db::saw_checks(c, item.id, url, item.checks_head.as_deref().unwrap_or_default()))?;
-        }
-        return Ok(());
-    }
+    record_usage(app, item);
+    with_db(&app.state::<Db>(), |c| db::archive_queue_item(c, item.id, false))?;
+    remove_brief(app, item.id);
+    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.id);
+    Ok(())
+}
+
+/// Closes `item`'s worker in `pane` and keeps the item.
+fn close_kept_worker(app: &AppHandle, item: &QueueItem, pane: &str) -> Result<(), String> {
+    let _ = tmux::kill_pane(pane);
+    record_usage(app, item);
+    with_db(&app.state::<Db>(), |c| db::close_checks_worker(c, item.id))
+}
+
+/// Tells `item`'s worker that the checks (`checks`) of its pull request `pr` (`number`, in `folder`) failed when its
+/// pane is in `live`; otherwise puts the item back in the queue for a new worker.
+fn report_failure(app: &AppHandle, folder: &str, item: &QueueItem, number: i64, live: &std::collections::HashSet<String>, pr: &Value, checks: &Value) -> Result<(), String> {
+    let head = pr["headRefOid"].as_str().unwrap_or_default();
     let failing: Vec<&str> = checks["failing"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
-    let failure = prompts::fill(CHECKS_FAILED, &[("number", &n), ("failing", &failing.join(", "))]);
-    if live.contains(&pane) {
-        // A worker that gave its slot back takes one again, with its branch checked out, before it hears of the failure.
-        let fresh = with_db(&db, |c| db::queue_item(c, item.id))?;
-        let tree = match (fresh.worktree, item.branch.as_deref()) {
-            (None, Some(branch)) => {
-                let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-                let slot = take_slot(app, folder, item, branch)?;
-                format!(" Your working tree is now {slot}, with `{branch}` checked out; work only there.")
-            }
-            _ => String::new(),
-        };
-        tmux::send(&pane, &[], &format!("{failure}{tree} Do not write the report again."))?;
-        with_db(&db, |c| db::saw_checks(c, item.id, url, head))?;
+    let failure = prompts::fill(CHECKS_FAILED, &[("number", &number.to_string()), ("failing", &failing.join(", "))]);
+    let pane = item.worker_pane.as_deref().unwrap_or_default();
+    let db = app.state::<Db>();
+    if live.contains(pane) {
+        let tree = retake_slot(app, folder, item)?;
+        tmux::send(pane, &[], &format!("{failure}{tree} Do not write the report again."))?;
+        with_db(&db, |c| db::saw_checks(c, item.id, pr["url"].as_str().unwrap_or_default(), head))?;
     } else {
         record_usage(app, item);
         with_db(&db, |c| db::requeue_checks(c, item.id, head, &failure))?;
         nudge();
     }
     Ok(())
+}
+
+/// Gives a worker that gave its slot back one again in `folder`, with `item`'s branch checked out, before it hears of
+/// a failure; returns the sentence that tells it so, or nothing when it still has its working tree.
+fn retake_slot(app: &AppHandle, folder: &str, item: &QueueItem) -> Result<String, String> {
+    let fresh = with_db(&app.state::<Db>(), |c| db::queue_item(c, item.id))?;
+    let (None, Some(branch)) = (fresh.worktree, item.branch.as_deref()) else { return Ok(String::new()) };
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = take_slot(app, folder, item, branch)?;
+    Ok(format!(" Your working tree is now {slot}, with `{branch}` checked out; work only there."))
 }
 
 /// Merges open deklonk pull request `number` in `folder`, as `gh` gives it in `pr`, once its checks pass (or it has
