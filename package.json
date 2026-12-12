@@ -7,7 +7,8 @@
     "dev": "vite build --watch & vite; s=$?; kill $!; exit $s",
     "build": "vite build",
     "test": "vitest run",
-    "coverage": "vitest run --coverage"
+    "coverage": "vitest run --coverage",
+    "lint": "oxlint -A all -D react/rules-of-hooks --react-plugin src"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
@@ -31,6 +32,7 @@
     "@vitejs/plugin-react": "^6.3.1",
     "@vitest/coverage-v8": "^5.1.2",
     "jsdom": "^31.0.1",
+    "oxlint": "^1.97.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
     "vitest": "^5.1.2"
