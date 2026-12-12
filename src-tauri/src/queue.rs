@@ -858,7 +858,7 @@ fn step(app: &AppHandle) -> Result<(), String> {
                 with_db(&db, |c| db::archive_queue_item(c, item.id, false))?;
             }
             "checks" => {
-                if let Err(e) = check_pr(app, &item, &live) {
+                if let Err(e) = check_pr(app, &projects, &item, &live) {
                     eprintln!("queue: item {}: {e}", item.id);
                 }
             }
@@ -1019,6 +1019,25 @@ fn repo_folder(item: &QueueItem) -> Option<String> {
     item.worktree.as_deref().filter(|w| !w.is_empty()).and_then(|w| crate::git::main_checkout(Path::new(w)))
 }
 
+/// The `owner/repo` of the first `github.com/OWNER/REPO/pull/NUMBER` link in `report`.
+fn report_repo(report: &str, number: i64) -> Option<String> {
+    report.split("github.com/").skip(1).find_map(|s| {
+        let mut p = s.split('/');
+        let (owner, repo, pull, n) = (p.next()?, p.next()?, p.next()?, p.next()?);
+        let n: String = n.chars().take_while(char::is_ascii_digit).collect();
+        (pull == "pull" && n.parse() == Ok(number)).then(|| format!("{owner}/{repo}"))
+    })
+}
+
+/// Where `gh` finds the item's pull request `number`: the project folder whose `origin` is the repository a link in the
+/// report names, since a worker can open it in a repository other than its working tree's; else `repo_folder`.
+fn pr_folder(projects: &[db::Project], item: &QueueItem, report: &str, number: i64) -> Option<String> {
+    let folders = projects.iter().filter(|p| p.id == item.project_id).flat_map(|p| &p.folders);
+    report_repo(report, number)
+        .and_then(|repo| folders.map(|f| &f.path).find(|f| crate::git::origin_is(Path::new(f), &repo)).cloned())
+        .or_else(|| repo_folder(item))
+}
+
 /// Acts on a working item's report: `done` with a pull request number keeps the worker while the checks run
 /// (`check_pr`), `done` without one removes the item, anything else closes the worker and sends the item back to the
 /// triager with the report. With no report, an item whose pane is gone starts again, up to db::WORK_ATTEMPTS times.
@@ -1042,8 +1061,12 @@ fn check_worker(app: &AppHandle, projects: &[db::Project], item: &QueueItem, liv
         with_db(&db, |c| db::save_report(c, item.id, report.trim()))?;
     }
     remove_worker_files(app, item.id);
-    let folder = repo_folder(item).or_else(|| item.pr_folder.clone()).or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
-    if let (true, Some(number), Some(folder)) = (done, report_pr(&report), folder) {
+    let number = report_pr(&report);
+    let folder = number
+        .and_then(|n| pr_folder(projects, item, &report, n))
+        .or_else(|| item.pr_folder.clone())
+        .or_else(|| projects.iter().find(|p| p.id == item.project_id).and_then(|p| main_folder(app, p).ok()));
+    if let (true, Some(number), Some(folder)) = (done, number, folder) {
         with_db(&db, |c| db::await_checks(c, item.id, number, &folder))?;
         return Ok(());
     }
@@ -1072,7 +1095,7 @@ static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::de
 /// What a worker kept for its pull request is told when the checks fail (`check_pr`).
 const CHECKS_FAILED: &str = prompts::text(include_str!("../../prompts/messages/checks-failed.md"));
 
-fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
+fn check_pr(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
     {
         let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
         if checked.get(&item.id).is_some_and(|t| t.elapsed() < CHECKS_EVERY) {
@@ -1081,8 +1104,8 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         checked.insert(item.id, Instant::now());
     }
     let (Some(number), Some(folder)) = (item.pr_number, item.pr_folder.as_deref()) else { return Ok(()) };
-    // Corrects a folder stored before `check_worker` read it from the working tree.
-    let moved = repo_folder(item).filter(|f| f != folder);
+    // Corrects a folder stored before `check_worker` read it from the working tree or the report's link.
+    let moved = pr_folder(projects, item, item.worker_report.as_deref().unwrap_or_default(), number).filter(|f| f != folder);
     if let Some(f) = &moved {
         with_db(&app.state::<Db>(), |c| db::set_pr_folder(c, item.id, f))?;
     }
@@ -2013,7 +2036,7 @@ fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, conflict_brief, prs_text, waiting, model_unavailable, ready, report_pr, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
+    use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, conflict_brief, prs_text, waiting, model_unavailable, ready, report_pr, report_repo, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
@@ -2505,6 +2528,14 @@ mod tests {
         assert_eq!(report_pr("done\n#273\nChecked with cargo test."), Some(273));
         assert_eq!(report_pr("done\nOpened #41."), Some(41));
         assert_eq!(report_pr("done\nNo number here, # 5"), None);
+    }
+
+    #[test]
+    fn reads_the_pull_request_repository_from_a_link_in_the_report() {
+        let report = "done\n#297\n- See [PR #12](https://github.com/A/b/pull/12) and [PR #297](https://github.com/AdeptMind/ai-agents/pull/297).";
+        assert_eq!(report_repo(report, 297).as_deref(), Some("AdeptMind/ai-agents"));
+        assert_eq!(report_repo(report, 29), None);
+        assert_eq!(report_repo("done\n#297", 297), None);
     }
 
     #[test]
