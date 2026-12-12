@@ -1065,7 +1065,8 @@ static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::de
 
 /// Reads a kept worker's pull request: merged, closed, or its checks passed (or there are none) closes the worker and
 /// archives the item, except that passed checks close the worker and keep the item while boxes of its brief are
-/// unticked, while its deklonk item is live, or, for a deklonk item, until its pull request merges. Failed checks on a
+/// unticked, while its deklonk item is live, or, for a deklonk item, until its pull request merges, which Harness does
+/// itself once its checks pass (a conflict gets a conflict item instead). Failed checks on a
 /// head not yet seen go to the worker as a message, or, if its pane is gone, back to the queue for a new worker. Still
 /// running: wait.
 /// What a worker kept for its pull request is told when the checks fail (`check_pr`).
@@ -1117,6 +1118,16 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
     }
     let pane = item.worker_pane.clone().unwrap_or_default();
     let passed = matches!(checks["state"].as_str(), Some("passed" | "none"));
+    // A deklonk pull request merges into the ticket's branch once its checks pass; the next poll sees it merged and archives
+    // the item. A conflict goes to the front of the queue instead.
+    if item.kind.as_deref() == Some("deklonk") && pr["state"] == "OPEN" {
+        let s = |k: &str| pr[k].as_str().unwrap_or_default();
+        if conflict {
+            add_finishing(app, folder, "conflict", number, s("title"), s("headRefName"), "")?;
+        } else if passed {
+            merge_deklonk(app, folder, number, head);
+        }
+    }
     // A ticket with unticked boxes waits in the working section. So does a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
     let waits = || -> Result<bool, String> {
         Ok(item.kind.as_deref() == Some("deklonk") || with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_some() || !unchecked_boxes(&brief(app, item.id)).is_empty())
@@ -1168,6 +1179,27 @@ fn check_pr(app: &AppHandle, item: &QueueItem, live: &std::collections::HashSet<
         nudge();
     }
     Ok(())
+}
+
+/// Merges deklonk pull request `number` in `folder` at `head`, as the Merge button does: its saved view goes, and the open
+/// pull requests the merge leaves conflicting each get a conflict item. A failure is logged; the next poll tries again.
+fn merge_deklonk(app: &AppHandle, folder: &str, number: i64, head: &str) {
+    let merged = match crate::git::merge_pull_request(Path::new(folder), number as u32, head) {
+        Ok(r) => r,
+        Err(e) => return eprintln!("queue: deklonk pull request #{number}: could not merge: {e}"),
+    };
+    if let Err(e) = with_db(&app.state::<Db>(), |c| db::delete_pr_view(c, folder, number)) {
+        eprintln!("queue: pull request #{number}: could not delete its saved view: {e}");
+    }
+    if let Some(note) = merged["note"].as_str().filter(|n| !n.is_empty()) {
+        eprintln!("queue: deklonk pull request #{number} merged: {note}");
+    }
+    for c in merged["conflicts"].as_array().into_iter().flatten() {
+        let (Some(n), s) = (c["number"].as_i64(), |k: &str| c[k].as_str().unwrap_or_default()) else { continue };
+        if let Err(e) = add_finishing(app, folder, "conflict", n, s("title"), s("headRefName"), "") {
+            eprintln!("queue: pull request #{n}: could not queue its conflict: {e}");
+        }
+    }
 }
 
 /// Records, once per head commit, the GitHub check runs on `head` of item `id`'s pull request in `folder`.
