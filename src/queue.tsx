@@ -344,6 +344,8 @@ function QueueColumn({
       if (item.pr_folder && !isRemote) onPr(item.pr_number!, item.pr_folder);
       else if (item.pr_url) invoke("open_url", { url: item.pr_url }).catch(() => {});
     };
+    // A click on the card: a working item shows its pull request, or its agent until it has one; any other item its brief.
+    const show = () => (!hasWorker(item) ? onOpen(item.id, true) : item.pr_number ? openPr() : onOpen(item.id));
     const state = (
       <div className="queue-state">
         {item.agent_asking && <Dot kind="asking" />}
@@ -368,7 +370,7 @@ function QueueColumn({
           data-to={into ? to : undefined}
           data-movable={movable || undefined}
           title={[`#${item.id}`, item.agent_asking && DOT_LABELS.asking, unread.has(unreadKey.item(item.id)) && "Unread", QUEUE_LABEL[item.state], item.category && CATEGORY_LABEL[item.category], item.model, item.persona, item.size].filter(Boolean).join(", ")}
-          onClick={() => (hasWorker(item) ? onOpen(item.id, true) : onOpen(item.id))}
+          onClick={show}
         >
           {item.agent_asking && <Dot kind="asking" />}
           {unread.has(unreadKey.item(item.id)) && <Dot kind="unread" />}
@@ -427,7 +429,7 @@ function QueueColumn({
                 )}
               </ItemBadges>
             </span>
-            <button className="queue-brief" onClick={() => onOpen(item.id)}>
+            <button className="queue-brief" onClick={() => onOpen(item.id, true)}>
               Brief
             </button>
           </div>
@@ -436,8 +438,8 @@ function QueueColumn({
         )}
         <button
           className="queue-title"
-          onClick={() => (item.pr_number ? openPr() : onOpen(item.id))}
-          title={item.pr_number ? "Show the pull request" : "Show the brief"}
+          onClick={show}
+          title={!hasWorker(item) ? "Show the brief" : item.pr_number ? "Show the pull request" : "Show the agent"}
         >
           {/* Only Fable conversations get `harness queue cleanup`, the one way an item gets added_by. */}
           {(() => {
