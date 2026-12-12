@@ -16,11 +16,11 @@ pub const fn text(file: &'static str) -> &'static str {
 
 /// `b` after its header comment, or all of `b` when it does not start with `<!--`. Panics when the comment never ends.
 const fn without_header_comment(b: &[u8]) -> &[u8] {
-    if !starts_with(b, 0, b"<!--") {
+    if !has_marker_at(b, 0, b"<!--") {
         return b;
     }
     let mut i = 4;
-    while i + 4 <= b.len() && !starts_with(b, i, b"-->\n") {
+    while i + 4 <= b.len() && !has_marker_at(b, i, b"-->\n") {
         i += 1;
     }
     assert!(i + 4 <= b.len(), "A prompt's header comment has no end.");
@@ -28,7 +28,7 @@ const fn without_header_comment(b: &[u8]) -> &[u8] {
 }
 
 /// Whether `b` holds the four bytes of `marker` from index `at`.
-const fn starts_with(b: &[u8], at: usize, marker: &[u8; 4]) -> bool {
+const fn has_marker_at(b: &[u8], at: usize, marker: &[u8; 4]) -> bool {
     b.len() >= at + 4 && b[at] == marker[0] && b[at + 1] == marker[1] && b[at + 2] == marker[2] && b[at + 3] == marker[3]
 }
 
