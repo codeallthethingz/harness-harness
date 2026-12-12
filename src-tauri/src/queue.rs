@@ -1139,6 +1139,65 @@ static CHECKED: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Mutex::de
 /// What a worker kept for its pull request is told when the checks fail (`check_pr`).
 const CHECKS_FAILED: &str = prompts::text(include_str!("../../prompts/messages/checks-failed.md"));
 
+/// The state of the checks on pull request `pr`, as `gh pr view` or `gh pr list` gives it (`crate::git::checks`).
+fn pr_checks(pr: &Value) -> Value {
+    crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"])
+}
+
+/// The event to add when whether pull request `pr` conflicts differs from what the `last` conflict event said:
+/// `conflict` or `conflict_cleared`.
+fn conflict_event(pr: &Value, last: Option<&str>) -> Option<&'static str> {
+    let conflict = pr["mergeable"] == "CONFLICTING";
+    (conflict != (last == Some("conflict"))).then_some(if conflict { "conflict" } else { "conflict_cleared" })
+}
+
+/// Pull request `pr`'s head branch when it is not `item`'s: a worker that opened a pull request of its own from
+/// another's branch has it from now on.
+fn changed_head_branch<'a>(pr: &'a Value, item: &QueueItem) -> Option<&'a str> {
+    pr["headRefName"].as_str().filter(|b| !b.is_empty() && item.branch.as_deref() != Some(b))
+}
+
+/// Whether `item` is a user's ticket whose pull request `pr` just opened; in production it gets a deklonk item, before
+/// its checks can archive it.
+fn just_opened_ticket(item: &QueueItem, pr: &Value) -> bool {
+    item.kind.is_none() && item.pr_url.is_none() && pr["state"] == "OPEN"
+}
+
+/// Whether `pr` is a deklonk pull request: a deklonk item's, or one whose description passes `deklonk_ready` unless
+/// `item` waits for a live deklonk item, which `waits_for_deklonk` reads only when the description passes.
+fn is_deklonk_pr(item: &QueueItem, pr: &Value, waits_for_deklonk: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+    Ok(item.kind.as_deref() == Some("deklonk") || deklonk_ready(pr["body"].as_str().unwrap_or_default()) && !waits_for_deklonk()?)
+}
+
+/// What `check_pr` does with an item once it has read its pull request.
+#[derive(Debug, PartialEq)]
+enum PrOutcome {
+    /// Merged or closed, or its checks passed and nothing keeps the item: close the worker and archive the item.
+    Archive,
+    /// Open, its checks passed, and the item waits: close the worker and keep the item.
+    Keep,
+    /// Checks still running, or a failure already told: wait.
+    Wait,
+    /// Checks failed on a head not yet told: tell the worker, or requeue the item.
+    Failed,
+}
+
+/// The outcome for `item` of pull request `pr` with checks `checks` (`pr_checks`). `waits` (whether the item stays in
+/// the working section) reads the db and the brief, so it is called only when the pull request is open and passed.
+fn pr_outcome(pr: &Value, checks: &Value, item: &QueueItem, waits: impl FnOnce() -> Result<bool, String>) -> Result<PrOutcome, String> {
+    let open = pr["state"] == "OPEN";
+    let passed = matches!(checks["state"].as_str(), Some("passed" | "none"));
+    Ok(if open && passed && waits()? {
+        PrOutcome::Keep
+    } else if !open || passed {
+        PrOutcome::Archive
+    } else if checks["state"] == "failed" && item.checks_head.as_deref() != Some(pr["headRefOid"].as_str().unwrap_or_default()) {
+        PrOutcome::Failed
+    } else {
+        PrOutcome::Wait
+    })
+}
+
 fn check_pr(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &std::collections::HashSet<String>) -> Result<(), String> {
     {
         let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1159,11 +1218,10 @@ fn check_pr(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &
     let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let head = pr["headRefOid"].as_str().unwrap_or_default();
     let url = pr["url"].as_str().unwrap_or_default();
-    let checks = crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"]);
+    let checks = pr_checks(&pr);
     let db = app.state::<Db>();
-    let conflict = pr["mergeable"] == "CONFLICTING";
-    if conflict != (with_db(&db, |c| db::last_event(c, item.id, &["conflict", "conflict_cleared"]))?.as_deref() == Some("conflict")) {
-        with_db(&db, |c| db::add_event(c, item.id, if conflict { "conflict" } else { "conflict_cleared" }, None))?;
+    if let Some(event) = conflict_event(&pr, with_db(&db, |c| db::last_event(c, item.id, &["conflict", "conflict_cleared"]))?.as_deref()) {
+        with_db(&db, |c| db::add_event(c, item.id, event, None))?;
     }
     if matches!(checks["state"].as_str(), Some("passed" | "failed")) {
         if let Err(e) = record_checks_run(app, folder, item.id, head) {
@@ -1174,35 +1232,31 @@ fn check_pr(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &
         release_slot(app, folder, item, slot, matches!(pr["state"].as_str(), Some("OPEN" | "MERGED")))?;
     }
     // A worker that opened a pull request of its own from another's branch has it from now on.
-    if let Some(head_branch) = pr["headRefName"].as_str().filter(|b| !b.is_empty() && item.branch.as_deref() != Some(b)) {
+    if let Some(head_branch) = changed_head_branch(&pr, item) {
         with_db(&db, |c| db::set_branch(c, item.id, head_branch))?;
     }
     // Production: a user's ticket whose pull request just opened gets a deklonk item, before its checks can archive it.
     let production = || with_db(&db, |c| db::get_setting(c, &db::production_key(&item.project_id)));
-    if item.kind.is_none() && item.pr_url.is_none() && pr["state"] == "OPEN" && production()?.as_deref() == Some("1") {
+    if just_opened_ticket(item, &pr) && production()?.as_deref() == Some("1") {
         let s = |k: &str| pr[k].as_str().unwrap_or_default();
         add_finishing(app, folder, "deklonk", number, s("title"), s("headRefName"), "")?;
     }
     let pane = item.worker_pane.clone().unwrap_or_default();
-    let passed = matches!(checks["state"].as_str(), Some("passed" | "none"));
-    // A deklonk pull request (a deklonk item's, or one whose description passes `deklonk_ready`, unless its ticket waits
-    // for a live deklonk item) merges into its base once its checks pass; the next poll sees it merged and archives the item.
-    let deklonk = item.kind.as_deref() == Some("deklonk")
-        || deklonk_ready(pr["body"].as_str().unwrap_or_default()) && with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_none();
-    if deklonk && pr["state"] == "OPEN" {
+    // A deklonk pull request merges into its base once its checks pass; the next poll sees it merged and archives the item.
+    if is_deklonk_pr(item, &pr, || Ok(with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_some()))? && pr["state"] == "OPEN" {
         merge_when_ready(app, folder, number, &pr)?;
     }
     // A ticket with unticked boxes waits in the working section. So does a ticket for its live deklonk item, and a deklonk item until its pull request merges into the ticket's branch.
     let waits = || -> Result<bool, String> {
         Ok(item.kind.as_deref() == Some("deklonk") || with_db(&db, |c| db::deklonk_of(c, item.id, true))?.is_some() || !unchecked_boxes(&brief(app, item.id)).is_empty())
     };
-    let kept = pr["state"] == "OPEN" && passed && waits()?;
-    if kept && !pane.is_empty() {
+    let outcome = pr_outcome(&pr, &checks, item, waits)?;
+    if outcome == PrOutcome::Keep && !pane.is_empty() {
         let _ = tmux::kill_pane(&pane);
         record_usage(app, item);
         with_db(&db, |c| db::close_checks_worker(c, item.id))?;
     }
-    if pr["state"] != "OPEN" || passed && !kept {
+    if outcome == PrOutcome::Archive {
         if !pane.is_empty() {
             let _ = tmux::kill_pane(&pane);
         }
@@ -1216,7 +1270,7 @@ fn check_pr(app: &AppHandle, projects: &[db::Project], item: &QueueItem, live: &
     if item.pr_url.is_none() {
         crate::commands::prs::prefetch_pr_view(app, folder, number as u32);
     }
-    if checks["state"] != "failed" || item.checks_head.as_deref() == Some(head) {
+    if outcome != PrOutcome::Failed {
         if item.pr_url.as_deref() != Some(url) {
             with_db(&db, |c| db::saw_checks(c, item.id, url, item.checks_head.as_deref().unwrap_or_default()))?;
         }
@@ -1251,7 +1305,7 @@ fn merge_when_ready(app: &AppHandle, folder: &str, number: i64, pr: &Value) -> R
     let s = |k: &str| pr[k].as_str().unwrap_or_default();
     if pr["mergeable"] == "CONFLICTING" {
         add_finishing(app, folder, "conflict", number, s("title"), s("headRefName"), "")?;
-    } else if matches!(crate::git::checks(pr["statusCheckRollup"].as_array().map_or(&[][..], |v| v), &pr["headRefOid"])["state"].as_str(), Some("passed" | "none")) {
+    } else if matches!(pr_checks(pr)["state"].as_str(), Some("passed" | "none")) {
         merge_deklonk(app, folder, number, s("headRefOid"));
     }
     Ok(())
@@ -2137,7 +2191,7 @@ fn judge(app: &AppHandle, project: &db::Project, folder: &str, number: i64) -> R
 #[cfg(test)]
 mod tests {
     use super::{checks_run, covers, deklonk_pr, first_message, free_branch, prompt_sections, front_position, held_by_another, conflict_brief, prs_text, waiting, model_unavailable, ready, deklonk_ready, report_prs, report_repo, same_part, set_working_limit, to_start, working_limit, worker_cleanup_rules, WAIT};
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::time::Instant;
@@ -2673,4 +2727,99 @@ mod tests {
         assert_eq!(checks_run("h", &[]), None);
     }
 
+
+    #[test]
+    fn conflict_event_is_added_only_when_the_conflict_changes() {
+        use super::conflict_event;
+        let conflicting = json!({"mergeable": "CONFLICTING"});
+        let clean = json!({"mergeable": "MERGEABLE"});
+        assert_eq!(conflict_event(&conflicting, None), Some("conflict"));
+        assert_eq!(conflict_event(&conflicting, Some("conflict_cleared")), Some("conflict"));
+        assert_eq!(conflict_event(&conflicting, Some("conflict")), None);
+        assert_eq!(conflict_event(&clean, Some("conflict")), Some("conflict_cleared"));
+        assert_eq!(conflict_event(&clean, Some("conflict_cleared")), None);
+        assert_eq!(conflict_event(&clean, None), None);
+        assert_eq!(conflict_event(&json!({}), Some("conflict")), Some("conflict_cleared"));
+    }
+
+    #[test]
+    fn changed_head_branch_is_a_nonempty_branch_other_than_the_items() {
+        use super::changed_head_branch;
+        let on = |b: Option<&str>| QueueItem { branch: b.map(Into::into), ..item(1, "p", "checks") };
+        let pr = json!({"headRefName": "theirs"});
+        assert_eq!(changed_head_branch(&pr, &on(Some("mine"))), Some("theirs"));
+        assert_eq!(changed_head_branch(&pr, &on(None)), Some("theirs"));
+        assert_eq!(changed_head_branch(&pr, &on(Some("theirs"))), None);
+        assert_eq!(changed_head_branch(&json!({"headRefName": ""}), &on(Some("mine"))), None);
+        assert_eq!(changed_head_branch(&json!({}), &on(Some("mine"))), None);
+    }
+
+    #[test]
+    fn just_opened_ticket_is_a_users_open_pull_request_not_yet_seen() {
+        use super::just_opened_ticket;
+        let open = json!({"state": "OPEN"});
+        let ticket = item(1, "p", "checks");
+        assert!(just_opened_ticket(&ticket, &open));
+        assert!(!just_opened_ticket(&QueueItem { kind: Some("conflict".into()), ..item(1, "p", "checks") }, &open));
+        assert!(!just_opened_ticket(&QueueItem { pr_url: Some("u".into()), ..item(1, "p", "checks") }, &open));
+        assert!(!just_opened_ticket(&ticket, &json!({"state": "MERGED"})));
+    }
+
+    #[test]
+    fn is_deklonk_pr_takes_the_kind_or_a_ready_description_without_a_live_deklonk_item() {
+        use super::is_deklonk_pr;
+        let ready = json!({"body": "| Function | Branches | Coverage | CRAP |\n|-|-|-|-|\n| `f` (before) | 20 | 0% | 420 |\n| `f` | 6 | 100% | 6.0 |"});
+        let plain = json!({"body": "no table"});
+        let deklonk = QueueItem { kind: Some("deklonk".into()), ..item(1, "p", "checks") };
+        let ticket = item(1, "p", "checks");
+        let unread = || -> Result<bool, String> { panic!("read the db") };
+        assert_eq!(is_deklonk_pr(&deklonk, &plain, unread), Ok(true));
+        assert_eq!(is_deklonk_pr(&ticket, &plain, unread), Ok(false));
+        assert_eq!(is_deklonk_pr(&ticket, &json!({}), unread), Ok(false));
+        assert_eq!(is_deklonk_pr(&ticket, &ready, || Ok(false)), Ok(true));
+        assert_eq!(is_deklonk_pr(&ticket, &ready, || Ok(true)), Ok(false));
+        assert_eq!(is_deklonk_pr(&ticket, &ready, || Err("db".into())), Err("db".to_string()));
+    }
+
+    #[test]
+    fn pr_outcome_archives_keeps_waits_or_fails() {
+        use super::{pr_outcome, PrOutcome::*};
+        let pr = |state: &str| json!({"state": state, "headRefOid": "h2"});
+        let checks = |state: &str| json!({"state": state});
+        let told = |head: Option<&str>| QueueItem { checks_head: head.map(Into::into), ..item(1, "p", "checks") };
+        let fresh = told(None);
+        let unread = || -> Result<bool, String> { panic!("worked out waits") };
+        // Merged or closed: archived whatever the checks, without working out whether it waits.
+        for state in ["MERGED", "CLOSED", ""] {
+            for c in ["passed", "none", "failed", "pending"] {
+                assert_eq!(pr_outcome(&pr(state), &checks(c), &fresh, unread), Ok(Archive), "{state} {c}");
+            }
+        }
+        // Open and passed (or no checks): kept while it waits, else archived.
+        for c in ["passed", "none"] {
+            assert_eq!(pr_outcome(&pr("OPEN"), &checks(c), &fresh, || Ok(true)), Ok(Keep));
+            assert_eq!(pr_outcome(&pr("OPEN"), &checks(c), &fresh, || Ok(false)), Ok(Archive));
+        }
+        assert_eq!(pr_outcome(&pr("OPEN"), &checks("passed"), &fresh, || Err("db".into())), Err("db".to_string()));
+        // Open and not passed: a failure on a head not yet told fails; anything else waits.
+        assert_eq!(pr_outcome(&pr("OPEN"), &checks("pending"), &fresh, unread), Ok(Wait));
+        assert_eq!(pr_outcome(&pr("OPEN"), &json!({}), &fresh, unread), Ok(Wait));
+        assert_eq!(pr_outcome(&pr("OPEN"), &checks("failed"), &fresh, unread), Ok(Failed));
+        assert_eq!(pr_outcome(&pr("OPEN"), &checks("failed"), &told(Some("h1")), unread), Ok(Failed));
+        assert_eq!(pr_outcome(&pr("OPEN"), &checks("failed"), &told(Some("h2")), unread), Ok(Wait));
+        // No head in the view reads as an empty one.
+        assert_eq!(pr_outcome(&json!({"state": "OPEN"}), &checks("failed"), &told(Some("")), unread), Ok(Wait));
+        assert_eq!(pr_outcome(&json!({"state": "OPEN"}), &checks("failed"), &fresh, unread), Ok(Failed));
+    }
+
+    #[test]
+    fn pr_checks_reads_the_rollup_on_the_head() {
+        use super::pr_checks;
+        let pr = |rollup: Value| json!({"headRefOid": "h", "statusCheckRollup": rollup});
+        let run = |name: &str, conclusion: &str| json!({"name": name, "status": "COMPLETED", "conclusion": conclusion});
+        assert_eq!(pr_checks(&pr(json!([run("a", "SUCCESS")])))["state"], "passed");
+        assert_eq!(pr_checks(&pr(json!([run("a", "SUCCESS"), run("b", "FAILURE")])))["failing"], json!(["b"]));
+        assert_eq!(pr_checks(&pr(json!([{"name": "a", "status": "IN_PROGRESS"}])))["state"], "pending");
+        assert_eq!(pr_checks(&json!({"headRefOid": "pr-checks-new-head"}))["state"], "pending", "no checks yet on a new head");
+    }
 }
