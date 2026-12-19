@@ -435,4 +435,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     // A project kept out of every list the user picks a project from (db/projects.rs `visible_projects`): the one
     // Slack project every Slack thread's Claude starts in (`slack_project`). 0 for every project made before.
     "ALTER TABLE projects ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;",
+    // The proxy now records only a conversation's first Messages request (one message). The rows before held every
+    // turn and do not say how many messages each had, so their first messages cannot be picked out: drop them all.
+    "DELETE FROM prompt_sizes;",
 ];

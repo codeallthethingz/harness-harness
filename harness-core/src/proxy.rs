@@ -146,8 +146,8 @@ fn bind(port: u16, wait: Duration) -> Option<TcpListener> {
     }
 }
 
-/// A running proxy: its build, where it sends requests, whether to trim them now, and what it does with a Messages
-/// request's body size in bytes as it came in and as it was sent on.
+/// A running proxy: its build, where it sends requests, whether to trim them now, and what it does with the body size
+/// in bytes, as it came in and as it was sent on, of a conversation's first Messages request (one message).
 struct Proxy {
     build: String,
     upstream: Upstream,
@@ -205,7 +205,7 @@ fn handle(mut client: TcpStream, proxy: &Proxy) -> Handled {
             Handled::Quit
         }
         _ => {
-            let size_in = is_prompt(&request).then_some(request.body.len());
+            let size_in = is_first_prompt(&request).then_some(request.body.len());
             let request = if (proxy.trims)() { trimmed(request) } else { request };
             if relay(&request, &proxy.upstream, &mut client).is_err() {
                 let _ = client.write_all(&plain_reply(502, "Bad Gateway", "The Harness proxy could not reach the API."));
@@ -239,9 +239,15 @@ fn is_trimmed(request: &Request) -> bool {
     request.method == "POST" && ["/v1/messages", "/v1/messages/count_tokens"].contains(&api_path(request))
 }
 
-/// Whether `request` sends a prompt to the model: a Messages POST, not a token count.
-fn is_prompt(request: &Request) -> bool {
-    request.method == "POST" && api_path(request) == "/v1/messages"
+/// Whether `request` sends a conversation's first prompt to the model: a Messages POST, not a token count, whose
+/// body's `messages` holds exactly one message. Later turns resend the whole conversation and are not counted.
+fn is_first_prompt(request: &Request) -> bool {
+    request.method == "POST" && api_path(request) == "/v1/messages" && has_one_message(&request.body)
+}
+
+/// Whether `body` reads as JSON whose `messages` is an array of one.
+fn has_one_message(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|b| b["messages"].as_array().is_some_and(|m| m.len() == 1))
 }
 
 /// `request`'s path without its query.

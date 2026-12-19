@@ -1,6 +1,6 @@
 // The mock answer to `global_metrics`: three weeks of work up to the fixtures' today, smaller for one project than for
-// all, and nothing in a scenario with no projects. Prompt sizes are the same for any project, as the proxy records
-// them for all; some days have no prompts.
+// all, and nothing in a scenario with no projects. First prompt sizes are the same for any project, as the proxy
+// records them for all; some days have no prompts.
 import type { GlobalMetrics } from "../globalMetrics";
 import type { Scenario } from "./scenarios";
 import { NOW } from "./scenarios";
