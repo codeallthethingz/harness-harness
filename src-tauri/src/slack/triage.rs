@@ -57,7 +57,7 @@ fn ask(app: &AppHandle, token: &str, thread: &SlackThread, messages: &[SlackMess
         let (attached, images) = shown(app, messages);
         let conversation = Conversation { thread, about: &about, messages, mention_only, attached: &attached };
         let prompt = message(&listed, &conversation);
-        locked::run(app, personas::SLACK_TRIAGER, &schema(), &prompt, &images, &folders).map(|v| answer(&v, &ids, thread.in_thread, mention_only))
+        locked::run(app, personas::SLACK_TRIAGER, &schema(), &prompt, &images, &folders).map(|v| answer(&v, &ids, thread, mention_only))
     };
     if let Some(mentions) = mentions_alone(messages) {
         let first = run(&mentions, true)?;
@@ -82,15 +82,16 @@ pub fn mentions_alone(messages: &[SlackMessage]) -> Option<Vec<SlackMessage>> {
     (!mentions.is_empty() && mentions.len() < messages.len()).then_some(mentions)
 }
 
-/// The triager's answer, keeping only ids of real projects, and the thread as the target for a mention in a thread.
+/// The triager's answer for `thread`, keeping only ids of real projects, and where replies go unless the thread fixes
+/// that (db.rs `fixed_reply_to`).
 /// `mention_only`: it read only the mentions, so the answer counts as from them alone only when it was sure and picked
 /// a project; picking none from the mentions alone sends it on to the whole conversation.
-pub fn answer(v: &Value, ids: &[&str], in_thread: bool, mention_only: bool) -> Answer {
+pub fn answer(v: &Value, ids: &[&str], thread: &SlackThread, mention_only: bool) -> Answer {
     let picked = v["projects"].as_array().map(Vec::as_slice).unwrap_or_default();
     let projects: Vec<String> = picked.iter().filter_map(Value::as_str).filter(|id| ids.contains(id)).map(String::from).collect();
-    let channel = !in_thread && v["reply_to"] == REPLY_CHANNEL;
+    let asked = if v["reply_to"] == REPLY_CHANNEL { REPLY_CHANNEL } else { REPLY_THREAD };
     let sure = mention_only && v["sure"] == true && !projects.is_empty();
-    Answer { projects, reply_to: if channel { REPLY_CHANNEL } else { REPLY_THREAD }.into(), mention_only: sure }
+    Answer { projects, reply_to: db::fixed_reply_to(thread.direct, thread.in_thread).unwrap_or(asked).into(), mention_only: sure }
 }
 
 /// The folders of the projects' contexts that exist, each once: what the triager may read.

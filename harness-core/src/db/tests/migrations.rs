@@ -89,3 +89,19 @@ fn queue_items_lose_their_foreign_key_and_keep_their_rows_and_triggers() {
         .unwrap();
     assert_eq!(triggers, ["queue_events_archived", "queue_events_created", "queue_events_state", "queue_items_archived", "queue_items_group"]);
 }
+
+#[test]
+fn a_direct_messages_tab_from_before_replies_to_the_conversation_unless_an_older_one_is_open() {
+    let mut conn = migrated_until("UPDATE slack_threads SET reply_to = 'channel' WHERE direct = 1");
+    conn.execute_batch(
+        "INSERT INTO slack_threads (id, channel, channel_name, thread_ts, reply_to, in_thread, direct, permalink, created_at, ended_at) VALUES
+             (1, 'D1', 'ann', '1.0', 'thread', 0, 1, '', '', NULL),
+             (2, 'D1', 'ann', '2.0', 'thread', 0, 1, '', '', NULL),
+             (3, 'D2', 'bob', '3.0', 'thread', 0, 1, '', '', '10:00'),
+             (4, 'C1', '#general', '4.0', 'thread', 0, 0, '', '', NULL);",
+    )
+    .unwrap();
+    migrate(&mut conn).unwrap();
+    let reply_to = |id: i64| slack_thread(&conn, id).unwrap().reply_to;
+    assert_eq!([reply_to(1), reply_to(2), reply_to(3), reply_to(4)], [REPLY_CHANNEL, REPLY_THREAD, REPLY_CHANNEL, REPLY_THREAD]);
+}

@@ -102,3 +102,10 @@ fn a_direct_message_has_one_tab_the_oldest_open_else_the_oldest_ended() {
     assert_eq!(direct_slack_thread(&conn, "D1").unwrap().map(|t| t.id), Some(first));
     assert!(direct_slack_thread(&conn, "D2").unwrap().is_none());
 }
+
+#[test]
+fn a_direct_messages_tab_replies_to_the_conversation_from_the_start() {
+    let conn = open(":memory:").unwrap();
+    let id = add_slack_thread(&conn, &NewSlackThread { channel: "D1", channel_name: "ann", thread_ts: "1700000001.000000", in_thread: false, direct: true, permalink: "" }).unwrap();
+    assert_eq!(slack_thread(&conn, id).unwrap().reply_to, REPLY_CHANNEL);
+}

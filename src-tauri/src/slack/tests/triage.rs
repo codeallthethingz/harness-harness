@@ -31,15 +31,22 @@ fn thread(in_thread: bool) -> SlackThread {
 
 #[test]
 fn made_up_project_ids_are_dropped() {
-    let a = answer(&json!({ "projects": ["p2", "nope", "p1", 7], "reply_to": "channel" }), &["p1", "p2"], false, false);
+    let a = answer(&json!({ "projects": ["p2", "nope", "p1", 7], "reply_to": "channel" }), &["p1", "p2"], &thread(false), false);
     assert_eq!(a.projects, ["p2", "p1"]);
     assert_eq!(a.reply_to, "channel");
 }
 
 #[test]
 fn a_mention_in_a_thread_is_answered_in_the_thread() {
-    assert_eq!(answer(&json!({ "projects": [], "reply_to": "channel" }), &[], true, false).reply_to, "thread");
-    assert_eq!(answer(&json!({ "reply_to": "elsewhere" }), &[], false, false).reply_to, "thread");
+    assert_eq!(answer(&json!({ "projects": [], "reply_to": "channel" }), &[], &thread(true), false).reply_to, "thread");
+    assert_eq!(answer(&json!({ "reply_to": "elsewhere" }), &[], &thread(false), false).reply_to, "thread");
+}
+
+#[test]
+fn a_direct_message_is_answered_in_the_conversation_it_shows() {
+    let direct = |in_thread| SlackThread { direct: true, ..thread(in_thread) };
+    assert_eq!(answer(&json!({ "reply_to": "thread" }), &[], &direct(false), false).reply_to, "channel");
+    assert_eq!(answer(&json!({ "reply_to": "thread" }), &[], &direct(true), false).reply_to, "channel");
 }
 
 fn harness() -> Project {
@@ -187,11 +194,11 @@ fn each_image_in_the_triaged_messages_says_whether_it_is_attached_and_which_it_i
 #[test]
 fn an_answer_is_from_the_mentions_alone_only_when_it_read_only_them_and_was_sure() {
     let sure = json!({ "projects": ["p1"], "reply_to": "thread", "sure": true });
-    assert!(answer(&sure, &["p1"], false, true).mention_only);
-    assert!(!answer(&sure, &["p1"], false, false).mention_only);
-    assert!(!answer(&json!({ "projects": ["p1"], "reply_to": "thread", "sure": false }), &["p1"], false, true).mention_only);
-    assert!(!answer(&json!({ "projects": [], "reply_to": "thread", "sure": true }), &["p1"], false, true).mention_only);
-    assert!(!answer(&json!({ "projects": ["gone"], "reply_to": "thread", "sure": true }), &["p1"], false, true).mention_only);
+    assert!(answer(&sure, &["p1"], &thread(false), true).mention_only);
+    assert!(!answer(&sure, &["p1"], &thread(false), false).mention_only);
+    assert!(!answer(&json!({ "projects": ["p1"], "reply_to": "thread", "sure": false }), &["p1"], &thread(false), true).mention_only);
+    assert!(!answer(&json!({ "projects": [], "reply_to": "thread", "sure": true }), &["p1"], &thread(false), true).mention_only);
+    assert!(!answer(&json!({ "projects": ["gone"], "reply_to": "thread", "sure": true }), &["p1"], &thread(false), true).mention_only);
 }
 
 fn entry(path: &str, description: Option<&str>) -> ContextEntry {

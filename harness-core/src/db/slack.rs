@@ -7,6 +7,19 @@ use super::*;
 pub const REPLY_THREAD: &str = "thread";
 pub const REPLY_CHANNEL: &str = "channel";
 
+/// Where a thread's replies go whatever the triager says, if fixed: a direct or group message's tab shows its whole
+/// conversation, so its replies go there, not into a thread under its first message; a mention in a channel's thread
+/// is answered in the thread.
+pub fn fixed_reply_to(direct: bool, in_thread: bool) -> Option<&'static str> {
+    if direct {
+        Some(REPLY_CHANNEL)
+    } else if in_thread {
+        Some(REPLY_THREAD)
+    } else {
+        None
+    }
+}
+
 /// A thread as its tab shows it. `triaged`: the Slack Triager has picked its projects and where replies go.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct SlackThread {
@@ -116,14 +129,15 @@ pub fn direct_slack_thread(conn: &Connection, channel: &str) -> Result<Option<Sl
     Ok(open.into_iter().next().or(threads_where(conn, "channel = ?1 AND direct = 1", [channel])?.into_iter().next()))
 }
 
-/// Adds a thread, its replies going into the thread until the triager says otherwise; returns its id.
+/// Adds a thread, its replies going where `fixed_reply_to` says, else into the thread until the triager says
+/// otherwise; returns its id.
 pub fn add_slack_thread(conn: &Connection, t: &NewSlackThread) -> Result<i64, String> {
     conn.execute(
         &format!(
             "INSERT INTO slack_threads (channel, channel_name, thread_ts, reply_to, in_thread, direct, permalink, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, {NOW})"
         ),
-        params![t.channel, t.channel_name, t.thread_ts, REPLY_THREAD, t.in_thread, t.direct, t.permalink],
+        params![t.channel, t.channel_name, t.thread_ts, fixed_reply_to(t.direct, t.in_thread).unwrap_or(REPLY_THREAD), t.in_thread, t.direct, t.permalink],
     )
     .map_err(err)?;
     Ok(conn.last_insert_rowid())

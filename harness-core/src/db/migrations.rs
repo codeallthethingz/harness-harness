@@ -435,4 +435,10 @@ pub(super) const MIGRATIONS: &[&str] = &[
     // A project kept out of every list the user picks a project from (db/projects.rs `visible_projects`): the one
     // Slack project every Slack thread's Claude starts in (`slack_project`). 0 for every project made before.
     "ALTER TABLE projects ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;",
+    // A direct or group message's tab shows its whole conversation, so its replies go there (db/slack.rs
+    // `fixed_reply_to`); the triager had sent some into a thread under the tab's first message, where nobody saw them.
+    // An open tab of a direct message that already has an older open one keeps its thread, as it does not follow the
+    // conversation (src-tauri/src/slack/poll.rs `follows_conversation`).
+    "UPDATE slack_threads SET reply_to = 'channel' WHERE direct = 1 AND NOT (ended_at IS NULL AND EXISTS
+        (SELECT 1 FROM slack_threads o WHERE o.channel = slack_threads.channel AND o.direct = 1 AND o.ended_at IS NULL AND o.id < slack_threads.id));",
 ];
