@@ -47,6 +47,7 @@ pub fn watch(app: AppHandle) {
     let t = app.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(POOL_TRIM);
+        crate::queue::wire_kache(&t);
         crate::queue::sweep_pools(&t);
     });
     let a = app.clone();

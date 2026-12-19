@@ -140,6 +140,7 @@ fn main() {
             let folders = all_folders(&app.state::<Db>());
             let sweeper = app.handle().clone();
             std::thread::spawn(move || {
+                queue::wire_kache(&sweeper);
                 queue::sweep_pools(&sweeper);
                 git::sweep(&folders).iter().for_each(|l| eprintln!("{l}"));
             });

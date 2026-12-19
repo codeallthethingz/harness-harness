@@ -20,6 +20,14 @@ pub fn sweep_pools(app: &AppHandle) {
     forget_removed_slots(&db);
 }
 
+/// Points cargo at kache for builds in Harness's folder when kache is installed (kache.rs `wire`), with the app's PATH.
+/// Run with `sweep_pools`, so kache installed while the app runs is used within half an hour.
+pub fn wire_kache(app: &AppHandle) {
+    if let Ok(home) = home(app) {
+        harness_core::kache::wire(&home, &std::env::var("PATH").unwrap_or_default());
+    }
+}
+
 /// Clears the working tree of each item that held a slot that is now gone (see `removed_slot_holders`).
 pub(super) fn forget_removed_slots(db: &Db) {
     let items = with_db(db, db::all_queue_items).unwrap_or_default();
